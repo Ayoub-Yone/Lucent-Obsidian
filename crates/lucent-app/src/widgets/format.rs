@@ -25,12 +25,13 @@ pub fn locale(lang: Lang) -> &'static str {
         Lang::Zh => "zh-CN",
         Lang::Nl => "nl-NL",
         Lang::Fa => "fa-IR",
+        Lang::Pl => "pl-PL",
     }
 }
 
 /// Languages that write `3,5` rather than `3.5`.
 fn comma(lang: Lang) -> bool {
-    matches!(lang, Lang::Fr | Lang::Es | Lang::De | Lang::Tr | Lang::Pt | Lang::It | Lang::Ru | Lang::Nl)
+    matches!(lang, Lang::Fr | Lang::Es | Lang::De | Lang::Tr | Lang::Pt | Lang::It | Lang::Ru | Lang::Nl | Lang::Pl)
 }
 
 /// `v` with exactly `digits` decimals, locale separator.
@@ -91,7 +92,7 @@ pub fn int(lang: Lang, v: f64) -> String {
     let digits = n.unsigned_abs().to_string();
     let sep = match lang {
         Lang::Fr => "\u{202F}",
-        Lang::Ru => "\u{00A0}",
+        Lang::Ru | Lang::Pl => "\u{00A0}",
         Lang::De | Lang::Es | Lang::It | Lang::Pt | Lang::Nl | Lang::Tr => ".",
         _ => ",",
     };
