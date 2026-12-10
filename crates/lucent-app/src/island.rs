@@ -292,8 +292,8 @@ impl Island {
         if show && !text(&m, "title").is_empty() && key != self.asked {
             self.asked = key.clone();
             self.lyrics.clear();
-            let dur = (num(&m, "durationMs").unwrap_or(0.0) / 1000.0).round() as i64;
-            ask = Some(Act::Lyrics(text(&m, "artist").into(), text(&m, "title").into(), text(&m, "album").into(), dur));
+            let dur_ms = num(&m, "durationMs").unwrap_or(0.0).round() as i64;
+            ask = Some(Act::Lyrics(text(&m, "artist").into(), text(&m, "title").into(), text(&m, "album").into(), dur_ms, text(&m, "sourceApp").into()));
         }
         let lyrics = if show && key == self.asked { self.lyrics.as_slice() } else { &[] };
         self.panel.resize(if self.big { (BIG.0, if lyrics.is_empty() { BIG.1 } else { BIG.1 + LYRIC_BIG }) } else { (W, if lyrics.is_empty() { H } else { H + LYRIC_H }) });
