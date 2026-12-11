@@ -2078,7 +2078,7 @@ impl Dock {
         let locked = self.settings.lock_widgets;
         if let Some(Press { key: Some(Key::Widget(k)), at, button: Button::Left }) = self.press.as_ref().filter(|_| !locked) {
             let dy = if self.top() { p.1 - at.1 } else { at.1 - p.1 };
-            if self.widgets.input.active.is_none() && dy > 12.0 && dy > (p.0 - at.0).abs() && !self.settings.side() {
+            if self.widgets.input.active.is_none() && dy > 12.0 && dy > (p.0 - at.0).abs() && !self.settings.side() && !self.on_tray_pin(*k, *at) {
                 self.pull = Some(Pull { k: *k, at: *at, out: false });
                 self.widgets.close();
                 return;
@@ -2117,7 +2117,7 @@ impl Dock {
         }
         // A widget dragged sideways (not a slider it captured): it moves along the strip.
         if let Some(Press { key: Some(Key::Widget(k)), at, button: Button::Left }) = self.press.as_ref().filter(|_| !locked) {
-            if self.widgets.input.active.is_none() && drag::starts(p.0 - at.0, p.1 - at.1) && !self.settings.side() {
+            if self.widgets.input.active.is_none() && drag::starts(p.0 - at.0, p.1 - at.1) && !self.settings.side() && !self.on_tray_pin(*k, *at) {
                 let k = *k;
                 let slot = self.pos.get(&Key::Widget(k)).copied().unwrap_or(rel);
                 self.wdrag = Some(WidgetDrag { k, grab: (at.0 - (pill[0] + pill[2] / 2.0)) - slot, x: rel });
@@ -2416,6 +2416,12 @@ impl Dock {
         }
         match button {
             Button::Right => {
+                // A pinned tray icon opens its own menu in the ^ card: no bar menu on top of it.
+                if let Some(Key::Widget(k)) = &press.key
+                    && self.on_tray_pin(*k, press.at)
+                {
+                    return None;
+                }
                 self.open_menu(press.key, p, m, s);
                 None
             }
@@ -2426,8 +2432,9 @@ impl Dock {
                     let a = self.apps.iter().find(|a| a.id == id)?;
                     (!a.windows.is_empty()).then(|| Command::Kill(a.windows.iter().map(|w| w.hwnd).collect()))
                 }
-                // Middle click on a widget: it melts out of the bar, like « Retirer ».
-                Key::Widget(k) if self.key_at(p) == Some(Key::Widget(k)) => self.remove_widget(k),
+                // Middle click on a widget: it melts out of the bar, like « Retirer ». Not on a pinned tray icon: that
+                // would take the whole ^ widget with it.
+                Key::Widget(k) if self.key_at(p) == Some(Key::Widget(k)) && !self.on_tray_pin(k, p) => self.remove_widget(k),
                 _ => None,
             },
         }
@@ -2496,6 +2503,15 @@ impl Dock {
         // The focused window (minimizes), else the first one still on screen, else the first (restores).
         let w = app.windows.iter().find(|w| w.is_active).or_else(|| app.windows.iter().find(|w| !w.is_minimized)).unwrap_or(&app.windows[0]);
         Some(Command::Activate(w.hwnd))
+    }
+
+    /// `p` is on an icon pinned next to the Hidden icons ^ (widget `k`), not on the ^ itself.
+    fn on_tray_pin(&self, k: usize, p: (f32, f32)) -> bool {
+        if self.settings.side() || self.settings.tray_pins.is_empty() || self.widgets.items.get(k).is_none_or(|it| it.widget != "hidden-tray") {
+            return false;
+        }
+        let Some(w) = self.layout.get(Node::Widget(k)).map(|it| it.w) else { return false };
+        widgets::tray_pin_at(&self.size, self.rect_of(&Key::Widget(k), w), p, self.rtl())
     }
 
     fn open_menu(&mut self, key: Option<Key>, at: (f32, f32), m: &mut dyn Measure, s: f32) {

@@ -3051,6 +3051,8 @@ impl ApplicationHandler<UserEvent> for App {
                     s.show_lyrics = w.show_lyrics;
                     s.app_icons = w.app_icons;
                     s.game_mode = w.game_mode;
+                    // Hidden icons pinned to the bar (`Act::TrayPin`).
+                    s.tray_pins = w.tray_pins;
                     self.apply_settings(event_loop, s, false);
                 }
             }

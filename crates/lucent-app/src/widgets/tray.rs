@@ -2,8 +2,9 @@
 //!
 //! Hidden icons: a chevron tile; its card is a grid of compact 28 px tiles of the notification-area apps (lucent-core
 //! `tray_icons`, never the Windows tray itself). Click = Open, right click = Lucent's own Open / Settings / Quit menu,
-//! hover = the app's name. Plugged USB drives are listed under the grid. Icons are PNG data URLs, decoded into the
-//! dock's icon layers like app icons.
+//! hover = the app's name. An icon dragged out of the card onto the bar stays there, next to the chevron (`trayPins`);
+//! dragged back onto the ^ or into the card, it is hidden again. Plugged USB drives are listed under the grid. Icons are
+//! PNG data URLs, decoded into the dock's icon layers like app icons.
 
 use lucent_core::win32::tray_icons::Action;
 use lucent_render::Quad;
@@ -11,9 +12,10 @@ use serde_json::Value;
 
 use super::data::{flag, num, text};
 use super::format;
-use super::ui::{RED, Ui, glyph};
+use super::ui::{RED, Ui, glyph, inside};
 use super::{Act, Cx, DockWidget, Need, Span};
 use crate::dock::{Button, Measure};
+use crate::ui::drag;
 use crate::ui::paint::Align;
 use crate::ui::theme::{Size, with_alpha};
 
@@ -30,7 +32,7 @@ const CELL: f32 = 28.0;
 const GAP: f32 = 10.0;
 
 /// The tile's width: the icon size + 10 px (`calc(var(--lb-icon) + 10px)`), the USB pill the same.
-fn chevron_width(size: &Size) -> f32 {
+pub(super) fn chevron_width(size: &Size) -> f32 {
     size.icon + 10.0
 }
 
@@ -38,8 +40,34 @@ fn chevron_width(size: &Size) -> f32 {
 struct Tray {
     /// The icon whose menu is open (its id).
     menu: Option<String>,
+    /// A right-click on a pinned bar icon: its menu opens with the card.
+    menu_next: Option<String>,
+    /// Some icons are pinned to the bar: the tray list is needed while the card is closed too.
+    has_pins: bool,
     /// Apps just quit: hidden from the grid until the list drops them (5 s at most), so the next one can be quit at once.
     quitting: Vec<(String, std::time::Instant)>,
+    /// The pinned bar icon being dragged back toward the ^ or the card (its id).
+    bar_drag: Option<String>,
+    /// That drag opened the card as a place to drop it: it closes again when the icon stays on the bar.
+    drag_opened: bool,
+    /// The card's content height last frame (`r` is the card's maximum, far taller): dropping below it is outside.
+    card_h: f32,
+}
+
+/// The tray ids pinned to the bar, in order. None on a left / right bar: its slim column has no room for them.
+fn pin_ids<'a>(cx: &'a Cx) -> &'a [String] {
+    if cx.settings.side() { &[] } else { &cx.settings.tray_pins }
+}
+
+/// Pinned tray icons that are running now, in the pinned order.
+fn pinned<'a>(cx: &'a Cx) -> Vec<&'a Value> {
+    let all: Vec<&Value> = cx.data.get("tray").as_array().into_iter().flatten().filter(|i| !flag(i, "isSelf")).collect();
+    pin_ids(cx).iter().filter_map(|id| all.iter().copied().find(|i| text(i, "id") == id)).collect()
+}
+
+/// One pinned icon's slot on the bar.
+fn pin_cell(size: &Size) -> f32 {
+    (size.icon * 0.62).clamp(22.0, 34.0)
 }
 
 fn drives(cx: &Cx) -> Vec<Value> {
@@ -99,17 +127,108 @@ fn eject_status(ui: &mut Ui, r: [f32; 4], y: f32) -> f32 {
 }
 
 impl DockWidget for Tray {
-    fn width(&mut self, _cx: &Cx, _m: &mut dyn Measure, _span: Span, size: &Size) -> f32 {
-        chevron_width(size)
+    fn width(&mut self, cx: &Cx, _m: &mut dyn Measure, _span: Span, size: &Size) -> f32 {
+        chevron_width(size) + pinned(cx).len() as f32 * pin_cell(size)
     }
 
     fn tile(&mut self, ui: &mut Ui, r: [f32; 4], _span: Span) {
-        if ui.card(r, true) {
+        // The release that ends a drag back from the bar is not also a click on the icon.
+        let was_dragging = !ui.input.down && self.bar_drag.is_some();
+        let mut close_card = false;
+        if !ui.input.down {
+            close_card = std::mem::take(&mut self.drag_opened) && ui.open;
+            self.bar_drag = None;
+        }
+        let cx = ui.cx;
+        self.has_pins = !pin_ids(cx).is_empty();
+        let pins = pinned(cx);
+        let chev_w = chevron_width(cx.size);
+        let cell = pin_cell(cx.size);
+        // ^ first (reading start), then the pinned icons, as Windows' own tray.
+        let chev = [ui.at(r, 0.0, chev_w), r[1], chev_w, r[3]];
+        if ui.card(chev, true) {
+            self.menu_next = None;
             ui.toggle_flyout = true;
         }
         // ^ docked at the bottom (the card opens above).
         let muted = ui.t().muted;
-        ui.glyph(glyph::UP, 13.0, r[0] + r[2] / 2.0, r[1] + r[3] / 2.0 - 1.0, muted);
+        ui.glyph(glyph::UP, 13.0, chev[0] + chev[2] / 2.0, chev[1] + chev[3] / 2.0 - 1.0, muted);
+        let hover_c = cx.theme.card_hover;
+        let side = (cell - 6.0).min(r[3] - 8.0);
+        let mut ghost: Option<&str> = None;
+        for (i, icon) in pins.iter().enumerate() {
+            let b = [ui.at(r, chev_w + i as f32 * cell, cell), r[1], cell, r[3]];
+            let id = text(icon, "id");
+            let png = icon.get("iconPng").and_then(Value::as_str);
+            let inner = [b[0] + (cell - side) / 2.0, b[1] + (b[3] - side) / 2.0, side, side];
+            // Pressed here and dragged: dropped on the ^, into the card or off the bar, it goes back to the hidden icons.
+            if let Some((px, py, pb)) = ui.input.press_at
+                && pb == Button::Left
+                && inside(b, (px, py))
+            {
+                // The pointer is claimed at once: the dock never moves or pulls off the whole ^ widget with this drag.
+                if ui.input.down {
+                    ui.input.active = Some(ui.id(900 + i as u64));
+                }
+                let far = |x: f32, y: f32| (x - px).abs() + (y - py).abs() > drag::START_PX;
+                if ui.input.down && far(ui.input.cursor.0, ui.input.cursor.1) {
+                    ghost = Some(png.unwrap_or(""));
+                    if self.bar_drag.as_deref() != Some(id) {
+                        self.bar_drag = Some(id.to_string());
+                    }
+                    // The card opens as the place to drop it.
+                    if !ui.open && !self.drag_opened {
+                        self.drag_opened = true;
+                        self.menu_next = None;
+                        ui.toggle_flyout = true;
+                    }
+                    continue;
+                }
+                if let Some((rx, ry, rb)) = ui.input.release
+                    && rb == Button::Left
+                    && far(rx, ry)
+                    && (inside(chev, (rx, ry)) || ry < r[1] - 4.0 || ry > r[1] + r[3] + 4.0)
+                {
+                    close_card = false;
+                    ui.act(Act::TrayPin(id.to_string(), false));
+                    continue;
+                }
+            }
+            if ui.hovered(b) {
+                ui.quad(Quad::new(inner[0] - 3.0, inner[1] - 3.0, side + 6.0, side + 6.0, hover_c).radius(7.0));
+            }
+            match png {
+                Some(png) => ui.app_icon(png, inner),
+                None => ui.glyph(glyph::LAYERS, 14.0, b[0] + cell / 2.0, b[1] + b[3] / 2.0, muted),
+            }
+            if !was_dragging && ui.clicked(b) {
+                ui.act(Act::Tray(id.to_string(), Action::Open));
+            } else if ui.clicked_with(b, Button::Right) {
+                // Its menu (Open · Settings · Quit · Remove from the bar) shows in the card, opened for it if closed.
+                if ui.open {
+                    self.menu = Some(id.to_string());
+                } else {
+                    self.menu_next = Some(id.to_string());
+                    ui.toggle_flyout = true;
+                }
+            }
+        }
+        // Dragging a bar icon: the ^ lights up as the place to drop it, the icon follows the pointer.
+        if let Some(png) = ghost {
+            let accent = cx.theme.accent;
+            ui.quad(Quad::new(chev[0] + 2.0, chev[1] + 4.0, chev[2] - 4.0, chev[3] - 8.0, with_alpha(accent, 0.18)).radius(8.0).border(1.0, with_alpha(accent, 0.7)));
+            let (x, y) = ui.input.cursor;
+            let g = [x - side / 2.0, y - side / 2.0, side, side];
+            ui.quad(Quad::new(g[0] - 3.0, g[1] - 3.0, side + 6.0, side + 6.0, hover_c).radius(7.0));
+            if !png.is_empty() {
+                ui.app_icon(png, g);
+            }
+            ui.wake_in(0.016);
+        }
+        // Dropped elsewhere on the bar: the icon stays pinned, and the card the drag opened closes again.
+        if close_card {
+            ui.toggle_flyout = true;
+        }
     }
 
     fn flyout_width(&self, _cx: &Cx) -> Option<f32> {
@@ -117,7 +236,7 @@ impl DockWidget for Tray {
     }
 
     fn opened(&mut self, _acts: &mut Vec<Act>) {
-        self.menu = None;
+        self.menu = self.menu_next.take();
     }
 
     fn flyout(&mut self, ui: &mut Ui, r: [f32; 4]) -> f32 {
@@ -127,11 +246,22 @@ impl DockWidget for Tray {
         // shortcut: Lucent's own entry is left out (its Open / Quit belong to the Settings window, Step 3b).
         self.quitting.retain(|(_, at)| at.elapsed().as_secs() < 5);
         let quitting = &self.quitting;
-        let icons: Vec<&Value> =
+        let all: Vec<&Value> =
             tray.as_array().into_iter().flatten().filter(|i| !flag(i, "isSelf") && !quitting.iter().any(|(q, _)| q == text(i, "id"))).collect();
+        // Icons pinned to the bar leave the card, as in Windows' overflow.
+        let can_pin = !cx.settings.side();
+        let pins = pin_ids(cx);
+        let icons: Vec<&Value> = all.iter().copied().filter(|i| !pins.iter().any(|p| p == text(i, "id"))).collect();
+        let bar_icon = self.bar_drag.as_deref().and_then(|id| all.iter().copied().find(|i| text(i, "id") == id));
+        let mut dragging: Option<&Value> = None;
         let mut y = r[1];
         if icons.is_empty() {
-            ui.label(cx.t(if tray.is_null() { "tray.loading" } else { "tray.none" }), cx.size.small, 400, r[0], r[2], y + 10.0, Align::Center, muted_c);
+            let (msg, c) = if self.bar_drag.is_some() {
+                (cx.t("tray.unpinFromBar"), cx.theme.accent)
+            } else {
+                (cx.t(if tray.is_null() { "tray.loading" } else { "tray.none" }), muted_c)
+            };
+            ui.label(msg, cx.size.small, 400, r[0], r[2], y + 10.0, Align::Center, c);
             y += 24.0;
         }
         let grid_w = COLUMNS as f32 * CELL + (COLUMNS as f32 - 1.0) * GAP;
@@ -155,6 +285,27 @@ impl DockWidget for Tray {
             if hovered {
                 tip = Some((b, text(icon, "name").to_string()));
             }
+            // Pressed here and dragged: dropped outside the card it goes onto the bar.
+            if can_pin
+                && let Some((px, py, pb)) = ui.input.press_at
+                && pb == Button::Left
+                && inside(b, (px, py))
+            {
+                let far = |x: f32, y: f32| (x - px).abs() + (y - py).abs() > drag::START_PX;
+                if ui.input.down && far(ui.input.cursor.0, ui.input.cursor.1) {
+                    dragging = Some(icon);
+                }
+                let card = [r[0] - 6.0, r[1] - 6.0, r[2] + 12.0, self.card_h + 12.0];
+                if let Some((rx, ry, rb)) = ui.input.release
+                    && rb == Button::Left
+                    && far(rx, ry)
+                    && !inside(card, (rx, ry))
+                {
+                    ui.act(Act::TrayPin(id, true));
+                    self.menu = None;
+                    continue;
+                }
+            }
             if ui.clicked(b) {
                 self.menu = None;
                 ui.act(Act::Tray(id.clone(), Action::Open));
@@ -166,9 +317,26 @@ impl DockWidget for Tray {
         if !icons.is_empty() {
             y += icons.len().div_ceil(COLUMNS) as f32 * (CELL + GAP) - GAP;
         }
-        // The app's own menu (Open · Settings · Quit), under the grid.
+        if can_pin && !icons.is_empty() {
+            y += 8.0;
+            // Never cut the hint off: shrink it a little, and wrap it when a language is still too long.
+            let (hint, hint_c) =
+                if self.bar_drag.is_some() { (cx.t("tray.unpinFromBar"), cx.theme.accent) } else { (cx.t("tray.pinHint"), with_alpha(muted_c, 0.8)) };
+            let room = (r[2] - 8.0).max(40.0);
+            let mut size = 10.5;
+            while size > 9.0 && ui.measure(hint, size, 400) > room {
+                size -= 0.5;
+            }
+            if ui.measure(hint, size, 400) <= room {
+                ui.label(hint, size, 400, r[0], r[2], y + 6.0, Align::Center, hint_c);
+                y += 14.0;
+            } else {
+                y += ui.wrapped(hint, size, 400, r[0] + 4.0, room, y, 13.0, hint_c) + 2.0;
+            }
+        }
+        // The app's own menu (Open · Settings · Quit · Show on / Remove from the bar), under the grid.
         if let Some(id) = self.menu.clone() {
-            if let Some(icon) = icons.iter().find(|i| text(i, "id") == id) {
+            if let Some(icon) = all.iter().find(|i| text(i, "id") == id) {
                 y += 10.0;
                 ui.hairline(r[0], y, r[2]);
                 y += 6.0;
@@ -191,6 +359,18 @@ impl DockWidget for Tray {
                     ui.label(cx.t(key), cx.size.small, 500, ui.at(b, 32.0, b[2] - 40.0), b[2] - 40.0, y + 15.0, Align::Start, c);
                     y += 30.0;
                 }
+                if can_pin {
+                    let is_pinned = pins.iter().any(|p| p == &id);
+                    let b = [r[0], y, r[2], 30.0];
+                    if ui.row(b) {
+                        ui.act(Act::TrayPin(id.clone(), !is_pinned));
+                        self.menu = None;
+                    }
+                    ui.glyph(glyph::PIN, 13.0, ui.at(b, 10.0, 14.0) + 7.0, y + 15.0, with_alpha(text_c, 0.8));
+                    let label = cx.t(if is_pinned { "tray.unpinFromBar" } else { "tray.pinToBar" });
+                    ui.label(label, cx.size.small, 500, ui.at(b, 32.0, b[2] - 40.0), b[2] - 40.0, y + 15.0, Align::Start, text_c);
+                    y += 30.0;
+                }
             } else {
                 self.menu = None;
             }
@@ -203,8 +383,24 @@ impl DockWidget for Tray {
             y += drive_rows(ui, r, y, &usb);
             y += eject_status(ui, r, y);
         }
-        // Hover name, over the grid (drawn last).
-        if let Some((b, name)) = tip.filter(|(_, n)| !n.is_empty()) {
+        // A bar icon dragged back: the card lights up as a place to drop it.
+        if self.bar_drag.is_some() {
+            let accent = cx.theme.accent;
+            ui.quad(Quad::new(r[0] - 8.0, r[1] - 8.0, r[2] + 16.0, (y - r[1]) + 16.0, with_alpha(accent, 0.06)).radius(12.0).border(1.0, with_alpha(accent, 0.55)));
+        }
+        // The icon being dragged follows the pointer, out of the card or back into it from the bar.
+        if let Some(icon) = dragging.or(bar_icon) {
+            let (x, yy) = ui.input.cursor;
+            let side = CELL - 6.0;
+            let g = [x - side / 2.0, yy - side / 2.0, side, side];
+            ui.quad(Quad::new(g[0] - 4.0, g[1] - 4.0, side + 8.0, side + 8.0, hover_c).radius(8.0));
+            if let Some(png) = icon.get("iconPng").and_then(Value::as_str) {
+                ui.app_icon(png, g);
+            }
+            ui.wake_in(0.016);
+        }
+        // Hover name, over the grid (drawn last; not while an icon is dragged).
+        if let Some((b, name)) = tip.filter(|(_, n)| !n.is_empty() && dragging.is_none() && self.bar_drag.is_none()) {
             let small = cx.size.small;
             let w = (ui.measure(&name, small, 500) + 16.0).min(r[2]);
             let x = (b[0] + b[2] / 2.0 - w / 2.0).clamp(r[0], r[0] + r[2] - w);
@@ -213,11 +409,19 @@ impl DockWidget for Tray {
             ui.quad(Quad::new(x, ty, w, small + 9.0, [menu[0], menu[1], menu[2], 0.97]).radius(6.0).border(1.0, cx.theme.border));
             ui.label(&name, small, 500, x + 8.0, w - 16.0, ty + (small + 9.0) / 2.0, Align::Center, text_c);
         }
+        self.card_h = y - r[1];
         y - r[1]
     }
 
     fn needs(&self, open: bool) -> Vec<Need> {
-        if open { vec![Need::Tray, Need::Usb] } else { Vec::new() }
+        if open {
+            vec![Need::Tray, Need::Usb]
+        } else if self.has_pins {
+            // Closed, only the pinned icons on the bar want the list: a slower read (each one walks the tray).
+            vec![Need::TrayPins]
+        } else {
+            Vec::new()
+        }
     }
 }
 

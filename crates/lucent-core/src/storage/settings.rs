@@ -272,6 +272,8 @@ pub struct Settings {
     pub apps_scope: String,
     /// Dock app icons in this order (app ids); apps not listed follow in their usual order.
     pub app_order: Vec<String>,
+    /// Notification-area apps shown on the bar next to the ^ chevron (tray icon ids), in this order.
+    pub tray_pins: Vec<String>,
     /// How many app icons the dock shows (0 = all).
     pub apps_max: u32,
     /// Percent per wheel notch over a dock app icon (that app's mixer volume): 1, 2 or 5.
@@ -381,6 +383,7 @@ impl Default for Settings {
             disabled_modules: Vec::new(),
             apps_scope: "all".into(),
             app_order: Vec::new(),
+            tray_pins: Vec::new(),
             apps_max: 0,
             app_volume_step: 5,
             win_key_search: false,

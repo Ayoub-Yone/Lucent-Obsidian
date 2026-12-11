@@ -54,6 +54,8 @@ pub enum Act {
     KeyboardLayout(i64),
     Eject(String),
     Tray(String, tray_icons::Action),
+    /// A tray icon put on the bar (true) or back into the ^ card (false).
+    TrayPin(String, bool),
     ClipPaste(u64),
     ClipPin(u64, bool),
     ClipDelete(u64),
@@ -212,6 +214,7 @@ fn poll_of(need: Need) -> Option<(&'static str, Option<Duration>)> {
         Need::Desktops => ("desktops", Some(s(1))),
         Need::ScreenTime => ("screen-time", Some(s(60))),
         Need::Tray => ("tray", Some(s(3))),
+        Need::TrayPins => ("tray", Some(s(10))),
         Need::Recent => ("recent", Some(s(30))),
         Need::Games => ("games", Some(s(120))),
         Need::KeyboardLayouts => ("keyboards", None),
@@ -240,7 +243,7 @@ fn fetch(need: Need, host: &HostRef) -> Value {
             let day = chrono::Local::now().format("%Y-%m-%d").to_string();
             host.db().screen_time_day(&day).map(|d| value(&d)).unwrap_or_default()
         }
-        Need::Tray => value(&tray_icons::list()),
+        Need::Tray | Need::TrayPins => value(&tray_icons::list()),
         Need::Recent => value(&recent::list(12)),
         Need::Games => value(&games::launcher(host.db())),
         Need::KeyboardLayouts => value(&telemetry::keyboard_layouts()),
@@ -729,6 +732,12 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
                 poller.now(Need::Tray);
             })
         }
+        Act::TrayPin(id, on) => edit_settings(host, |s| {
+            s.tray_pins.retain(|p| p != &id);
+            if on {
+                s.tray_pins.push(id);
+            }
+        }),
         Act::Launch(t) if t == GAMES_APP => emit("open:games", Value::Null),
         Act::Launch(t) => slow("launch", move || report("launch", apps_enum::launch(&t))),
         Act::BatterySaver(on) => slow("saver", move || report("battery saver", lucent_core::win32::power::set_battery_saver(on))),

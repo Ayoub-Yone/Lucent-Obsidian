@@ -142,6 +142,13 @@ pub fn card_radius(dock_radius: f32, size: &Size) -> f32 {
     (dock_radius - size.padding - 1.0).max(8.0)
 }
 
+/// On the Hidden icons tile `r`: `p` is past the ^, on an icon pinned to the bar (its menu opens in the ^ card).
+pub fn tray_pin_at(size: &Size, r: [f32; 4], p: (f32, f32), rtl: bool) -> bool {
+    let w = tray::chevron_width(size);
+    let x = if rtl { r[0] + r[2] - w } else { r[0] };
+    p.0 < x || p.0 > x + w
+}
+
 /// One entry of the stored layout.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item {
@@ -265,6 +272,8 @@ pub enum Need {
     /// The launcher index (search).
     AppIndex,
     Tray,
+    /// The same tray list, read slower: only the icons pinned to the bar want it while the card is closed.
+    TrayPins,
     Recent,
     KeyboardLayouts,
     Wifi,
@@ -827,6 +836,19 @@ mod tests {
         assert_eq!(span_width(&s, Span::Two), 206.0);
         assert_eq!(span_width(&s, Span::Three), 312.0);
         assert_eq!(card_radius(22.0, &s), 16.0);
+    }
+
+    #[test]
+    fn pinned_tray_icons_sit_past_the_chevron() {
+        let s = crate::ui::theme::size("medium");
+        let w = tray::chevron_width(&s);
+        let r = [100.0, 0.0, w + 60.0, 38.0];
+        // Left to right: the ^ at the start, the pinned icons after it.
+        assert!(!tray_pin_at(&s, r, (100.0 + w / 2.0, 19.0), false));
+        assert!(tray_pin_at(&s, r, (100.0 + w + 10.0, 19.0), false));
+        // Right to left: the ^ at the right end.
+        assert!(!tray_pin_at(&s, r, (100.0 + r[2] - w / 2.0, 19.0), true));
+        assert!(tray_pin_at(&s, r, (110.0, 19.0), true));
     }
 
     #[test]
