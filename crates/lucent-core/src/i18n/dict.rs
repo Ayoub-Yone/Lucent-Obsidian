@@ -152,6 +152,9 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ("battery.settings", "Power settings", "Paramètres d'énergie"),
     ("picker.categoryOff", "The widgets of this category are turned off in Settings › Modules.", "Les widgets de cette catégorie sont désactivés dans Paramètres › Modules."),
     ("settings.taskbarRestore", "Show the Windows taskbar", "Afficher la barre des tâches Windows"),
+    ("settings.dimMinimized", "Dim minimized apps", "Atténuer les applications réduites"),
+    ("settings.dimMinimizedHint", "An app whose windows are all minimized shows a fainter icon.", "Une application dont toutes les fenêtres sont réduites affiche une icône plus pâle."),
+    ("settings.minimizedOpacity", "Visibility of minimized apps", "Visibilité des applications réduites"),
 ];
 
 /// Values are leaked: a dictionary lives for the whole process (one per language used, about 100 KB).
