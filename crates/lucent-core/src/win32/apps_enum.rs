@@ -1203,6 +1203,18 @@ fn with_flag(args: &str, flag: &str) -> String {
     }
 }
 
+/// Whether `launch_elevated` can run `target` as administrator (true for `.exe`, `.lnk`, and desktop Start entries;
+/// false for empty targets, internal `lucent:*` routes, Store packages (`!`), and Chromium web apps (`_crx_`)).
+pub fn can_elevate(target: &str) -> bool {
+    if target.is_empty() || target.starts_with("lucent:") {
+        return false;
+    }
+    match target.strip_prefix(APPS_FOLDER_PREFIX) {
+        Some(aumid) => !aumid.contains('!') && !aumid.contains("_crx_"),
+        None => true,
+    }
+}
+
 /// « Exécuter en tant qu'administrateur »: the `runas` verb (Windows shows its UAC prompt). `.exe` / `.lnk` targets,
 /// and Start entries of desktop apps (run through their executable); Store apps and web apps cannot be elevated.
 /// `target` is validated by the caller.
@@ -1714,5 +1726,16 @@ mod aumid_tests {
     #[test]
     fn desktop_process_has_no_aumid() {
         assert_eq!(super::process_aumid(std::process::id()), None);
+    }
+
+    #[test]
+    fn elevation_support_filters_store_web_and_internal_targets() {
+        assert!(super::can_elevate(r"C:\Windows\notepad.exe"));
+        assert!(super::can_elevate("app.lnk"));
+        assert!(super::can_elevate(r"shell:AppsFolder\Chrome"));
+        assert!(!super::can_elevate(r"shell:AppsFolder\Microsoft.WindowsStore_8wekyb3d8bbwe!App"));
+        assert!(!super::can_elevate(r"shell:AppsFolder\Chrome._crx_abc"));
+        assert!(!super::can_elevate("lucent:games"));
+        assert!(!super::can_elevate(""));
     }
 }

@@ -8,6 +8,7 @@ use lucent_core::i18n::{self, Dock, Lang};
 pub enum Action {
     Open,
     NewWindow,
+    RunAsAdmin,
     Close,
     Pin,
     Unpin,
@@ -97,6 +98,7 @@ impl Action {
         Some(match self {
             Action::Open => "external-link",
             Action::NewWindow => "app-window",
+            Action::RunAsAdmin => "shield",
             Action::Close => "x",
             Action::Pin | Action::PinStart | Action::PinBoth => "pin",
             Action::Unpin | Action::UnpinStart => "pin-off",
@@ -123,19 +125,22 @@ fn entry(action: Action, label: &'static str, icon: char, enabled: bool, separat
     Entry { action, label, icon, enabled, separator_before }
 }
 
-/// On an app icon: Open (New window once it runs), Close window(s), then the pin choices (dock, Start menu, both).
+/// On an app icon: Open (New window once it runs), Run as administrator, Close window(s), then the pin choices (dock, Start menu, both).
 #[cfg(test)]
 pub fn app_entries(lang: Lang, windows: usize, can_launch: bool, pinned: bool) -> Vec<Entry> {
-    app_entries_with(lang, windows, can_launch, pinned, None)
+    app_entries_with(lang, windows, can_launch, can_launch, pinned, None)
 }
 
 /// `app_entries` plus the Start menu pins (`in_start`: None = no Start menu choice offered).
-pub fn app_entries_with(lang: Lang, windows: usize, can_launch: bool, pinned: bool, in_start: Option<bool>) -> Vec<Entry> {
+pub fn app_entries_with(lang: Lang, windows: usize, can_launch: bool, can_elevate: bool, pinned: bool, in_start: Option<bool>) -> Vec<Entry> {
     let mut e = vec![if windows > 0 {
         entry(Action::NewWindow, i18n::dock(lang, Dock::NewWindow), '\u{E78B}', can_launch, false)
     } else {
         entry(Action::Open, i18n::dock(lang, Dock::Open), '\u{E8A7}', can_launch, false)
     }];
+    if can_elevate {
+        e.push(entry(Action::RunAsAdmin, i18n::ui(lang, "apps.runAsAdmin"), '\u{EA18}', can_launch, false));
+    }
     if windows > 0 {
         let label = i18n::dock(lang, if windows == 1 { Dock::CloseWindow } else { Dock::CloseWindows });
         e.push(entry(Action::Close, label, '\u{E711}', true, false));
@@ -259,6 +264,32 @@ impl Menu {
     pub fn row_at(&self, p: (f32, f32)) -> Option<usize> {
         self.rows.iter().position(|r| inside(*r, p)).filter(|&i| self.entries[i].enabled)
     }
+
+    /// First enabled entry index.
+    pub fn first_enabled(&self) -> Option<usize> {
+        self.entries.iter().position(|e| e.enabled)
+    }
+
+    /// Moves keyboard highlight by `delta` (`+1` / `-1`) across enabled entries.
+    pub fn step_row(&mut self, delta: isize) -> Option<usize> {
+        let len = self.entries.len() as isize;
+        if len == 0 {
+            return None;
+        }
+        let mut idx = match self.hover {
+            Some(cur) => cur as isize,
+            None if delta >= 0 => -1,
+            None => 0,
+        };
+        for _ in 0..len {
+            idx = (idx + delta).rem_euclid(len);
+            if self.entries[idx as usize].enabled {
+                self.hover = Some(idx as usize);
+                return self.hover;
+            }
+        }
+        None
+    }
 }
 
 /// A label built at run time (« Retirer Météo »), kept for the life of the process: one copy per distinct text.
@@ -284,13 +315,29 @@ mod tests {
     #[test]
     fn app_menus_follow_the_app_state() {
         let actions = |e: Vec<Entry>| e.iter().map(|e| e.action).collect::<Vec<_>>();
-        assert_eq!(actions(app_entries(Lang::En, 0, true, false)), [Action::Open, Action::Pin, Action::Uninstall]);
-        assert_eq!(actions(app_entries(Lang::En, 2, true, true)), [Action::NewWindow, Action::Close, Action::Unpin, Action::Uninstall]);
-        assert_eq!(app_entries(Lang::En, 2, true, true)[1].label, "Close all windows");
+        assert_eq!(actions(app_entries(Lang::En, 0, true, false)), [Action::Open, Action::RunAsAdmin, Action::Pin, Action::Uninstall]);
+        assert_eq!(actions(app_entries(Lang::En, 2, true, true)), [Action::NewWindow, Action::RunAsAdmin, Action::Close, Action::Unpin, Action::Uninstall]);
+        assert_eq!(actions(app_entries_with(Lang::En, 0, true, false, false, None)), [Action::Open, Action::Pin, Action::Uninstall]);
+        assert_eq!(app_entries(Lang::En, 0, true, false)[1].label, "Run as administrator");
+        assert_eq!(app_entries(Lang::En, 2, true, true)[2].label, "Close all windows");
         assert_eq!(app_entries(Lang::Fr, 0, true, false)[0].label, "Ouvrir");
         // Nothing can start it again (web app with no Start entry): Open and Pin are greyed out.
         assert!(app_entries(Lang::En, 0, false, false).iter().all(|e| !e.enabled));
         assert_eq!(dock_entries(Lang::Ar)[4].label, "استعادة شريط المهام والخروج");
+    }
+
+    #[test]
+    fn keyboard_step_skips_disabled_entries() {
+        let entries = vec![
+            entry(Action::Open, "Open", '\u{E8A7}', false, false),
+            entry(Action::RunAsAdmin, "Run as admin", '\u{EA18}', true, false),
+            entry(Action::Pin, "Pin", '\u{E718}', true, true),
+        ];
+        let mut m = Menu::new(Target::App("a".into()), entries, 120.0, (100.0, 260.0), (1920.0, 311.0), false);
+        assert_eq!(m.step_row(1), Some(1));
+        assert_eq!(m.step_row(1), Some(2));
+        assert_eq!(m.step_row(1), Some(1));
+        assert_eq!(m.step_row(-1), Some(2));
     }
 
     #[test]
