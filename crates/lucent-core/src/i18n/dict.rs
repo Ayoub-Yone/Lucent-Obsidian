@@ -152,6 +152,8 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ("battery.settings", "Power settings", "Paramètres d'énergie"),
     ("picker.categoryOff", "The widgets of this category are turned off in Settings › Modules.", "Les widgets de cette catégorie sont désactivés dans Paramètres › Modules."),
     ("settings.taskbarRestore", "Show the Windows taskbar", "Afficher la barre des tâches Windows"),
+    ("settings.iconMagnify", "Icons grow on hover", "Les icônes grossissent au survol"),
+    ("settings.iconMagnifyHint", "Off: the icons stay in place under the cursor, the bubble effect still follows it.", "Désactivé : les icônes restent en place sous le curseur, l'effet de bulle le suit toujours."),
 ];
 
 /// Values are leaked: a dictionary lives for the whole process (one per language used, about 100 KB).
