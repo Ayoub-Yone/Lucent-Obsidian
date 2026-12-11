@@ -60,6 +60,8 @@ pub enum Act {
     ClipClear,
     /// An app / shortcut / AppsFolder target (`apps_enum::launch`).
     Launch(String),
+    /// An app / shortcut / desktop Start target launched as administrator (`apps_enum::launch_elevated`).
+    LaunchAdmin(String),
     /// A URI or folder through the shell.
     Open(String),
     /// A typed local path (folder -> Explorer, file -> revealed).
@@ -731,6 +733,7 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
         }
         Act::Launch(t) if t == GAMES_APP => emit("open:games", Value::Null),
         Act::Launch(t) => slow("launch", move || report("launch", apps_enum::launch(&t))),
+        Act::LaunchAdmin(t) => slow("launch admin", move || report("launch admin", apps_enum::launch_elevated(&t))),
         Act::BatterySaver(on) => slow("saver", move || report("battery saver", lucent_core::win32::power::set_battery_saver(on))),
         Act::Open(t) => slow("open", move || report("open", apps_enum::shell_open(&t, None))),
         Act::OpenPath(p) => slow("open", move || report("open path", app_search::open_path(&p))),

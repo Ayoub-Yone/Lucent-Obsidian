@@ -115,6 +115,8 @@ pub(super) struct Search {
     selected: usize,
     /// Key of the row waiting for its confirming second Enter.
     armed: Option<String>,
+    /// Key of the app row toggled to launch as administrator (right-click or ContextMenu key).
+    admin: Option<String>,
     /// The tile is the magnifying glass only: the flyout carries the input.
     compact: bool,
     rates_asked: bool,
@@ -179,7 +181,13 @@ impl Search {
     pub(super) fn run(&mut self, ui: &mut Ui, item: &Item) -> bool {
         match item {
             Item::Path { path, .. } => ui.act(Act::OpenPath(path.clone())),
-            Item::App { path, .. } => ui.act(Act::Launch(path.clone())),
+            Item::App { path, .. } => {
+                if self.admin.take().as_deref() == Some(Self::key_of(item).as_str()) && lucent_core::win32::apps_enum::can_elevate(path) {
+                    ui.act(Act::LaunchAdmin(path.clone()));
+                } else {
+                    ui.act(Act::Launch(path.clone()));
+                }
+            }
             Item::Action(i) => {
                 let cmd = ACTIONS[*i].0;
                 let confirm = matches!(cmd, Cmd::Power(PowerAction::Restart | PowerAction::Shutdown));
@@ -216,7 +224,9 @@ impl Search {
         let cx = ui.cx;
         let (text_c, muted_c, track, hover) = (cx.theme.text, cx.theme.muted, cx.theme.track, cx.theme.card_hover);
         let (font, small) = (cx.size.font, cx.size.small);
-        let is_armed = self.armed.as_deref() == Some(&Self::key_of(item));
+        let key = Self::key_of(item);
+        let is_armed = self.armed.as_deref() == Some(&key);
+        let is_admin = self.admin.as_deref() == Some(&key);
         if selected {
             ui.quad(lucent_render::Quad::new(b[0], b[1], b[2], b[3], if is_armed { with_alpha(RED, 0.25) } else { hover }).radius(8.0));
         }
@@ -227,8 +237,12 @@ impl Search {
         let tw = b[2] - tx - 8.0;
         let (title, sub, g): (String, String, Option<char>) = match item {
             Item::App { name, path, folder } => {
-                ui.app_icon(path, icon);
-                (name.clone(), folder.clone().unwrap_or_else(|| cx.t("search.app").into()), None)
+                if is_admin {
+                    (name.clone(), cx.t("apps.runAsAdmin").into(), Some('\u{EA18}'))
+                } else {
+                    ui.app_icon(path, icon);
+                    (name.clone(), folder.clone().unwrap_or_else(|| cx.t("search.app").into()), None)
+                }
             }
             Item::Path { name, path, is_dir, exact } => {
                 let title = if *exact && *is_dir { cx.tf("search.openFolder", &[("name", name)]) } else { name.clone() };
@@ -280,6 +294,7 @@ impl Search {
         self.query = q;
         self.selected = 0;
         self.armed = None;
+        self.admin = None;
         if !self.query.trim().is_empty() {
             ui.act(Act::Search(self.query.clone()));
             // Money: the day's rates, once per run (they change once a day).
@@ -336,6 +351,7 @@ impl DockWidget for Search {
     fn opened(&mut self, _acts: &mut Vec<Act>) {
         self.selected = 0;
         self.armed = None;
+        self.admin = None;
     }
 
     fn flyout(&mut self, ui: &mut Ui, r: [f32; 4]) -> f32 {
@@ -354,10 +370,20 @@ impl DockWidget for Search {
                 KeyIn::Down if !items.is_empty() => {
                     self.selected = (self.selected + 1) % items.len();
                     self.armed = None;
+                    self.admin = None;
                 }
                 KeyIn::Up if !items.is_empty() => {
                     self.selected = (self.selected + items.len() - 1) % items.len();
                     self.armed = None;
+                    self.admin = None;
+                }
+                KeyIn::ContextMenu => {
+                    if let Some(item @ Item::App { path, .. }) = items.get(self.selected.min(items.len().saturating_sub(1))) {
+                        if lucent_core::win32::apps_enum::can_elevate(path) {
+                            let k = Self::key_of(item);
+                            self.admin = if self.admin.as_deref() == Some(&k) { None } else { Some(k) };
+                        }
+                    }
                 }
                 KeyIn::Enter => {
                     if let Some(item) = items.get(self.selected.min(items.len().saturating_sub(1))).cloned() {
@@ -368,7 +394,9 @@ impl DockWidget for Search {
                     }
                 }
                 KeyIn::Escape => {
-                    ui.close_flyout = true;
+                    if self.admin.take().is_none() {
+                        ui.close_flyout = true;
+                    }
                 }
                 _ => {}
             }
@@ -407,6 +435,13 @@ impl DockWidget for Search {
                 }
                 if self.draw_item(ui, item, b, i == sel) {
                     clicked = Some(i);
+                }
+                if let Item::App { path, .. } = item {
+                    if ui.clicked_with(b, crate::dock::Button::Right) && lucent_core::win32::apps_enum::can_elevate(path) {
+                        self.selected = i;
+                        let k = Self::key_of(item);
+                        self.admin = if self.admin.as_deref() == Some(&k) { None } else { Some(k) };
+                    }
                 }
             }
         });

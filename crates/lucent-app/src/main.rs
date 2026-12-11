@@ -70,7 +70,7 @@ use parking_lot::Mutex;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::Threading::GetCurrentProcessId;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_APPS, VK_ESCAPE, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
@@ -117,6 +117,8 @@ enum UserEvent {
     Cursor(usize, i32, i32),
     /// Escape or a click in another window while a menu of dock `0` is open.
     Dismiss(usize),
+    /// Keyboard Menu / Apps key while hovering dock `0` (screen physical px).
+    ContextMenu(usize, i32, i32),
     Apps(Vec<AppEntry>),
     /// An icon decoded (None: no icon for that key).
     Icon(String, Option<Vec<Vec<u8>>>),
@@ -280,7 +282,7 @@ fn key_down(vk: u16) -> bool {
 fn start_cursor_thread(index: usize, proxy: EventLoopProxy<UserEvent>, shared: Arc<Shared>) {
     let _ = std::thread::Builder::new().name(format!("lucent-cursor-{index}")).spawn(move || {
         let mut last = (i32::MIN, i32::MIN);
-        let (mut was_near, mut was_down, mut was_esc) = (false, true, true);
+        let (mut was_near, mut was_down, mut was_esc, mut was_apps) = (false, true, true, true);
         while !shared.gone.load(Ordering::Relaxed) {
             let r = shared.window();
             let p = overlay::cursor();
@@ -296,11 +298,17 @@ fn start_cursor_thread(index: usize, proxy: EventLoopProxy<UserEvent>, shared: A
             was_near = is_near;
             let menu = shared.menu_open.load(Ordering::Relaxed);
             let down = key_down(VK_LBUTTON.0) || key_down(VK_RBUTTON.0) || key_down(VK_MBUTTON.0);
-            let esc = key_down(VK_ESCAPE.0) && !shared.keyboard.load(Ordering::Relaxed);
+            let kbd = shared.keyboard.load(Ordering::Relaxed);
+            let esc = key_down(VK_ESCAPE.0) && !kbd;
+            let apps = key_down(VK_APPS.0) && !kbd;
             if menu && ((esc && !was_esc) || (down && !was_down && p.is_some_and(|p| !shared.shape.lock().contains(p)))) {
                 let _ = proxy.send_event(UserEvent::Dismiss(index));
+            } else if apps && !was_apps {
+                if let Some(pt) = p.filter(|pt| shared.shape.lock().contains(*pt)) {
+                    let _ = proxy.send_event(UserEvent::ContextMenu(index, pt.0, pt.1));
+                }
             }
-            (was_down, was_esc) = (down, esc);
+            (was_down, was_esc, was_apps) = (down, esc, apps);
             std::thread::sleep(if is_near || menu { POLL_NEAR } else { POLL_FAR });
         }
     });
@@ -446,6 +454,7 @@ fn run(cmd: Command, icon: Option<[i32; 4]>, wake: Sender<()>) {
     let _ = std::thread::Builder::new().name("lucent-action".into()).spawn(move || {
         let result = match &cmd {
             Command::Launch(target) => apps_enum::launch(target),
+            Command::LaunchAdmin(target) => apps_enum::launch_elevated(target),
             Command::NewWindow(target) => apps_enum::launch_new_window(target),
             Command::Activate(hwnd) => genie::activate_window(*hwnd, icon.filter(|_| !motion::reduced())),
             Command::Focus(hwnd) => window_previews::focus(*hwnd),
@@ -2931,6 +2940,13 @@ impl ApplicationHandler<UserEvent> for App {
                     bar.redraw();
                 }
             }
+            UserEvent::ContextMenu(i, x, y) => {
+                let Some(bar) = self.bars.get_mut(i) else { return };
+                bar.cursor = (x, y);
+                let p = bar.cursor_local();
+                bar.dock.open_context_menu_at(p);
+                bar.redraw();
+            }
             UserEvent::Apps(list) => {
                 self.apps = list;
                 for bar in &mut self.bars {
@@ -3318,9 +3334,9 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 let key = key_in(&event, self.mods);
                 if let Some(k) = key {
-                    let bar = &mut self.bars[i];
-                    bar.dock.key_input(k);
-                    bar.redraw();
+                    let cmd = self.bars[i].dock.key_input(k);
+                    self.bars[i].redraw();
+                    self.command(i, cmd, event_loop);
                 }
             }
             WindowEvent::Focused(false) => {
@@ -3555,6 +3571,8 @@ fn key_in(event: &winit::event::KeyEvent, mods: ModifiersState) -> Option<KeyIn>
         WKey::Named(NamedKey::Home) => Some(KeyIn::Home),
         WKey::Named(NamedKey::Tab) if mods.shift_key() => Some(KeyIn::BackTab),
         WKey::Named(NamedKey::Tab) => Some(KeyIn::Tab),
+        WKey::Named(NamedKey::ContextMenu) => Some(KeyIn::ContextMenu),
+        WKey::Named(NamedKey::F10) if mods.shift_key() => Some(KeyIn::ContextMenu),
         WKey::Character(c) if mods.control_key() => match c.to_ascii_lowercase().as_str() {
             "v" => overlay::clipboard_text().map(|t| KeyIn::Text(t.replace(['\r', '\n'], " "))),
             "a" => Some(KeyIn::SelectAll),

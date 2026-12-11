@@ -80,6 +80,7 @@ pub enum Key {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Launch(String),
+    LaunchAdmin(String),
     NewWindow(String),
     /// Taskbar semantics on this window: focus, minimize when focused, restore when minimized.
     Activate(i64),
@@ -333,6 +334,8 @@ pub struct Dock {
     /// Â« Ambiance Musique Â»: the playing cover's palette (main.rs), it wins over the glass tint.
     pub ambient: Option<[[f32; 3]; 3]>,
     pub menu: Option<Menu>,
+    menu_focus: bool,
+    pending_menu: Option<(Option<Key>, (f32, f32))>,
     /// Window size, CSS px.
     window: (f32, f32),
     cursor: (f32, f32),
@@ -514,6 +517,8 @@ impl Dock {
             media_frame: 0,
             ambient: None,
             menu: None,
+            menu_focus: false,
+            pending_menu: None,
             window: (1.0, 1.0),
             cursor: (-1.0e4, -1.0e4),
             app_vol: None,
@@ -645,7 +650,7 @@ impl Dock {
         }
         if lang != self.lang {
             self.lang = lang;
-            self.menu = None;
+            self.clear_menu();
         }
         self.widgets.side = settings.side();
         self.settings = settings;
@@ -743,14 +748,62 @@ impl Dock {
         true
     }
 
-    /// A key for the focused widget.
-    pub fn key_input(&mut self, k: KeyIn) {
-        self.widgets.input.keys.push(k);
+    /// A key for the open context menu or focused widget.
+    pub fn key_input(&mut self, k: KeyIn) -> Option<Command> {
+        if self.menu.is_some() {
+            match k {
+                KeyIn::Down => {
+                    if let Some(m) = self.menu.as_mut() {
+                        m.step_row(1);
+                    }
+                }
+                KeyIn::Up => {
+                    if let Some(m) = self.menu.as_mut() {
+                        m.step_row(-1);
+                    }
+                }
+                KeyIn::Enter => {
+                    let row = self.menu.as_ref().and_then(|m| m.hover.or_else(|| m.first_enabled()))?;
+                    return self.activate_menu_row(row);
+                }
+                KeyIn::Escape | KeyIn::ContextMenu => self.clear_menu(),
+                _ => {}
+            }
+            return None;
+        }
+        if self.widgets.wants_focus() {
+            self.widgets.input.keys.push(k);
+            return None;
+        }
+        if k == KeyIn::ContextMenu {
+            self.open_context_menu_at(self.cursor);
+        }
+        None
     }
 
-    /// The dock lost the keyboard (a click elsewhere): a focus-taking flyout closes.
+    /// Queues opening a keyboard-focused context menu at local coordinate `p` on the next frame.
+    pub fn open_context_menu_at(&mut self, p: (f32, f32)) {
+        let p = self.unfold(p);
+        let key = self.key_at(p);
+        let anchor = if key.is_some() || in_capsule(self.pill(), self.radius(), p) {
+            p
+        } else {
+            let pill = self.pill();
+            (pill[0] + 12.0, pill[1] + pill[3] / 2.0)
+        };
+        self.pending_menu = Some((key, anchor));
+    }
+
+    /// The dock lost the keyboard (a click elsewhere): a focus-taking flyout or keyboard menu closes.
     pub fn focus_lost(&mut self) -> bool {
-        self.widgets.wants_focus() && self.widgets.close()
+        let menu_was = if self.menu_focus {
+            self.clear_menu();
+            true
+        } else {
+            false
+        };
+        let flyout = self.widgets.wants_focus() && self.widgets.close();
+        menu_was || flyout
     }
 
     pub fn rtl(&self) -> bool {
@@ -1070,7 +1123,7 @@ impl Dock {
         self.preview_stale = self.preview.is_some();
         if let Some(Menu { target: Target::App(id), .. }) = &self.menu {
             if !self.apps.iter().any(|a| &a.id == id) {
-                self.menu = None;
+                self.clear_menu();
             }
         }
         self.publish_start_pins();
@@ -1336,6 +1389,9 @@ impl Dock {
         let start_w = if self.side() { 1.0 } else { self.settings.start_button_width as f32 };
         let _ = rtl;
         self.layout = self.fit_layout(start_w, &strip, empty_w);
+        if let Some((key, at)) = self.pending_menu.take() {
+            self.open_menu_with(key, at, m, s, true);
+        }
         let mut moving = false;
         if first {
             self.pill_w = self.layout.width;
@@ -1616,7 +1672,7 @@ impl Dock {
         let over = (quads.len(), texts.len());
         quads.append(&mut p.quads);
         texts.append(&mut p.texts);
-        let focus = self.widgets.wants_focus();
+        let focus = self.widgets.wants_focus() || (self.menu.is_some() && self.menu_focus);
         let mut load_icons = Vec::new();
         for k in std::mem::take(&mut self.widgets.want_icons) {
             // `get` keeps the icons on show the most recently used layers.
@@ -2383,28 +2439,12 @@ impl Dock {
             // A minimized window comes back out of its icon (genie); a shown one is brought to the front.
             return Some(if item.minimized { Command::Activate(item.hwnd) } else { Command::Focus(item.hwnd) });
         }
-        if let Some(menu) = &self.menu {
-            if menu.contains(p) {
-                let row = menu.row_at(p)?;
-                let (target, action) = (menu.target.clone(), menu.entries[row].action);
-                // First click on Â« DÃ©sinstaller Â»: the row asks for confirmation and the menu stays open.
-                if action == menu::Action::Uninstall {
-                    let name = match &target {
-                        Target::App(id) => self.apps.iter().find(|a| &a.id == id).map(|a| a.name.clone()).unwrap_or_default(),
-                        _ => String::new(),
-                    };
-                    // shortcut: the confirm label is leaked (a few bytes per confirmation); give Entry an owned label if menus grow dynamic text.
-                    let label: &'static str = Box::leak(lucent_core::i18n::ui_fill(self.lang, "apps.uninstallConfirm", &[("name", &name)]).into_boxed_str());
-                    if let Some(m) = self.menu.as_mut() {
-                        m.entries[row].action = menu::Action::UninstallConfirm;
-                        m.entries[row].label = label;
-                    }
-                    return None;
-                }
-                self.menu = None;
-                return self.act(target, action);
+        if self.menu.is_some() {
+            if self.menu.as_ref().is_some_and(|m| m.contains(p)) {
+                let row = self.menu.as_ref().and_then(|m| m.row_at(p))?;
+                return self.activate_menu_row(row);
             }
-            self.menu = None;
+            self.clear_menu();
             return None;
         }
         let press = self.press.take()?;
@@ -2436,7 +2476,7 @@ impl Dock {
     /// Open or close the Start menu (Start button, Win key); true = now open.
     pub fn toggle_start(&mut self) -> bool {
         self.close_preview();
-        self.menu = None;
+        self.clear_menu();
         self.widgets.toggle_menu()
     }
 
@@ -2448,11 +2488,40 @@ impl Dock {
         self.wdrag = None;
         self.adrag = None;
         self.sdrag = None;
+        self.pending_menu = None;
         let had = self.preview.is_some();
         self.close_preview();
         let flyout = self.widgets.close();
         self.widgets.input.active = None;
+        self.menu_focus = false;
         self.menu.take().is_some() || had || flyout
+    }
+
+    fn clear_menu(&mut self) {
+        self.menu = None;
+        self.menu_focus = false;
+        self.pending_menu = None;
+    }
+
+    fn activate_menu_row(&mut self, row: usize) -> Option<Command> {
+        let menu = self.menu.as_ref()?;
+        let (target, action) = (menu.target.clone(), menu.entries.get(row)?.action);
+        // First click / Enter on « Désinstaller »: the row asks for confirmation and the menu stays open.
+        if action == menu::Action::Uninstall {
+            let name = match &target {
+                Target::App(id) => self.apps.iter().find(|a| &a.id == id).map(|a| a.name.clone()).unwrap_or_default(),
+                _ => String::new(),
+            };
+            // shortcut: the confirm label is leaked (a few bytes per confirmation); give Entry an owned label if menus grow dynamic text.
+            let label: &'static str = Box::leak(lucent_core::i18n::ui_fill(self.lang, "apps.uninstallConfirm", &[("name", &name)]).into_boxed_str());
+            if let Some(m) = self.menu.as_mut() {
+                m.entries[row].action = menu::Action::UninstallConfirm;
+                m.entries[row].label = label;
+            }
+            return None;
+        }
+        self.clear_menu();
+        self.act(target, action)
     }
 
     fn drop_drag(&mut self, d: Drag) -> Option<Command> {
@@ -2499,12 +2568,17 @@ impl Dock {
     }
 
     fn open_menu(&mut self, key: Option<Key>, at: (f32, f32), m: &mut dyn Measure, s: f32) {
+        self.open_menu_with(key, at, m, s, false);
+    }
+
+    fn open_menu_with(&mut self, key: Option<Key>, at: (f32, f32), m: &mut dyn Measure, s: f32, keyboard: bool) {
         self.close_preview();
         let app = key.as_ref().and_then(|k| if let Key::App(id) = k { self.apps.iter().find(|a| &a.id == id) } else { None });
         let (target, mut entries) = match (app, &key) {
             (Some(app), _) => {
                 let in_start = app.launch_path.as_ref().map(|p| self.start_pins.iter().any(|s| s == p));
-                let mut e = menu::app_entries_with(self.lang, app.windows.len(), app.launch_path.is_some(), app.pinned_path.is_some(), in_start);
+                let can_elevate = app.launch_path.as_deref().is_some_and(lucent_core::win32::apps_enum::can_elevate);
+                let mut e = menu::app_entries_with(self.lang, app.windows.len(), app.launch_path.is_some(), can_elevate, app.pinned_path.is_some(), in_start);
                 let at = e.iter().position(|x| x.action == menu::Action::Uninstall).unwrap_or(e.len());
                 let custom = self.settings.app_icons.contains_key(&app.id);
                 let mut icons = vec![menu::Entry { action: menu::Action::AppIcon, label: lucent_core::i18n::bi(self.lang, "Changer l'icône…", "Change icon…"), icon: '\u{EB9F}', enabled: true, separator_before: true }];
@@ -2531,7 +2605,12 @@ impl Dock {
         }
         let style = TextStyle { size: MENU_FONT * s, weight: 400, icons: false };
         let label_w = entries.iter().map(|e| m.measure(e.label, style)[0] / s).fold(0.0, f32::max);
-        self.menu = Some(Menu::placed(target, entries, label_w, at, self.window, self.rtl(), self.top()));
+        let mut built = Menu::placed(target, entries, label_w, at, self.window, self.rtl(), self.top());
+        if keyboard {
+            built.hover = built.first_enabled();
+        }
+        self.menu = Some(built);
+        self.menu_focus = keyboard;
     }
 
     /// Take widget `k` off the bar: its drop melts out of the capsule while the slot closes, then main.rs drops it
@@ -2667,6 +2746,7 @@ impl Dock {
         match (action, app) {
             (Action::Open, Some(a)) => a.launch_path.clone().map(Command::Launch),
             (Action::NewWindow, Some(a)) => a.launch_path.clone().map(Command::NewWindow),
+            (Action::RunAsAdmin, Some(a)) => a.launch_path.clone().filter(|t| lucent_core::win32::apps_enum::can_elevate(t)).map(Command::LaunchAdmin),
             (Action::Close, Some(a)) => Some(Command::Close(a.windows.iter().map(|w| w.hwnd).collect())),
             (Action::Pin, Some(a)) => a.launch_path.clone().map(|target| Command::Pin { target, name: a.name.clone(), icon_key: a.icon_key.clone() }),
             (Action::Unpin, Some(a)) => a.pinned_path.clone().map(Command::Unpin),
@@ -2944,9 +3024,18 @@ mod tests {
         let mut d = dock(Lang::En);
         assert_eq!({ let p = centre(&d, "c"); click(&mut d, Button::Right, p) }, None);
         let menu = d.menu.clone().expect("open");
-        assert_eq!(menu.entries.iter().map(|e| e.action).collect::<Vec<_>>(), [Action::NewWindow, Action::Close, Action::Unpin, Action::UnpinStart, Action::AppIcon, Action::Uninstall]);
-        let row = menu.rows[1];
+        assert_eq!(menu.entries.iter().map(|e| e.action).collect::<Vec<_>>(), [Action::NewWindow, Action::RunAsAdmin, Action::Close, Action::Unpin, Action::UnpinStart, Action::AppIcon, Action::Uninstall]);
+        let row = menu.rows[2];
         assert_eq!(click(&mut d, Button::Left, (row[0] + 10.0, row[1] + 10.0)), Some(Command::Close(vec![8, 9])));
+        assert!(d.menu.is_none());
+        // Keyboard Menu key over a dock app opens its context menu; Down selects Run as administrator; Enter launches elevated.
+        let p_a = centre(&d, "a");
+        d.pointer_move(p_a);
+        assert_eq!(d.key_input(KeyIn::ContextMenu), None);
+        d.frame(1.0 / 60.0, &mut Fixed, 1.0);
+        assert!(d.menu.is_some() && d.menu_focus);
+        assert_eq!(d.key_input(KeyIn::Down), None);
+        assert_eq!(d.key_input(KeyIn::Enter), Some(Command::LaunchAdmin("a.lnk".into())));
         assert!(d.menu.is_none());
         // Start button menu: its picture, then the dock entries (Â« Add Widgetsâ€¦ Â», Â« Restore and quit Â»).
         let start = d.rect_of(&Key::Start, layout::start_tile(&d.size));

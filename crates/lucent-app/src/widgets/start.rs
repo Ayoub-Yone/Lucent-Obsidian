@@ -218,8 +218,10 @@ struct StartMenu {
     selected: usize,
     picked: bool,
     all_apps: bool,
-    /// The app a right-click picked: the header becomes its Pin / Unpin bar.
+    /// The app a right-click / Menu key picked: the header becomes its action bar (Run as admin / Pin / Uninstall).
     pin_bar: Option<App>,
+    /// Selected pill inside `pin_bar` for keyboard navigation.
+    pin_bar_sel: usize,
     /// The pin bar's « Désinstaller » was clicked once: the next click runs it.
     uninstall_armed: bool,
     /// A right-clicked folder (and its cell): the header becomes its Rename / Delete bar.
@@ -471,6 +473,66 @@ impl StartMenu {
                 }
                 continue;
             }
+            if let Some(app) = self.pin_bar.clone() {
+                let own = app.target == super::act::GAMES_APP;
+                let can_admin = !own && lucent_core::win32::apps_enum::can_elevate(&app.target);
+                // Actions ordered left-to-right visually: Uninstall (optional), Run as admin (optional), Pin/Unpin.
+                let mut actions: Vec<u8> = Vec::with_capacity(3);
+                if !own {
+                    actions.push(2); // Uninstall
+                }
+                if can_admin {
+                    actions.push(1); // Run as admin
+                }
+                actions.push(0); // Pin / Unpin
+                match k {
+                    KeyIn::Escape | KeyIn::ContextMenu => {
+                        self.pin_bar = None;
+                        self.uninstall_armed = false;
+                        self.pin_bar_sel = 0;
+                        continue;
+                    }
+                    KeyIn::Left | KeyIn::BackTab => {
+                        let step = if cx.rtl && matches!(k, KeyIn::Left) { 1 } else { actions.len() - 1 };
+                        self.pin_bar_sel = (self.pin_bar_sel.min(actions.len() - 1) + step) % actions.len();
+                        continue;
+                    }
+                    KeyIn::Right | KeyIn::Tab => {
+                        let step = if cx.rtl && matches!(k, KeyIn::Right) { actions.len() - 1 } else { 1 };
+                        self.pin_bar_sel = (self.pin_bar_sel.min(actions.len() - 1) + step) % actions.len();
+                        continue;
+                    }
+                    KeyIn::Enter => {
+                        let chosen = actions[self.pin_bar_sel.min(actions.len() - 1)];
+                        match chosen {
+                            1 => {
+                                ui.act(Act::LaunchAdmin(app.target));
+                                self.pin_bar = None;
+                                self.uninstall_armed = false;
+                                self.query.clear();
+                                ui.close_flyout = true;
+                            }
+                            0 => {
+                                let pinned = is_pinned(cx, &app.target);
+                                ui.act(if pinned { Act::Unpin(app.target) } else { Act::Pin(app.target, app.name) });
+                                self.pin_bar = None;
+                            }
+                            _ => {
+                                if self.uninstall_armed {
+                                    ui.act(Act::Uninstall(app.target, app.name));
+                                    self.pin_bar = None;
+                                    self.uninstall_armed = false;
+                                    ui.close_flyout = true;
+                                } else {
+                                    self.uninstall_armed = true;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             let (cmds, grid, _) = self.results(cx);
             let (m, n) = (cmds.len(), grid.len());
             let pick = self.pick(cx, &cmds, &grid);
@@ -513,6 +575,17 @@ impl StartMenu {
                         self.run_command(ui, cmd);
                     } else if let Some(Item::App(app, _)) = grid.get(i - m) {
                         self.launch(ui, app);
+                    }
+                }
+                KeyIn::ContextMenu => {
+                    if let Some(Item::App(app, _)) = pick.and_then(|i| i.checked_sub(m)).and_then(|c| grid.get(c)) {
+                        self.folder_bar = None;
+                        self.uninstall_armed = false;
+                        // Highlight "Run as administrator" first when available, else Pin/Unpin.
+                        let own = app.target == super::act::GAMES_APP;
+                        let can_admin = !own && lucent_core::win32::apps_enum::can_elevate(&app.target);
+                        self.pin_bar_sel = usize::from(can_admin);
+                        self.pin_bar = Some(app.clone());
                     }
                 }
                 KeyIn::Escape => {
@@ -583,18 +656,48 @@ impl StartMenu {
             let label = i18n::dock(cx.lang, if pinned { Dock::Unpin } else { Dock::Pin });
             let end = if cx.rtl { r[0] + 28.0 } else { r[0] + r[2] - 28.0 };
             let (b, go) = ui.pill_button(end, cy, label, 12.0, !cx.rtl);
+            // « Jeux » is part of Lucent: nothing to run as admin or uninstall.
+            let own = app.target == super::act::GAMES_APP;
+            let can_admin = !own && lucent_core::win32::apps_enum::can_elevate(&app.target);
+            let mut next = if cx.rtl { b[0] + b[2] + 8.0 } else { b[0] - 8.0 };
+            let mut count = 1usize; // Pin/Unpin
+            if can_admin { count += 1; }
+            if !own { count += 1; }
+            let sel = self.pin_bar_sel.min(count.saturating_sub(1));
+            let highlight = |ui: &mut Ui, btn: [f32; 4]| {
+                ui.quad(lucent_render::Quad::new(btn[0], btn[1], btn[2], btn[3], [0.0; 4]).radius(6.0).border(1.5, cx.theme.accent));
+            };
+            if sel == count - 1 {
+                highlight(ui, b);
+            }
+            let (ab, run_admin) = if can_admin {
+                let (ab, clicked) = ui.pill_button(next, cy, i18n::ui(cx.lang, "apps.runAsAdmin"), 12.0, !cx.rtl);
+                next = if cx.rtl { ab[0] + ab[2] + 8.0 } else { ab[0] - 8.0 };
+                if sel == usize::from(!own) {
+                    highlight(ui, ab);
+                }
+                (ab, clicked)
+            } else {
+                ([next, cy, 0.0, 0.0], false)
+            };
             // « Désinstaller », then « Oui, désinstaller X » on a second click.
             let un_label = if self.uninstall_armed {
                 i18n::ui_fill(cx.lang, "apps.uninstallConfirm", &[("name", &app.name)])
             } else {
                 i18n::ui(cx.lang, "apps.uninstall").to_string()
             };
-            let next = if cx.rtl { b[0] + b[2] + 8.0 } else { b[0] - 8.0 };
-            // « Jeux » is part of Lucent: nothing to uninstall.
-            let own = app.target == super::act::GAMES_APP;
             let (ub, un) = if own { ([next, cy, 0.0, 0.0], false) } else { ui.pill_button(next, cy, &un_label, 12.0, !cx.rtl) };
             if !own {
-                ui.quad(lucent_render::Quad::new(ub[0], ub[1], ub[2], ub[3], [0.0; 4]).radius(6.0).border(1.0, with_alpha(RED, if self.uninstall_armed { 0.9 } else { 0.5 })));
+                let col = if sel == 0 && self.pin_bar_sel < count { cx.theme.accent } else { with_alpha(RED, if self.uninstall_armed { 0.9 } else { 0.5 }) };
+                ui.quad(lucent_render::Quad::new(ub[0], ub[1], ub[2], ub[3], [0.0; 4]).radius(6.0).border(if sel == 0 { 1.5 } else { 1.0 }, col));
+            }
+            if run_admin {
+                ui.act(Act::LaunchAdmin(app.target.clone()));
+                self.pin_bar = None;
+                self.uninstall_armed = false;
+                self.query.clear();
+                ui.close_flyout = true;
+                return 28.0;
             }
             if un {
                 if self.uninstall_armed {
@@ -606,8 +709,10 @@ impl StartMenu {
                 }
                 self.uninstall_armed = true;
             }
-            let name_w = r[2] - b[2] - ub[2] - 48.0;
-            ui.label(&app.name, 13.0, 600, ui.at(r, 0.0, name_w), name_w, cy, Align::Start, text_c);
+            let name_w = (r[2] - b[2] - ab[2] - ub[2] - 56.0).max(0.0);
+            if name_w > 24.0 {
+                ui.label(&app.name, 13.0, 600, ui.at(r, 0.0, name_w), name_w, cy, Align::Start, text_c);
+            }
             if ui.icon_button([ui.at(r, r[2] - 24.0, 24.0), cy - crate::widgets::ls(12.0), 24.0, 24.0], glyph::CLOSE, 10.0, muted, None) {
                 self.pin_bar = None;
                 self.uninstall_armed = false;

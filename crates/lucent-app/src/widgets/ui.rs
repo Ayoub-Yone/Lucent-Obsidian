@@ -106,6 +106,8 @@ pub enum KeyIn {
     Tab,
     /// Shift+Tab.
     BackTab,
+    /// Context menu / Apps key (or Shift+F10).
+    ContextMenu,
     // Text editing (`caret::Caret`): Delete, End, Shift+arrows / Home / End, Ctrl+A, Ctrl+C, Ctrl+X.
     Delete,
     End,
