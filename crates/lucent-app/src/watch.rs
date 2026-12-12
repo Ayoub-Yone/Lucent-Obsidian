@@ -154,6 +154,13 @@ pub fn maximized_on(fg: Option<&ForegroundInfo>, monitor: RECT) -> bool {
     })
 }
 
+/// « Seulement sur le bureau » reworked: the dock stays on screen over ordinary windows and slides away only while
+/// the window in front is maximized (or covers the screen). `auto_hide` keeps its own rule, and a fullscreen app
+/// keeps its (separate) hide. Pure: the watcher's whole visibility rule in one line.
+fn hides_under_apps(auto_hide: bool, desktop_only: bool, maximized: bool) -> bool {
+    auto_hide || (desktop_only && maximized)
+}
+
 /// `keep_others`: focus is on another screen (or the desktop, whose window spans them all), so whatever covered this
 /// one may still do so.
 fn elsewhere(fg: Option<&ForegroundInfo>, monitor: RECT) -> bool {
@@ -192,8 +199,8 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
         // SHQueryUserNotificationState only when a fullscreen hide is possible at all.
         let d3d = hide_full && fg.is_some() && d3d_fullscreen();
         let cursor = crate::overlay::cursor().map(|(x, y)| POINT { x, y });
-        // An app window in front: a desktop-only dock slides away (the edge still brings it back).
-        let app_in_front = desktop_only && !desktop_in_front(fg.as_ref());
+        // « Seulement sur le bureau »: the dock stays over ordinary windows and slides away only while the window
+        // in front is maximized (or covers the screen); the edge still brings it back.
         // Genie lock: the dock stays put while a window pours into it or back out (its icon is the target).
         let genie = lucent_core::win32::genie::busy();
         let mut fast = false;
@@ -258,7 +265,7 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
                 }
             }
             // Edge hover never reveals over a fullscreen app (aim flicks).
-            let hides = auto_hide || app_in_front;
+            let hides = hides_under_apps(auto_hide, desktop_only, maximized);
             // A menu, card or drag left open with the pointer away, no button down and another app in front.
             let margin = (AUTO_HIDE_MARGIN * d.scale).round() as i32;
             let left_open = (hides || full) && d.hold && !genie && !buttons_down() && fg.as_ref().is_none_or(|f| !f.own_process) && cursor.is_some_and(|c| !near_any(c, &d.rects, margin));
@@ -315,6 +322,14 @@ mod tests {
     fn fg(class: &str, rect: RECT, zoomed: bool) -> ForegroundInfo {
         let monitor = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
         ForegroundInfo { class: class.into(), own_process: false, zoomed, has_caption: true, has_thick_frame: true, rect, monitor, game: false }
+    }
+
+    #[test]
+    fn a_desktop_only_dock_only_leaves_for_a_maximized_window() {
+        assert!(!hides_under_apps(false, true, false), "an ordinary window in front keeps the dock on screen");
+        assert!(hides_under_apps(false, true, true), "a maximized window slides it away");
+        assert!(!hides_under_apps(false, false, true), "the setting off: nothing but auto-hide/fullscreen hides it");
+        assert!(hides_under_apps(true, false, false), "auto-hide keeps its own rule");
     }
 
     #[test]
