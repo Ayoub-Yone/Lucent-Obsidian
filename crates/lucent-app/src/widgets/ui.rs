@@ -116,6 +116,13 @@ pub enum KeyIn {
     SelectAll,
     Copy,
     Cut,
+    /// Ctrl+arrows, Ctrl+Shift+arrows, Ctrl+Backspace / Ctrl+Delete: by whole words.
+    WordLeft,
+    WordRight,
+    SelWordLeft,
+    SelWordRight,
+    DeleteWordBack,
+    DeleteWordForward,
 }
 
 /// Pointer and keyboard since the last frame, plus what controls keep between frames.

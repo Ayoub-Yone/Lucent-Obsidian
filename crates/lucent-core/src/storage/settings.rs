@@ -201,6 +201,8 @@ pub struct Settings {
     pub monitor_pinned: bool,
     pub taskbar_mode: String,
     pub hide_on_fullscreen: bool,
+    /// A maximized app window in front hides the bar on its screen too, like a fullscreen one. Off by default.
+    pub hide_on_maximized: bool,
     /// « Seulement sur le bureau » (Lucent 2.1.5 key): the dock shows only while the desktop (or Lucent itself) is in
     /// front, hidden over every app window; the docked edge still reveals it. Off by default.
     pub desktop_only: bool,
@@ -360,6 +362,7 @@ impl Default for Settings {
             monitor_pinned: false,
             taskbar_mode: "completely_hidden".into(),
             hide_on_fullscreen: true,
+            hide_on_maximized: false,
             desktop_only: false,
             keep_other_screens: false,
             lock_widgets: false,

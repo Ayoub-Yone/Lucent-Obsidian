@@ -81,6 +81,17 @@ impl Caret {
             KeyIn::End => self.go(n, false),
             KeyIn::SelHome => self.go(0, true),
             KeyIn::SelEnd => self.go(n, true),
+            KeyIn::WordLeft | KeyIn::WordRight | KeyIn::SelWordLeft | KeyIn::SelWordRight => {
+                let to_back = matches!(k, KeyIn::WordLeft | KeyIn::SelWordLeft) != rtl;
+                let to = if to_back { word_back(text, self.at) } else { word_forward(text, self.at) };
+                self.go(to, matches!(k, KeyIn::SelWordLeft | KeyIn::SelWordRight));
+            }
+            KeyIn::DeleteWordBack | KeyIn::DeleteWordForward => {
+                if self.selection().is_none() {
+                    self.anchor = Some(if *k == KeyIn::DeleteWordBack { word_back(text, self.at) } else { word_forward(text, self.at) });
+                }
+                self.replace(text, "");
+            }
             KeyIn::SelectAll => {
                 self.anchor = Some(0);
                 self.at = n;
@@ -133,6 +144,32 @@ impl Caret {
         self.anchor = None;
         self.len = text.chars().count();
     }
+}
+
+/// Start of the word before char `at` (spaces before it skipped), as Ctrl+Left / Ctrl+Backspace go.
+fn word_back(text: &str, at: usize) -> usize {
+    let c: Vec<char> = text.chars().collect();
+    let mut i = at.min(c.len());
+    while i > 0 && !c[i - 1].is_alphanumeric() {
+        i -= 1;
+    }
+    while i > 0 && c[i - 1].is_alphanumeric() {
+        i -= 1;
+    }
+    i
+}
+
+/// End of the word after char `at` (spaces after it skipped), as Ctrl+Right / Ctrl+Delete go.
+fn word_forward(text: &str, at: usize) -> usize {
+    let c: Vec<char> = text.chars().collect();
+    let mut i = at.min(c.len());
+    while i < c.len() && !c[i].is_alphanumeric() {
+        i += 1;
+    }
+    while i < c.len() && c[i].is_alphanumeric() {
+        i += 1;
+    }
+    i
 }
 
 /// Chars where the line holding char `at` starts and ends (its `\n` excluded).
@@ -225,6 +262,11 @@ mod tests {
     fn select_all_then_type_replaces() {
         assert_eq!(run("musc", &[KeyIn::SelectAll, t("cpu")]).0, "cpu");
         assert_eq!(run("musc", &[KeyIn::SelectAll, KeyIn::Backspace]).0, "");
+        // Whole words, Cyrillic included.
+        assert_eq!(run("Поиск приложений", &[KeyIn::DeleteWordBack]).0, "Поиск ");
+        assert_eq!(run("open file now", &[KeyIn::WordLeft, KeyIn::DeleteWordBack]).0, "open now");
+        assert_eq!(run("open file", &[KeyIn::SelWordLeft, t("x")]).0, "open x");
+        assert_eq!(run("ab cd", &[KeyIn::Home, KeyIn::DeleteWordForward]).0, " cd");
         let (s, c) = run("hello", &[KeyIn::SelLeft, KeyIn::SelLeft]);
         assert_eq!((s.as_str(), c.selection()), ("hello", Some((3, 5))));
         assert_eq!(run("hello", &[KeyIn::Home, KeyIn::SelEnd, t("x")]).0, "x");

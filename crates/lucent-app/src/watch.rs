@@ -69,6 +69,7 @@ struct State {
     docks: Vec<Dock>,
     auto_hide: bool,
     hide_on_fullscreen: bool,
+    hide_on_maximized: bool,
     game_mode: bool,
     edge: Option<DockEdge>,
     /// « Seulement sur le bureau »: an app window in front slides the dock away like auto-hide.
@@ -83,6 +84,7 @@ struct State {
 pub struct Rules {
     pub auto_hide: bool,
     pub hide_on_fullscreen: bool,
+    pub hide_on_maximized: bool,
     /// « Mode jeu »: a game in front (even windowed) hides the dock on its screen.
     pub game_mode: bool,
     pub edge: DockEdge,
@@ -104,6 +106,7 @@ impl Watch {
         let mut s = self.state.lock();
         s.generation += 1;
         (s.docks, s.auto_hide, s.hide_on_fullscreen, s.edge, s.desktop_only, s.fullscreen_reveal, s.game_mode, s.keep_others) = (docks, r.auto_hide, r.hide_on_fullscreen, Some(r.edge), r.desktop_only, r.fullscreen_reveal, r.game_mode, r.keep_others);
+        s.hide_on_maximized = r.hide_on_maximized;
         drop(s);
         self.poke();
     }
@@ -173,7 +176,7 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
     let mut last_tick = Instant::now();
     let mut was_gaming = false;
     loop {
-        let (docks, auto_hide, hide_full, edge, desktop_only, reveal, game_mode, keep_others) = {
+        let (docks, auto_hide, hide_full, hide_max, edge, desktop_only, reveal, game_mode, keep_others) = {
             let mut s = state.lock();
             if s.generation != generation {
                 generation = s.generation;
@@ -184,7 +187,7 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
                     st.auto = AutoHide::default();
                 }
             }
-            (s.docks.clone(), s.auto_hide, s.hide_on_fullscreen, s.edge.unwrap_or(DockEdge::Bottom), s.desktop_only, s.fullscreen_reveal, s.game_mode, s.keep_others)
+            (s.docks.clone(), s.auto_hide, s.hide_on_fullscreen, s.hide_on_maximized, s.edge.unwrap_or(DockEdge::Bottom), s.desktop_only, s.fullscreen_reveal, s.game_mode, s.keep_others)
         };
         let now = Instant::now();
         let front = unsafe { GetForegroundWindow() };
@@ -206,7 +209,8 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             }
         }
         for (i, (d, st)) in docks.iter().zip(per.iter_mut()).enumerate() {
-            let mut full = hide_full && should_hide_for(fg.as_ref(), d.monitor, d3d);
+            let maximized = maximized_on(fg.as_ref(), d.monitor);
+            let mut full = (hide_full && should_hide_for(fg.as_ref(), d.monitor, d3d)) || (hide_max && maximized);
             full |= gaming && (!keep_others || fg.as_ref().is_some_and(|f| f.monitor == d.monitor));
             if keep_others && docks.len() > 1 {
                 if full {
@@ -241,7 +245,6 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             if !full && d.hwnd != 0 && crate::overlay::keep_above_taskbar(windows::Win32::Foundation::HWND(d.hwnd as *mut _), d.window) {
                 eprintln!("lucent-obsidian: dock {i} put back over the Windows taskbar");
             }
-            let maximized = maximized_on(fg.as_ref(), d.monitor);
             if maximized != st.maximized {
                 st.maximized = maximized;
                 if !send(Event::Maximized(i, maximized)) {

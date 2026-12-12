@@ -2052,7 +2052,7 @@ impl App {
         let s = &self.settings;
         // Kept on the other screens, the covered one's bar is still a rest at the edge away.
         let keep_others = s.keep_other_screens && s.dock_all_monitors;
-        let rules = watch::Rules { auto_hide: s.auto_hide_dock, hide_on_fullscreen: s.hide_on_fullscreen, game_mode: s.game_mode, edge: DockEdge::parse(&s.position), desktop_only: s.desktop_only, fullscreen_reveal: s.fullscreen_dwell_reveal || keep_others, keep_others };
+        let rules = watch::Rules { auto_hide: s.auto_hide_dock, hide_on_fullscreen: s.hide_on_fullscreen, hide_on_maximized: s.hide_on_maximized, game_mode: s.game_mode, edge: DockEdge::parse(&s.position), desktop_only: s.desktop_only, fullscreen_reveal: s.fullscreen_dwell_reveal || keep_others, keep_others };
         self.watch.set_docks(docks, rules);
     }
 
@@ -2688,7 +2688,7 @@ impl App {
                 }
             }
             // With a bar per screen, a screen's own edge may have moved: the watcher always hears it.
-            if new.bars_per_screen || (new.auto_hide_dock, new.hide_on_fullscreen, new.game_mode, new.keep_other_screens, new.desktop_only, &new.position, new.fullscreen_dwell_reveal) != (old.auto_hide_dock, old.hide_on_fullscreen, old.game_mode, old.keep_other_screens, old.desktop_only, &old.position, old.fullscreen_dwell_reveal) {
+            if new.bars_per_screen || (new.auto_hide_dock, new.hide_on_fullscreen, new.hide_on_maximized, new.game_mode, new.keep_other_screens, new.desktop_only, &new.position, new.fullscreen_dwell_reveal) != (old.auto_hide_dock, old.hide_on_fullscreen, old.hide_on_maximized, old.game_mode, old.keep_other_screens, old.desktop_only, &old.position, old.fullscreen_dwell_reveal) {
                 // A dock slid away while auto-hide goes off comes back now (desktop-only: the watcher decides).
                 if !new.auto_hide_dock && !new.desktop_only {
                     for bar in self.bars.iter_mut().filter(|b| b.auto_hidden) {
@@ -3793,8 +3793,29 @@ fn same<T: serde::Serialize>(a: &T, b: &T) -> bool {
 }
 
 /// A pressed key as the widgets' text fields read it (Ctrl+V pastes the clipboard's text on one line).
-/// shortcut: no Ctrl+arrow word jumps, double-click word selection or undo; add them to `Caret` if fields grow.
+/// shortcut: no double-click word selection or undo; add them to `Caret` if fields grow.
 fn key_in(event: &winit::event::KeyEvent, mods: ModifiersState) -> Option<KeyIn> {
+    use winit::keyboard::{KeyCode, PhysicalKey};
+    let (ctrl, shift) = (mods.control_key(), mods.shift_key());
+    // Ctrl shortcuts by key position, as Windows does: on a Russian or Arabic layout the A key types no "a".
+    if ctrl {
+        if let PhysicalKey::Code(code) = event.physical_key {
+            let k = match code {
+                KeyCode::KeyV => return overlay::clipboard_text().map(|t| KeyIn::Text(t.replace(['\r', '\n'], " "))),
+                KeyCode::KeyA => Some(KeyIn::SelectAll),
+                KeyCode::KeyC => Some(KeyIn::Copy),
+                KeyCode::KeyX => Some(KeyIn::Cut),
+                KeyCode::ArrowLeft => Some(if shift { KeyIn::SelWordLeft } else { KeyIn::WordLeft }),
+                KeyCode::ArrowRight => Some(if shift { KeyIn::SelWordRight } else { KeyIn::WordRight }),
+                KeyCode::Backspace => Some(KeyIn::DeleteWordBack),
+                KeyCode::Delete => Some(KeyIn::DeleteWordForward),
+                _ => None,
+            };
+            if k.is_some() {
+                return k;
+            }
+        }
+    }
     match &event.logical_key {
         WKey::Named(NamedKey::Backspace) => Some(KeyIn::Backspace),
         WKey::Named(NamedKey::Delete) => Some(KeyIn::Delete),
