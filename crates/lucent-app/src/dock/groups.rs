@@ -155,10 +155,55 @@ impl Groups {
 impl Dock {
     pub fn can_cancel_app_gesture(&self) -> bool {
         self.groups.select.is_some() || self.drag.is_some() || self.groups.dragged().is_some()
+            || self.pulled_group(self.groups.cursor).is_some()
     }
 
     pub fn group_capture(&self) -> Option<[f32; 4]> {
         self.groups.capture
+    }
+
+    /// Pulling toward the desktop opens a floating view. A drag along the strip
+    /// still reorders the pin. Use the actual window axes even on folded bars.
+    fn pulled_group(&self, p: (f32, f32)) -> Option<(&AppEntry, f32)> {
+        let Press { key: Some(Key::App(id)), button: Button::Left, .. } = self.press.as_ref()? else { return None };
+        if self.groups.select.is_some() || self.menu.is_some() {
+            return None;
+        }
+        let axis = usize::from(!self.side());
+        let r = self.screen_pill();
+        let at = if self.side() { p.0 } else { p.1 };
+        let away = if self.top() { at - r[axis] - r[axis + 2] } else { r[axis] - at };
+        if away <= 0.0 { return None }
+        Some((self.apps.iter().find(|a| a.id == *id && a.is_group())?, away))
+    }
+
+    /// Show which group is following the pointer until the native window takes over.
+    pub(super) fn paint_group_pull(&self, p: &mut Painter) {
+        let (x, y) = self.groups.cursor;
+        let Some((group, away)) = self.pulled_group((x, y)) else { return };
+        let k = (away / PULL_OUT).min(1.0);
+        let size = self.size.icon * (1.0 + k * 0.18);
+        let half = size * 0.5 + 6.0;
+        p.quad(Quad::new(x - half, y - half, half * 2.0, half * 2.0, self.theme.menu)
+            .radius(12.0).border(1.5, self.theme.accent).opacity(0.9));
+        for (i, app) in group.children.iter().take(4).enumerate() {
+            let dx = (i % 2) as f32 - 0.5;
+            let dy = (i / 2) as f32 - 0.5;
+            p.quad(self.app_icon(app, x + dx * size * 0.54, y + dy * size * 0.54, size * 0.46, 1.0));
+        }
+    }
+
+    pub(super) fn tear_off_group(&mut self, p: (f32, f32)) -> Option<Command> {
+        let (group, _) = self.pulled_group(p).filter(|(_, away)| *away > PULL_OUT)?;
+        let id = group.id.clone();
+        self.press = None;
+        self.drag = None;
+        self.finish_app_drag();
+        self.groups.reset_panel();
+        self.widgets.input.cancel_press();
+        self.widgets.close();
+        self.close_preview();
+        Some(Command::FloatGroup(id, p))
     }
 
     /// Two shortcuts can point at the same executable with different profiles.

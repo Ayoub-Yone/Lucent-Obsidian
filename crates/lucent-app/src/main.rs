@@ -31,6 +31,7 @@ mod a11y;
 mod hover;
 mod island;
 mod group_pins;
+mod floating_groups;
 mod pinned;
 
 /// `kv` key of the media widget floating as the LiveIsland (its layout item; empty = closed).
@@ -509,7 +510,7 @@ fn run(cmd: Command, icon: Option<[i32; 4]>, wake: Sender<AppRefresh>) {
             }),
             Command::ShowDesktop => apps_enum::toggle_desktop(),
             // The Start menu is drawn by the dock (widgets/start.rs); Settings come with Step 4.
-            Command::Start(_) | Command::Group(_) => Ok(()),
+            Command::Start(_) | Command::Group(_) | Command::FloatGroup(..) => Ok(()),
             Command::Quit | Command::AddWidgets | Command::Settings | Command::Undo => Ok(()),
             Command::Apply(_) | Command::RemoveWidget(_) | Command::FloatWidget(..) | Command::MoveWidget(..) | Command::PickStartPicture | Command::ResetStartPicture => Ok(()),
             Command::PinStart { .. } | Command::UnpinStart(_) => Ok(()),
@@ -1033,6 +1034,7 @@ struct App {
     drag_hover: Option<(i64, Instant, bool)>,
     pinned: Vec<pinned::Pinned>,
     pinned_pending: Vec<pinned::Saved>,
+    floating_groups: floating_groups::Groups,
     /// The media widget pulled off the bar: it floats as the LiveIsland. None = no island at all.
     island_item: Option<widgets::Item>,
     float_pending: Vec<floating::Saved>,
@@ -1849,6 +1851,7 @@ impl App {
         self.switcher = None;
         self.island = None;
         self.pinned.clear();
+        self.close_floating_groups();
         self.toasts = toast::Toasts::default();
         self.picker = None;
         self.settings_panel = None;
@@ -1881,6 +1884,10 @@ impl App {
                 return self.quit(event_loop, concat!("main.rs:", line!()));
             }
             Command::AddWidgets => return self.open_picker(event_loop),
+            Command::FloatGroup(id, at) => {
+                let r = self.bars[i].to_screen([at.0, at.1, 0.0, 0.0]);
+                return self.float_group(event_loop, id.clone(), (r[0].round() as i32, r[1].round() as i32));
+            }
             Command::Settings => {
                 // With a look per screen, a bar's Settings open on its own look.
                 if self.settings.bars_per_screen && self.bars.len() > 1 {
@@ -2322,6 +2329,7 @@ impl App {
             is.apply("ambient:palette", serde_json::json!(cover.map(|cover| cover.palette)));
         }
         if dock_changed {
+            self.floating_groups.redraw();
             for p in &self.pinned {
                 p.panel.redraw();
             }
@@ -2371,7 +2379,7 @@ impl App {
         for bar in &mut self.bars {
             let s = bar.scale as f32;
             let (l, t) = (bar.window_rect.left as f32, bar.window_rect.top as f32);
-            let lure = self.pinned.iter().map(|p| &p.panel).chain(self.island.as_ref().map(|is| &is.panel)).map(|p| {
+            let lure = self.pinned.iter().map(|p| &p.panel).chain(self.floating_groups.panels()).chain(self.island.as_ref().map(|is| &is.panel)).map(|p| {
                 let ps = p.scale as f32;
                 [(p.pos.0 as f32 - l) / s, (p.pos.1 as f32 - t) / s, p.card.0 * ps / s, p.card.1 * ps / s]
             }).find(|r| {
@@ -2758,6 +2766,7 @@ impl App {
             for p in &mut self.pinned {
                 p.panel.set_locale(lang);
             }
+            self.floating_groups.restyle(lang);
             if let Some(w) = &mut self.switcher {
                 w.panel.set_locale(lang);
             }
@@ -2919,6 +2928,7 @@ impl App {
         if let Some(w) = &self.wizard {
             w.panel.redraw();
         }
+        self.floating_groups.redraw();
     }
 
     /// The Setup Wizard, centred on the main dock's monitor.
@@ -3273,6 +3283,9 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::Frame(label) => {
+                if self.floating_groups.on_frame(&label) {
+                    return;
+                }
                 if let Some(p) = self.pinned.iter_mut().find(|p| p.panel.live.as_deref() == Some(label.as_str())) {
                     p.panel.on_frame();
                     return;
@@ -3314,6 +3327,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Apps(list) => {
                 self.apps = list;
+                self.sync_floating_groups(event_loop);
                 for bar in &mut self.bars {
                     for key in bar.dock.set_apps(self.apps.clone()) {
                         match self.icon_cache.get(&key) {
@@ -3336,6 +3350,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Icon(key, mips) => {
                 self.requested.remove(&key);
                 if let Some(mips) = mips {
+                    self.floating_groups.icon(&key, &mips);
                     for bar in &mut self.bars {
                         let layer = bar.dock.icons.assign(&key);
                         bar.renderer.set_icon(layer, &mips);
@@ -3634,6 +3649,9 @@ impl ApplicationHandler<UserEvent> for App {
         if let Some(k) = self.floaters.iter().position(|f| f.panel.window.id() == id) {
             return self.floater_event(k, event);
         }
+        if self.floating_group_event(event_loop, id, &event) {
+            return;
+        }
         if let Some(k) = self.pinned.iter().position(|p| p.panel.window.id() == id) {
             return self.pinned_event(k, event);
         }
@@ -3834,6 +3852,7 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
+        self.tick_floating_groups(now);
         if self.ambient_cover_due.is_some_and(|due| now >= due) {
             self.ambient_cover_due = None;
             self.ambiance = Default::default();
@@ -3982,7 +4001,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
         }
         let save = self.island.as_ref().and_then(|is| is.save_at);
-        let next = self.bars.iter().filter_map(|b| b.wake_at).chain(self.media_due).chain(self.anims.values().map(|a| a.2)).chain(self.floaters.iter().filter_map(|f| f.due)).chain(self.pinned.iter().flat_map(|p| [p.wake, p.save_at]).flatten()).chain(self.island_wake).chain(save).chain(self.toast_due).chain(self.prayer_due).chain(self.calendar_due).chain(self.picker.as_ref().and_then(|p| p.wake)).chain(self.settings_panel.as_ref().and_then(|p| p.wake)).chain(self.settings_save).chain(self.switcher.as_ref().and_then(|s| s.due)).min();
+        let next = self.bars.iter().filter_map(|b| b.wake_at).chain(self.media_due).chain(self.anims.values().map(|a| a.2)).chain(self.floaters.iter().filter_map(|f| f.due)).chain(self.pinned.iter().flat_map(|p| [p.wake, p.save_at]).flatten()).chain(self.floating_groups.next()).chain(self.island_wake).chain(save).chain(self.toast_due).chain(self.prayer_due).chain(self.calendar_due).chain(self.picker.as_ref().and_then(|p| p.wake)).chain(self.settings_panel.as_ref().and_then(|p| p.wake)).chain(self.settings_save).chain(self.switcher.as_ref().and_then(|s| s.due)).min();
         let next = next.into_iter().chain(self.ambiance.due()).chain(self.ambient_cover_due).min();
         event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
@@ -4334,6 +4353,7 @@ fn main() {
         drag_hover: None,
         pinned: Vec::new(),
         pinned_pending: db_pinned,
+        floating_groups: floating_groups::Groups::default(),
         float_pending: db_floats,
         ambient_key: String::new(),
         ambiance: Default::default(),

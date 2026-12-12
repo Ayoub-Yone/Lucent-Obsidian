@@ -18,6 +18,7 @@ pub enum Action {
     /// Choose a second launcher on the dock to start a group.
     CreateGroup,
     RenameGroup,
+    FloatGroup,
     Ungroup,
     /// Return a group member to the dock as an individual pin.
     RemoveFromGroup,
@@ -133,6 +134,7 @@ impl Action {
             Action::Unpin | Action::UnpinStart => "pin-off",
             Action::CreateGroup => "layers",
             Action::RenameGroup => return None,
+            Action::FloatGroup => "picture-in-picture-2",
             Action::Ungroup => "layout-grid",
             Action::RemoveFromGroup => "external-link",
             Action::AddWidgets => "layout-grid",
@@ -209,6 +211,7 @@ pub fn app_entries_with(lang: Lang, windows: usize, can_launch: bool, pinned: bo
 pub fn group_entries(lang: Lang) -> Vec<Entry> {
     vec![
         entry(Action::RenameGroup, i18n::ui(lang, "groups.rename"), '\u{E70F}', true, false),
+        entry(Action::FloatGroup, i18n::ui(lang, "groups.float"), '\u{E8A7}', true, false),
         entry(Action::Ungroup, i18n::ui(lang, "groups.ungroup"), '\u{E81E}', true, false),
     ]
 }
@@ -366,7 +369,8 @@ mod tests {
     fn groups_and_members_offer_distinct_management_actions() {
         let group = group_entries(Lang::De);
         assert_eq!((group[0].action, group[0].label), (Action::RenameGroup, "Gruppe umbenennen"));
-        assert_eq!((group[1].action, group[1].label), (Action::Ungroup, "Gruppe auflösen"));
+        assert_eq!((group[1].action, group[1].label), (Action::FloatGroup, "Als Fenster öffnen"));
+        assert_eq!((group[2].action, group[2].label), (Action::Ungroup, "Gruppe auflösen"));
         let member = member_entries(Lang::De);
         assert_eq!((member[0].action, member[0].label), (Action::RemoveFromGroup, "Aus Gruppe entfernen"));
         assert!(app_entries(Lang::De, 1, false, false).iter().all(|e| e.action != Action::CreateGroup));

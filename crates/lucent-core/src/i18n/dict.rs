@@ -104,6 +104,7 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ("groups.add", "Add to group", "Ajouter au groupe"),
     ("groups.selectSecond", "Select a second app · Esc to cancel", "Choisissez une deuxième application · Échap pour annuler"),
     ("groups.name", "App group", "Groupe d’applications"),
+    ("groups.float", "Open as floating window", "Ouvrir en fenêtre flottante"),
     ("menu.pinStart", "Pin to Start menu", "Épingler au menu Démarrer"),
     ("settings.hideMaximized", "Also hide over maximized windows", "Masquer aussi devant les fenêtres agrandies"),
     ("menu.runAsAdmin", "Run as administrator", "Exécuter en tant qu'administrateur"),

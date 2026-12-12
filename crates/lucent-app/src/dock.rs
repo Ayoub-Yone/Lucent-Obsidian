@@ -83,6 +83,8 @@ pub enum Key {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Group(Edit),
+    /// Keep a live view of this group at a point in the dock window (CSS px).
+    FloatGroup(String, (f32, f32)),
     Launch(String),
     LaunchDirect(String),
     NewWindow(String),
@@ -1758,6 +1760,7 @@ impl Dock {
         if let Some([x, y, w, h]) = self.pin_marker() {
             p.quad(Quad::new(x, y, w, h, self.theme.accent).radius(1.5));
         }
+        self.paint_group_pull(&mut p);
         let mut group_painter = Painter::new(s, self.screen);
         moving |= self.paint_group(&mut group_painter, m, dt);
         let group = self.groups.panel;
@@ -2475,10 +2478,13 @@ impl Dock {
         self.resize.is_some() || (self.press.is_none() && self.menu.is_none() && (self.bar_handle(self.cursor).is_some() || self.edge_at(self.cursor).is_some()))
     }
 
-    /// Past `PULL_OUT` the floating widget window takes over and follows the pointer
+    /// Past `PULL_OUT` the floating group or widget window takes over and follows the pointer
     /// (main.rs starts Windows' move loop on it), instead of a ghost clipped to the dock window. Auto-width widgets
     /// cannot stand alone: they keep the ghost and are removed on release.
     pub fn tear_off(&mut self) -> Option<Command> {
+        if let Some(cmd) = self.tear_off_group(self.groups.cursor) {
+            return Some(cmd);
+        }
         let pl = self.pull.as_ref().filter(|pl| pl.out)?;
         let item = self.widgets.items.get(pl.k).filter(|it| it.span != Span::Auto)?.clone();
         let pl = self.pull.take()?;
@@ -2495,6 +2501,11 @@ impl Dock {
         self.groups.cursor = p;
         if self.groups.pressed() {
             return self.group_release(button, p, m, s);
+        }
+        if button == Button::Left {
+            if let Some(cmd) = self.tear_off_group(p) {
+                return Some(cmd);
+            }
         }
         let p = self.unfold(p);
         self.cursor = p;
@@ -2959,6 +2970,13 @@ impl Dock {
                 return None;
             }
             (Target::Group(id), Action::Ungroup) => return Some(Command::Group(Edit::Ungroup(id.clone()))),
+            (Target::Group(id), Action::FloatGroup) => {
+                let [x, y, w, h] = self.icon_rect(id)?;
+                let offset = if self.top() { 130.0 } else { -130.0 };
+                let at = if self.side() { (x + w * 0.5 + offset, y + h * 0.5) }
+                    else { (x + w * 0.5, y + h * 0.5 + offset) };
+                return Some(Command::FloatGroup(id.clone(), at));
+            }
             (Target::Member { group, app }, Action::RemoveFromGroup) => {
                 self.groups.close();
                 return Some(Command::Group(Edit::Detach { group: group.clone(), app: app.clone() }));
@@ -3175,6 +3193,7 @@ mod tests {
     use super::*;
     use lucent_core::win32::apps_enum::AppWindow;
     mod member_drag;
+    mod floating_views;
 
     struct Fixed;
     impl Measure for Fixed {
