@@ -224,8 +224,9 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
                 st.cover = 0;
             }
             // Over a fullscreen app: a still cursor at the docked edge (no button down) shows the dock until the cursor
-            // leaves it, then it hides again.
-            if full && reveal {
+            // leaves it, then it hides again. Always in « Mode jeu »: with the Windows taskbar hidden too, a game in a
+            // window otherwise left no taskbar at all (reported: « gamemode hides my taskbar and i cant get it back »).
+            if full && (reveal || gaming) {
                 if let Some(c) = cursor {
                     let margin = (AUTO_HIDE_MARGIN * d.scale).round() as i32;
                     let at_edge = at_reveal_edge(c, d.monitor, (d.window.left, d.window.right), d.edge.unwrap_or(edge));

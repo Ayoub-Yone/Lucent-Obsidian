@@ -130,6 +130,11 @@ fn remove(hwnd: isize) {
 }
 
 /// Give the whole screen back now (every exit path, via `taskbar::restore`). Lock-free and idempotent.
+/// Some band reserves screen space right now (« Réserver l'espace »).
+pub fn reserving() -> bool {
+    REGISTERED.iter().any(|s| s.load(Ordering::SeqCst) != 0)
+}
+
 pub fn release_all() {
     let mut any = false;
     for slot in &REGISTERED {

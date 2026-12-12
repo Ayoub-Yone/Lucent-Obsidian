@@ -297,13 +297,19 @@ pub fn cancel_quit() {
 
 /// Unconditional, idempotent restoration of the native taskbar (and of the full work area: « Réserver l'espace »).
 pub fn restore() {
+    let reserved = super::appbar::reserving();
+    let modified = MODIFIED.load(Ordering::SeqCst);
+    let original = ORIGINAL_STATE.load(Ordering::SeqCst);
+    // Only when it differs: a needless ABM_SETSTATE still makes Explorer re-flow the desktop icons.
+    let flips = modified && original != u32::MAX && get_state() & ABS_AUTOHIDE != original & ABS_AUTOHIDE;
+    // Both change the work area and Explorer re-flows the desktop icons: read where they are first (« Lucent is
+    // messing up my desktop icons »). Not on the way out, where `restore_for_exit` already kept them.
+    let icons = if (reserved || flips) && !QUITTING.load(Ordering::SeqCst) { super::desktop_icons::snapshot() } else { None };
     super::appbar::release_all();
     show_all();
     let mut applied = true;
     if MODIFIED.swap(false, Ordering::SeqCst) {
-        let original = ORIGINAL_STATE.load(Ordering::SeqCst);
-        // Only when it differs: a needless ABM_SETSTATE still makes Explorer re-flow the desktop icons.
-        if original != u32::MAX && get_state() & ABS_AUTOHIDE != original & ABS_AUTOHIDE {
+        if flips {
             set_state(original);
         }
         // No shell to take it (Explorer already closed at shutdown, or crashed): it keeps auto-hide on and the next
@@ -314,6 +320,9 @@ pub fn restore() {
     CURRENT_MODE.store(0, Ordering::SeqCst);
     if applied {
         clear_persisted();
+    }
+    if let Some(icons) = icons {
+        let _ = std::thread::Builder::new().name("lucent-icons-settle".into()).spawn(move || icons.settle(&[250, 800, 2000]));
     }
 }
 
