@@ -28,6 +28,7 @@ use crate::ui::drag;
 use crate::group_pins::Edit;
 
 mod groups;
+mod live_folders;
 
 /// Transparent canvas around the pill (`MAG_HEADROOM` + the pill's 1 px border, as around the WebGL canvas).
 pub const PAD: f32 = 23.0;
@@ -83,6 +84,7 @@ pub enum Key {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Group(Edit),
+    PickFolder,
     Launch(String),
     LaunchDirect(String),
     NewWindow(String),
@@ -373,6 +375,7 @@ pub struct Dock {
     /// Gap in the app strip for an incoming Explorer drop.
     pin_slot: Option<usize>,
     groups: groups::Groups,
+    folders: live_folders::Folders,
     /// An app list that arrived mid-drag, applied on drop.
     pending: Option<Vec<AppEntry>>,
     /// The press that closed a menu: its release does nothing else.
@@ -547,6 +550,7 @@ impl Dock {
             drag: None,
             pin_slot: None,
             groups: groups::Groups::default(),
+            folders: live_folders::Folders::default(),
             pending: None,
             swallow: false,
             slide: 0.0,
@@ -714,7 +718,7 @@ impl Dock {
 
     /// Wheel lines over the dock (+ = away from the user): the widget under the pointer takes them.
     pub fn wheel(&mut self, lines: f32) {
-        if self.groups.scroll(lines) {
+        if self.folders.scroll(lines, self.groups.cursor) || self.groups.scroll(lines) {
             return;
         }
         // Over an app that plays sound the wheel sets its volume; elsewhere on a scrolling app strip it scrolls it.
@@ -858,7 +862,7 @@ impl Dock {
 
     /// The parts of the window that take the mouse: the capsule, an open menu, the preview card and its bridge.
     pub fn interactive_at(&self, p: (f32, f32)) -> bool {
-        if self.groups.contains(p) {
+        if self.folders.contains(p) || self.groups.contains(p) {
             return true;
         }
         let p = self.unfold(p);
@@ -871,12 +875,12 @@ impl Dock {
 
     /// A press or a drag holds the mouse whatever is under it.
     pub fn holds_pointer(&self) -> bool {
-        self.groups.pressed() || self.sbar.is_some() || self.press.is_some() || self.drag.is_some() || self.preview_press.is_some() || self.widgets.input.active.is_some() || self.grab.is_some() || self.resize.is_some() || self.pull.is_some() || self.wdrag.is_some() || self.adrag.is_some() || self.sdrag.is_some()
+        self.folders.pressed() || self.groups.pressed() || self.sbar.is_some() || self.press.is_some() || self.drag.is_some() || self.preview_press.is_some() || self.widgets.input.active.is_some() || self.grab.is_some() || self.resize.is_some() || self.pull.is_some() || self.wdrag.is_some() || self.adrag.is_some() || self.sdrag.is_some()
     }
 
     /// Something open keeps an auto-hiding dock on screen: a menu, a preview card, a press or a drag.
     pub fn holds(&self) -> bool {
-        self.groups.busy() || self.menu.is_some() || self.preview.is_some() || self.widgets.flyout.is_some() || self.pin_slot.is_some() || self.holds_pointer()
+        self.folders.busy() || self.groups.busy() || self.menu.is_some() || self.preview.is_some() || self.widgets.flyout.is_some() || self.pin_slot.is_some() || self.holds_pointer()
     }
 
     /// Auto-hide: slide out (true) or back in.
@@ -952,6 +956,7 @@ impl Dock {
         self.pin_slot = slot;
         self.groups.drop_on = anchor;
         if slot.is_some() || self.groups.drop_on.is_some() {
+            self.folders.close();
             if self.groups.dragged().is_none() {
                 self.groups.close();
             }
@@ -1557,7 +1562,7 @@ impl Dock {
         let bulge = if self.settings.glass_bulge { magnify::GLASS_BULGE } else { 0.0 };
         let cap = magnify::max_icon_scale(self.size.height / 2.0, self.size.icon / 2.0, 0.0, self.size.height, bulge, magnify::MAG_LIFT);
         let km = 1.0 - (-dt * magnify::SPRING).exp();
-        let calm = self.drag.is_none() && self.pin_slot.is_none() && !self.groups.busy() && self.wdrag.is_none() && self.menu.is_none();
+        let calm = self.drag.is_none() && self.pin_slot.is_none() && !self.groups.busy() && !self.folders.busy() && self.wdrag.is_none() && self.menu.is_none();
         let mut st = self.mag.step(km, &strip, cx, over && calm && !crate::motion::reduced() && !self.side(), cap);
         if !self.settings.icon_magnify {
             // « Icons grow on hover » off: the icons stay put, the name label and the droplet still follow the cursor.
@@ -1760,13 +1765,18 @@ impl Dock {
         }
         let mut group_painter = Painter::new(s, self.screen);
         moving |= self.paint_group(&mut group_painter, m, dt);
-        let group = self.groups.panel;
+        moving |= self.paint_folder(&mut group_painter, m, dt);
+        let group = self.groups.panel.or(self.folders.panel);
         if let Some([x, y, w, h]) = group.filter(|_| self.settings.clear_mode) {
             quads.push(Quad::new(x, y, w, h, self.theme.menu).radius(self.radius().min(h * 0.5)).border(1.0, self.theme.border));
         }
         quads.append(&mut group_painter.quads);
         texts.append(&mut group_painter.texts);
-        let tooltip = self.group_tooltip(&mut p, m);
+        let tooltip = if self.folders.busy() {
+            self.folder_tooltip(&mut p, m)
+        } else {
+            self.group_tooltip(&mut p, m)
+        };
         #[cfg(not(test))]
         let _ = tooltip;
         let over = (quads.len(), texts.len());
@@ -1797,7 +1807,7 @@ impl Dock {
                 t.color[3] *= fade;
             }
         }
-        let wake = [wake, wave_wake].into_iter().flatten().reduce(f32::min);
+        let wake = [wake, wave_wake, self.folders.wake()].into_iter().flatten().reduce(f32::min);
         Frame { group, #[cfg(test)] tooltip, pill: self.screen_pill(), hover: if self.side() { Hover::default() } else { self.hover() }, quads, texts, over, moving, wake: if moving { None } else { wake }, acts, focus, load_icons, load_pictures }
     }
 
@@ -2179,6 +2189,7 @@ impl Dock {
     pub fn pointer_move(&mut self, p: (f32, f32)) {
         self.groups.cursor = p;
         self.groups.move_editor(p);
+        self.move_folder_item(p);
         self.move_member(p);
         let p = self.unfold(p);
         self.cursor = p;
@@ -2346,7 +2357,7 @@ impl Dock {
 
     pub fn pointer_down(&mut self, button: Button, p: (f32, f32)) {
         self.groups.cursor = p;
-        if self.menu.is_none() && self.group_press(button, p) {
+        if self.menu.is_none() && (self.folder_press(button, p) || self.group_press(button, p)) {
             return;
         }
         let p = self.unfold(p);
@@ -2493,6 +2504,9 @@ impl Dock {
 
     pub fn pointer_up(&mut self, button: Button, p: (f32, f32), m: &mut dyn Measure, s: f32) -> Option<Command> {
         self.groups.cursor = p;
+        if self.folders.pressed() {
+            return self.folder_release(button, p);
+        }
         if self.groups.pressed() {
             return self.group_release(button, p, m, s);
         }
@@ -2659,6 +2673,7 @@ impl Dock {
 
     /// Open or close the Start menu (Start button, Win key); true = now open.
     pub fn toggle_start(&mut self) -> bool {
+        self.folders.close();
         if self.groups.dragged().is_some() {
             self.finish_app_drag();
         }
@@ -2681,6 +2696,7 @@ impl Dock {
         let dragging = self.drag.take().is_some();
         self.finish_app_drag();
         let group = self.groups.close();
+        let folder = self.folders.close();
         self.pull = None;
         self.wdrag = None;
         self.adrag = None;
@@ -2692,7 +2708,7 @@ impl Dock {
         self.close_preview();
         let flyout = self.widgets.close();
         self.widgets.input.active = None;
-        self.menu.take().is_some() || had || flyout || group || dragging
+        self.menu.take().is_some() || had || flyout || group || folder || dragging
     }
 
     fn drop_drag(&mut self, d: Drag) -> Option<Command> {
@@ -2731,7 +2747,12 @@ impl Dock {
                     return Some(Command::Group(Edit::Combine { anchor, incoming }));
                 }
                 let app = self.apps.iter().find(|a| a.id == id)?;
+                if let Some(path) = app.folder_path() {
+                    self.toggle_folder(id, path.to_owned());
+                    return None;
+                }
                 if app.is_group() {
+                    self.folders.close();
                     self.widgets.close();
                     self.groups.toggle(id);
                     return None;
@@ -2808,6 +2829,12 @@ impl Dock {
             (Some(app), _) => {
                 let in_start = app.launch_path.as_ref().map(|p| self.start_pins.iter().any(|s| s == p));
                 let mut e = menu::app_entries_with(self.lang, app.windows.len(), app.launch_path.is_some(), app.pinned_path.is_some(), in_start);
+                if app.folder_path().is_some() {
+                    e.retain(|entry| entry.action != Action::Uninstall);
+                    if let Some(open) = e.iter_mut().find(|entry| entry.action == Action::Open) {
+                        open.label = i18n::ui(self.lang, "liveFolder.open");
+                    }
+                }
                 let at = e.iter().position(|x| x.action == menu::Action::Uninstall).unwrap_or(e.len());
                 let custom = self.settings.app_icons.contains_key(&app.id);
                 let mut icons = vec![menu::Entry { action: menu::Action::AppIcon, label: lucent_core::i18n::bi(self.lang, "Changer l'icône…", "Change icon…"), icon: '\u{EB9F}', enabled: true, separator_before: true }];
@@ -2830,6 +2857,9 @@ impl Dock {
             }
             _ => (Target::Dock, menu::dock_entries(self.lang)),
         };
+        if self.layout.get(Node::Separator).is_none() {
+            entries.retain(|entry| entry.action != Action::PickFolder);
+        }
         // Every bar menu but an app's (widget, Start, empty bar): the four edges, before Settings.
         if !matches!(target, Target::App(_)) {
             if let Some(i) = entries.iter().position(|x| x.action == menu::Action::Settings) {
@@ -3041,6 +3071,7 @@ impl Dock {
             (Action::AppIconReset, Some(a)) => Some(Command::ResetAppIcon(a.id.clone())),
             (Action::Settings, _) => Some(Command::Settings),
             (Action::AddWidgets, _) => Some(Command::AddWidgets),
+            (Action::PickFolder, _) => Some(Command::PickFolder),
             (Action::Quit, _) => Some(Command::Quit),
             (Action::Undo, _) => Some(Command::Undo),
             (Action::PosBottom | Action::PosTop | Action::PosLeft | Action::PosRight, _) => {
@@ -3078,7 +3109,7 @@ impl Dock {
     /// px. Plus the preview card (and its bridge), which auto-hide counts as part of the dock.
     pub fn shape(&self) -> ([f32; 4], f32, Vec<[f32; 4]>, Vec<[f32; 4]>) {
         let popups = self.menu.as_ref().map(|m| m.rect).into_iter().chain(self.widgets.flyout_rect())
-            .filter_map(|r| self.to_window(r)).chain(self.groups.panel);
+            .filter_map(|r| self.to_window(r)).chain(self.groups.panel).chain(self.folders.panel);
         if self.fold.is_some() {
             // The preview card's funnel bridges a horizontal strip only: a side card stands alone.
             let card = self.preview.as_ref().and_then(|pv| self.to_window(pv.rect)).into_iter().collect();
@@ -3175,6 +3206,7 @@ mod tests {
     use super::*;
     use lucent_core::win32::apps_enum::AppWindow;
     mod member_drag;
+    mod folder_views;
 
     struct Fixed;
     impl Measure for Fixed {

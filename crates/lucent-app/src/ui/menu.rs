@@ -18,6 +18,7 @@ pub enum Action {
     /// Choose a second launcher on the dock to start a group.
     CreateGroup,
     RenameGroup,
+    PickFolder,
     Ungroup,
     /// Return a group member to the dock as an individual pin.
     RemoveFromGroup,
@@ -133,6 +134,7 @@ impl Action {
             Action::Unpin | Action::UnpinStart => "pin-off",
             Action::CreateGroup => "layers",
             Action::RenameGroup => return None,
+            Action::PickFolder => return None,
             Action::Ungroup => "layout-grid",
             Action::RemoveFromGroup => "external-link",
             Action::AddWidgets => "layout-grid",
@@ -263,6 +265,7 @@ pub fn dock_entries(lang: Lang) -> Vec<Entry> {
     vec![
         entry(Action::Undo, i18n::bi(lang, "Annuler la dernière action", "Undo last change"), '\u{E7A7}', true, false),
         entry(Action::AddWidgets, i18n::ui(lang, "menu.addWidgets"), '\u{E710}', true, false),
+        entry(Action::PickFolder, i18n::ui(lang, "liveFolder.pin"), '\u{E8B7}', true, false),
         entry(Action::TaskManager, i18n::ui(lang, "winx.taskmgr"), '\u{E9D9}', true, false),
         entry(Action::Settings, i18n::dock(lang, Dock::Settings), '\u{E713}', true, false), entry(Action::Quit, i18n::dock(lang, Dock::RestoreQuit), '\u{E7E8}', true, true)]
 }
@@ -360,6 +363,7 @@ mod tests {
         // Nothing can start it again (web app with no Start entry): Open and Pin are greyed out.
         assert!(app_entries(Lang::En, 0, false, false).iter().all(|e| !e.enabled));
         assert_eq!(dock_entries(Lang::Ar).last().unwrap().label, "استعادة شريط المهام والخروج");
+        assert_eq!(dock_entries(Lang::De)[2].label, "Ordner anheften…");
     }
 
     #[test]
@@ -396,12 +400,12 @@ mod tests {
     fn the_panel_opens_above_the_cursor_and_stays_inside() {
         // 150 px of label still fits the 230 px minimum (12 + 32 + 150 + 8 = 202).
         let m = Menu::new(Target::Dock, dock_entries(Lang::En), 150.0, (100.0, 260.0), (1920.0, 311.0), false);
-        assert_eq!(m.rect[2], 230.0);
-        assert_eq!(m.rect[3], 12.0 + 28.0 + 28.0 + 28.0 + 28.0 + 9.0 + 28.0);
+        assert_eq!(m.rect[2], MIN_W);
+        assert_eq!(m.rect[3], 2.0 * PAD_Y + 6.0 * ROW_H + SEP_H);
         assert_eq!(m.rect[1] + m.rect[3], 256.0);
         assert_eq!(m.rect[0], 100.0);
-        assert_eq!(m.rows[4][1], m.rect[1] + 6.0 + 28.0 + 28.0 + 28.0 + 28.0 + 9.0);
-        assert_eq!(m.row_at((150.0, m.rows[4][1] + 3.0)), Some(4));
+        assert_eq!(m.rows[5][1], m.rect[1] + PAD_Y + 5.0 * ROW_H + SEP_H);
+        assert_eq!(m.row_at((150.0, m.rows[5][1] + 3.0)), Some(5));
         assert!(m.row_at((150.0, m.seps[0][1])).is_none(), "separators are not rows");
         // Right to left: opens toward the left; near the edge it is pushed back inside.
         let rtl = Menu::new(Target::Dock, dock_entries(Lang::Ar), 150.0, (1000.0, 260.0), (1920.0, 311.0), true);

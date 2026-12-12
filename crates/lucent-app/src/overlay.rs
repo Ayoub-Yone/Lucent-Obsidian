@@ -335,26 +335,35 @@ pub fn clipboard_text() -> Option<String> {
 /// Windows' own Open dialog for a GIF / PNG / JPG / WebP, owned by `owner` (it stays above that topmost window).
 /// Blocks: call it on a thread of its own (it runs its own modal loop in a fresh STA). None when cancelled.
 pub fn pick_image(owner: isize, title: &str) -> Result<Option<std::path::PathBuf>, String> {
-    pick_file(owner, title, "GIF, PNG, JPG, WebP", "*.gif;*.png;*.jpg;*.jpeg;*.webp")
+    pick_path(owner, title, Some(("GIF, PNG, JPG, WebP", "*.gif;*.png;*.jpg;*.jpeg;*.webp")))
 }
 
 /// The same dialog for a program or a shortcut (the shortcut itself, not what it points to: it keeps its arguments).
 pub fn pick_program(owner: isize, title: &str) -> Result<Option<std::path::PathBuf>, String> {
-    pick_file(owner, title, "EXE, LNK, URL", "*.exe;*.lnk;*.url")
+    pick_path(owner, title, Some(("EXE, LNK, URL", "*.exe;*.lnk;*.url")))
 }
 
-fn pick_file(owner: isize, title: &str, kinds: &str, spec: &str) -> Result<Option<std::path::PathBuf>, String> {
+pub fn pick_folder(owner: isize, title: &str) -> Result<Option<std::path::PathBuf>, String> {
+    pick_path(owner, title, None)
+}
+
+fn pick_path(owner: isize, title: &str, filter: Option<(&str, &str)>) -> Result<Option<std::path::PathBuf>, String> {
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize};
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
-    use windows::Win32::UI::Shell::{FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NODEREFERENCELINKS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
+    use windows::Win32::UI::Shell::{FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NODEREFERENCELINKS, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
     use windows::core::{HSTRING, PCWSTR};
-    let (kinds, spec) = (HSTRING::from(kinds), HSTRING::from(spec));
     unsafe {
         let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let picked = (|| -> windows::core::Result<Option<std::path::PathBuf>> {
             let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-            dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(kinds.as_ptr()), pszSpec: PCWSTR(spec.as_ptr()) }])?;
-            dialog.SetOptions(dialog.GetOptions()? | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_NODEREFERENCELINKS)?;
+            let options = dialog.GetOptions()? | FOS_FORCEFILESYSTEM;
+            if let Some((kinds, spec)) = filter {
+                let (kinds, spec) = (HSTRING::from(kinds), HSTRING::from(spec));
+                dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(kinds.as_ptr()), pszSpec: PCWSTR(spec.as_ptr()) }])?;
+                dialog.SetOptions(options | FOS_FILEMUSTEXIST | FOS_NODEREFERENCELINKS)?;
+            } else {
+                dialog.SetOptions(options | FOS_PICKFOLDERS)?;
+            }
             dialog.SetTitle(&HSTRING::from(title))?;
             // Cancel answers ERROR_CANCELLED: not an error for the caller.
             if dialog.Show(Some(HWND(owner as *mut core::ffi::c_void))).is_err() {

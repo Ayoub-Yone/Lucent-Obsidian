@@ -154,11 +154,11 @@ impl Groups {
 
 impl Dock {
     pub fn can_cancel_app_gesture(&self) -> bool {
-        self.groups.select.is_some() || self.drag.is_some() || self.groups.dragged().is_some()
+        self.folders.busy() || self.groups.select.is_some() || self.drag.is_some() || self.groups.dragged().is_some()
     }
 
     pub fn group_capture(&self) -> Option<[f32; 4]> {
-        self.groups.capture
+        self.groups.capture.or(self.folders.capture)
     }
 
     /// Two shortcuts can point at the same executable with different profiles.
@@ -311,6 +311,10 @@ impl Dock {
         }
         match button {
             Button::Left => {
+                if let Some(path) = app.folder_path() {
+                    self.toggle_folder(self.groups.open.clone()?, path.to_owned());
+                    return None;
+                }
                 let cmd = Self::member_command(app);
                 self.groups.close();
                 cmd

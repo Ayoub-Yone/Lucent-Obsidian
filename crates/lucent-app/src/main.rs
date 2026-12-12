@@ -509,7 +509,7 @@ fn run(cmd: Command, icon: Option<[i32; 4]>, wake: Sender<AppRefresh>) {
             }),
             Command::ShowDesktop => apps_enum::toggle_desktop(),
             // The Start menu is drawn by the dock (widgets/start.rs); Settings come with Step 4.
-            Command::Start(_) | Command::Group(_) => Ok(()),
+            Command::Start(_) | Command::Group(_) | Command::PickFolder => Ok(()),
             Command::Quit | Command::AddWidgets | Command::Settings | Command::Undo => Ok(()),
             Command::Apply(_) | Command::RemoveWidget(_) | Command::FloatWidget(..) | Command::MoveWidget(..) | Command::PickStartPicture | Command::ResetStartPicture => Ok(()),
             Command::PinStart { .. } | Command::UnpinStart(_) => Ok(()),
@@ -1881,6 +1881,25 @@ impl App {
                 return self.quit(event_loop, concat!("main.rs:", line!()));
             }
             Command::AddWidgets => return self.open_picker(event_loop),
+            Command::PickFolder => {
+                let owner = self.bars[i].hwnd.0 as isize;
+                let title = i18n::ui(self.lang, "liveFolder.pin");
+                let proxy = self.proxy.clone();
+                let max = self.settings.apps_max as usize;
+                let slot = if max > 0 { self.apps.len().min(max - 1) } else { self.apps.len() };
+                let _ = std::thread::Builder::new().name("lucent-pin-folder".into()).spawn(move || {
+                    match overlay::pick_folder(owner, title) {
+                        Ok(Some(path)) => {
+                            if let Some(pin) = path.to_str().and_then(|path| apps_enum::dropped_pin(path.to_owned())) {
+                                let _ = proxy.send_event(UserEvent::PinsDropped(slot, None, vec![pin]));
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => eprintln!("lucent-obsidian: folder picker: {e}"),
+                    }
+                });
+                return;
+            }
             Command::Settings => {
                 // With a look per screen, a bar's Settings open on its own look.
                 if self.settings.bars_per_screen && self.bars.len() > 1 {
