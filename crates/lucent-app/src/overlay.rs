@@ -240,7 +240,30 @@ pub fn set_focusable(hwnd: HWND, on: bool) {
         let bit = WS_EX_NOACTIVATE.0 as isize;
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, if on { ex & !bit } else { ex | bit });
         if on {
-            let _ = SetForegroundWindow(hwnd);
+            take_foreground(hwnd);
+        }
+    }
+}
+
+/// Windows refuses SetForegroundWindow when no click of ours came first (Start opened with the Windows key):
+/// the keys then go to the previous window, which beeps at each one. Sharing that window's input state for the
+/// call lets it through.
+fn take_foreground(hwnd: HWND) {
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+    use windows::Win32::UI::WindowsAndMessaging::{BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId};
+    unsafe {
+        if SetForegroundWindow(hwnd).as_bool() && GetForegroundWindow() == hwnd {
+            return;
+        }
+        let fg = GetForegroundWindow();
+        let (me, them) = (GetCurrentThreadId(), GetWindowThreadProcessId(fg, None));
+        let attached = them != 0 && them != me && AttachThreadInput(me, them, true).as_bool();
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(Some(hwnd));
+        if attached {
+            let _ = AttachThreadInput(me, them, false);
         }
     }
 }
