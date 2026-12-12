@@ -623,6 +623,15 @@ impl StartMenu {
             }
             // The rest of the row lines up after both pills.
             let b = if local { if cx.rtl { [b0[0], b0[1], lb[0] + lb[2] - b0[0], b0[3]] } else { [lb[0], lb[1], b0[0] + b0[2] - lb[0], b0[3]] } } else { b0 };
+            let adm_x = if cx.rtl { b[0] + b[2] + 8.0 } else { b[0] - 8.0 };
+            let (ab, adm) = if games { ([adm_x, cy, 0.0, 0.0], false) } else { ui.pill_button(adm_x, cy, i18n::ui(cx.lang, "menu.runAsAdmin"), 12.0, !cx.rtl) };
+            if adm {
+                ui.act(Act::RunAsAdmin(app.target.clone()));
+                self.pin_bar = None;
+                ui.close_flyout = true;
+                return 28.0;
+            }
+            let b = if games { b } else if cx.rtl { [b[0], b[1], ab[0] + ab[2] - b[0], b[3]] } else { [ab[0], ab[1], b[0] + b[2] - ab[0], b[3]] };
             // « Désinstaller », then « Oui, désinstaller X » on a second click.
             let un_label = if self.uninstall_armed {
                 i18n::ui_fill(cx.lang, "apps.uninstallConfirm", &[("name", &app.name)])

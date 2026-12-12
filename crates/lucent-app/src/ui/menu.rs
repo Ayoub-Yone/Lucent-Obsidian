@@ -8,6 +8,8 @@ use lucent_core::i18n::{self, Dock, Lang};
 pub enum Action {
     Open,
     NewWindow,
+    /// « Exécuter en tant qu'administrateur » (Windows asks through its UAC prompt).
+    RunAsAdmin,
     Close,
     Pin,
     Unpin,
@@ -101,6 +103,7 @@ impl Action {
         Some(match self {
             Action::Open => "external-link",
             Action::NewWindow => "app-window",
+            Action::RunAsAdmin => "shield",
             Action::Close => "x",
             Action::Pin | Action::PinStart | Action::PinBoth => "pin",
             Action::Unpin | Action::UnpinStart => "pin-off",
@@ -140,6 +143,9 @@ pub fn app_entries_with(lang: Lang, windows: usize, can_launch: bool, pinned: bo
     } else {
         entry(Action::Open, i18n::dock(lang, Dock::Open), '\u{E8A7}', can_launch, false)
     }];
+    if can_launch {
+        e.push(entry(Action::RunAsAdmin, i18n::ui(lang, "menu.runAsAdmin"), '\u{E7EF}', true, false));
+    }
     if windows > 0 {
         let label = i18n::dock(lang, if windows == 1 { Dock::CloseWindow } else { Dock::CloseWindows });
         e.push(entry(Action::Close, label, '\u{E711}', true, false));
@@ -296,9 +302,9 @@ mod tests {
     #[test]
     fn app_menus_follow_the_app_state() {
         let actions = |e: Vec<Entry>| e.iter().map(|e| e.action).collect::<Vec<_>>();
-        assert_eq!(actions(app_entries(Lang::En, 0, true, false)), [Action::Open, Action::Pin, Action::Uninstall]);
-        assert_eq!(actions(app_entries(Lang::En, 2, true, true)), [Action::NewWindow, Action::Close, Action::Unpin, Action::Uninstall]);
-        assert_eq!(app_entries(Lang::En, 2, true, true)[1].label, "Close all windows");
+        assert_eq!(actions(app_entries(Lang::En, 0, true, false)), [Action::Open, Action::RunAsAdmin, Action::Pin, Action::Uninstall]);
+        assert_eq!(actions(app_entries(Lang::En, 2, true, true)), [Action::NewWindow, Action::RunAsAdmin, Action::Close, Action::Unpin, Action::Uninstall]);
+        assert_eq!(app_entries(Lang::En, 2, true, true)[2].label, "Close all windows");
         assert_eq!(app_entries(Lang::Fr, 0, true, false)[0].label, "Ouvrir");
         // Nothing can start it again (web app with no Start entry): Open and Pin are greyed out.
         assert!(app_entries(Lang::En, 0, false, false).iter().all(|e| !e.enabled));

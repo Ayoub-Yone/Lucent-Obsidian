@@ -483,6 +483,7 @@ fn run(cmd: Command, icon: Option<[i32; 4]>, wake: Sender<()>) {
         let result = match &cmd {
             Command::Launch(target) => apps_enum::launch(target),
             Command::NewWindow(target) => apps_enum::launch_new_window(target),
+            Command::RunAsAdmin(target) => apps_enum::launch_elevated(target),
             Command::Activate(hwnd) => genie::activate_window(*hwnd, icon.filter(|_| !motion::reduced())),
             Command::Focus(hwnd) => window_previews::focus(*hwnd),
             Command::Close(hwnds) => hwnds.iter().map(|&h| apps_enum::close_window(h)).collect(),

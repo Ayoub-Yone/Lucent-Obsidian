@@ -69,6 +69,8 @@ pub enum Act {
     Open(String),
     /// A typed local path (folder -> Explorer, file -> revealed).
     OpenPath(String),
+    /// « Exécuter en tant qu'administrateur » (Windows asks through its UAC prompt).
+    RunAsAdmin(String),
     OpenRecent(String),
     Desktop(usize),
     NewDesktop,
@@ -767,6 +769,7 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
         Act::Launch(t) => slow("launch", move || report("launch", apps_enum::launch(&t))),
         Act::BatterySaver(on) => slow("saver", move || report("battery saver", lucent_core::win32::power::set_battery_saver(on))),
         Act::Open(t) => slow("open", move || report("open", apps_enum::shell_open(&t, None))),
+        Act::RunAsAdmin(t) => slow("launch", move || report("run as administrator", apps_enum::launch_elevated(&t))),
         Act::OpenPath(p) => slow("open", move || report("open path", app_search::open_path(&p))),
         Act::OpenRecent(p) => slow("recent", move || report("recent", recent::open(&p))),
         Act::Desktop(i) => {
