@@ -284,7 +284,8 @@ mod tests {
             for (path, folder) in [(&dir, true), (&shortcut, false)] {
                 let file = path.to_str().unwrap();
                 let pin = shell_drag_pin(file);
-                assert_eq!(pin.target, file);
+                // Explorer can expand the runner's 8.3 temp path. A .lnk must still point to the shortcut itself.
+                assert_eq!(std::fs::canonicalize(&pin.target).unwrap(), std::fs::canonicalize(path).unwrap());
                 assert_eq!(pin.folder, folder);
             }
             OleUninitialize();
