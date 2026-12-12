@@ -437,6 +437,20 @@ pub struct Widgets {
 /// The Start menu: the last instance of every dock, never on the strip; its anchor is the Start button.
 pub const MENU: &str = "system-menu";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackdropStyle {
+    Dock,
+    Menu,
+    Tooltip,
+}
+
+#[derive(Clone, Copy)]
+pub struct Backdrop {
+    pub rect: [f32; 4],
+    pub alpha: f32,
+    pub style: BackdropStyle,
+}
+
 impl Widgets {
     pub fn new(items: Vec<Item>) -> Widgets {
         let (mut items, mut inst): (Vec<Item>, Vec<Box<dyn DockWidget>>) = items.into_iter().filter(|i| i.widget != "apps").filter_map(|i| make(&i.widget).map(|w| (i, w))).unzip();
@@ -550,7 +564,7 @@ impl Widgets {
     }
 
     /// Open the flyout of the first `widget` instance (debug screenshots).
-    #[cfg(debug_assertions)]
+    #[cfg(any(test, debug_assertions))]
     pub fn open_widget(&mut self, widget: &str) {
         if let Some(i) = self.items.iter().position(|it| it.widget == widget) {
             self.toggle(i, true, &mut Vec::new());
@@ -663,7 +677,7 @@ impl Widgets {
         let s = out.painter.s;
         let mut sub = crate::ui::paint::Painter::new(s, window);
         let input_ok = !closing && alpha > 0.5;
-        let used = {
+        let (used, tooltip) = {
             let mut sink = Vec::new();
             let acts = if input_ok { &mut out.acts } else { &mut sink };
             let content = [origin[0] + FLYOUT_PAD, origin[1] + FLYOUT_PAD, w - 2.0 * FLYOUT_PAD, FLYOUT_MAX_H - 2.0 * FLYOUT_PAD];
@@ -671,7 +685,7 @@ impl Widgets {
             let input = &mut self.input;
             let want = &mut self.want_icons;
             let want_pics = &mut self.want_pictures;
-            let (h, moving, close, wake) = sub.clipped([origin[0], origin[1], w, FLYOUT_MAX_H], |p| {
+            let (h, moving, close, wake, tooltip) = sub.clipped([origin[0], origin[1], w, FLYOUT_MAX_H], |p| {
                 // While sliding, the new content fades in over the first 60 %.
                 let fade = slide.map_or(1.0, |(_, t)| (t / 0.6).min(1.0));
                 let mut ui = Ui::new(p, m, input, acts, &c, alpha * fade);
@@ -681,14 +695,14 @@ impl Widgets {
                 let h = inst.flyout(&mut ui, content);
                 want.append(&mut ui.icons);
                 want_pics.append(&mut ui.pictures);
-                (h, ui.moving, ui.close_flyout, ui.wake)
+                (h, ui.moving, ui.close_flyout, ui.wake, ui.tooltip)
             });
             out.moving |= moving;
             out.wake_at(wake);
             if close {
                 self.close();
             }
-            h
+            (h, tooltip)
         };
         let h = (used + 2.0 * FLYOUT_PAD).min(FLYOUT_MAX_H);
         let placed = place_flyout(anchor, w, h, window.0, below);
@@ -733,7 +747,11 @@ impl Widgets {
         }
         // The flyout is drawn over the tiles: it never overlaps them (it opens above the capsule), so the text-after-
         // quads order of the renderer cannot put a tile's label over it.
-        ui::flyout_card(out.painter, cx.theme, card, alpha);
+        // The tray shares the capsule's bare material. Other flyouts use its readable menu surface.
+        let style = if self.items[i].widget == "hidden-tray" { BackdropStyle::Dock } else { BackdropStyle::Menu };
+        out.backdrop = Some(Backdrop { rect: card, alpha, style });
+        // Keep this anchor relative to the card for side docks, which move the whole flyout.
+        out.tooltip = tooltip.map(|(x, name)| (x - origin[0] + (card[2] - w) / 2.0, name));
         out.painter.quads.append(&mut sub.quads);
         out.painter.texts.append(&mut sub.texts);
         if let Some(f) = &mut self.flyout {
@@ -771,6 +789,9 @@ impl Widgets {
 /// What a frame of widgets writes into.
 pub struct Frame<'p> {
     pub painter: &'p mut crate::ui::paint::Painter,
+    /// The open flyout if it uses the dock's glass compositor.
+    pub backdrop: Option<Backdrop>,
+    pub tooltip: Option<(f32, String)>,
     pub acts: Vec<Act>,
     pub moving: bool,
     pub wake: Option<f32>,

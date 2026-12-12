@@ -1,7 +1,6 @@
 //! Window preview card (WindowPreviewCard.tsx): one item per window of the hovered app, in a row above its icon.
 //! Each item is a title row (app icon, title, × close on hover) over a 200 x 120 thumbnail box: a live DWM thumbnail
 //! for a shown window, the app icon and « Minimized » for a minimized one. Geometry only, CSS px in the dock window.
-//! Concentric radii: card 22, padding 8 -> items 14, item padding 6 -> thumbnail 8.
 
 use lucent_core::win32::apps_enum::AppEntry;
 
@@ -9,9 +8,8 @@ pub const THUMB_W: f32 = 200.0;
 pub const THUMB_H: f32 = 120.0;
 pub const GAP: f32 = 6.0;
 pub const CARD_PAD: f32 = 8.0;
-pub const CARD_RADIUS: f32 = 22.0;
-pub const ITEM_RADIUS: f32 = 14.0;
 pub const ITEM_PAD: f32 = 6.0;
+/// Maximum radius that keeps a live thumbnail inside its frame.
 pub const THUMB_RADIUS: f32 = 8.0;
 pub const TITLE_H: f32 = 20.0;
 pub const TITLE_ICON: f32 = 14.0;
@@ -23,7 +21,7 @@ pub const LIFT: f32 = 28.0;
 pub const MARGIN: f32 = 8.0;
 /// Hover time on an icon before its card opens (s).
 pub const DELAY: f32 = 0.3;
-/// Live thumbnails sit this far inside their box, clear of its rounded corners (ceil((14 - 6) * 0.3)).
+/// Live thumbnails sit this far inside their box, clear of its rounded corners.
 pub const LIVE_INSET: f32 = 3.0;
 
 pub const ITEM_W: f32 = THUMB_W + 2.0 * ITEM_PAD;
