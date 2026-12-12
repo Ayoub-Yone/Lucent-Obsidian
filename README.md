@@ -14,7 +14,7 @@ A glass bar that replaces the Windows 10 and 11 taskbar (x64). It is the next ve
 
 ## What it does
 
-- **Music on the bar.** The bar takes the colours of the cover and moves with the sound. Pull the player off the bar to place it anywhere, stretch it, and show the synced lyrics.
+- **Music on the bar.** The bar takes the colours of the cover and moves with the sound. Turn on **Settings → Music → Floating player** to show the player when a track is available, even without a media widget. You can also pull the widget off the bar. Right-click the player to close it and return any detached widget to the bar.
 - **Volume by scrolling.** Turn the wheel over an app's icon or over the music to change that app's volume only.
 - **Pin by dragging.** Drag shortcuts (`.lnk` or `.url`), programs (`.exe`) or folders from the desktop or Explorer onto the bar. Release at the insertion marker to pin them. Keep the originals in place so the pins can open them.
 - **File Shelf.** Drop files directly on the shelf to keep them one click away.

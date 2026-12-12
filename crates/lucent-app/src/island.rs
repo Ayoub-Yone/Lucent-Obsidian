@@ -1,7 +1,7 @@
 //! LiveIsland: the media widget pulled off the dock, a mini player of its own in Liner's layout: album art, the title
 //! (scrolling when it does not fit) and artist, then previous / play-pause / next in plain white on a card tinted by
 //! the cover. Always on top, anywhere on any monitor: dragged by its art and text with Windows' own move loop; where it
-//! lands is kept in `kv.island_pos`. A right-click puts it back on the dock (main.rs).
+//! lands is kept in `kv.island_pos`. A right-click closes it and returns any detached widget to the dock.
 //!
 //! « Afficher les paroles » on: the card grows a line under the player with the current line of the track's synced
 //! lyrics (`Act::Lyrics`, LRCLIB), following the play position.
@@ -53,6 +53,30 @@ const LYRIC_BIG: f32 = 58.0;
 const SWAP_S: f32 = 0.45;
 const SWAP_WAIT: f32 = 2.5;
 pub const KV_POS: &str = "island_pos";
+/// A player enabled in Music settings doesn't own a dock widget. A player pulled
+/// from the bar owns the exact widget to return, including its size and instance id.
+#[derive(Debug, PartialEq)]
+pub enum Source {
+    Settings,
+    Detached(crate::widgets::Item),
+}
+
+impl Source {
+    /// Keep the original one-item layout for detached widgets. An empty layout
+    /// means enabled with no widget to return. An empty string still means off.
+    pub fn saved(&self) -> String {
+        match self {
+            Self::Settings => "[]".into(),
+            Self::Detached(item) => crate::widgets::layout_json(std::slice::from_ref(item)),
+        }
+    }
+
+    pub fn restore(raw: &str) -> Option<Self> {
+        let raw = raw.trim();
+        if raw == "[]" { return Some(Self::Settings) }
+        crate::widgets::saved_layout(raw)?.into_iter().find(|it| it.widget == "media").map(Self::Detached)
+    }
+}
 /// Its live-glass capture slot (`glass:frame` target).
 pub const LABEL: &str = "island";
 const LYRIC_FADE: f32 = 0.32;
@@ -595,6 +619,18 @@ impl Island {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn floating_player_preserves_its_source_across_restarts() {
+        assert_eq!(Source::restore(""), None);
+        assert_eq!(Source::restore("not json"), None);
+        assert_eq!(Source::restore(r#"[{"instanceId":"clock","widgetId":"clock","span":"1x1"}]"#), None);
+        assert_eq!(Source::restore(&Source::Settings.saved()), Some(Source::Settings));
+        let raw = r#"[{"instanceId":"my-player","widgetId":"media","span":"1x1"}]"#;
+        let detached = Source::restore(raw).unwrap();
+        assert!(matches!(&detached, Source::Detached(item) if item.instance == "my-player" && item.span == crate::widgets::Span::One));
+        assert_eq!(Source::restore(&detached.saved()), Some(detached));
+    }
 
     #[test]
     fn lyrics_hold_for_half_a_second_before_fading_on_pause() {

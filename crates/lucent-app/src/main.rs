@@ -32,7 +32,7 @@ mod hover;
 mod island;
 mod pinned;
 
-/// `kv` key of the media widget floating as the LiveIsland (its layout item; empty = closed).
+/// The floating player's source, independent of whether a track is available.
 const KV_ISLAND: &str = "island_widget";
 mod overlay;
 mod panel;
@@ -1013,8 +1013,7 @@ struct App {
     drag_hover: Option<(i64, Instant, bool)>,
     pinned: Vec<pinned::Pinned>,
     pinned_pending: Vec<pinned::Saved>,
-    /// The media widget pulled off the bar: it floats as the LiveIsland. None = no island at all.
-    island_item: Option<widgets::Item>,
+    island_source: Option<island::Source>,
     float_pending: Vec<floating::Saved>,
     /// The cover whose palette tints the glass (`ambient:<hash>`), empty while none does.
     ambient_key: String,
@@ -1239,7 +1238,7 @@ impl App {
         // The wheel over app icons sets their volume: the mixer is always read.
         needs.push(Need::Mixer);
         // The music bulge and the cover ambiance follow the player even with no music widget on the bar.
-        if self.island_item.is_some() || self.settings.sound_wave || self.settings.music_ambiance {
+        if self.island_source.is_some() || self.settings.sound_wave || self.settings.music_ambiance {
             needs.push(Need::Media);
         }
         needs.extend(self.pinned.iter().flat_map(|p| p.needs()));
@@ -2115,10 +2114,37 @@ impl App {
         }
     }
 
+    fn open_player(&mut self, event_loop: &ActiveEventLoop, source: island::Source) {
+        let _ = self.host.db().kv_set(KV_ISLAND, &source.saved());
+        self.island_source = Some(source);
+        self.island = None;
+        self.island_wake = None;
+        self.sync_demand();
+        // A running session may not send another event until the next track.
+        let state = self.bars.first().map(|b| b.dock.widgets.data.get("media:state").clone()).unwrap_or_default();
+        self.island_data(event_loop, "media:state", state);
+        self.sync_ambient();
+        if let Some(p) = &self.settings_panel { p.panel.redraw(); }
+    }
+
+    fn close_player(&mut self) {
+        self.island = None;
+        self.island_wake = None;
+        let _ = self.host.db().kv_set(KV_ISLAND, "");
+        if let Some(island::Source::Detached(item)) = self.island_source.take() {
+            self.dock_widget_back(item);
+        } else {
+            self.update_lures();
+            self.sync_demand();
+        }
+        self.sync_ambient();
+        if let Some(p) = &self.settings_panel { p.panel.redraw(); }
+    }
+
     /// A media event for the LiveIsland, made the first time a track shows up.
     fn island_data(&mut self, event_loop: &ActiveEventLoop, topic: &str, v: serde_json::Value) {
         let has_track = v.get("available").and_then(serde_json::Value::as_bool) == Some(true) && v.get("title").and_then(serde_json::Value::as_str).is_some_and(|t| !t.is_empty());
-        if self.island.is_none() && has_track && self.island_item.is_some() {
+        if self.island.is_none() && has_track && self.island_source.is_some() {
             // The first media state can come before the docks exist: placed from the primary monitor, not a dock.
             let Some(monitor) = event_loop.primary_monitor().or_else(|| event_loop.available_monitors().next()) else { return };
             let Some((work, _)) = overlay::areas(hmonitor(&monitor)) else { return };
@@ -2163,12 +2189,7 @@ impl App {
         let Some(is) = self.island.as_mut() else { return };
         if !matches!(event, WindowEvent::RedrawRequested) {
             if is.window_event(&event) {
-                // Right-click: the media widget goes back on the dock.
-                self.island = None;
-                let _ = self.host.db().kv_set(KV_ISLAND, "");
-                if let Some(item) = self.island_item.take() {
-                    self.dock_widget_back(item);
-                }
+                self.close_player();
             }
             if matches!(event, WindowEvent::Moved(_)) {
                 self.update_lures();
@@ -2303,18 +2324,13 @@ impl App {
         let items: Vec<widgets::Item> = self.edit_layout().into_iter().filter(|it| it.instance != item.instance).collect();
         self.apply_layout(&items);
         if item.widget == "media" {
-            let db = self.host.db();
-            let _ = db.kv_set(KV_ISLAND, &widgets::layout_json(std::slice::from_ref(&item)));
-            let _ = db.kv_set(island::KV_POS, &serde_json::json!({ "x": pos.0, "y": pos.1 }).to_string());
-            self.island_item = Some(item);
-            self.island = None;
-            let state = self.bars.first().map(|b| b.dock.widgets.data.get("media:state").clone()).unwrap_or_default();
-            self.island_data(event_loop, "media:state", state);
+            let _ = self.host.db().kv_set(island::KV_POS, &serde_json::json!({ "x": pos.0, "y": pos.1 }).to_string());
+            self.open_player(event_loop, island::Source::Detached(item));
         } else {
             self.open_pinned(event_loop, &pinned::Saved { item, pos });
             self.save_pinned();
+            self.sync_demand();
         }
-        self.sync_demand();
     }
 
     /// A floating widget closed: it goes back to the end of the bar (its drop falls in).
@@ -2594,7 +2610,7 @@ impl App {
             }
         };
         let style = panel::Style { settings: &edited, theme: &bar.dock.theme, size: &bar.dock.size, lang: self.lang };
-        let out = p.draw(&style, &bar.dock.widgets.data);
+        let out = p.draw(&style, &bar.dock.widgets.data, self.island_source.is_some());
         // Its Lucide icons: rasterized once by the icon thread, shared through the cache.
         for key in &out.frame.icons {
             match self.icon_cache.get(key) {
@@ -2622,6 +2638,13 @@ impl App {
 
     fn settings_do(&mut self, event_loop: &ActiveEventLoop, cmd: settings::Do) {
         match cmd {
+            settings::Do::FloatingPlayer(on) => {
+                if on && self.island_source.is_none() {
+                    self.open_player(event_loop, island::Source::Settings);
+                } else if !on && self.island_source.is_some() {
+                    self.close_player();
+                }
+            }
             settings::Do::Target(n) => {
                 self.settings_target = n;
                 if let Some(p) = &mut self.settings_panel {
@@ -3892,11 +3915,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
         }
         if self.island.as_ref().is_some_and(|is| is.save_at.is_some_and(|t| now >= t) && self.over_dock(&is.panel)) {
-            self.island = None;
-            let _ = self.host.db().kv_set(KV_ISLAND, "");
-            if let Some(item) = self.island_item.take() {
-                self.dock_widget_back(item);
-            }
+            self.close_player();
         }
         if let Some(is) = self.island.as_mut().filter(|is| is.save_at.is_some_and(|t| now >= t)) {
             is.save_at = None;
@@ -4215,7 +4234,7 @@ fn main() {
     let automations = automations::Automations::load(host.db(), chrono::Utc::now().timestamp_millis());
     let db_pinned = host.db().kv_get(pinned::KV).map(|j| pinned::parse(&j)).unwrap_or_default();
     // Empty = closed (an unreadable layout would read as the default one, which has a media widget).
-    let db_island = host.db().kv_get(KV_ISLAND).filter(|j| !j.trim().is_empty()).and_then(|j| widgets::layout(Some(&j), &[]).into_iter().find(|it| it.widget == "media"));
+    let db_island = host.db().kv_get(KV_ISLAND).as_deref().and_then(island::Source::restore);
     let db_floats = host.db().kv_get("floating_pictures").map(|j| floating::parse(&j)).unwrap_or_default();
     let db_start_pins: Option<Vec<serde_json::Value>> = host.db().kv_get("start_pins").and_then(|j| serde_json::from_str(&j).ok());
     let mut app = App {
@@ -4263,7 +4282,7 @@ fn main() {
         mods: ModifiersState::default(),
         island: None,
         island_wake: None,
-        island_item: db_island,
+        island_source: db_island,
         toasts: toast::Toasts::default(),
         toast_due: None,
         switcher: None,

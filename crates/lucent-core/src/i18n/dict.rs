@@ -142,6 +142,8 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ("flyout.wifiNetworks", "Wi-Fi networks", "Réseaux Wi-Fi"),
     ("flyout.bluetoothDevices", "Bluetooth devices", "Appareils Bluetooth"),
     ("flyout.openSettings", "More settings", "Plus de paramètres"),
+    ("settings.floatingPlayer", "Floating player", "Lecteur flottant"),
+    ("settings.floatingPlayerHint", "Show the player above other windows when a track is available. Right-click it to close.", "Afficher le lecteur au-dessus des autres fenêtres quand un titre est disponible. Un clic droit le ferme."),
     ("settings.showLyrics", "Show lyrics", "Afficher les paroles"),
     ("settings.showLyricsHint", "The floating player shows the current line of the song. Sends the artist and title to lrclib.net.", "Le lecteur flottant affiche la ligne en cours de la chanson. Envoie l'artiste et le titre à lrclib.net."),
     ("settings.keepOtherScreens", "Keep the bar on the other screens", "Garder la barre sur les autres écrans"),

@@ -215,6 +215,17 @@ pub const KNOWN: &[(&str, &str)] = &[
 /// off in Settings (`disabledModules`) are left out, as the dock does (the stored layout keeps them).
 pub fn layout(json: Option<&str>, disabled: &[String]) -> Vec<Item> {
     let stored: Option<Vec<StoredItem>> = json.and_then(|j| serde_json::from_str(j).ok());
+    sanitize_layout(stored, disabled)
+}
+
+/// A floating widget has no default layout. A corrupt record must never
+/// create a new media widget from the dock's default set.
+pub fn saved_layout(json: &str) -> Option<Vec<Item>> {
+    let items = serde_json::from_str(json).ok()?;
+    Some(sanitize_layout(Some(items), &[]))
+}
+
+fn sanitize_layout(stored: Option<Vec<StoredItem>>, disabled: &[String]) -> Vec<Item> {
     let raw: Vec<(String, String, String)> = match stored {
         Some(items) => items.into_iter().map(|i| (i.instance_id, i.widget_id, i.span)).collect(),
         None => DEFAULT_LAYOUT.iter().map(|&(a, b, c)| (a.into(), b.into(), c.into())).collect(),

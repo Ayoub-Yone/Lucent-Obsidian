@@ -305,6 +305,7 @@ enum Custom {
 #[derive(Clone, Copy)]
 enum Ctl {
     Toggle(GetB, SetB),
+    FloatingPlayer,
     /// Segmented pills (wrapped onto lines when they do not fit): stored values, their names, an optional swatch.
     Seg { values: &'static [&'static str], get: GetS, set: SetS, name: Name, dot: Option<Dot> },
     Slider { get: GetF, set: SetF, min: f64, max: f64, step: f64, fmt: Fmt },
@@ -1060,6 +1061,7 @@ fn build() -> Table {
     b.row(K("settings.soundWave"), None, toggle!(sound_wave));
     b.row(K("settings.musicBulge"), None, Ctl::Slider { get: |s| s.music_bulge, set: |s, v| s.music_bulge = v, min: 0.2, max: 2.0, step: 0.05, fmt: |_, v| format!("{} %", (v * 100.0).round()) });
     b.row(K("sysmenu.ambiance"), Some("settings.ambianceHintUi"), toggle!(music_ambiance));
+    b.row(K("settings.floatingPlayer"), Some("settings.floatingPlayerHint"), Ctl::FloatingPlayer);
     b.row(K("settings.showLyrics"), Some("settings.showLyricsHint"), toggle!(show_lyrics));
     b.row(K("settings.accentControls"), None, toggle!(accent_controls));
     b.row(K("settings.volumeStep"), None, Ctl::Slider { get: |s| s.volume_step, set: |s, v| s.volume_step = v, min: 1.0, max: 20.0, step: 1.0, fmt: |_, v| format!("{} %", v.round()) });
@@ -1368,6 +1370,7 @@ struct Ctx<'a> {
 
 /// What a frame of Settings asked of the app.
 pub enum Do {
+    FloatingPlayer(bool),
     /// Appearance now edits this bar (0 = all bars).
     Target(usize),
     Picker,
@@ -1427,6 +1430,7 @@ struct Geo {
 }
 
 struct State {
+    floating_player: bool,
     /// Screens with a bar, and the one Appearance edits (0 = all bars, n = screen n).
     screens: usize,
     target: usize,
@@ -1484,6 +1488,7 @@ impl SettingsPanel {
         crate::overlay::set_focusable(panel.hwnd, true);
         let hwnd = panel.hwnd.0 as isize;
         let st = State {
+            floating_player: false,
             screens: 1,
             target: 0,
             tab,
@@ -1566,7 +1571,8 @@ impl SettingsPanel {
     }
 
     /// `style.settings` = the app's; `data` = the main dock's (search results, secrets, calendar status).
-    pub fn draw(&mut self, style: &Style, data: &Data) -> Out {
+    pub fn draw(&mut self, style: &Style, data: &Data, floating_player: bool) -> Out {
+        self.st.floating_player = floating_player;
         let lang = style.lang;
         let mut s = style.settings.clone();
         let mut p = Pending::default();
@@ -2024,7 +2030,7 @@ impl State {
     fn natural(&mut self, ui: &mut Ui, row: &Row, s: &Settings, c: &Ctx) -> (f32, f32) {
         let lang = c.lang;
         match row.ctl {
-            Ctl::Toggle(..) => (46.0, 26.0),
+            Ctl::Toggle(..) | Ctl::FloatingPlayer => (46.0, 26.0),
             Ctl::Rule(..) => (46.0 + 10.0 + pill_w(ui, tr(lang, "common.test"), false), PILL_H),
             // The accent hue keeps its rainbow track; every other slider is a dial on its own line.
             Ctl::Slider { get, .. } if get as usize == (accent_hue as GetF) as usize => (250.0, 20.0),
@@ -2283,6 +2289,11 @@ impl State {
         let t = ui.t().clone();
         let cy = r[1] + r[3] / 2.0;
         match row.ctl {
+            Ctl::FloatingPlayer => {
+                if ui.toggle_large(r[0], cy, self.floating_player) {
+                    p.cmds.push(Do::FloatingPlayer(!self.floating_player));
+                }
+            }
             Ctl::Toggle(get, set) => {
                 let on = get(s);
                 if ui.toggle_large(r[0], cy, on) {
@@ -2767,6 +2778,13 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn music_has_a_dedicated_floating_player_switch() {
+        let row = table().rows.iter().find(|r| matches!(r.label, Label::Key("settings.floatingPlayer"))).unwrap();
+        assert!(row.tab == Tab::Music && matches!(row.ctl, Ctl::FloatingPlayer));
+        assert_eq!(row.label.text(Lang::De), "Schwebender Player");
+    }
 
     #[test]
     fn choosing_always_visible_clears_desktop_only_without_changing_fullscreen() {
