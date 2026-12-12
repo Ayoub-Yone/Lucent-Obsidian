@@ -129,3 +129,4 @@ The network in use, its signal, and the network list|La red en uso, su señal y 
 Not connected|Sin conexión|Nicht verbunden|Bağlı değil|غير متصل|未接続|Não conectado|Non connesso|Не подключено|연결 안 됨|未连接|Niet verbonden|متصل نیست
 Connected|Conectado|Verbunden|Bağlı|متصل|接続済み|Conectado|Connesso|Подключено|연결됨|已连接|Verbonden|متصل
 Wi-Fi|Wi-Fi|WLAN|Wi-Fi|Wi-Fi|Wi-Fi|Wi-Fi|Wi-Fi|Wi-Fi|Wi-Fi|Wi-Fi|Wifi|Wi-Fi
+Run as administrator|Ejecutar como administrador|Als Administrator ausführen|Yönetici olarak çalıştır|تشغيل كمسؤول|管理者として実行|Executar como administrador|Esegui come amministratore|Запуск от имени администратора|관리자 권한으로 실행|以管理员身份运行|Als administrator uitvoeren|اجرا به عنوان مدیر
