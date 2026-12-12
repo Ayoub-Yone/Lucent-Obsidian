@@ -792,7 +792,13 @@ fn build() -> Table {
     b.row(
         K("settings.visibility"),
         Some("settings.autoHideDockHint"),
-        seg(&["always", "auto"], |s| (if s.auto_hide_dock { "auto" } else { "always" }).into(), |s, v| s.auto_hide_dock = v == "auto", |l, v| tr(l, if v == "auto" { "settings.autoHideShort" } else { "settings.alwaysVisible" }).into()),
+        seg(&["always", "auto"], |s| (if s.auto_hide_dock { "auto" } else { "always" }).into(), |s, v| {
+            // An auto-hiding bar keeps no band of the screen: picking it gives the reserve up, and the other way round.
+            s.auto_hide_dock = v == "auto";
+            if s.auto_hide_dock {
+                s.window_overlap = "float".into();
+            }
+        }, |l, v| tr(l, if v == "auto" { "settings.autoHideShort" } else { "settings.alwaysVisible" }).into()),
     );
     b.row(
         K("settings.autoHideStyle"),
@@ -812,7 +818,12 @@ fn build() -> Table {
     b.row(
         K("settings.windowOverlap"),
         Some("settings.windowOverlapHint"),
-        seg(&["float", "reserve"], |s| s.window_overlap.clone(), |s, v| s.window_overlap = v.into(), |l, v| tr(l, if v == "reserve" { "settings.overlapReserve" } else { "settings.overlapFloat" }).into()),
+        seg(&["float", "reserve"], |s| s.window_overlap.clone(), |s, v| {
+            s.window_overlap = v.into();
+            if v == "reserve" {
+                s.auto_hide_dock = false;
+            }
+        }, |l, v| tr(l, if v == "reserve" { "settings.overlapReserve" } else { "settings.overlapFloat" }).into()),
     );
     b.row(
         K("settings.barStyle"),

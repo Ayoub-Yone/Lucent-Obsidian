@@ -129,13 +129,18 @@ fn remove(hwnd: isize) {
     }
 }
 
-/// Give the whole screen back now (every exit path, via `taskbar::restore`). Lock-free and idempotent.
 /// Some band reserves screen space right now (« Réserver l'espace »).
 pub fn reserving() -> bool {
     REGISTERED.iter().any(|s| s.load(Ordering::SeqCst) != 0)
 }
 
+/// Give the whole screen back now (every exit path, via `taskbar::restore`). Lock-free and idempotent.
 pub fn release_all() {
+    // Forget what was asked too, or the same bands asked again later were taken as already applied and nothing was
+    // reserved any more (« the reserve space settings loose it's function »). Never waits: this runs in the panic hook.
+    if let Some(mut d) = DESIRED.try_lock() {
+        d.clear();
+    }
     let mut any = false;
     for slot in &REGISTERED {
         let hwnd = slot.swap(0, Ordering::SeqCst);
