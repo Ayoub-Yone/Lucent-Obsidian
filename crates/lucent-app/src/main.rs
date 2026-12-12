@@ -542,6 +542,7 @@ struct Bar {
     origin: [i32; 2],
     frame_size: (u32, u32),
     capture_rect: Option<RECT>,
+    tooltip_capture: Option<[f32; 4]>,
     lum: f32,
     lum_target: f32,
     last_frame: Option<Instant>,
@@ -587,6 +588,35 @@ impl Drop for Bar {
     }
 }
 
+fn backdrop_look(mut look: Look, opacity: f32, theme: &ui::theme::Theme, backdrop: widgets::Backdrop, covers_flyout: bool) -> Look {
+    let [_, _, w, h] = backdrop.rect;
+    // Clear mode removes the dock capsule, while overlays keep their surface.
+    look.opacity = opacity;
+    look.radius = look.radius.min(w.min(h) / 2.0);
+    if backdrop.style != widgets::BackdropStyle::Dock {
+        if look.hollow {
+            look.hollow = false;
+            look.frost.pure = 1.0;
+            if !covers_flyout {
+                look.opacity *= theme.menu[3];
+            }
+            look.body = [theme.menu[0], theme.menu[1], theme.menu[2]];
+        } else if look.frost.pure < 1.0 {
+            // Mix in the menu's colour to keep text legible over bright glass and artwork.
+            look.frost.pure = if backdrop.style == widgets::BackdropStyle::Tooltip { 0.4 } else { 0.66 };
+            look.body = std::array::from_fn(|i| {
+                theme.menu[i] + (look.ambient[1][i] - theme.menu[i]) * look.ambient_mix * 0.1
+            });
+        }
+    }
+    look.opacity *= backdrop.alpha;
+    look.bulge = 0.0;
+    look.blob = [0.0; 4];
+    look.blob_ext = 0.0;
+    look.reach = 0.0;
+    look
+}
+
 impl Bar {
     fn main(&self) -> bool {
         self.label == MAIN
@@ -626,6 +656,7 @@ impl Bar {
         self.renderer.resize(w, h);
         self.dock.set_window(w as f32 / self.scale as f32, h as f32 / self.scale as f32);
         self.capture_rect = None;
+        self.tooltip_capture = None;
         self.sync_capture();
         self.force();
     }
@@ -783,13 +814,22 @@ impl Bar {
         }
     }
 
-    /// The capture follows where the capsule is heading (the wider of now / target, so a growing pill is covered).
+    /// Capture the areas behind the dock and its glass overlays.
     /// Also called from `layout`: a live dock draws nothing before its first frame, so it must ask for one first.
     fn sync_capture(&mut self) {
         if !self.live() {
             return;
         }
-        let target = Self::rect_of(self.to_screen(self.dock.screen_target_pill()));
+        let mut target = Self::rect_of(self.to_screen(self.dock.screen_target_pill()));
+        for popup in self.dock.screen_backdrop_rect().into_iter().chain(self.dock.screen_menu_rect()).chain(self.dock.screen_preview_rect()).chain(self.tooltip_capture) {
+            let popup = Self::rect_of(self.to_screen(popup));
+            target = RECT {
+                left: target.left.min(popup.left),
+                top: target.top.min(popup.top),
+                right: target.right.max(popup.right),
+                bottom: target.bottom.max(popup.bottom),
+            };
+        }
         if self.capture_rect != Some(target) {
             self.capture_rect = Some(target);
             if self.main() {
@@ -829,6 +869,7 @@ impl Bar {
         self.lum = if self.lum < 0.0 { self.lum_target } else { self.lum + (self.lum_target - self.lum) * (1.0 - (-dt / LUM_TAU).exp()) };
         let moving = frame.moving || (self.lum_target - self.lum).abs() > 0.004;
 
+        self.tooltip_capture = frame.tooltip.map(|tooltip| tooltip.rect);
         self.sync_capture();
         // The cover backdrop drifts: a new band about 20 times a second (a texture change alone presents nothing).
         let drifting = !self.live() && self.cover.is_some() && !motion::reduced() && self.dock.backdrop_thumb().is_some();
@@ -852,13 +893,36 @@ impl Bar {
             },
             inner,
         };
+        let backdrop = |layer: widgets::Backdrop, covers_flyout: bool| {
+            let [x, y, w, h] = layer.rect;
+            let music_theme = (layer.style != widgets::BackdropStyle::Dock).then(|| self.dock.music_theme()).flatten();
+            let theme = music_theme.as_ref().unwrap_or(&self.dock.theme);
+            let look = backdrop_look(glass.look, self.dock.opacity(), theme, layer, covers_flyout);
+            let inner = if self.live() {
+                let [x, y, w, h] = self.to_screen([x, y, w, h]);
+                let (x, y) = (x - self.origin[0] as f32, y - self.origin[1] as f32);
+                // While the enlarged capture arrives, use the bar's current glass backdrop.
+                if x < 0.0 || y < 0.0 || x + w > self.frame_size.0 as f32 || y + h > self.frame_size.1 as f32 {
+                    glass.inner
+                } else {
+                    [x, y, w, h]
+                }
+            } else {
+                glass.inner
+            };
+            GlassDraw { look, hover: Default::default(), viewport: [(x - PAD) * s, (y - PAD) * s, (w + 2.0 * PAD) * s, (h + 2.0 * PAD) * s], inner }
+        };
+        let popup = frame.flyout_backdrop.map(|popup| backdrop(popup, false));
+        let menu = frame.context_menu.map(|rect| widgets::Backdrop { rect, alpha: 1.0, style: widgets::BackdropStyle::Menu });
+        let top = menu.or(frame.preview_backdrop).or(frame.tooltip)
+            .map(|top| backdrop(top, menu.is_some() && self.dock.widgets.flyout.is_some()));
         // A widget redrawn by an event that changed nothing visible (the same CPU %) presents nothing.
-        let scene = scene_hash(&glass, &frame.quads, &frame.texts);
+        let scene = scene_hash(&glass, popup.as_ref(), top.as_ref(), &frame.quads, &frame.texts);
         if self.dirty || scene != self.last_scene {
             self.dirty = false;
             self.last_scene = scene;
             self.window.pre_present_notify();
-            if !self.renderer.render(&glass, &frame.quads, &frame.texts, frame.over) && cfg!(debug_assertions) {
+            if !self.renderer.render(&glass, popup.as_ref(), top.as_ref(), &frame.quads, &frame.texts, frame.over) && cfg!(debug_assertions) {
                 eprintln!("lucent-obsidian: {} frame not presented", self.label);
             }
         }
@@ -1449,6 +1513,7 @@ impl App {
             origin: [0; 2],
             frame_size: (0, 0),
             capture_rect: None,
+            tooltip_capture: None,
             lum: -1.0,
             lum_target: 0.0,
             last_frame: None,
@@ -2289,14 +2354,13 @@ impl App {
         let Some(bar) = self.bars.first() else { return };
         // Floating widgets look like the bar: its music colours, and live liquid glass when the bar has it.
         let theme = bar.dock.music_theme().unwrap_or_else(|| bar.dock.theme.clone());
-        let live = matches!(bar.dock.theme.id.as_str(), "liquid-glass" | "matte-glass");
         let pin = &mut self.pinned[k];
-        pin.cover = bar.dock.backdrop_thumb();
+        pin.cover = bar.dock.backdrop_thumb().filter(|_| theme.id != "transparent");
         pin.panel.ambient = bar.dock.ambient;
         // The music widget stays opaque off the bar, no glass behind it.
-        let live = live && pin.item.widget != "media";
+        let live = bar.live() && pin.item.widget != "media";
         pin.panel.set_live(live.then(|| format!("pinned-{}", pin.item.instance)));
-        let style = panel::Style { settings: &self.settings, theme: &theme, size: &bar.dock.size, lang: self.lang };
+        let style = panel::Style { settings: &bar.dock.settings, theme: &theme, size: &bar.dock.size, lang: self.lang };
         let frame = self.pinned[k].draw(&style, &bar.dock.widgets.data);
         let p = &mut self.pinned[k];
         for a in frame.acts {
@@ -2757,6 +2821,12 @@ impl App {
         }
         if let Some(w) = &self.wizard {
             w.panel.redraw();
+        }
+        for pin in &self.pinned {
+            pin.panel.redraw();
+        }
+        if let Some(island) = &self.island {
+            island.panel.redraw();
         }
     }
 
@@ -3826,15 +3896,17 @@ fn key_in(event: &winit::event::KeyEvent, mods: ModifiersState) -> Option<KeyIn>
 }
 
 /// Hash of everything a present shows: the glass inputs, every quad and every string.
-fn scene_hash(glass: &GlassDraw, quads: &[lucent_render::Quad], texts: &[lucent_render::TextDraw]) -> u64 {
+fn scene_hash(glass: &GlassDraw, popup: Option<&GlassDraw>, menu: Option<&GlassDraw>, quads: &[lucent_render::Quad], texts: &[lucent_render::TextDraw]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let mut f = |v: &[f32]| v.iter().for_each(|x| x.to_bits().hash(&mut h));
-    f(&glass.viewport);
-    f(&glass.inner);
     let mut h2 = std::collections::hash_map::DefaultHasher::new();
     // Look and Hover are small plain structs: their Debug text covers every field.
-    format!("{:?}{:?}", glass.look, glass.hover).hash(&mut h2);
+    for draw in std::iter::once(glass).chain(popup).chain(menu) {
+        f(&draw.viewport);
+        f(&draw.inner);
+        format!("{:?}{:?}", draw.look, draw.hover).hash(&mut h2);
+    }
     for q in quads {
         f(&q.rect);
         f(&q.shape);
@@ -4122,6 +4194,31 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glass_overlays_keep_the_theme_and_fade_independently_of_clear_mode() {
+        let theme = ui::theme::theme("liquid-glass", "");
+        let base = Look {
+            frost: frost_preset(&theme.id, 0.5), radius: 24.0, pad: PAD, dpr: 1.0, lum: 0.5,
+            body: [0.0; 3], bulge: 1.0, edge_dir: 1.0, ambient: [[1.0; 3]; 3], ambient_mix: 0.0,
+            tint_fill: 0.0, opacity: 0.0, hollow: false, blob: [1.0; 4], blob_ext: 1.0, reach: 1.0,
+        };
+        let layer = widgets::Backdrop { rect: [8.0, 8.0, 120.0, 22.0], alpha: 0.5, style: widgets::BackdropStyle::Tooltip };
+        let tip = backdrop_look(base, 0.5, &theme, layer, false);
+        assert_eq!(tip.opacity, 0.25);
+        assert_eq!(tip.radius, 11.0);
+        assert_eq!(tip.body, theme.menu[..3]);
+        assert_eq!(tip.frost.refraction, base.frost.refraction);
+        assert_eq!((tip.bulge, tip.blob, tip.blob_ext, tip.reach), (0.0, [0.0; 4], 0.0, 0.0));
+
+        let clear = ui::theme::theme("transparent", "");
+        let menu = widgets::Backdrop { style: widgets::BackdropStyle::Menu, ..layer };
+        let menu_look = backdrop_look(Look { hollow: true, ..base }, 1.0, &clear, menu, true);
+        assert!(!menu_look.hollow);
+        assert_eq!(menu_look.frost.pure, 1.0);
+        assert_eq!(menu_look.body, clear.menu[..3]);
+        assert_eq!(menu_look.opacity, menu.alpha);
+    }
 
     #[test]
     fn all_bars_changes_reach_a_screen_with_its_own_look() {

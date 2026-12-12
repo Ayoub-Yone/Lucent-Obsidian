@@ -9,7 +9,6 @@ use lucent_render::{Quad, Rgba};
 use super::caret::{self, Caret};
 use super::{Act, Cx};
 use crate::dock::{Button, Measure};
-use crate::ui::menu;
 use crate::ui::paint::{Align, Painter};
 use crate::ui::theme::{Theme, rgba, with_alpha};
 
@@ -233,18 +232,6 @@ pub fn inside(r: [f32; 4], p: (f32, f32)) -> bool {
     p.0 >= r[0] && p.0 < r[0] + r[2] && p.1 >= r[1] && p.1 < r[1] + r[3]
 }
 
-/// Quads `flyout_card` draws (shadow, body, sheen).
-pub fn flyout_card(p: &mut Painter, t: &Theme, r: [f32; 4], a: f32) {
-    let [x, y, w, h] = r;
-    p.quad(Quad::new(x, y + 6.0, w, h, [0.0, 0.0, 0.0, t.shadow.max(0.12)]).radius(menu::RADIUS).soft(12.0).opacity(a));
-    let fill = [t.menu[0], t.menu[1], t.menu[2], t.menu[3].max(0.94)];
-    p.quad(Quad::new(x, y, w, h, fill).radius(menu::RADIUS).border(1.0, t.border).opacity(a));
-    if t.sheen[0] > 0.0 {
-        let white = |v: f32| [1.0, 1.0, 1.0, v];
-        p.quad(Quad::new(x, y, w, h, [1.0; 4]).radius(menu::RADIUS).ramp(0.0, [0.0, t.sheen[2], 1.0], [white(t.sheen[0]), white(t.sheen[1]), white(0.0)]).opacity(a));
-    }
-}
-
 pub struct Ui<'a> {
     kb_n: std::cell::Cell<usize>,
     kb_last: std::cell::Cell<[f32; 4]>,
@@ -275,11 +262,13 @@ pub struct Ui<'a> {
     pub icons: Vec<String>,
     /// Pictures drawn this frame: key and source (empty once loaded).
     pub pictures: Vec<(String, String)>,
+    /// A hover label to position after the surrounding flyout is laid out.
+    pub tooltip: Option<(f32, String)>,
 }
 
 impl<'a> Ui<'a> {
     pub fn new(p: &'a mut Painter, m: &'a mut dyn Measure, input: &'a mut Input, acts: &'a mut Vec<Act>, cx: &'a Cx<'a>, alpha: f32) -> Ui<'a> {
-        Ui { kb_n: Default::default(), kb_last: std::cell::Cell::new([f32::NAN; 4]), kb_rect: Default::default(), a11y: Default::default(), a11y_name: Default::default(), a11y_kind: std::cell::Cell::new(Kind::Button), p, m, input, acts, cx, alpha, enabled: true, id_base: 0, open: false, toggle_flyout: false, close_flyout: false, moving: false, wake: None, icons: Vec::new(), pictures: Vec::new() }
+        Ui { kb_n: Default::default(), kb_last: std::cell::Cell::new([f32::NAN; 4]), kb_rect: Default::default(), a11y: Default::default(), a11y_name: Default::default(), a11y_kind: std::cell::Cell::new(Kind::Button), p, m, input, acts, cx, alpha, enabled: true, id_base: 0, open: false, toggle_flyout: false, close_flyout: false, moving: false, wake: None, icons: Vec::new(), pictures: Vec::new(), tooltip: None }
     }
 
     pub fn id(&self, n: u64) -> u64 {

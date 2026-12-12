@@ -17,7 +17,7 @@ use crate::hover::Droplet;
 use crate::ui::icons::{Layers, Media};
 use crate::ui::layout::{self, DockLayout, Node, Strip};
 use crate::ui::fold::{Fold, Slot};
-use crate::ui::paint::Painter;
+use crate::ui::paint::{Align, Painter};
 use crate::widgets::{self, Act, CxParts, Item, Span, Widgets};
 use crate::widgets::ui::{KeyIn, inside};
 use crate::ui::magnify::{self, Magnifier, SlotMotion};
@@ -301,6 +301,10 @@ struct Drag {
 pub struct Frame {
     /// The capsule, `[x, y, w, h]` CSS px in the window.
     pub pill: [f32; 4],
+    pub flyout_backdrop: Option<widgets::Backdrop>,
+    pub preview_backdrop: Option<widgets::Backdrop>,
+    pub tooltip: Option<widgets::Backdrop>,
+    pub context_menu: Option<[f32; 4]>,
     pub hover: Hover,
     /// Physical px.
     pub quads: Vec<Quad>,
@@ -603,6 +607,18 @@ impl Dock {
         let mut c = f.col;
         c[0] = if self.top() { rest[1] } else { rest[1] + rest[3] - c[2] };
         c
+    }
+
+    pub fn screen_backdrop_rect(&self) -> Option<[f32; 4]> {
+        self.widgets.flyout_rect().and_then(|rect| self.to_window(rect))
+    }
+
+    pub fn screen_menu_rect(&self) -> Option<[f32; 4]> {
+        self.menu.as_ref().and_then(|menu| self.to_window(menu.rect))
+    }
+
+    pub fn screen_preview_rect(&self) -> Option<[f32; 4]> {
+        self.preview.as_ref().and_then(|preview| self.to_window(preview.rect))
     }
 
     /// Left / right: the strip as painted now folded into a column; None on a top / bottom bar.
@@ -1581,9 +1597,9 @@ impl Dock {
         let parts = CxParts { settings: &self.settings, theme: &self.theme, size: &self.size, lang: self.lang, now: chrono::Local::now(), card_radius, icons: &self.icons, pictures: &self.pictures };
         // A scrolling widget strip: tiles cut to its visible part (flyouts are not).
         self.widgets.tile_clip = self.strip_window(1).map(|(x, w)| ([x, pill[1] - 200.0, w, pill[3] + 400.0], self.fades(1)));
-        let mut wf = widgets::Frame { painter: &mut p, acts: Vec::new(), moving: false, wake: None };
+        let mut wf = widgets::Frame { painter: &mut p, backdrop: None, tooltip: None, acts: Vec::new(), moving: false, wake: None };
         self.widgets.paint(&mut wf, &parts, m, &tiles, self.window, dt);
-        let (acts, wmoving, wwake) = (wf.acts, wf.moving, wf.wake);
+        let (acts, wmoving, wwake, backdrop, tooltip) = (wf.acts, wf.moving, wf.wake, wf.backdrop, wf.tooltip);
         moving |= wmoving;
         if let Some(w) = wwake {
             wake = Some(wake.map_or(w, |o: f32| o.min(w)));
@@ -1602,7 +1618,6 @@ impl Dock {
         self.paint_icon_volume(&mut p, m, &slots);
         // From here on, a layer of its own: these cards hide the texts of an open flyout under them.
         let (mut quads, mut texts) = (std::mem::take(&mut p.quads), std::mem::take(&mut p.texts));
-        self.paint_label(&mut p, m, &slots);
         self.paint_preview(&mut p, m);
         self.paint_menu(&mut p, m);
         self.paint_pull(&mut p, &tiles);
@@ -1616,6 +1631,26 @@ impl Dock {
         let over = (quads.len(), texts.len());
         quads.append(&mut p.quads);
         texts.append(&mut p.texts);
+        let flyout_backdrop = backdrop.and_then(|mut backdrop| {
+            backdrop.rect = self.to_window(backdrop.rect)?;
+            Some(backdrop)
+        });
+        let tooltip = if self.menu.is_none() && self.preview.is_none() {
+            let mut overlay = Painter::new(s, self.screen);
+            let top = if let Some(((anchor, name), tray)) = tooltip.zip(flyout_backdrop) {
+                let above = !self.settings.top() && tray.rect[1] >= widgets::EDGE + self.size.small.max(11.0) + 16.0;
+                let y = if above { tray.rect[1] - 6.0 } else { tray.rect[1] + tray.rect[3] + 6.0 };
+                self.paint_tooltip(&mut overlay, m, &name, (tray.rect[0] + anchor, y), above, tray.alpha)
+            } else if self.widgets.flyout.is_none() {
+                self.paint_app_tooltip(&mut overlay, m, &slots)
+            } else {
+                None
+            };
+            texts.append(&mut overlay.texts);
+            top
+        } else {
+            None
+        };
         let focus = self.widgets.wants_focus();
         let mut load_icons = Vec::new();
         for k in std::mem::take(&mut self.widgets.want_icons) {
@@ -1642,7 +1677,12 @@ impl Dock {
             }
         }
         let wake = [wake, wave_wake].into_iter().flatten().reduce(f32::min);
-        Frame { pill: self.screen_pill(), hover: if self.side() { Hover::default() } else { self.hover() }, quads, texts, over, moving, wake: if moving { None } else { wake }, acts, focus, load_icons, load_pictures }
+        let preview_backdrop = self.screen_preview_rect().map(|rect| widgets::Backdrop {
+            rect,
+            alpha: self.preview_alpha,
+            style: widgets::BackdropStyle::Menu,
+        });
+        Frame { pill: self.screen_pill(), flyout_backdrop, preview_backdrop, tooltip, context_menu: self.screen_menu_rect(), hover: if self.side() { Hover::default() } else { self.hover() }, quads, texts, over, moving, wake: if moving { None } else { wake }, acts, focus, load_icons, load_pictures }
     }
 
     fn pressed(&self, key: &Key) -> bool {
@@ -1796,7 +1836,7 @@ impl Dock {
         }
     }
 
-    /// Right after a wheel notch on an app icon: its volume on the icon, a dark disc with the number.
+    /// Right after a wheel notch on an app icon: its volume overlaid on the icon.
     fn paint_icon_volume(&self, p: &mut Painter, m: &mut dyn Measure, slots: &[(usize, f32, f32)]) {
         let Some((_, v, at, id)) = &self.app_vol else { return };
         let left = VOL_SHOWN - at.elapsed().as_secs_f32();
@@ -1810,36 +1850,42 @@ impl Dock {
         let a = (left / 0.25).min(1.0);
         let side = self.size.icon.min(r[3]);
         let (cx, cy) = (r[0] + shift + w / 2.0, r[1] + r[3] / 2.0);
-        p.quad(Quad::new(cx - side / 2.0, cy - side / 2.0, side, side, [0.0, 0.0, 0.0, 0.62]).radius(side * 0.28).opacity(a));
+        p.quad(Quad::new(cx - side / 2.0, cy - side / 2.0, side, side, self.theme.menu).radius(side * 0.28).border(1.0, self.theme.border).opacity(a));
         let label = format!("{}", v.round());
         let size = (side * 0.42).max(10.0);
         let tw = m.measure(&label, TextStyle { size: size * p.s, weight: 700, icons: false })[0] / p.s;
-        p.text(m, &label, size, 700, false, cx - tw / 2.0, cy, false, [1.0, 1.0, 1.0, a]);
+        p.text(m, &label, size, 700, false, cx - tw / 2.0, cy, false, with_alpha(self.theme.text, a));
     }
 
-    fn paint_label(&self, p: &mut Painter, m: &mut dyn Measure, slots: &[(usize, f32, f32)]) {
+    fn paint_app_tooltip(&self, p: &mut Painter, m: &mut dyn Measure, slots: &[(usize, f32, f32)]) -> Option<widgets::Backdrop> {
         if self.label < 0.003 {
-            return;
+            return None;
         }
-        let Some(id) = &self.label_app else { return };
-        let Some(si) = slots.iter().position(|&(i, _, _)| self.apps.get(i).is_some_and(|a| &a.id == id)) else { return };
+        let id = self.label_app.as_ref()?;
+        let si = slots.iter().position(|&(i, _, _)| self.apps.get(i).is_some_and(|a| &a.id == id))?;
         let (i, _, w) = slots[si];
         let app = &self.apps[i];
-        let t = &self.theme;
-        let name = app.name.clone();
-        let style = TextStyle { size: self.size.small * p.s, weight: 600, icons: false };
-        let [tw, th] = m.measure(&name, style);
-        let (lw, lh) = (tw / p.s + 18.0, th / p.s + 6.0);
         let shift = self.motion.get(si).map_or(0.0, |mo| mo.shift);
         let r = self.rect_of(&Key::App(app.id.clone()), w);
         let cx = r[0] + shift + w / 2.0;
-        let x = (cx - lw / 2.0).clamp(4.0, self.window.0 - lw - 4.0);
         let pill = self.pill();
-        let y = if self.top() { pill[1] + pill[3] + LABEL_GAP } else { pill[1] - LABEL_GAP - lh };
-        let a = self.label;
-        p.quad(Quad::new(x, y + 6.0, lw, lh, [0.0, 0.0, 0.0, 0.28]).radius(lh / 2.0).soft(9.0).opacity(a));
-        p.quad(Quad::new(x, y, lw, lh, t.menu).radius(lh / 2.0).border(1.0, t.border).opacity(a));
-        p.text(m, &name, self.size.small, 600, false, x + 9.0, y + lh / 2.0, false, with_alpha(t.text, a));
+        let y = if self.top() { pill[1] + pill[3] + LABEL_GAP } else { pill[1] - LABEL_GAP };
+        self.paint_tooltip(p, m, &app.name, (cx, y), !self.top(), self.label)
+    }
+
+    fn paint_tooltip(&self, p: &mut Painter, m: &mut dyn Measure, name: &str, anchor: (f32, f32), above: bool, alpha: f32) -> Option<widgets::Backdrop> {
+        const PAD_X: f32 = 10.0;
+        let edge = widgets::EDGE;
+        let font = self.size.small.max(11.0);
+        let h = font + 10.0;
+        let w = (p.measure(m, name, font, 550, false) + 2.0 * PAD_X).min(self.screen.0 - 2.0 * edge);
+        if w <= 2.0 * PAD_X || self.screen.1 < h + 2.0 * edge {
+            return None;
+        }
+        let x = (anchor.0 - w / 2.0).clamp(edge, self.screen.0 - w - edge);
+        let y = (if above { anchor.1 - h } else { anchor.1 }).clamp(edge, self.screen.1 - h - edge);
+        p.label(m, name, font, 550, x + PAD_X, w - 2.0 * PAD_X, y + h / 2.0, Align::Center, with_alpha(self.theme.text, alpha));
+        Some(widgets::Backdrop { rect: [x, y, w, h], alpha, style: widgets::BackdropStyle::Tooltip })
     }
 
     fn paint_preview(&self, p: &mut Painter, m: &mut dyn Measure) {
@@ -1847,23 +1893,18 @@ impl Dock {
         let t = &self.theme;
         let a = self.preview_alpha;
         let rtl = self.rtl();
-        let [x, y, w, h] = pv.rect;
-        p.quad(Quad::new(x, y + 6.0, w, h, [0.0, 0.0, 0.0, t.shadow.max(0.12)]).radius(preview::CARD_RADIUS).soft(12.0).opacity(a));
-        let fill = [t.menu[0], t.menu[1], t.menu[2], t.menu[3].max(0.94)];
-        p.quad(Quad::new(x, y, w, h, fill).radius(preview::CARD_RADIUS).border(1.0, t.border).opacity(a));
-        if t.sheen[0] > 0.0 {
-            p.quad(Quad::new(x, y, w, h, [1.0; 4]).radius(preview::CARD_RADIUS).ramp(0.0, [0.0, t.sheen[2], 1.0], [[1.0, 1.0, 1.0, t.sheen[0]], [1.0, 1.0, 1.0, t.sheen[1]], [1.0, 1.0, 1.0, 0.0]]).opacity(a));
-        }
+        let item_radius = widgets::card_radius(self.radius(), &self.size);
+        let thumb_radius = (item_radius - preview::ITEM_PAD).clamp(0.0, preview::THUMB_RADIUS);
         let layer = self.icons.peek(&pv.icon_key);
         let icon = |p: &mut Painter, r: [f32; 4]| match layer {
             Some(l) => p.quad(Quad::new(r[0], r[1], r[2], r[3], [0.0; 4]).icon(l).opacity(a)),
             None => p.quad(Quad::new(r[0], r[1], r[2], r[3], t.track).radius(r[2] * 0.22).opacity(a)),
         };
         for (i, it) in pv.items.iter().enumerate() {
-            let [ix, iy, iw, _] = it.rect;
+            let [ix, iy, iw, ih] = it.rect;
             let hovered = pv.hover == Some(i);
             if hovered {
-                p.quad(Quad::new(ix, iy, iw, preview::ITEM_H, t.card_hover).radius(preview::ITEM_RADIUS).opacity(a));
+                p.quad(Quad::new(ix, iy, iw, ih, t.card_hover).radius(item_radius).opacity(a));
             }
             // Title row: app icon, title, then the close button while hovered (mirrored right to left).
             let cy = iy + preview::ITEM_PAD + preview::TITLE_H / 2.0;
@@ -1878,15 +1919,15 @@ impl Dock {
             }
             if hovered {
                 let c = it.close;
-                let on = matches!(self.preview_press, Some((k, true)) if k == i) || preview::inside(c, self.cursor);
-                p.quad(Quad::new(c[0], c[1], c[2], c[3], if on { t.track } else { t.card_hover }).radius(c[2] / 2.0).opacity(a));
+                let on = self.preview_press == Some((i, true)) || preview::inside(c, self.cursor);
+                p.quad(Quad::new(c[0], c[1], c[2], c[3], if on { t.track } else { t.card_hover }).radius(item_radius.min(c[3] / 2.0)).opacity(a));
                 let style = TextStyle { size: 13.0 * p.s, weight: 600, icons: false };
                 let gw = m.measure("\u{00D7}", style)[0] / p.s;
                 p.text(m, "\u{00D7}", 13.0, 600, false, c[0] + (c[2] - gw) / 2.0, c[1] + c[3] / 2.0, false, color);
             }
             // Thumbnail box: DWM draws the live window over it; a minimized window shows its app icon instead.
             let th = it.thumb;
-            p.quad(Quad::new(th[0], th[1], th[2], th[3], t.card).radius(preview::THUMB_RADIUS).border(1.0, t.border).opacity(a));
+            p.quad(Quad::new(th[0], th[1], th[2], th[3], t.card).radius(thumb_radius).border(1.0, t.border).opacity(a));
             if it.minimized {
                 let s = 36.0;
                 let (tcx, tcy) = (th[0] + th[2] / 2.0, th[1] + th[3] / 2.0 - 9.0);
@@ -1922,29 +1963,27 @@ impl Dock {
     fn paint_menu(&self, p: &mut Painter, m: &mut dyn Measure) {
         let Some(menu) = &self.menu else { return };
         let t = &self.theme;
-        let [x, y, w, h] = menu.rect;
         let rtl = self.rtl();
-        p.quad(Quad::new(x, y + 6.0, w, h, [0.0, 0.0, 0.0, t.shadow.max(0.12)]).radius(menu::RADIUS).soft(12.0));
-        // shortcut: menus are a near-opaque panel, not refracted glass (the capture only covers the capsule); Step 2b
-        // can widen the capture while a menu is open and run the composite over its rect.
-        // Over an open flyout: opaque, or its white texts show through faintly.
-        let fill = [t.menu[0], t.menu[1], t.menu[2], if self.widgets.flyout.is_some() { 1.0 } else { t.menu[3].max(0.94) }];
-        p.quad(Quad::new(x, y, w, h, fill).radius(menu::RADIUS).border(1.0, t.border));
-        if t.sheen[0] > 0.0 {
-            p.quad(Quad::new(x, y, w, h, [1.0; 4]).radius(menu::RADIUS).ramp(0.0, [0.0, t.sheen[2], 1.0], [[1.0, 1.0, 1.0, t.sheen[0]], [1.0, 1.0, 1.0, t.sheen[1]], [1.0, 1.0, 1.0, 0.0]]));
-        }
+        let row_radius = widgets::card_radius(self.radius(), &self.size);
         for s in &menu.seps {
             p.quad(Quad::new(s[0], s[1], s[2], s[3], t.track));
         }
         let icons = m.has_icons();
         for (i, (e, r)) in menu.entries.iter().zip(&menu.rows).enumerate() {
+            let hovered = menu.hover == Some(i);
             if e.action.is_edge() {
-                // A small screen (18 x 13) with a bar on its edge; the current edge sits on a filled cell.
+                // The four edge choices form one track, with an accent behind the current position.
                 let current = e.icon == '';
-                if current || menu.hover == Some(i) {
-                    p.quad(Quad::new(r[0] + 2.0, r[1], r[2] - 4.0, r[3], t.card_hover).radius(menu::RADIUS - menu::ROW_INSET));
+                let radius = row_radius.min(r[3] / 2.0);
+                if i == 0 || !menu.entries[i - 1].action.is_edge() {
+                    p.quad(Quad::new(r[0], r[1], menu.rect[2] - 2.0 * menu::ROW_INSET, r[3], t.track).radius(radius));
                 }
-                let tint = if !e.enabled { t.faint } else if current { t.text } else { t.muted };
+                if current || hovered {
+                    let fill = if current { with_alpha(t.accent, 0.22) } else { t.card_hover };
+                    let border = if current { with_alpha(t.accent, 0.55) } else { t.border };
+                    p.quad(Quad::new(r[0] + 2.0, r[1] + 2.0, r[2] - 4.0, r[3] - 4.0, fill).radius((radius - 2.0).max(0.0)).border(1.0, border));
+                }
+                let tint = if !e.enabled { t.faint } else if current { t.accent } else { t.muted };
                 let (sx, sy) = ((r[0] + r[2] / 2.0 - 9.0).round(), (r[1] + r[3] / 2.0 - 6.5).round());
                 p.quad(Quad::new(sx, sy, 18.0, 13.0, [0.0; 4]).radius(3.0).border(1.5, tint));
                 let bar = match e.action {
@@ -1956,28 +1995,25 @@ impl Dock {
                 p.quad(Quad::new(bar[0], bar[1], bar[2], bar[3], tint).radius(1.0));
                 continue;
             }
-            if menu.hover == Some(i) {
-                p.quad(Quad::new(r[0], r[1], r[2], r[3], t.card_hover).radius(menu::RADIUS - menu::ROW_INSET));
+            if hovered {
+                p.quad(Quad::new(r[0], r[1] + 1.0, r[2], r[3] - 2.0, t.card_hover).radius(row_radius.min((r[3] - 2.0) / 2.0)));
             }
             let color = if e.enabled { t.text } else { t.faint };
             let cy = r[1] + r[3] / 2.0;
-            // Row: 8 px, a 16 px icon box, 8 px, the label; mirrored in right-to-left languages.
-            let tint = if e.enabled { t.muted } else { t.faint };
+            let badge = (r[3] - 6.0).clamp(16.0, 24.0);
+            let cx = if rtl { r[0] + r[2] - 20.0 } else { r[0] + 20.0 };
+            let fill = if hovered { with_alpha(t.accent, 0.18) } else { t.track };
+            p.quad(Quad::new(cx - badge / 2.0, cy - badge / 2.0, badge, badge, fill).radius(row_radius.min(7.0)));
+            let icon_size = MENU_ICON.min(badge - 4.0);
+            let tint = if hovered { t.accent } else if e.enabled { t.muted } else { t.faint };
             if let Some(layer) = e.action.lucide().and_then(|n| self.icons.peek(&crate::ui::icons::lucide_key(n))) {
-                let gx = if rtl { r[0] + r[2] - 24.0 } else { r[0] + 8.0 };
-                p.quad(Quad::new(gx, cy - 8.0, 16.0, 16.0, tint).mask(layer));
+                p.quad(Quad::new(cx - icon_size / 2.0, cy - icon_size / 2.0, icon_size, icon_size, tint).mask(layer));
             } else if icons {
-                let glyph = e.icon.to_string();
-                let gw = m.measure(&glyph, TextStyle { size: MENU_ICON * p.s, weight: 400, icons: true })[0] / p.s;
-                let gx = if rtl { r[0] + r[2] - 16.0 + (16.0 - gw) / 2.0 - 8.0 } else { r[0] + 8.0 + (16.0 - gw) / 2.0 };
-                p.text(m, &glyph, MENU_ICON, 400, true, gx, cy, false, if e.enabled { t.muted } else { t.faint });
+                p.glyph(m, e.icon, icon_size, cx, cy, tint);
             }
-            let lx = menu::LABEL_X - menu::ROW_INSET;
-            if rtl {
-                p.text(m, e.label, MENU_FONT, 400, false, r[0] + r[2] - lx, cy, true, color);
-            } else {
-                p.text(m, e.label, MENU_FONT, 400, false, r[0] + lx, cy, false, color);
-            }
+            let lx = r[0] + if rtl { menu::LABEL_END } else { menu::LABEL_X };
+            let label_w = r[2] - menu::LABEL_X - menu::LABEL_END;
+            p.label(m, e.label, MENU_FONT, 400, lx, label_w, cy, if rtl { Align::End } else { Align::Start }, color);
         }
     }
 
@@ -3060,6 +3096,180 @@ mod tests {
         d.frame(0.5, &mut Fixed, 1.0);
         d.frame(0.5, &mut Fixed, 1.0);
         assert!(d.preview.is_none());
+    }
+
+    #[test]
+    fn the_window_preview_uses_the_dock_menu_surface_and_theme() {
+        for (position, theme) in [("bottom", "frost"), ("left", "liquid-glass")] {
+            let mut d = dock(Lang::En);
+            let settings = Settings { position: position.into(), theme: theme.into(), ..d.settings.clone() };
+            d.apply_settings(settings, Lang::En);
+            d.set_window(1024.0, 900.0);
+            d.frame(1.0, &mut Fixed, 1.0);
+
+            let slot = d.rect_of(&Key::App("b".into()), layout::slot_width(&d.size));
+            let [x, y, w, h] = d.to_window(slot).unwrap();
+            d.pointer_move((x + w / 2.0, y + h / 2.0));
+            d.frame(1.0, &mut Fixed, 1.0);
+            let frame = d.frame(1.0, &mut Fixed, 1.0);
+            let preview = d.preview.as_ref().unwrap();
+            let backdrop = frame.preview_backdrop.expect("themed preview surface");
+            assert_eq!(backdrop.style, widgets::BackdropStyle::Menu);
+            assert_eq!(backdrop.alpha, 1.0);
+            assert_eq!(Some(backdrop.rect), d.screen_preview_rect());
+            assert_eq!(Some(backdrop.rect), d.to_window(preview.rect));
+            assert!(frame.quads[frame.over.0..].iter().all(|q| q.rect != backdrop.rect), "no opaque preview panel");
+            let thumb = d.to_window(preview.items[0].thumb).unwrap();
+            let frame_quad = frame.quads[frame.over.0..].iter().find(|q| q.rect == thumb).expect("thumbnail frame");
+            assert_eq!(frame_quad.fill[0], d.theme.card);
+            assert_eq!(frame_quad.edge[0], d.theme.border);
+            let (_, live) = d.live_thumbs()[0];
+            assert!(live[0] > thumb[0] && live[1] > thumb[1], "the live window sits inside its themed frame");
+        }
+    }
+
+    #[test]
+    fn the_hidden_icons_flyout_uses_the_dock_backdrop() {
+        let mut d = dock(Lang::En);
+        d.set_layout(["hidden-tray", "usb"].map(|widget| Item { instance: widget.into(), widget: widget.into(), span: Span::Auto }).into());
+        d.widgets.open_widget("hidden-tray");
+        let mut frame = d.frame(1.0, &mut Fixed, 1.0);
+        for _ in 0..4 {
+            frame = d.frame(1.0, &mut Fixed, 1.0);
+        }
+        let backdrop = frame.flyout_backdrop.expect("tray backdrop");
+        assert_eq!(d.screen_backdrop_rect(), Some(backdrop.rect));
+        assert_eq!(backdrop.style, widgets::BackdropStyle::Dock);
+        assert_eq!(backdrop.alpha, 1.0);
+
+        d.widgets.open_widget("usb");
+        let usb = d.frame(1.0, &mut Fixed, 1.0).flyout_backdrop.expect("USB backdrop");
+        assert_eq!(usb.style, widgets::BackdropStyle::Menu);
+        assert_eq!(d.screen_backdrop_rect(), Some(usb.rect));
+    }
+
+    #[test]
+    fn dock_theme_backdrops_follow_widget_menus_on_bottom_and_side_bars() {
+        for position in ["bottom", "top", "left", "right"] {
+            let mut d = dock(Lang::En);
+            let settings = Settings { position: position.into(), theme: "frost".into(), ..d.settings.clone() };
+            d.apply_settings(settings, Lang::En);
+            d.set_window(if d.side() { 760.0 } else { 1920.0 }, 900.0);
+            for widget in ["clock", "volume", "brightness", "media", "calendar", "clipboard", "folder"] {
+                let span = crate::picker::span_of(crate::picker::default_span(crate::picker::def(widget).unwrap()));
+                d.set_layout(vec![Item { instance: widget.into(), widget: widget.into(), span }]);
+                d.frame(1.0, &mut Fixed, 1.0);
+                d.widgets.open_widget(widget);
+                d.frame(1.0, &mut Fixed, 1.0);
+                let frame = d.frame(1.0, &mut Fixed, 1.0);
+                let backdrop = frame.flyout_backdrop.unwrap_or_else(|| panic!("{widget} on {position}"));
+                assert_eq!(backdrop.style, widgets::BackdropStyle::Menu, "{widget} on {position}");
+                assert_eq!(d.screen_backdrop_rect(), Some(backdrop.rect), "{widget} on {position}");
+            }
+        }
+    }
+
+    #[test]
+    fn search_and_start_request_the_dock_backdrop() {
+        let mut d = dock(Lang::En);
+        d.set_layout(vec![Item { instance: "search".into(), widget: "search".into(), span: Span::Two }]);
+        d.widgets.open_widget("search");
+        let search = d.frame(1.0 / 60.0, &mut Fixed, 1.0).flyout_backdrop.expect("search backdrop");
+        assert_eq!(search.style, widgets::BackdropStyle::Menu);
+        assert!(d.screen_backdrop_rect().is_some());
+
+        assert!(d.toggle_start());
+        let start = d.frame(1.0 / 60.0, &mut Fixed, 1.0).flyout_backdrop.expect("Start menu backdrop");
+        assert_eq!(start.style, widgets::BackdropStyle::Menu);
+        assert!(start.rect[2] > search.rect[2]);
+    }
+
+    #[test]
+    fn chatgpt_uses_the_dock_themed_flyout() {
+        let mut d = dock(Lang::En);
+        d.set_layout(vec![Item { instance: "chatgpt".into(), widget: "chatgpt".into(), span: Span::Two }]);
+        d.widgets.data.apply("provider:update", serde_json::json!({"id":"chatgpt","status":"ok","data":{"plan":"Pro 100","tiers":[]}}));
+        d.widgets.open_widget("chatgpt");
+        let mut frame = d.frame(1.0, &mut Fixed, 1.0);
+        for _ in 0..4 {
+            frame = d.frame(1.0, &mut Fixed, 1.0);
+        }
+        let backdrop = frame.flyout_backdrop.expect("ChatGPT backdrop");
+        assert_eq!(backdrop.style, widgets::BackdropStyle::Menu);
+        assert_eq!(d.screen_backdrop_rect(), Some(backdrop.rect));
+    }
+
+    #[test]
+    fn the_tray_tooltip_renders_above_a_compact_flyout() {
+        let mut d = dock(Lang::En);
+        d.set_layout(vec![Item { instance: "tray".into(), widget: "hidden-tray".into(), span: Span::Auto }]);
+        d.widgets.data.apply("tray", serde_json::json!([{"id": "test", "name": "Game service"}]));
+        d.widgets.open_widget("hidden-tray");
+        for _ in 0..4 {
+            d.frame(1.0, &mut Fixed, 1.0);
+        }
+        let frame = d.frame(1.0, &mut Fixed, 1.0);
+        let card = frame.flyout_backdrop.unwrap().rect;
+        assert_eq!([card[2], card[3]], [236.0, 52.0]);
+        assert!(frame.tooltip.is_none());
+        let glyph = widgets::ui::glyph::LAYERS.to_string();
+        let icon = frame.texts.iter().find(|t| t.text == glyph).unwrap();
+        let [w, h] = Fixed.measure(&icon.text, icon.style);
+        d.pointer_move((icon.x + w / 2.0, icon.y + h / 2.0));
+
+        let hovered = d.frame(1.0, &mut Fixed, 1.0);
+        assert_eq!(hovered.flyout_backdrop.unwrap().rect, card);
+        let tooltip = hovered.tooltip.expect("independent hover surface");
+        assert_eq!(tooltip.style, widgets::BackdropStyle::Tooltip);
+        assert!(tooltip.rect[1] + tooltip.rect[3] < card[1]);
+        let (index, label) = hovered.texts.iter().enumerate().find(|(_, t)| t.text == "Game service").unwrap();
+        assert!(index >= hovered.over.1);
+        assert_eq!(label.color, d.theme.text);
+        assert!(label.clip[1] <= tooltip.rect[1] && label.y < card[1]);
+
+        let icons = (0..6).map(|id| serde_json::json!({"id": id.to_string(), "name": format!("Service {id}")})).collect();
+        d.widgets.data.apply("tray", serde_json::Value::Array(icons));
+        for _ in 0..4 {
+            d.frame(1.0, &mut Fixed, 1.0);
+        }
+        let [_, _, w, h] = d.frame(1.0, &mut Fixed, 1.0).flyout_backdrop.unwrap().rect;
+        assert_eq!([w, h], [236.0, 90.0]);
+    }
+
+    #[test]
+    fn a_top_dock_places_hover_text_below_the_tray() {
+        let mut d = dock(Lang::En);
+        d.apply_settings(Settings { position: "top".into(), ..d.settings.clone() }, Lang::En);
+        d.set_layout(vec![Item { instance: "tray".into(), widget: "hidden-tray".into(), span: Span::Auto }]);
+        d.widgets.data.apply("tray", serde_json::json!([{"id": "test", "name": "Game service"}]));
+        d.widgets.open_widget("hidden-tray");
+        for _ in 0..4 {
+            d.frame(1.0, &mut Fixed, 1.0);
+        }
+        let frame = d.frame(1.0, &mut Fixed, 1.0);
+        let card = frame.flyout_backdrop.unwrap().rect;
+        let icon = frame.texts.iter().find(|t| t.text == widgets::ui::glyph::LAYERS.to_string()).unwrap();
+        let [w, h] = Fixed.measure(&icon.text, icon.style);
+        d.pointer_move((icon.x + w / 2.0, icon.y + h / 2.0));
+        let tooltip = d.frame(1.0, &mut Fixed, 1.0).tooltip.unwrap();
+        assert!(tooltip.rect[1] > card[1] + card[3]);
+        assert!(tooltip.rect[1] + tooltip.rect[3] <= d.screen.1);
+    }
+
+    #[test]
+    fn an_app_name_uses_the_same_themed_tooltip_layer() {
+        let mut d = dock(Lang::En);
+        let name = d.apps[0].name.clone();
+        d.pointer_move(centre(&d, "a"));
+        for _ in 0..5 {
+            d.frame(1.0, &mut Fixed, 1.0);
+        }
+        let frame = d.frame(1.0, &mut Fixed, 1.0);
+        let tooltip = frame.tooltip.expect("app name hover surface");
+        assert_eq!(tooltip.style, widgets::BackdropStyle::Tooltip);
+        assert!(tooltip.rect[1] + tooltip.rect[3] < frame.pill[1]);
+        let label = frame.texts[frame.over.1..].iter().find(|t| t.text == name).unwrap();
+        assert_eq!(label.color, d.theme.text);
     }
 
     #[test]

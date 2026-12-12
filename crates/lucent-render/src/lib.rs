@@ -113,6 +113,8 @@ struct CompU {
     fx: [f32; 4],
 }
 
+const _: () = assert!(std::mem::size_of::<CompU>() as u64 <= SLOT);
+
 struct Target {
     tex: wgpu::Texture,
     view: wgpu::TextureView,
@@ -342,8 +344,8 @@ impl GlassRenderer {
             count: None,
         };
         let blur_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("blur"), entries: &[tex_entry(0), sampler_entry(1), uniform_entry(2, true)] });
-        let comp_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("composite"), entries: &[tex_entry(0), tex_entry(1), sampler_entry(2), uniform_entry(3, false)] });
-        let pipeline = |layout: &wgpu::BindGroupLayout, entry: &str, format: wgpu::TextureFormat| {
+        let comp_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("composite"), entries: &[tex_entry(0), tex_entry(1), sampler_entry(2), uniform_entry(3, true)] });
+        let pipeline = |layout: &wgpu::BindGroupLayout, entry: &str, format: wgpu::TextureFormat, blend| {
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(entry), bind_group_layouts: &[Some(layout)], ..Default::default() });
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(entry),
@@ -355,8 +357,7 @@ impl GlassRenderer {
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
                     entry_point: Some(entry),
-                    // No blending: the composite writes premultiplied colour over a cleared target.
-                    targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                    targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],
                     compilation_options: Default::default(),
                 }),
                 multiview_mask: None,
@@ -364,10 +365,10 @@ impl GlassRenderer {
             })
         };
         let chain_format = wgpu::TextureFormat::Rgba8Unorm;
-        let down = pipeline(&blur_layout, "fs_down", chain_format);
-        let up = pipeline(&blur_layout, "fs_up", chain_format);
-        let gauss = pipeline(&blur_layout, "fs_gauss", chain_format);
-        let comp = pipeline(&comp_layout, "fs_composite", format);
+        let down = pipeline(&blur_layout, "fs_down", chain_format, None);
+        let up = pipeline(&blur_layout, "fs_up", chain_format, None);
+        let gauss = pipeline(&blur_layout, "fs_gauss", chain_format, None);
+        let comp = pipeline(&comp_layout, "fs_composite", format, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING));
         let blur_uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("blur uniforms"),
             size: SLOT * MAX_PASSES,
@@ -376,7 +377,7 @@ impl GlassRenderer {
         });
         let comp_uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("composite uniforms"),
-            size: std::mem::size_of::<CompU>() as u64,
+            size: SLOT * 3,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -522,7 +523,14 @@ impl GlassRenderer {
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(blurred) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(sharp) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                wgpu::BindGroupEntry { binding: 3, resource: self.comp_uniforms.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &self.comp_uniforms,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(std::mem::size_of::<CompU>() as u64),
+                    }),
+                },
             ],
         }));
         self.chain_levels = levels;
@@ -587,30 +595,9 @@ impl GlassRenderer {
         }
     }
 
-    /// Draw the glass, then `quads` and `texts` over it, and present. `over`: the first quad and the first text of the
-    /// top layer (a menu): texts are drawn after the quads of their layer, so one layer's card never covers its own
-    /// texts, and everything under the top one is covered by it. False when there is nothing to draw yet
-    /// (no backdrop) or the surface is unavailable this time (minimised, occluded, lost: reconfigured for the
-    /// next call).
-    pub fn render(&mut self, glass: &GlassDraw, quads: &[Quad], texts: &[TextDraw], over: (usize, usize)) -> bool {
+    fn composite(&self, glass: &GlassDraw) -> ([f32; 4], CompU) {
         let (look, hover) = (&glass.look, &glass.hover);
-        if self.source.is_none() {
-            return false;
-        }
-        let frame = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface.configure(&self.device, &self.config);
-                return false;
-            }
-            _ => return false,
-        };
-        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("glass") });
-        self.encode_blur(&mut encoder, &look.frost);
-
         let source = self.source.as_ref().expect("source texture");
-        // The composite covers the capsule's viewport only; the rest of the (large) window stays cleared.
         let (tw, th) = (self.config.width as f32, self.config.height as f32);
         let [vx0, vy0, vw0, vh0] = glass.viewport;
         let [vx, vy] = [vx0.clamp(0.0, tw - 1.0), vy0.clamp(0.0, th - 1.0)];
@@ -644,7 +631,34 @@ impl GlassRenderer {
             blob: [look.blob[0] * dpr, -look.blob[1] * dpr, look.blob[2] * dpr, look.blob[3] * dpr],
             fx: [look.opacity.clamp(0.0, 1.0), if look.hollow { 1.0 } else { 0.0 }, look.blob_ext * dpr, hover.phase],
         };
-        self.queue.write_buffer(&self.comp_uniforms, 0, bytemuck::bytes_of(&u));
+        ([vx, vy, w, h], u)
+    }
+
+    /// Draw the dock and its flyout behind the lower UI, then the context menu behind the upper UI.
+    /// All three surfaces use the same blurred backdrop.
+    /// `over` is the first quad and text in the top UI layer. Returns false if the surface is unavailable.
+    pub fn render(&mut self, glass: &GlassDraw, popup: Option<&GlassDraw>, menu: Option<&GlassDraw>, quads: &[Quad], texts: &[TextDraw], over: (usize, usize)) -> bool {
+        if self.source.is_none() {
+            return false;
+        }
+        let frame = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                self.surface.configure(&self.device, &self.config);
+                return false;
+            }
+            _ => return false,
+        };
+        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("glass") });
+        self.encode_blur(&mut encoder, &glass.look.frost);
+        let glass_passes = [Some(glass), popup, menu].map(|draw| draw.filter(|g| g.look.opacity > 0.0).map(|g| self.composite(g)));
+        for (i, pass) in glass_passes.iter().enumerate() {
+            if let Some((_, uniforms)) = pass {
+                self.queue.write_buffer(&self.comp_uniforms, i as u64 * SLOT, bytemuck::bytes_of(uniforms));
+            }
+        }
+        let (tw, th) = (self.config.width as f32, self.config.height as f32);
         self.ui.prepare(&self.device, &self.queue, [tw, th], quads);
         self.text.prepare(&self.device, &self.queue, [self.config.width, self.config.height], texts, over.1);
         {
@@ -658,13 +672,17 @@ impl GlassRenderer {
                 })],
                 ..Default::default()
             });
-            pass.set_viewport(vx, vy, w, h, 0.0, 1.0);
-            pass.set_pipeline(&self.comp);
-            pass.set_bind_group(0, self.comp_group.as_ref(), &[]);
-            pass.draw(0..3, 0..1);
-            pass.set_viewport(0.0, 0.0, tw, th, 0.0, 1.0);
             let (split, end) = (over.0 as u32, quads.len() as u32);
-            for (layer, range) in [0..split, split..end].into_iter().enumerate() {
+            for (layer, (range, backdrops)) in [(0..split, 0..2), (split..end, 2..3)].into_iter().enumerate() {
+                pass.set_pipeline(&self.comp);
+                for i in backdrops {
+                    if let Some(([x, y, w, h], _)) = &glass_passes[i] {
+                        pass.set_viewport(*x, *y, *w, *h, 0.0, 1.0);
+                        pass.set_bind_group(0, self.comp_group.as_ref(), &[(i as u64 * SLOT) as u32]);
+                        pass.draw(0..3, 0..1);
+                    }
+                }
+                pass.set_viewport(0.0, 0.0, tw, th, 0.0, 1.0);
                 self.ui.draw(&mut pass, range);
                 self.text.draw(&mut pass, layer);
             }

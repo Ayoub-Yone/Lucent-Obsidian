@@ -1,6 +1,6 @@
 //! The dock's glass context menu (ContextMenu.tsx): localized entries and their geometry, CSS px in the window.
-//! Rows 28 px inset 6 px in a 20 px-radius panel, separators 1 px with 4 px around, at least 230 px wide; it opens
-//! above the cursor (bottom dock) toward the reading end and stays inside the window.
+//! Grouped actions and a compact edge selector. The menu opens toward the reading end of the cursor and keeps its
+//! rows inside the dock window.
 
 use lucent_core::i18n::{self, Dock, Lang};
 
@@ -82,14 +82,16 @@ pub enum Target {
     Dock,
 }
 
-pub const ROW_H: f32 = 28.0;
-pub const PAD_Y: f32 = 6.0;
-pub const ROW_INSET: f32 = 6.0;
+pub const ROW_H: f32 = 32.0;
+pub const PAD_Y: f32 = 8.0;
+pub const ROW_INSET: f32 = 8.0;
 pub const SEP_H: f32 = 9.0;
-pub const MIN_W: f32 = 230.0;
-pub const RADIUS: f32 = 20.0;
-/// Label start inside a row: 8 px padding, 16 px icon box, 8 px gap.
-pub const LABEL_X: f32 = 32.0;
+pub const MIN_W: f32 = 248.0;
+/// Label start inside a row: 8 px padding, 24 px icon tile, 8 px gap.
+pub const LABEL_X: f32 = 40.0;
+pub const LABEL_END: f32 = 10.0;
+const EDGE: f32 = 8.0;
+const CURSOR_GAP: f32 = 6.0;
 
 impl Action {
     /// One of the four bar-edge choices (drawn as one row of icons).
@@ -243,28 +245,35 @@ impl Menu {
 
     /// `below`: a top dock opens its menu under the cursor.
     pub fn placed(target: Target, entries: Vec<Entry>, label_w: f32, anchor: (f32, f32), bounds: (f32, f32), rtl: bool, below: bool) -> Menu {
-        let w = (2.0 * ROW_INSET + LABEL_X + label_w + 8.0).max(MIN_W).min(bounds.0 - 16.0);
+        let w = (2.0 * ROW_INSET + LABEL_X + label_w + LABEL_END).max(MIN_W).min(bounds.0 - 2.0 * EDGE);
         // The edge choices share one row of four cells (icons only).
         let joined = |i: usize| i > 0 && entries[i].action.is_edge() && entries[i - 1].action.is_edge();
-        let h = 2.0 * PAD_Y + entries.iter().enumerate().filter(|&(i, _)| !joined(i)).map(|(_, e)| ROW_H + if e.separator_before { SEP_H } else { 0.0 }).sum::<f32>();
+        let distinct = entries.iter().enumerate().filter(|&(i, _)| !joined(i));
+        let count = distinct.clone().count() as f32;
+        let fixed = 2.0 * PAD_Y + distinct.filter(|(_, e)| e.separator_before).count() as f32 * SEP_H;
+        let room = if below { bounds.1 - anchor.1 } else { anchor.1 } - CURSOR_GAP - EDGE;
+        let room = room.max(fixed + count * 24.0).min(bounds.1 - 2.0 * EDGE);
+        let row_h = ((room - fixed) / count.max(1.0)).clamp(0.0, ROW_H);
+        let h = fixed + count * row_h;
         let x = if rtl { anchor.0 - w } else { anchor.0 };
-        let left = x.min(bounds.0 - w - 8.0).max(8.0);
-        let top = if below { (anchor.1 + 4.0).min(bounds.1 - h - 8.0).max(8.0) } else { (anchor.1 - h - 4.0).max(8.0) };
+        let left = x.min(bounds.0 - w - EDGE).max(EDGE);
+        let y = if below { anchor.1 + CURSOR_GAP } else { anchor.1 - h - CURSOR_GAP };
+        let top = y.min(bounds.1 - h - EDGE).max(EDGE);
         let (mut rows, mut seps) = (Vec::new(), Vec::new());
         let mut y = top + PAD_Y;
         let cell = (w - 2.0 * ROW_INSET) / 4.0;
         for (i, e) in entries.iter().enumerate() {
             if joined(i) {
                 let prev: [f32; 4] = rows[i - 1];
-                rows.push([prev[0] + cell, prev[1], cell, ROW_H]);
+                rows.push([prev[0] + cell, prev[1], cell, row_h]);
                 continue;
             }
             if e.separator_before {
-                seps.push([left + 8.0, y + 4.0, w - 16.0, 1.0]);
+                seps.push([left + ROW_INSET + 4.0, y + 4.0, w - 2.0 * (ROW_INSET + 4.0), 1.0]);
                 y += SEP_H;
             }
-            rows.push([left + ROW_INSET, y, if e.action.is_edge() { cell } else { w - 2.0 * ROW_INSET }, ROW_H]);
-            y += ROW_H;
+            rows.push([left + ROW_INSET, y, if e.action.is_edge() { cell } else { w - 2.0 * ROW_INSET }, row_h]);
+            y += row_h;
         }
         Menu { target, entries, rect: [left, top, w, h], rows, seps, hover: None }
     }
@@ -313,13 +322,13 @@ mod tests {
 
     #[test]
     fn the_panel_opens_above_the_cursor_and_stays_inside() {
-        // 150 px of label still fits the 230 px minimum (12 + 32 + 150 + 8 = 202).
+        // A 150 px label fits the menu's minimum width.
         let m = Menu::new(Target::Dock, dock_entries(Lang::En), 150.0, (100.0, 260.0), (1920.0, 311.0), false);
-        assert_eq!(m.rect[2], 230.0);
-        assert_eq!(m.rect[3], 12.0 + 28.0 + 28.0 + 28.0 + 28.0 + 9.0 + 28.0);
-        assert_eq!(m.rect[1] + m.rect[3], 256.0);
+        assert_eq!(m.rect[2], MIN_W);
+        assert_eq!(m.rect[3], 2.0 * PAD_Y + 5.0 * ROW_H + SEP_H);
+        assert_eq!(m.rect[1] + m.rect[3], 260.0 - CURSOR_GAP);
         assert_eq!(m.rect[0], 100.0);
-        assert_eq!(m.rows[4][1], m.rect[1] + 6.0 + 28.0 + 28.0 + 28.0 + 28.0 + 9.0);
+        assert_eq!(m.rows[4][1], m.rect[1] + PAD_Y + 4.0 * ROW_H + SEP_H);
         assert_eq!(m.row_at((150.0, m.rows[4][1] + 3.0)), Some(4));
         assert!(m.row_at((150.0, m.seps[0][1])).is_none(), "separators are not rows");
         // Right to left: opens toward the left; near the edge it is pushed back inside.
@@ -327,6 +336,18 @@ mod tests {
         assert_eq!(rtl.rect[0] + rtl.rect[2], 1000.0);
         let edge = Menu::new(Target::Dock, dock_entries(Lang::En), 150.0, (1900.0, 20.0), (1920.0, 311.0), false);
         assert_eq!((edge.rect[0] + edge.rect[2], edge.rect[1]), (1912.0, 8.0));
+    }
+
+    #[test]
+    fn a_tall_context_menu_keeps_every_row_inside_the_window() {
+        let mut entries = widget_entries(Lang::En, "Remove Image", Some(true), false);
+        entries.splice(4..4, position_entries(Lang::En, "bottom"));
+        let m = Menu::placed(Target::Widget(0), entries, 360.0, (390.0, 230.0), (400.0, 270.0), true, false);
+        assert!(m.rect[0] >= EDGE && m.rect[0] + m.rect[2] <= 400.0 - EDGE);
+        assert!(m.rect[1] >= EDGE && m.rect[1] + m.rect[3] <= 270.0 - EDGE);
+        let last = m.rows.last().unwrap();
+        assert!(last[3] < ROW_H);
+        assert_eq!(m.row_at((last[0] + last[2] / 2.0, last[1] + last[3] / 2.0)), Some(m.entries.len() - 1));
     }
 }
 

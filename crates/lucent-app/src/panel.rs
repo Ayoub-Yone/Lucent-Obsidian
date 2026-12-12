@@ -84,6 +84,8 @@ pub struct Panel {
     lum: f32,
     /// Deep matte frost over the live desktop (Settings, System Settings style): heavy blur, no lens refraction.
     pub matte: bool,
+    /// Floating widgets use the dock's refraction, glass tint and transparent material.
+    pub dock_material: bool,
 }
 
 impl Panel {
@@ -124,6 +126,7 @@ impl Panel {
         let renderer = GlassRenderer::new(&gpu, surface, 64, 64, lang.code())?;
         let mut panel = Panel {
             matte: false,
+            dock_material: false,
             scale: window.scale_factor(),
             window,
             hwnd,
@@ -418,12 +421,12 @@ impl Panel {
         let (vw, vh) = (win.0 * s * self.zoom, win.1 * s * self.zoom);
         let viewport = [(win.0 * s - vw) / 2.0, (win.1 * s - vh) / 2.0, vw, vh];
         let glass = GlassDraw { look, hover: Hover::default(), viewport, inner: self.inner };
-        let scene = crate::scene_hash(&glass, &p.quads, &p.texts);
+        let scene = crate::scene_hash(&glass, None, None, &p.quads, &p.texts);
         if self.shown && (self.dirty || scene != self.last_scene) {
             self.dirty = false;
             self.last_scene = scene;
             self.window.pre_present_notify();
-            self.renderer.render(&glass, &p.quads, &p.texts, (p.quads.len(), p.texts.len()));
+            self.renderer.render(&glass, None, None, &p.quads, &p.texts, (p.quads.len(), p.texts.len()));
         }
         out
     }
@@ -444,9 +447,17 @@ impl Panel {
         if let (true, Some(p)) = (live, &self.ambient) {
             crate::dock::music_veil(&mut frost, p);
         }
+        if self.dock_material {
+            frost.refraction *= style.settings.glass_refraction as f32;
+        }
         if !live {
             frost.pure = 1.0;
         }
+        let tint = if live && self.dock_material && self.ambient.is_none() {
+            crate::ui::theme::tint_palette(&style.settings.glass_tint)
+        } else {
+            None
+        };
         Look {
             frost,
             radius: self.radius,
@@ -456,13 +467,11 @@ impl Panel {
             body: self.body.unwrap_or([t.surface[0], t.surface[1], t.surface[2]]),
             bulge: 0.0,
             edge_dir: 1.0,
-            ambient: self.ambient.unwrap_or([[1.0; 3]; 3]),
-            // No ambient mix: the shader would paint a cover-coloured glow outside the card (the panel tints itself).
-            ambient_mix: 0.0,
-            // Live glass takes the cover's colours, like the dock's « Ambiance Musique ».
-            tint_fill: if live { self.ambient.as_ref().map_or(0.0, crate::dock::music_tint) } else { 0.0 },
+            ambient: self.ambient.or(tint).unwrap_or([[1.0; 3]; 3]),
+            ambient_mix: if tint.is_some() { 1.0 } else { 0.0 },
+            tint_fill: if tint.is_some() { 1.0 } else if live { self.ambient.as_ref().map_or(0.0, crate::dock::music_tint) } else { 0.0 },
             opacity: self.opacity,
-            hollow: false,
+            hollow: self.dock_material && t.id == "transparent",
             blob: [0.0; 4],
             blob_ext: 0.0,
             reach: 0.0,
