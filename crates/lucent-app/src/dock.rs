@@ -7,10 +7,12 @@
 //! a swapchain resize. Every item glides to its slot (exponential spring); the capsule width follows the row.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use lucent_core::i18n::{self, Dock as Str, Lang};
 use lucent_core::storage::settings::Settings;
 use lucent_core::win32::apps_enum::AppEntry;
+use lucent_core::dock_sounds::Action as DockSound;
 use lucent_render::{Hover, Quad, Text, TextDraw, TextStyle};
 
 use crate::hover::Droplet;
@@ -337,6 +339,8 @@ pub struct Dock {
     /// Window size, CSS px.
     window: (f32, f32),
     cursor: (f32, f32),
+    last_scroll_sound: Option<Instant>,
+    last_hover_sound: Option<Instant>,
     /// The wheel over an app icon: last volume sent (pid, %, when) and the last notch (fast spins).
     app_vol: Option<(u32, f64, std::time::Instant, String)>,
     app_vol_wheel: Option<std::time::Instant>,
@@ -521,6 +525,8 @@ impl Dock {
             menu: None,
             window: (1.0, 1.0),
             cursor: (-1.0e4, -1.0e4),
+            last_scroll_sound: None,
+            last_hover_sound: None,
             app_vol: None,
             app_vol_wheel: None,
             pill_w: 0.0,
@@ -721,7 +727,14 @@ impl Dock {
                     break;
                 }
             }
-            self.scroll[k] = (self.scroll[k] - lines * 60.0).clamp(0.0, self.max_scroll(k));
+            let previous = self.scroll[k];
+            self.scroll[k] = (previous - lines * 60.0).clamp(0.0, self.max_scroll(k));
+            if self.settings.dock_sounds.volume > 0
+                && self.scroll[k] != previous
+                && sound_ready(&mut self.last_scroll_sound, Duration::from_millis(80))
+            {
+                self.widgets.push_act(Act::DockSound(DockSound::Scroll));
+            }
             return;
         }
         self.widgets.input.wheel += lines;
@@ -962,7 +975,7 @@ impl Dock {
     /// The window a left press on an app icon would activate (its genie snapshot can start on the press).
     pub fn pressed_window(&self) -> Option<i64> {
         let Some(Press { key: Some(Key::App(id)), button: Button::Left, .. }) = &self.press else { return None };
-        match self.click_target(id)? {
+        match self.click_target(id)?.0 {
             Command::Activate(h) => Some(h),
             _ => None,
         }
@@ -2089,6 +2102,7 @@ impl Dock {
 
     pub fn pointer_move(&mut self, p: (f32, f32)) {
         let p = self.unfold(p);
+        let previous = self.cursor;
         self.cursor = p;
         self.widgets.input.cursor = p;
         if let Some((k, off)) = self.sbar {
@@ -2245,6 +2259,23 @@ impl Dock {
         }
         if let Some(d) = &mut self.drag {
             d.x = rel;
+        }
+
+        // Compare both points against the same layout. Scrolling or animating icons under a still pointer is silent.
+        if self.settings.dock_sounds.volume > 0
+            && p != previous
+            && self.slide_target == 0.0
+            && !self.holds_pointer()
+            && self.menu.is_none()
+            && !self.widgets.flyout_rect().is_some_and(|r| inside(r, p))
+        {
+            let target = self.key_at(p);
+            if matches!(target, Some(Key::App(_)))
+                && self.key_at(previous) != target
+                && sound_ready(&mut self.last_hover_sound, Duration::from_millis(48))
+            {
+                self.widgets.push_act(Act::DockSound(DockSound::Hover));
+            }
         }
     }
 
@@ -2487,7 +2518,12 @@ impl Dock {
             }
             self.close_preview();
             // A minimized window comes back out of its icon (genie); a shown one is brought to the front.
-            return Some(if item.minimized { Command::Activate(item.hwnd) } else { Command::Focus(item.hwnd) });
+            return Some(if item.minimized {
+                self.widgets.push_act(Act::DockSound(DockSound::Restore));
+                Command::Activate(item.hwnd)
+            } else {
+                Command::Focus(item.hwnd)
+            });
         }
         if let Some(menu) = &self.menu {
             if menu.contains(p) {
@@ -2602,7 +2638,11 @@ impl Dock {
             Key::App(id) => {
                 self.close_preview();
                 self.hover_app = None;
-                self.click_target(&id)
+                let (command, sound) = self.click_target(&id)?;
+                if self.settings.dock_sounds.volume > 0 {
+                    self.widgets.push_act(Act::DockSound(sound));
+                }
+                Some(command)
             }
             Key::Desktop => Some(Command::ShowDesktop),
             // Widgets answer their own clicks (immediate mode, next frame).
@@ -2610,15 +2650,21 @@ impl Dock {
         }
     }
 
-    /// What a left click on `id`'s icon does.
-    fn click_target(&self, id: &str) -> Option<Command> {
+    /// Route a dock click to the more specific sound when it toggles a window.
+    fn click_target(&self, id: &str) -> Option<(Command, DockSound)> {
         let app = self.apps.iter().find(|a| a.id == id)?;
-        if app.windows.is_empty() {
-            return app.launch_path.clone().map(Command::Launch);
-        }
-        // The focused window (minimizes), else the first one still on screen, else the first (restores).
-        let w = app.windows.iter().find(|w| w.is_active).or_else(|| app.windows.iter().find(|w| !w.is_minimized)).unwrap_or(&app.windows[0]);
-        Some(Command::Activate(w.hwnd))
+        let (command, sound) = if app.windows.is_empty() {
+            (Command::Launch(app.launch_path.clone()?), DockSound::Click)
+        } else {
+            let w = app.windows.iter().find(|w| w.is_active)
+                .or_else(|| app.windows.iter().find(|w| !w.is_minimized))
+                .unwrap_or(&app.windows[0]);
+            let sound = if w.is_minimized { DockSound::Restore }
+                else if w.is_active { DockSound::Minimize }
+                else { DockSound::Click };
+            (Command::Activate(w.hwnd), sound)
+        };
+        Some((command, sound))
     }
 
     /// The glass menu for a widget's own popup (`Act::TrayMenu`, `Act::PowerMenu`), at the cursor, over its flyout.
@@ -2701,6 +2747,7 @@ impl Dock {
         let style = TextStyle { size: MENU_FONT * s, weight: 400, icons: false };
         let label_w = entries.iter().map(|e| m.measure(e.label, style)[0] / s).fold(0.0, f32::max);
         self.menu = Some(Menu::placed(target, entries, label_w, at, self.window, self.rtl(), self.top()));
+        self.widgets.push_act(Act::DockSound(DockSound::ContextMenu));
     }
 
     /// Take widget `k` off the bar: its drop melts out of the capsule while the slot closes, then main.rs drops it
@@ -2999,6 +3046,15 @@ pub fn brand_glyph(r: [f32; 4], ink: [f32; 4], a: f32) -> [Quad; 3] {
     ]
 }
 
+fn sound_ready(last: &mut Option<Instant>, interval: Duration) -> bool {
+    let now = Instant::now();
+    if last.is_some_and(|at| now.saturating_duration_since(at) < interval) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
 /// The body `settings` paint the capsule with (live capture only where the theme wants it and Windows allows it).
 pub fn body_of(settings: &Settings, live_ok: bool) -> Body {
     match theme::theme(&settings.theme, &settings.accent).body {
@@ -3057,6 +3113,89 @@ mod tests {
         d.pointer_move(p);
         d.pointer_down(b, p);
         d.pointer_up(b, p, &mut Fixed, 1.0)
+    }
+
+    fn played_sounds(d: &mut Dock) -> Vec<DockSound> {
+        d.frame(1.0 / 60.0, &mut Fixed, 1.0)
+            .acts
+            .into_iter()
+            .filter_map(|act| match act {
+                Act::DockSound(sound) => Some(sound),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dock_sound_for_click_and_hover_is_independent() {
+        let mut d = dock(Lang::En);
+        let a = centre(&d, "a");
+        d.pointer_move(a);
+        d.pointer_move(a);
+        assert_eq!(played_sounds(&mut d), vec![DockSound::Hover]);
+
+        d.last_hover_sound = None;
+        let b = centre(&d, "b");
+        assert_eq!(click(&mut d, Button::Left, b), Some(Command::Activate(7)));
+        assert_eq!(played_sounds(&mut d), vec![DockSound::Hover, DockSound::Minimize]);
+
+        d.last_hover_sound = None;
+        let a = centre(&d, "a");
+        assert_eq!(click(&mut d, Button::Left, a), Some(Command::Launch("a.lnk".into())));
+        assert_eq!(played_sounds(&mut d), vec![DockSound::Hover, DockSound::Click]);
+
+        d.settings.dock_sounds.volume = 0;
+        d.last_hover_sound = None;
+        assert_eq!(click(&mut d, Button::Left, b), Some(Command::Activate(7)));
+        assert!(played_sounds(&mut d).is_empty());
+    }
+
+    #[test]
+    fn dock_sound_uses_only_the_specific_window_or_start_action() {
+        let mut d = dock(Lang::En);
+        let b = centre(&d, "b");
+        d.cursor = b;
+        assert_eq!(click(&mut d, Button::Left, b), Some(Command::Activate(7)));
+        assert_eq!(played_sounds(&mut d), vec![DockSound::Minimize]);
+
+        d.apps[1].windows[0].is_active = false;
+        d.apps[1].windows[0].is_minimized = true;
+        let b = centre(&d, "b");
+        assert_eq!(click(&mut d, Button::Left, b), Some(Command::Activate(7)));
+        assert_eq!(played_sounds(&mut d), vec![DockSound::Restore]);
+
+        assert!(d.toggle_start());
+        assert_eq!(played_sounds(&mut d), vec![DockSound::StartOpen]);
+        assert!(d.dismiss());
+        assert_eq!(played_sounds(&mut d), vec![DockSound::StartClose]);
+    }
+
+    #[test]
+    fn dock_scroll_sound_requires_movement_and_is_rate_limited() {
+        let mut d = dock(Lang::En);
+        d.cursor = centre(&d, "a");
+        let width = d.pill()[2];
+        d.views[0] = Some((0.0, width, 120.0));
+
+        // The first notch is already at the edge, the next two both move the strip.
+        d.wheel(1.0);
+        assert!(d.last_scroll_sound.is_none());
+        let pointer = d.cursor;
+        d.wheel(-1.0);
+        d.pointer_move(pointer);
+        d.wheel(-1.0);
+        assert_eq!(d.scroll[0], 120.0);
+        assert_eq!(played_sounds(&mut d), vec![DockSound::Scroll]);
+
+        d.views[0] = Some((0.0, width, 120.0));
+        d.scroll[0] = 120.0;
+        d.last_scroll_sound = None;
+        d.wheel(-1.0);
+        assert!(d.last_scroll_sound.is_none());
+        d.settings.dock_sounds.volume = 0;
+        d.wheel(1.0);
+        assert_eq!(d.scroll[0], 60.0);
+        assert!(played_sounds(&mut d).is_empty());
     }
 
     #[test]

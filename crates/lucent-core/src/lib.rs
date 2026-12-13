@@ -6,6 +6,7 @@
 
 pub mod automations;
 pub mod diagnostics;
+pub mod dock_sounds;
 pub mod events;
 pub mod graphics;
 pub mod host;

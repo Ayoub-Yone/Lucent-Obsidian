@@ -621,6 +621,10 @@ const en = {
   "settings.taskbar.hintKeep": "Left untouched",
 
   "settings.keysNotice": "Keys are encrypted with Windows DPAPI for your user account and never leave this PC except to the provider you configure.",
+  "settings.dockSounds": "Interaction sounds",
+  "settings.dockVolume": "Master volume",
+  "settings.dockTheme": "Sound theme",
+  "settings.dockPreview": "Preview theme",
   "settings.aiLimits": "AI usage limits",
   "settings.localCli": "Use local CLI credentials",
   "settings.localCliHint": "Read the sign-ins of Claude Code (~/.claude), Codex (~/.codex) and Gemini CLI (~/.gemini) when no key is set",
@@ -1659,6 +1663,10 @@ const fr: Dictionary = {
   "settings.taskbar.hintKeep": "Laissée telle quelle",
 
   "settings.keysNotice": "Les clés sont chiffrées avec Windows DPAPI pour votre compte utilisateur et ne quittent jamais ce PC, sauf vers le service que vous configurez.",
+  "settings.dockSounds": "Sons d’interaction",
+  "settings.dockVolume": "Volume général",
+  "settings.dockTheme": "Thème sonore",
+  "settings.dockPreview": "Écouter le thème",
   "settings.aiLimits": "Limites d'utilisation IA",
   "settings.localCli": "Utiliser les identifiants CLI locaux",
   "settings.localCliHint": "Lit les connexions de Claude Code (~/.claude), Codex (~/.codex) et Gemini CLI (~/.gemini) lorsqu'aucune clé n'est définie",

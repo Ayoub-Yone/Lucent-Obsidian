@@ -197,6 +197,7 @@ pub struct Settings {
     pub theme: String,
     pub size: String,
     pub position: String,
+    pub dock_sounds: crate::dock_sounds::DockSounds,
     pub monitor: Option<String>,
     /// The screen was picked in Settings › Dock: the dock stays there instead of following the cursor to another
     /// screen's edge (auto-hide then reacts on that screen only). Off: it follows, as before.
@@ -369,6 +370,7 @@ impl Default for Settings {
             theme: "beige".into(), // the Lucent icon colour; a new install starts in Lucent, not the WinGlass glass
             size: "medium".into(),
             position: "bottom".into(),
+            dock_sounds: crate::dock_sounds::DockSounds::default(),
             monitor: None,
             monitor_pinned: false,
             taskbar_mode: "completely_hidden".into(),
@@ -484,7 +486,9 @@ impl Settings {
         // `#[serde(default)]` fills a missing `schema` with the current one, so read it raw.
         let raw = serde_json::from_str::<serde_json::Value>(json).ok();
         let stored = raw.as_ref().and_then(|v| v.get("schema").and_then(|s| s.as_u64())).unwrap_or(1) as u32;
-        let migrated = stored < SCHEMA;
+        let mut migrated = stored < SCHEMA;
+        migrated |= settings.dock_sounds.migrate_preset();
+        settings.dock_sounds.volume = settings.dock_sounds.volume.min(100);
         // The old « Bannière large » flag became a free width; it showed at about 2.5 tiles.
         if raw.as_ref().is_some_and(|v| v.get("startButtonWide") == Some(&serde_json::Value::Bool(true)) && v.get("startButtonWidth").is_none()) {
             settings.start_button_width = 2.5;
