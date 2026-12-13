@@ -662,7 +662,7 @@ fn overlap(a: &RECT, b: &RECT) -> i64 {
 
 impl Capture {
     fn create(target: &RECT) -> Result<Capture, String> {
-        let (adapter, output, desc) = find_output(target).ok_or("no DXGI output under the dock")?;
+        let (adapter, output, desc) = find_output(target).ok_or_else(|| format!("no DXGI output under the dock ({},{},{},{})", target.left, target.top, target.right, target.bottom))?;
         if desc.Rotation != DXGI_MODE_ROTATION_IDENTITY && desc.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED {
             return Err("rotated displays are not supported by liquid glass".into());
         }
@@ -912,6 +912,7 @@ pub fn start(sink: Sink) {
             let mut capture: Option<Capture> = None;
             let mut last_panel = Instant::now() - PANEL_MIN_INTERVAL;
             let mut failures = 0u32;
+            let mut forced_timeouts = 0u32;
             loop {
                 let (dock, panel) = targets();
                 let Some(anchor) = dock.or(panel) else {
@@ -937,15 +938,27 @@ pub fn start(sink: Sink) {
                     match Capture::create(&anchor) {
                         Ok(c) => {
                             capture = Some(c);
+                            forced_timeouts = 0;
                             FORCE_FULL.store(true, Ordering::SeqCst);
                             PANEL_FORCE.store(true, Ordering::SeqCst);
                             set_status("running");
                         }
                         Err(err) => {
+                            if failures == 0 {
+                                crate::win32::exit_log(&format!("dxgi: create failed ({},{},{},{}): {err}", anchor.left, anchor.top, anchor.right, anchor.bottom));
+                            }
                             set_status(&format!("error: {err}"));
                             capture = None;
                             failures += 1;
-                            std::thread::sleep(backoff(failures).max(Duration::from_millis(1000)));
+                            let wait = backoff(failures).max(Duration::from_millis(1000));
+                            let mut guard = WAKE.0.lock();
+                            let t = targets();
+                            if t.0 == dock && t.1 == panel {
+                                WAKE.1.wait_for(&mut guard, wait);
+                            }
+                            if targets() != (dock, panel) {
+                                failures = 0;
+                            }
                             continue;
                         }
                     }
@@ -990,22 +1003,32 @@ pub fn start(sink: Sink) {
                     continue;
                 }
                 let forced = dock_force || panel_force;
-                let timeout = if forced { 100 } else { ACQUIRE_TIMEOUT_MS };
+                let timeout = if forced && forced_timeouts == 0 { 100 } else { ACQUIRE_TIMEOUT_MS };
                 match unsafe { cap.duplication.AcquireNextFrame(timeout, &mut info, &mut resource) } {
-                    Ok(()) => failures = 0,
+                    Ok(()) => {
+                        failures = 0;
+                        forced_timeouts = 0;
+                    }
                     Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                         // Static desktop: the frame held is still current, republished if the new pill fits in it.
                         // (Snapshot mode needs its real capture: the exclusion flips around it.)
                         if dock_force && !panel_force && !SNAPSHOT.load(Ordering::SeqCst) {
                             if let Some(seq) = cap.dock_read.zip(dock_region).and_then(|(read, (_, pill))| republish(&LATEST, &read, &pill)) {
                                 FORCE_FULL.store(false, Ordering::SeqCst);
+                                forced_timeouts = 0;
                                 notify("dock", "glass:frame", seq);
                                 continue;
                             }
                         }
                         if forced {
-                            capture = None;
-                            std::thread::sleep(Duration::from_millis(50));
+                            forced_timeouts += 1;
+                            if forced_timeouts >= 2 {
+                                forced_timeouts = 0;
+                                capture = None;
+                                std::thread::sleep(Duration::from_millis(150));
+                            }
+                        } else {
+                            forced_timeouts = 0;
                         }
                         continue;
                     }

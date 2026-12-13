@@ -778,6 +778,16 @@ impl Bar {
             return;
         }
         let target = Self::rect_of(self.to_screen(self.dock.screen_target_pill()));
+        let m = self.monitor_rect;
+        if target.right <= target.left
+            || target.bottom <= target.top
+            || target.right <= m.left
+            || target.left >= m.right
+            || target.bottom <= m.top
+            || target.top >= m.bottom
+        {
+            return;
+        }
         if self.capture_rect != Some(target) {
             self.capture_rect = Some(target);
             if self.main() {
