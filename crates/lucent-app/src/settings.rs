@@ -182,6 +182,8 @@ pub fn tab_label(lang: Lang, tab: Tab) -> &'static str {
 enum Label {
     Key(&'static str),
     Native(Text),
+    /// Inline bilingual text (French, English) for built-in settings rows.
+    Bi(&'static str, &'static str),
     /// Proper names (accounts, brands).
     Raw(&'static str),
     /// « Clock {n} ».
@@ -200,6 +202,7 @@ impl Label {
         match self {
             Label::Key(k) => tr(lang, k).to_string(),
             Label::Native(t) => native(lang, t).to_string(),
+            Label::Bi(fr, en) => lucent_core::i18n::bi(lang, fr, en).to_string(),
             Label::Raw(s) => s.to_string(),
             Label::Clock(n) => ui_fill(lang, "settings.clockN", &[("n", &(n + 1).to_string())]),
             Label::Discord => discord_label(lang).to_string(),
@@ -283,6 +286,7 @@ enum Cmd {
     ResetHistory,
     Url(&'static str),
     DataFolder,
+    OpenThemeJson,
     StartImage,
     ResetStartImage,
     /// Delete a stored secret.
@@ -984,6 +988,30 @@ fn build() -> Table {
     b.row(Label::None, None, Ctl::Custom(Custom::Screens));
     b.sec(K("settings.glassCard"), None);
     b.row(K("settings.glassStyle"), Some("settings.glassStyleHint"), seg(&STYLE_IDS, |s| style_of(s).unwrap_or_default().into(), apply_style, |l, v| dk(l, &format!("style.{v}"), if v == "aura" { "Aura" } else { v })));
+    // Liquid Glass shader presets plus optional `%APPDATA%\lucent-obsidian\theme.json` hot-reload file.
+    b.row(
+        Label::Bi("Préréglage du verre", "Glass theme preset"),
+        None,
+        seg(
+            &lucent_core::storage::theme_override::PRESET_IDS,
+            |s| s.theme_preset.clone(),
+            |s, v| s.theme_preset = v.into(),
+            |l, v| {
+                match v {
+                    "frosted-light" => lucent_core::i18n::bi(l, "Givré clair", "Frosted Light"),
+                    "crystal-clear" => lucent_core::i18n::bi(l, "Cristal clair", "Crystal Clear"),
+                    "midnight" => lucent_core::i18n::bi(l, "Minuit", "Midnight"),
+                    _ => lucent_core::i18n::bi(l, "Obsidian par défaut", "Obsidian Default"),
+                }
+                .into()
+            },
+        ),
+    );
+    b.row(
+        Label::Bi("Thème avancé (theme.json)", "Advanced overrides (theme.json)"),
+        None,
+        Ctl::Actions(&[(Label::Bi("Ouvrir theme.json", "Open theme.json"), Cmd::OpenThemeJson)]),
+    );
     b.row(
         K("settings.surface"),
         Some("settings.surfaceDesc"),
@@ -1379,6 +1407,8 @@ pub enum Do {
     Test(&'static str),
     /// A recipe's layout, to save and load.
     Layout(Vec<Item>),
+    /// Create `%APPDATA%\lucent-obsidian\theme.json` if missing and open it for live editing.
+    OpenThemeJson,
     /// « Install and restart »: the verified installer.
     Install(std::path::PathBuf),
 }
@@ -2434,6 +2464,7 @@ impl State {
             Cmd::ResetHistory => p.cmds.push(Do::ResetHistory),
             Cmd::Url(u) => p.acts.push(Act::Open(u.into())),
             Cmd::DataFolder => p.acts.push(Act::Open(data_dir())),
+            Cmd::OpenThemeJson => p.cmds.push(Do::OpenThemeJson),
             Cmd::StartImage => p.acts.push(Act::StartImage(self.hwnd, tr(lang, "startbtn.change").trim_end_matches('…').to_string())),
             Cmd::ResetStartImage => {
                 if s.start_button_image_path.take().is_some() {

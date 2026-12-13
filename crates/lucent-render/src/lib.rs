@@ -684,7 +684,8 @@ impl GlassRenderer {
             inner: [ix / sw, (iy + ih) / sh, iw / sw, -ih / sh],
             tint: [f.tint_rgb[0], f.tint_rgb[1], f.tint_rgb[2], f.tint],
             body: [look.body[0], look.body[1], look.body[2], f.pure],
-            amb: [[a[0][0], a[0][1], a[0][2], 0.0], [a[1][0], a[1][1], a[1][2], 0.0], [a[2][0], a[2][1], a[2][2], 0.0]],
+            // Pack calibrated rim_width (0.5..=4.0 logical px) into amb[0][3] while preserving CompU size and layout.
+            amb: [[a[0][0], a[0][1], a[0][2], f.rim_width.clamp(0.5, 4.0)], [a[1][0], a[1][1], a[1][2], 0.0], [a[2][0], a[2][1], a[2][2], 0.0]],
             p0: [look.radius * dpr, dpr, f.refraction * dpr, f.clarity],
             p1: [f.rim, f.vibrancy, look.lum.max(0.0), hover.active * look.bulge],
             p2: [(hover.x + look.pad) * dpr, hover.y, hover.vel, hover.radius * dpr],

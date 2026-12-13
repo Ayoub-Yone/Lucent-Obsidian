@@ -1,7 +1,10 @@
 //! Theme colours and size presets, ported from src/engine/ThemeEngine.ts (`THEMES`, `matte`, `SIZES`,
 //! `GLASS_TINTS`). Colours are straight sRGB (gamma) with alpha, like the CSS values they come from.
 
-use lucent_render::Rgba;
+use std::sync::{OnceLock, RwLock};
+
+use lucent_core::storage::theme_override::{self, ResolvedTheme, ThemeOverride};
+use lucent_render::{Frost, Rgba};
 
 pub const fn rgba(r: u8, g: u8, b: u8, a: f32) -> Rgba {
     [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, a]
@@ -291,6 +294,60 @@ pub fn size(id: &str) -> Size {
         _ => (48.0, 5.0, 10.0, 6.0, 30.0, 13.0, 11.0),
     };
     Size { height, padding, pad_x, gap, icon, font, small, extra: 0.0 }
+}
+
+// Process-wide cache of `%APPDATA%\lucent-obsidian\theme.json` so rendering never touches disk per frame.
+fn override_store() -> &'static RwLock<ThemeOverride> {
+    static STORE: OnceLock<RwLock<ThemeOverride>> = OnceLock::new();
+    STORE.get_or_init(|| RwLock::new(ThemeOverride::default()))
+}
+
+/// Reloads `%APPDATA%\lucent-obsidian\theme.json` from disk into memory.
+pub fn reload_theme_override() {
+    let ov = theme_override::load_override();
+    if let Ok(mut guard) = override_store().write() {
+        *guard = ov;
+    }
+}
+
+/// Resolves the active preset + `theme.json` overrides with clamped values.
+pub fn current_resolved(settings_preset: &str) -> ResolvedTheme {
+    override_store().read().map(|g| g.resolve(settings_preset)).unwrap_or_else(|_| ThemeOverride::default().resolve(settings_preset))
+}
+
+/// Applies preset and `theme.json` overrides plus `bar_outline` onto a calibrated `Frost` configuration.
+pub fn apply_theme_override(frost: &mut Frost, r: &ResolvedTheme, bar_outline: bool) {
+    if (r.blur_intensity - 1.0).abs() > 1e-4 {
+        let base_radius = frost.offset * 2f32.powi(frost.levels as i32);
+        let radius = (base_radius * r.blur_intensity).clamp(0.5, 220.0);
+        frost.levels = (radius / 3.0).log2().ceil().clamp(2.0, 6.0) as u32;
+        frost.offset = radius / 2f32.powi(frost.levels as i32);
+        frost.gauss = (frost.gauss * r.blur_intensity).clamp(0.0, 12.0);
+    }
+    if let Some(rgb) = r.tint_rgb {
+        frost.tint_rgb = rgb;
+    }
+    if let Some(alpha) = r.tint_alpha {
+        frost.tint = alpha.clamp(0.0, 0.85);
+    }
+    frost.rim_width = r.rim_width.clamp(0.5, 4.0);
+    frost.rim = if bar_outline {
+        (frost.rim * r.rim_brightness).clamp(0.0, 4.0)
+    } else {
+        // Respect Settings::bar_outline by silencing specular edge highlights completely when off.
+        0.0
+    };
+}
+
+/// Applies the spacing scale factor cleanly to padding and gaps without distorting bar height.
+pub fn scaled_size(mut s: Size, scale: f32) -> Size {
+    let k = if scale.is_finite() { scale.clamp(0.5, 2.0) } else { 1.0 };
+    if (k - 1.0).abs() > 1e-4 {
+        s.padding = (s.padding * k).round();
+        s.pad_x = (s.pad_x * k).round();
+        s.gap = (s.gap * k).round();
+    }
+    s
 }
 
 /// `GLASS_TINTS[tint]` as three sRGB colours; None for « clear ».

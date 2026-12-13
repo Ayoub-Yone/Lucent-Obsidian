@@ -291,8 +291,9 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
 
     let top = smoothstep(0.0, 0.95, n.y);
     let bottom = smoothstep(0.25, 0.9, -n.y);
-    // Layer 1: crisp 1px Fresnel edge, brightest on top.
-    let fresnel = smoothstep(-1.0 * dpr, 0.0, d) * (1.0 - smoothstep(0.0, 0.6 * dpr, d));
+    // Layer 1: crisp Fresnel edge scaled by configurable rim width (`cu.amb0.w`), brightest on top.
+    let rimW = max(cu.amb0.w, 0.5) * dpr;
+    let fresnel = smoothstep(-rimW, 0.0, d) * (1.0 - smoothstep(0.0, 0.6 * dpr, d));
     col = mix(col, hl, min(fresnel * max(u_rim(), dropW) * (0.18 + 0.34 * top + 0.12 * bottom) * (1.0 + 1.6 * dropW), 1.0));
     // Definition line just inside the rim, only over bright desktops.
     let defLine = smoothstep(-2.4 * dpr, -1.6 * dpr, d) * (1.0 - smoothstep(-1.2 * dpr, -0.8 * dpr, d));
