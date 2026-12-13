@@ -31,6 +31,8 @@ use crate::widgets::caret::Caret;
 use crate::widgets::ui::{KeyIn, Ui, glyph, inside};
 use crate::widgets::{Act, Data, Item, Need};
 
+mod workspace_editor;
+
 const W: f32 = 1000.0;
 const H: f32 = 680.0;
 const RADIUS: f32 = 26.0;
@@ -180,6 +182,8 @@ pub fn tab_label(lang: Lang, tab: Tab) -> &'static str {
 
 #[derive(Clone, Copy, Debug)]
 enum Label {
+    ScreenHide,
+    Workspaces,
     Key(&'static str),
     Native(Text),
     /// Proper names (accounts, brands).
@@ -198,6 +202,8 @@ enum Label {
 impl Label {
     fn text(self, lang: Lang) -> String {
         match self {
+            Label::Workspaces => lucent_core::i18n::bi(lang, "Espaces de travail", "Workspaces").to_owned(),
+            Label::ScreenHide => lucent_core::i18n::bi(lang, "Masquer cette barre", "Hide this bar").to_owned(),
             Label::Key(k) => tr(lang, k).to_string(),
             Label::Native(t) => native(lang, t).to_string(),
             Label::Raw(s) => s.to_string(),
@@ -291,6 +297,7 @@ enum Cmd {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Custom {
+    Workspaces,
     Modules,
     Recipes,
     Weather,
@@ -894,6 +901,26 @@ fn build() -> Table {
     b.row(K("settings.glassAllMonitors"), Some("settings.glassAllMonitorsHint"), toggle!(glass_all_monitors)).show = |s| s.dock_all_monitors;
     b.row(K("settings.hideFullscreen"), Some("settings.hideFullscreenHint"), toggle!(hide_on_fullscreen));
     b.row(K("settings.hideMaximized"), None, toggle!(hide_on_maximized));
+    b.row(
+        Label::ScreenHide,
+        None,
+        seg(
+            &["follow", "never", "fullscreen", "maximized", "game", "immersive"],
+            |s| s.screen_hide.key().into(),
+            |s, v| s.screen_hide = lucent_core::storage::settings::ScreenHide::parse(v),
+            |lang, key| {
+                use lucent_core::i18n::bi;
+                match key {
+                    "never" => bi(lang, "Jamais", "Never"),
+                    "fullscreen" => bi(lang, "Plein écran", "Fullscreen"),
+                    "maximized" => bi(lang, "Fenêtre agrandie", "Maximized"),
+                    "game" => bi(lang, "Jeu", "Game"),
+                    "immersive" => bi(lang, "Jeu ou plein écran", "Game or fullscreen"),
+                    _ => bi(lang, "Réglages communs", "Follow shared settings"),
+                }.into()
+            },
+        ),
+    ).show = |s| s.bars_per_screen;
     b.row(K("settings.keepOtherScreens"), Some("settings.keepOtherScreensHint"), toggle!(keep_other_screens)).show = |s| s.dock_all_monitors && (s.hide_on_fullscreen || s.game_mode);
     b.row(K("settings.macosWindowAnimation"), Some("settings.macosWindowAnimationHint"), toggle!(macos_window_animation));
     b.row(
@@ -1218,6 +1245,8 @@ fn build() -> Table {
 
     // ------------------------------------------------ Automations & shortcuts
     b.tab = Tab::Automations;
+    b.sec(Label::Workspaces, None);
+    b.row(Label::None, None, Ctl::Custom(Custom::Workspaces));
     b.sec(K("settings.rule1"), Some("settings.rule1Desc"));
     b.row(K("common.enabled"), None, Ctl::Rule("preMeetingPause", |s| s.automations.pre_meeting_pause.enabled, |s, v| s.automations.pre_meeting_pause.enabled = v));
     b.row(K("settings.minutesBefore"), None, Ctl::Text(number!("2", 0, 120, u32, automations.pre_meeting_pause.minutes)));
@@ -1368,6 +1397,9 @@ struct Ctx<'a> {
 
 /// What a frame of Settings asked of the app.
 pub enum Do {
+    Workspace(crate::widgets::act::ProfileOp),
+    Rules(lucent_core::storage::workspaces::Rules),
+    WorkspaceFile(bool),
     /// Appearance now edits this bar (0 = all bars).
     Target(usize),
     Picker,
@@ -1401,6 +1433,9 @@ struct Pending {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Focus {
+    WorkspaceApp,
+    WorkspaceHours,
+    WorkspaceName,
     Search,
     /// A text field: row, which of a pair.
     Field(usize, u8),
@@ -1427,6 +1462,7 @@ struct Geo {
 }
 
 struct State {
+    workspaces: workspace_editor::Editor,
     /// Screens with a bar, and the one Appearance edits (0 = all bars, n = screen n).
     screens: usize,
     target: usize,
@@ -1469,6 +1505,20 @@ pub struct SettingsPanel {
 }
 
 impl SettingsPanel {
+    pub fn set_workspaces(&mut self, view: &crate::workspaces::View) {
+        if self.st.workspaces.sync(view) {
+            self.panel.redraw();
+        }
+    }
+
+    pub fn showing_workspaces(&self) -> bool {
+        self.st.tab == Tab::Automations
+    }
+
+    pub fn editing_workspace(&self) -> bool {
+        self.showing_workspaces() && self.st.workspaces.editing()
+    }
+
     /// Centred on `work` (the main dock's monitor work area, physical px), at most 1000 x 680 CSS px.
     #[allow(clippy::too_many_arguments)]
     pub fn new(event_loop: &ActiveEventLoop, gpus: &mut Vec<Gpu>, work: RECT, scale: f64, lang: Lang, exclude: bool, secrets: Vec<String>, tab: Tab) -> Result<SettingsPanel, String> {
@@ -1484,6 +1534,7 @@ impl SettingsPanel {
         crate::overlay::set_focusable(panel.hwnd, true);
         let hwnd = panel.hwnd.0 as isize;
         let st = State {
+            workspaces: workspace_editor::Editor::default(),
             screens: 1,
             target: 0,
             tab,
@@ -1773,6 +1824,13 @@ impl State {
 
     fn key(&mut self, k: KeyIn, s: &mut Settings, p: &mut Pending, lang: Lang) {
         match self.focus {
+            Some(f @ (Focus::WorkspaceApp | Focus::WorkspaceHours | Focus::WorkspaceName)) => {
+                if matches!(k, KeyIn::Enter | KeyIn::Tab | KeyIn::Escape) {
+                    self.focus = None;
+                } else if let Some(buf) = self.workspaces.field(f) {
+                    self.caret.key(buf, &k);
+                }
+            }
             Some(Focus::Field(i, sub)) => match k {
                 KeyIn::Enter | KeyIn::Tab => {
                     self.commit(i, sub, s, p);
@@ -2068,6 +2126,7 @@ impl State {
 
     fn custom_h(&self, k: Custom, s: &Settings, c: &Ctx) -> f32 {
         match k {
+            Custom::Workspaces => self.workspaces.height(),
             Custom::Modules => {
                 let n = picker::search(&self.modules, None, c.lang, &[]).len();
                 FIELD_H + 10.0 + n.div_ceil(2) as f32 * 42.0
@@ -2606,6 +2665,7 @@ impl State {
         let lang = c.lang;
         let t = ui.t().clone();
         match k {
+            Custom::Workspaces => self.workspace_block(ui, r, s, lang, p),
             Custom::Modules => {
                 let f = [r[0], r[1], r[2], FIELD_H];
                 let focused = self.focus == Some(Focus::Modules);

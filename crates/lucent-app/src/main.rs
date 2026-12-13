@@ -46,6 +46,7 @@ mod ui;
 mod update;
 mod widgets;
 mod watch;
+mod workspaces;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -112,6 +113,7 @@ const MAIN: &str = "dock";
 
 #[derive(Debug)]
 enum UserEvent {
+    WorkspaceFile(Result<workspaces::FileResult, String>),
     /// DXGI published a new frame behind the pill of the dock with that label.
     Frame(String),
     /// The cursor moved near dock `0` (screen physical px).
@@ -996,6 +998,7 @@ struct App {
     wizard: Option<wizard::Wizard>,
     /// Alerts already fired, AI burn samples, last revenue; when the next prayer alert and calendar window are due.
     automations: automations::Automations,
+    workspaces: workspaces::Router,
     prayer_due: Option<Instant>,
     calendar_due: Option<Instant>,
     /// Settings › About « Install and restart »: the verified installer, started once the loop has ended.
@@ -1040,6 +1043,7 @@ struct App {
 /// The settings that make a bar's look: what a screen's own bar may change (`bars_per_screen`). Position, size of the
 /// window, auto-hide and everything app-wide stay shared.
 fn copy_look(to: &mut Settings, from: &Settings) {
+    to.screen_hide = from.screen_hide;
     to.theme = from.theme.clone();
     to.accent = from.accent.clone();
     to.glass_tint = from.glass_tint.clone();
@@ -2033,7 +2037,8 @@ impl App {
                     self.quit(event_loop, concat!("main.rs:", line!()));
                 }
             }
-            watch::Event::Tick => {
+            watch::Event::Tick { screens, foreground } => {
+                self.auto_workspace(event_loop, screens, foreground);
                 // A lost GPU device draws nothing again: a new copy of Lucent takes over (it closes this one, taskbar first).
                 if lucent_render::device_lost() && !self.restarting {
                     self.restarting = true;
@@ -2151,7 +2156,13 @@ impl App {
 
     /// The docks, auto-hide and fullscreen rules for the watcher.
     fn sync_watch(&self) {
-        let docks = self.bars.iter().map(|b| watch::Dock { monitor: b.monitor_rect, window: b.window_rect, rects: Vec::new(), scale: b.scale, hold: false, revealed: false, hwnd: b.hwnd.0 as isize, edge: Some(DockEdge::parse(&b.dock.settings.position)) }).collect();
+        let docks = self.bars.iter().map(|b| watch::Dock {
+            monitor: b.monitor_rect, window: b.window_rect, rects: Vec::new(), scale: b.scale,
+            hold: false, revealed: false, hwnd: b.hwnd.0 as isize,
+            edge: Some(DockEdge::parse(&b.dock.settings.position)),
+            hidden: b.full, wide: b.dock.wide,
+            policy: if self.settings.bars_per_screen { b.dock.settings.screen_hide } else { Default::default() },
+        }).collect();
         let s = &self.settings;
         // Kept on the other screens, the covered one's bar is still a rest at the edge away.
         let keep_others = s.keep_other_screens && s.dock_all_monitors;
@@ -2581,6 +2592,7 @@ impl App {
             self.settings_target = 0;
         }
         p.set_screens(self.bars.len(), self.settings_target);
+        p.set_workspaces(&self.workspaces.view);
         let Some(bar) = self.bars.first() else { return };
         // Editing one screen's bar: its own settings are shown and changed.
         let edited = match self.settings_target {
@@ -2622,6 +2634,27 @@ impl App {
 
     fn settings_do(&mut self, event_loop: &ActiveEventLoop, cmd: settings::Do) {
         match cmd {
+            settings::Do::Workspace(op) => self.profile(op, event_loop, false),
+            settings::Do::Rules(rules) => self.set_workspace_rules(rules),
+            settings::Do::WorkspaceFile(export) => {
+                if self.workspaces.view.busy {
+                    return;
+                }
+                let Some(panel) = &self.settings_panel else { return };
+                let owner = panel.panel.hwnd.0 as isize;
+                let rules = export.then(|| self.workspaces.view.rules.clone());
+                let lang = self.lang;
+                let proxy = self.proxy.clone();
+                self.workspaces.view.busy = true;
+                if let Err(e) = std::thread::Builder::new().name("workspace-json".into()).spawn(move || {
+                    let result = workspaces::file_dialog(owner, lang, rules);
+                    let _ = proxy.send_event(UserEvent::WorkspaceFile(result));
+                }) {
+                    self.workspaces.view.busy = false;
+                    self.workspaces.view.message = e.to_string();
+                }
+                panel.panel.redraw();
+            }
             settings::Do::Target(n) => {
                 self.settings_target = n;
                 if let Some(p) = &mut self.settings_panel {
@@ -2815,7 +2848,7 @@ impl App {
                 }
             }
             // With a bar per screen, a screen's own edge may have moved: the watcher always hears it.
-            if new.bars_per_screen || (new.auto_hide_dock, new.hide_on_fullscreen, new.hide_on_maximized, new.game_mode, new.keep_other_screens, new.desktop_only, &new.position, new.fullscreen_dwell_reveal) != (old.auto_hide_dock, old.hide_on_fullscreen, old.hide_on_maximized, old.game_mode, old.keep_other_screens, old.desktop_only, &old.position, old.fullscreen_dwell_reveal) {
+            if new.bars_per_screen || old.bars_per_screen || (new.auto_hide_dock, new.hide_on_fullscreen, new.hide_on_maximized, new.game_mode, new.keep_other_screens, new.desktop_only, &new.position, new.fullscreen_dwell_reveal) != (old.auto_hide_dock, old.hide_on_fullscreen, old.hide_on_maximized, old.game_mode, old.keep_other_screens, old.desktop_only, &old.position, old.fullscreen_dwell_reveal) {
                 // A dock slid away while auto-hide goes off comes back now (desktop-only: the watcher decides).
                 if !new.auto_hide_dock && !new.desktop_only {
                     for bar in self.bars.iter_mut().filter(|b| b.auto_hidden) {
@@ -2959,32 +2992,79 @@ impl App {
         }
     }
 
+    fn workspace_error(&mut self, error: String) {
+        eprintln!("lucent-obsidian: profile: {error}");
+        self.workspaces.view.message = error;
+        self.workspaces.view.rules.enabled = false;
+        if let Some(panel) = &self.settings_panel {
+            panel.panel.redraw();
+        }
+    }
+
+    fn set_workspace_rules(&mut self, rules: lucent_core::storage::workspaces::Rules) {
+        let mut ps = lucent_core::storage::profiles::Profiles::load(self.host.db());
+        let result = rules.validate(&ps.names()).and_then(|_| {
+            if rules.enabled && ps.active.is_none() {
+                return Err(i18n::bi(self.lang, "Activez un profil d’abord", "Activate a profile first").to_owned());
+            }
+            ps.routing = rules;
+            ps.save(self.host.db())
+        });
+        match result {
+            Ok(()) => self.workspaces.update(&ps),
+            Err(e) => self.workspaces.view.message = e,
+        }
+        if let Some(panel) = &self.settings_panel {
+            panel.panel.redraw();
+        }
+    }
+
+    fn auto_workspace(&mut self, event_loop: &ActiveEventLoop, screens: usize, foreground: Option<watch::Front>) {
+        if foreground.is_some() {
+            self.workspaces.last_front = foreground;
+        }
+        let preview = self.settings_panel.as_ref().is_some_and(|p| p.showing_workspaces());
+        if !preview && !self.workspaces.view.rules.enabled {
+            return;
+        }
+        let blocked = self.picker.is_some() || self.wizard.is_some() || self.drag_hover.is_some()
+            || self.settings_panel.as_ref().is_some_and(|p| p.editing_workspace())
+            || self.workspaces.view.busy || self.bars.iter().any(|b| b.dock.holds());
+        let target = self.workspaces.sample(screens, foreground, blocked);
+        if let Some(name) = target {
+            self.profile(widgets::act::ProfileOp::Switch(name), event_loop, true);
+        }
+        if let Some(panel) = self.settings_panel.as_mut().filter(|_| preview) {
+            panel.set_workspaces(&self.workspaces.view);
+        }
+    }
+
     /// Profiles: save the current setup, switch to another one (written back, then applied live: settings, widgets,
     /// dock and Start pins, Start folders), rename or delete. The docks get the new list as `profiles`.
-    fn profile(&mut self, op: widgets::act::ProfileOp, event_loop: &ActiveEventLoop) {
+    fn profile(&mut self, op: widgets::act::ProfileOp, event_loop: &ActiveEventLoop, automatic: bool) {
         use lucent_core::storage::profiles::{self, Profiles};
         use widgets::act::ProfileOp;
         // Settings are saved 250 ms after a change: write them now so the snapshot has them.
         if let Err(e) = self.settings.save(self.host.db()) {
-            eprintln!("lucent-obsidian: settings: {e}");
+            self.workspace_error(e);
             return;
         }
         let mut ps = Profiles::load(self.host.db());
-        let op = match op {
-            ProfileOp::Previous => {
-                let Some(previous) = ps.previous.clone() else { return };
-                ProfileOp::Switch(previous)
-            }
-            op => op,
-        };
+        if !automatic && matches!(op, ProfileOp::New | ProfileOp::Switch(_) | ProfileOp::Previous) {
+            ps.routing.enabled = false;
+        }
         let mut switched = false;
         match op {
             ProfileOp::New => {
                 let base = lucent_core::i18n::bi(self.lang, "Profil", "Profile");
                 let name = ps.free_name(base);
                 if let Some(active) = ps.active.clone() {
-                    ps.upsert(profiles::snapshot(self.host.db(), &active));
+                    match workspaces::departing(&ps, profiles::snapshot(self.host.db(), &active)) {
+                        Ok(snapshot) => ps.upsert(snapshot),
+                        Err(e) => return self.workspace_error(e),
+                    }
                 }
+                ps.automatic_active = false;
                 ps.upsert(profiles::snapshot(self.host.db(), &name));
                 ps.previous = ps.active.take();
                 ps.active = Some(name);
@@ -2998,20 +3078,35 @@ impl App {
                 copy.name = ps.free_name(&format!("{name} ({suffix})"));
                 ps.upsert(copy);
             }
-            ProfileOp::Switch(name) => {
+            ProfileOp::Switch(_) | ProfileOp::Previous => {
+                let name = match op {
+                    ProfileOp::Switch(name) => name,
+                    _ => match ps.previous.clone() {
+                        Some(name) => name,
+                        None => return,
+                    },
+                };
                 if ps.active.as_deref() == Some(name.as_str()) {
                     return;
                 }
-                let Some(target) = ps.list.iter().find(|p| p.name == name).cloned() else { return };
+                let Some(mut target) = ps.list.iter().find(|p| p.name == name).cloned() else { return };
+                if automatic {
+                    if let Err(e) = workspaces::automatic_settings(&self.settings, &mut target) {
+                        return self.workspace_error(e);
+                    }
+                }
                 // What changed since the last switch stays in the profile being left.
                 if let Some(a) = ps.active.clone() {
-                    ps.upsert(profiles::snapshot(self.host.db(), &a));
+                    match workspaces::departing(&ps, profiles::snapshot(self.host.db(), &a)) {
+                        Ok(snapshot) => ps.upsert(snapshot),
+                        Err(e) => return self.workspace_error(e),
+                    }
                 }
+                ps.automatic_active = automatic;
                 ps.previous = ps.active.take();
                 ps.active = Some(name);
                 if let Err(e) = profiles::restore(self.host.db(), &ps, &target) {
-                    eprintln!("lucent-obsidian: profile: {e}");
-                    return;
+                    return self.workspace_error(e);
                 }
                 switched = true;
             }
@@ -3019,13 +3114,15 @@ impl App {
             ProfileOp::Rename(old, new) => {
                 ps.rename(&old, &new);
             }
-            ProfileOp::Previous => unreachable!(),
         }
         if !switched {
             if let Err(e) = ps.save(self.host.db()) {
-                eprintln!("lucent-obsidian: profiles: {e}");
-                return;
+                return self.workspace_error(e);
             }
+        }
+        self.workspaces.update(&ps);
+        if let Some(p) = &self.settings_panel {
+            p.panel.redraw();
         }
         if switched {
             let db = self.host.db();
@@ -3420,6 +3517,26 @@ impl ApplicationHandler<UserEvent> for App {
                 switcher::note_foreground();
                 self.watch.poke();
             }
+            UserEvent::WorkspaceFile(result) => {
+                use workspaces::FileResult;
+                self.workspaces.view.busy = false;
+                match result {
+                    Ok(FileResult::Cancelled) => {}
+                    Ok(FileResult::Imported(rules)) => {
+                        match rules.validate(&self.workspaces.view.names) {
+                            Err(e) => self.workspaces.view.message = e,
+                            Ok(()) => if let Some(panel) = &mut self.settings_panel {
+                                panel.preview_rules(rules);
+                            },
+                        }
+                    }
+                    Ok(FileResult::Exported) => self.workspaces.view.message = i18n::bi(self.lang, "Export terminé", "Rules exported").into(),
+                    Err(e) => self.workspaces.view.message = e,
+                }
+                if let Some(panel) = &self.settings_panel {
+                    panel.panel.redraw();
+                }
+            }
             UserEvent::Watch(e) => self.on_watch(e, event_loop),
             UserEvent::Data(topic, v) if topic == "settings" => {
                 // A widget changed a setting (Focus, prayer bells, the Start picture), already saved. Only the keys
@@ -3666,7 +3783,7 @@ impl ApplicationHandler<UserEvent> for App {
                         Act::UnpinStart(target) => Command::UnpinStart(target),
                         Act::LucentSettings => Command::Settings,
                         Act::Profile(op) => {
-                            self.profile(op, event_loop);
+                            self.profile(op, event_loop, false);
                             continue;
                         }
                         Act::StartPinColor(target, color) => {
@@ -4256,6 +4373,8 @@ fn main() {
     let runner = Runner::start(host.clone(), rt_handle.clone(), poller.clone());
     let media_due = media.as_ref().filter(|m| m.frames.len() > 1).map(|m| Instant::now() + m.frames[0].1);
     let automations = automations::Automations::load(host.db(), chrono::Utc::now().timestamp_millis());
+    let mut workspaces = workspaces::Router::default();
+    workspaces.update(&lucent_core::storage::profiles::Profiles::load(host.db()));
     let db_pinned = host.db().kv_get(pinned::KV).map(|j| pinned::parse(&j)).unwrap_or_default();
     // Empty = closed (an unreadable layout would read as the default one, which has a media widget).
     let db_island = host.db().kv_get(KV_ISLAND).filter(|j| !j.trim().is_empty()).and_then(|j| widgets::layout(Some(&j), &[]).into_iter().find(|it| it.widget == "media"));
@@ -4315,6 +4434,7 @@ fn main() {
         settings_save: None,
         wizard: None,
         automations,
+        workspaces,
         prayer_due: None,
         calendar_due: None,
         install: None,

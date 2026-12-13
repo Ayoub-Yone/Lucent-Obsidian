@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
+use lucent_core::storage::settings::ScreenHide;
 use lucent_core::win32::dock::{
     AUTO_HIDE_IDLE_POLL, AUTO_HIDE_MARGIN, AUTO_HIDE_POLL, AutoHide, AutoHideEffect, AutoHideSample, DockEdge, EdgeDwell, ForegroundInfo, SHELL_CLASSES, StaleHold, at_reveal_edge,
     d3d_fullscreen, foreground_info, in_edge_gap, near_any, should_hide_for,
@@ -38,16 +39,29 @@ pub enum Event {
     /// Monitors were added, removed or moved.
     Monitors,
     /// Every 500 ms (taskbar re-hide).
-    Tick,
+    Tick { screens: usize, foreground: Option<Front> },
     /// A maximized or fullscreen app window is in front on dock `index`'s screen (the adaptive bar stretches).
     Maximized(usize, bool),
     /// « Mode jeu »: a game is in front (every dock steps back, Lucent goes quiet) or not any more.
     Game(bool),
 }
 
+/// Only the small part needed by workspace automation. Resolve the executable name on PID changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Front {
+    pub pid: u32,
+    pub game: bool,
+    pub desktop: bool,
+    pub fullscreen: bool,
+    pub maximized: bool,
+}
+
 /// What the watcher knows of one dock (screen physical px), kept current by the event loop.
 #[derive(Debug, Clone, Default)]
 pub struct Dock {
+    pub policy: ScreenHide,
+    pub hidden: bool,
+    pub wide: bool,
     pub monitor: RECT,
     pub window: RECT,
     /// The capsule, an open menu, the preview card: what counts as "near the dock".
@@ -64,6 +78,17 @@ pub struct Dock {
 }
 
 impl Dock {
+    fn should_hide(&self, shared: bool, fullscreen: bool, maximized: bool, local_game: bool) -> bool {
+        match self.policy {
+            ScreenHide::Follow => shared,
+            ScreenHide::Never => false,
+            ScreenHide::Fullscreen => fullscreen,
+            ScreenHide::Maximized => maximized,
+            ScreenHide::Game => local_game,
+            ScreenHide::Immersive => local_game || fullscreen,
+        }
+    }
+
     fn touches_reveal_edge(&self, cursor: POINT, edge: DockEdge) -> bool {
         let span = if edge.vertical() { (self.window.top, self.window.bottom) } else { (self.window.left, self.window.right) };
         at_reveal_edge(cursor, self.monitor, span, edge)
@@ -187,7 +212,8 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             let mut s = state.lock();
             if s.generation != generation {
                 generation = s.generation;
-                per = s.docks.iter().map(|_| PerDock { full: false, cover: 0, maximized: false, auto: AutoHide::default(), peek: false, dwell: EdgeDwell::default(), stale: StaleHold::default() }).collect();
+                // A policy change while hidden must still emit the transition back to visible.
+                per = s.docks.iter().map(|d| PerDock { full: d.hidden, cover: 0, maximized: d.wide, auto: AutoHide::default(), peek: false, dwell: EdgeDwell::default(), stale: StaleHold::default() }).collect();
             }
             for (d, st) in s.docks.iter_mut().zip(per.iter_mut()) {
                 if std::mem::take(&mut d.revealed) {
@@ -200,7 +226,8 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
         let front = unsafe { GetForegroundWindow() };
         let fg = foreground_info(front);
         // SHQueryUserNotificationState only when a fullscreen hide is possible at all.
-        let d3d = hide_full && fg.is_some() && d3d_fullscreen();
+        let detect_full = hide_full || docks.iter().any(|d| matches!(d.policy, ScreenHide::Fullscreen | ScreenHide::Immersive));
+        let d3d = detect_full && fg.is_some() && d3d_fullscreen();
         let cursor = crate::overlay::cursor().map(|(x, y)| POINT { x, y });
         // An app window in front: a desktop-only dock slides away (the edge still brings it back).
         let app_in_front = desktop_only && !desktop_in_front(fg.as_ref());
@@ -219,8 +246,9 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             let edge = d.edge.unwrap_or(edge);
             let maximized = maximized_on(fg.as_ref(), d.monitor);
             let fullscreen = should_hide_for(fg.as_ref(), d.monitor, d3d);
-            let mut full = (hide_full && fullscreen) || (hide_max && maximized);
-            full |= gaming && (!keep_others || fg.as_ref().is_some_and(|f| f.monitor == d.monitor));
+            let local_game = fg.as_ref().is_some_and(|f| f.game && !f.own_process && f.monitor == d.monitor);
+            let shared = (hide_full && fullscreen) || (hide_max && maximized) || (gaming && (!keep_others || local_game));
+            let mut full = d.should_hide(shared, fullscreen, maximized, local_game);
             if keep_others && docks.len() > 1 {
                 if full {
                     st.cover = front.0 as isize;
@@ -236,7 +264,7 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             // leaves it, then it hides again. Always in « Mode jeu »: with the Windows taskbar hidden too, a game in a
             // window otherwise left no taskbar at all (reported: « gamemode hides my taskbar and i cant get it back »). Not
             // over a fullscreen game: aiming low brought the bar up mid-game (#73).
-            if full && (reveal || (gaming && !fullscreen)) {
+            if full && (reveal || ((gaming || local_game) && !fullscreen)) {
                 if let Some(c) = cursor {
                     let margin = (AUTO_HIDE_MARGIN * d.scale).round() as i32;
                     let at_edge = d.touches_reveal_edge(c, edge);
@@ -310,7 +338,17 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
                     return;
                 }
             }
-            if !send(Event::Tick) {
+            let foreground = fg.as_ref().filter(|f| !f.own_process).map(|f| {
+                let desktop = f.wallpaper || SHELL_CLASSES.contains(&f.class.as_str());
+                Front {
+                    pid: f.pid,
+                    desktop,
+                    game: f.game && !desktop,
+                    fullscreen: should_hide_for(Some(f), f.monitor, d3d),
+                    maximized: f.zoomed && !desktop,
+                }
+            });
+            if !send(Event::Tick { screens: monitors.len(), foreground }) {
                 return;
             }
         }
@@ -328,7 +366,7 @@ mod tests {
 
     fn fg(class: &str, rect: RECT, zoomed: bool) -> ForegroundInfo {
         let monitor = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
-        ForegroundInfo { class: class.into(), own_process: false, zoomed, has_caption: true, has_thick_frame: true, rect, monitor, game: false, wallpaper: false }
+        ForegroundInfo { pid: 1, class: class.into(), own_process: false, zoomed, has_caption: true, has_thick_frame: true, rect, monitor, game: false, wallpaper: false }
     }
 
     #[test]
@@ -347,6 +385,22 @@ mod tests {
             assert!(!dock.touches_reveal_edge(outside_span, edge), "{edge:?}");
             assert!(!dock.touches_reveal_edge(POINT { x: 1919, y: 300 }, edge), "{edge:?}");
         }
+    }
+
+    #[test]
+    fn a_game_can_hide_its_bar_and_leave_another_visible() {
+        let hide = |policy, game, fullscreen, maximized| {
+            Dock { policy, ..Default::default() }.should_hide(true, fullscreen, maximized, game)
+        };
+        assert!(hide(ScreenHide::Follow, false, false, false));
+        assert!(!hide(ScreenHide::Never, true, true, true));
+        assert!(!hide(ScreenHide::Game, false, true, true));
+        assert!(hide(ScreenHide::Game, true, false, false));
+        assert!(!hide(ScreenHide::Fullscreen, false, false, true));
+        assert!(hide(ScreenHide::Maximized, false, false, true));
+        assert!(hide(ScreenHide::Immersive, true, false, false));
+        assert!(hide(ScreenHide::Immersive, false, true, false));
+        assert!(!hide(ScreenHide::Immersive, false, false, false));
     }
 
     #[test]

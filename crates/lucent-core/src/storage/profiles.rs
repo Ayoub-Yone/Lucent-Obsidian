@@ -24,6 +24,11 @@ pub struct Profile {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Profiles {
+    // A newer rules document must not make old profiles disappear.
+    #[serde(default, deserialize_with = "read_routing")]
+    pub routing: super::workspaces::Rules,
+    #[serde(default)]
+    pub automatic_active: bool,
     #[serde(default)]
     pub active: Option<String>,
     #[serde(default)]
@@ -32,9 +37,18 @@ pub struct Profiles {
     pub list: Vec<Profile>,
 }
 
+fn read_routing<'de, D: serde::Deserializer<'de>>(input: D) -> Result<super::workspaces::Rules, D::Error> {
+    let value = serde_json::Value::deserialize(input)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
 impl Profiles {
     pub fn load(db: &Db) -> Profiles {
-        db.kv_get("profiles").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default()
+        let mut profiles: Profiles = db.kv_get("profiles").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+        if profiles.routing.validate(&profiles.names()).is_err() {
+            profiles.routing = Default::default();
+        }
+        profiles
     }
 
     pub fn save(&self, db: &Db) -> Result<(), String> {
@@ -55,9 +69,12 @@ impl Profiles {
     }
 
     pub fn remove(&mut self, name: &str) {
+        self.routing.remove(name);
         self.list.retain(|p| !p.name.eq_ignore_ascii_case(name));
         if self.active.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(name)) {
             self.active = None;
+            self.automatic_active = false;
+            self.routing.enabled = false;
         }
         if self.previous.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(name)) {
             self.previous = None;
@@ -72,6 +89,7 @@ impl Profiles {
         }
         let Some(p) = self.list.iter_mut().find(|p| p.name.eq_ignore_ascii_case(old)) else { return false };
         p.name = new.to_string();
+        self.routing.rename(old, new);
         if self.active.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(old)) {
             self.active = Some(new.to_string());
         }
@@ -130,6 +148,37 @@ mod tests {
 
     fn p(n: &str) -> Profile {
         Profile { name: n.into(), ..Profile::default() }
+    }
+
+    #[test]
+    fn an_incompatible_rules_document_cannot_erase_profiles() {
+        let db = Db::open_file(std::path::Path::new(":memory:")).unwrap();
+        for doc in [r#"{"version":1,"unknown":true,"rules":[]}"#, r#"{"version":2,"enabled":true,"rules":[]}"#] {
+            let json = format!(r#"{{"active":"Desk","list":[{{"name":"Desk","data":{{}}}}],"routing":{doc}}}"#);
+            db.kv_set("profiles", &json).unwrap();
+            let ps = Profiles::load(&db);
+            assert_eq!(ps.names(), ["Desk"]);
+            assert_eq!(ps.active.as_deref(), Some("Desk"));
+            assert_eq!(ps.routing, Default::default());
+        }
+    }
+
+    #[test]
+    fn profile_changes_follow_rules_across_restarts() {
+        let db = Db::open_file(std::path::Path::new(":memory:")).unwrap();
+        let mut ps = Profiles::default();
+        ps.upsert(p("Desk"));
+        ps.active = Some("Desk".into());
+        ps.routing.enabled = true;
+        ps.routing.fallback = ps.active.clone();
+        ps.routing.rules.push(crate::storage::workspaces::Rule { profile:"Desk".into(), screens:2, ..Default::default() });
+        assert!(ps.rename("Desk", "Bureau"));
+        ps.save(&db).unwrap();
+        let mut ps = Profiles::load(&db);
+        assert_eq!(ps.routing.fallback.as_deref(), Some("Bureau"));
+        assert_eq!(ps.routing.rules[0].profile,"Bureau");
+        ps.remove("bureau");
+        assert_eq!(ps.routing, Default::default());
     }
 
     #[test]

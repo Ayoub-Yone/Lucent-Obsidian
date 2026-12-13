@@ -191,6 +191,45 @@ pub const MAX_BAR_HEIGHT: f64 = 96.0;
 /// Room the top rim may add to the bar without growing its content (CSS px).
 pub const MAX_BAR_EXTRA: f64 = 48.0;
 
+/// Optional override of forced hiding only. Auto-hide, desktop-only and appbar
+/// reservation remain separate. Old bars continue to follow the shared policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ScreenHide {
+    Never,
+    Fullscreen,
+    Maximized,
+    Game,
+    Immersive,
+    #[default]
+    #[serde(other)]
+    Follow,
+}
+
+impl ScreenHide {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Never => "never",
+            Self::Fullscreen => "fullscreen",
+            Self::Maximized => "maximized",
+            Self::Game => "game",
+            Self::Immersive => "immersive",
+            Self::Follow => "follow",
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "never" => Self::Never,
+            "fullscreen" => Self::Fullscreen,
+            "maximized" => Self::Maximized,
+            "game" => Self::Game,
+            "immersive" => Self::Immersive,
+            _ => Self::Follow,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
@@ -338,6 +377,7 @@ pub struct Settings {
     pub start_slot: u32,
     /// Each screen's bar has its own look (Settings › Appearance, « Bar on screen N »); off = one look everywhere.
     pub bars_per_screen: bool,
+    pub screen_hide: ScreenHide,
     /// Settings › Avancé « CSS personnalisé »: the user's own stylesheet, applied to the docks only (#15).
     /// Capped at `MAX_CUSTOM_CSS` bytes.
     pub custom_css: String,
@@ -438,6 +478,7 @@ impl Default for Settings {
             start_button_round: false,
             start_slot: 0,
             bars_per_screen: false,
+            screen_hide: ScreenHide::Follow,
             custom_css: String::new(),
             start_button_fit: "cover".into(),
             dock_radius: 22.0,
