@@ -282,12 +282,29 @@ impl Db {
 
     /// Store related values as one change, so a failed write cannot leave only part of a setup applied.
     pub fn kv_set_many(&self, entries: &[(&str, String)]) -> rusqlite::Result<()> {
+        self.set_setup(entries, &[], false)
+    }
+
+    /// Apply a dock setup and its Start menu notes in one SQLite transaction.
+    pub(crate) fn set_setup(&self, entries: &[(&str, String)], notes: &[(&str, &str)], replace_screen_layouts: bool) -> rusqlite::Result<()> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
+        if replace_screen_layouts {
+            tx.execute("DELETE FROM kv WHERE key GLOB 'layout:*'", [])?;
+        }
         for (key, value) in entries {
             Self::write_kv(&tx, key, value)?;
         }
+        for (id, content) in notes {
+            Self::write_note(&tx, id, content)?;
+        }
         tx.commit()
+    }
+
+    pub(crate) fn screen_layouts(&self) -> rusqlite::Result<std::collections::BTreeMap<String, String>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT key, value FROM kv WHERE key GLOB 'layout:*'")?;
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect()
     }
 
     fn write_kv(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<usize> {
@@ -311,12 +328,16 @@ impl Db {
 
     pub fn save_note(&self, note_id: &str, content: &str) -> rusqlite::Result<()> {
         let conn = self.conn.lock();
+        Self::write_note(&conn, note_id, content)?;
+        Ok(())
+    }
+
+    fn write_note(conn: &Connection, note_id: &str, content: &str) -> rusqlite::Result<usize> {
         conn.execute(
             "INSERT INTO notes(note_id, content, updated_at) VALUES (?1, ?2, ?3)
              ON CONFLICT(note_id) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at",
             params![note_id, content, now_ts()],
-        )?;
-        Ok(())
+        )
     }
 
     // ---------- todos ----------

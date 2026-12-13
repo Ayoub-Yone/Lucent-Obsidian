@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "enabled": false,
+  "fallback": "Desk",
+  "rules": [
+    { "profile": "Play", "window": "game" },
+    { "profile": "Travel", "power": "battery", "screens": 1 },
+    { "profile": "Play", "hours": "22:00-06:00", "days": [5, 6] }
+  ]
+}

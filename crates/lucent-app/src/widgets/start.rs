@@ -886,7 +886,9 @@ impl StartMenu {
             ui.quad(lucent_render::Quad::new(del[0], del[1], del[2], del[3], [0.0; 4]).radius(6.0).border(1.0, with_alpha(RED, if self.profile_del_armed { 0.9 } else { 0.5 })));
             let next = if cx.rtl { del[0] + del[2] + 8.0 } else { del[0] - 8.0 };
             let (ren, rename) = ui.pill_button(next, cy, s(cx.lang, "Renommer", "Rename"), 12.0, !cx.rtl);
-            let nw = r[2] - del[2] - ren[2] - 56.0;
+            let next = if cx.rtl { ren[0] + ren[2] + 8.0 } else { ren[0] - 8.0 };
+            let (dup, duplicate) = ui.pill_button(next, cy, s(cx.lang, "Dupliquer", "Duplicate"), 12.0, !cx.rtl);
+            let nw = (r[2] - del[2] - ren[2] - dup[2] - 64.0).max(0.0);
             ui.label(&name, 13.0, 600, ui.at(r, 0.0, nw), nw, cy, Align::Start, cx.theme.text);
             if ui.icon_button([ui.at(r, r[2] - 24.0, 24.0), cy - crate::widgets::ls(12.0), 24.0, 24.0], glyph::CLOSE, 10.0, cx.theme.muted, None) {
                 self.profile_bar = None;
@@ -895,6 +897,9 @@ impl StartMenu {
                 self.profile_bar = None;
                 self.profile_caret = Caret::default();
                 self.profile_renaming = Some((name.clone(), name));
+            } else if duplicate {
+                ui.act(Act::Profile(ProfileOp::Duplicate(name)));
+                self.profile_bar = None;
             } else if delete {
                 if self.profile_del_armed {
                     ui.act(Act::Profile(ProfileOp::Delete(name)));
@@ -934,6 +939,12 @@ impl StartMenu {
         let add = if names.is_empty() { s(cx.lang, "+ Enregistrer ce profil", "+ Save this setup") } else { "+" };
         if place(ui, add, &mut line).1 {
             ui.act(Act::Profile(ProfileOp::New));
+        }
+        if p.get("previous").and_then(Value::as_str).is_some() {
+            let label = s(cx.lang, "Profil précédent", "Previous profile");
+            if place(ui, label, &mut line).1 {
+                ui.act(Act::Profile(ProfileOp::Previous));
+            }
         }
         y + 40.0 + line
     }

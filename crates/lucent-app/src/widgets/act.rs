@@ -24,6 +24,8 @@ use super::Need;
 pub enum ProfileOp {
     /// Save the current setup as a new profile (and make it the active one).
     New,
+    Duplicate(String),
+    Previous,
     Switch(String),
     Delete(String),
     Rename(String, String),
@@ -808,7 +810,7 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
         Act::Uninstall(target, name) => uninstall(target, name),
         Act::LoadProfiles => {
             let ps = lucent_core::storage::profiles::Profiles::load(host.db());
-            emit("profiles", serde_json::json!({ "active": ps.active, "names": ps.names() }));
+            emit("profiles", serde_json::json!({ "active": ps.active, "previous": ps.previous, "names": ps.names() }));
         }
         Act::Profile(_) => {}
         Act::Pin(..) | Act::PinStart(..) | Act::UnpinStart(_) | Act::StartPinColor(..) | Act::LucentSettings | Act::Toast(_) => {}

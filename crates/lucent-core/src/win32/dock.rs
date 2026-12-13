@@ -102,6 +102,7 @@ pub const SHELL_CLASSES: &[&str] = &[
 /// Everything the hide decision needs to know about the foreground window.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ForegroundInfo {
+    pub pid: u32,
     pub class: String,
     pub own_process: bool,
     pub zoomed: bool,
@@ -157,6 +158,7 @@ pub fn foreground_info(hwnd: HWND) -> Option<ForegroundInfo> {
         let mut rect = RECT::default();
         GetWindowRect(hwnd, &mut rect).ok()?;
         Some(ForegroundInfo {
+            pid,
             class: class_name(hwnd),
             own_process: pid == GetCurrentProcessId(),
             zoomed: IsZoomed(hwnd).as_bool(),
@@ -498,7 +500,7 @@ mod fullscreen_tests {
 
     fn win(rect: RECT, zoomed: bool, caption: bool, frame: bool) -> ForegroundInfo {
         let monitor = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
-        ForegroundInfo { class: "App".into(), own_process: false, zoomed, has_caption: caption, has_thick_frame: frame, rect, monitor, game: false, wallpaper: false }
+        ForegroundInfo { pid: 1, class: "App".into(), own_process: false, zoomed, has_caption: caption, has_thick_frame: frame, rect, monitor, game: false, wallpaper: false }
     }
 
     #[test]
