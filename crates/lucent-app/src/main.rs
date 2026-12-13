@@ -1756,6 +1756,12 @@ impl App {
     fn swap_glass(&mut self, body: Body) {
         self.body = body;
         let snapshot = self.snapshot();
+        crate::trace(format!(
+            "trace: swap_glass {body:?} | snapshot {snapshot} | extras {} | capture started {} | status {}",
+            !snapshot && self.settings.glass_all_monitors,
+            self.capture_started,
+            graphics::status()
+        ));
         let extras_live = !snapshot && self.settings.glass_all_monitors;
         for (i, bar) in self.bars.iter_mut().enumerate() {
             // Same rule as `create_bar`: extra docks keep live glass only with their own capture.
@@ -1995,6 +2001,7 @@ impl App {
         match event {
             watch::Event::Fullscreen(i, full) => {
                 let Some(bar) = self.bars.get_mut(i) else { return };
+                crate::trace(format!("trace: {} fullscreen {}", bar.label, full));
                 bar.full = full;
                 if full {
                     bar.dock.dismiss();
@@ -2020,6 +2027,7 @@ impl App {
                     AutoHideEffect::FinishHide => {
                         bar.auto_hidden = true;
                         bar.hide();
+                        crate::trace(format!("trace: {} hidden (auto-hide)", bar.label));
                     }
                     AutoHideEffect::Reveal => {
                         bar.auto_hidden = false;
@@ -2027,6 +2035,7 @@ impl App {
                         if !bar.full {
                             bar.show();
                         }
+                        crate::trace(format!("trace: {} revealed (auto-hide)", bar.label));
                     }
                 }
                 bar.redraw();
@@ -2329,8 +2338,9 @@ impl App {
             let state = self.bars.first().map(|b| b.dock.widgets.data.get("media:state").clone()).unwrap_or_default();
             self.island_data(event_loop, "media:state", state);
         } else {
+            crate::trace(format!("trace: card {}: pulled off the bar at ({}, {})", item.widget, pos.0, pos.1));
             let n = self.pinned.len();
-            self.open_pinned(event_loop, &pinned::Saved { item, pos, notch: false, desk: false });
+            self.open_pinned(event_loop, &pinned::Saved { item, pos, notch: false, desk: false, on_top: false });
             if zone && self.pinned.len() > n {
                 self.hang_notch(event_loop, n);
             }
@@ -2343,8 +2353,25 @@ impl App {
     fn dock_widget_back(&mut self, item: widgets::Item) {
         let mut items = self.edit_layout();
         if !items.iter().any(|it| it.instance == item.instance) {
-            // Where it was let go: in front of the widget under the card, else at the end.
-            let before = self.bars.iter().find_map(|b| b.dock.drop_before());
+            // Where it was let go: in front of the widget under the cursor on the bar it was dropped on, else the end.
+            let cursor = overlay::cursor();
+            let before = self.bars.iter().filter(|b| b.visible()).find_map(|b| {
+                let (cx, cy) = cursor?;
+                let s = b.scale as f32;
+                let (l, t) = (b.window_rect.left as f32, b.window_rect.top as f32);
+                let (x, y) = ((cx as f32 - l) / s, (cy as f32 - t) / s);
+                let pill = b.dock.pill();
+                let on = x >= pill[0] && x <= pill[0] + pill[2] && y >= pill[1] - 40.0 && y <= pill[1] + pill[3] + 40.0;
+                on.then(|| b.dock.drop_before_at(x)).flatten()
+            });
+            // The gap the card opened is still there, and every slot past it is shifted by the card's width: applied to
+            // the new button, it showed one card to the right for a frame and then slid back. Closed before the layout.
+            for bar in &mut self.bars {
+                bar.dock.lure = None;
+                if bar.dock.ghost.take().is_some() {
+                    bar.force();
+                }
+            }
             match before.and_then(|i| items.iter().position(|it| it.instance == i)) {
                 Some(at) => items.insert(at, item),
                 None => items.push(item),
@@ -2355,34 +2382,91 @@ impl App {
         self.sync_demand();
     }
 
-    /// Each dock reaches for a floating card carried near it (the liquid neck before it drops back in).
+    /// Each dock reaches for the card the cursor carries when it comes near it (the liquid neck before it drops back
+    /// in), and a card carried onto the bar shows the button it is about to become.
     fn update_lures(&mut self) {
+        let held = key_down(VK_LBUTTON.0);
+        let on_bar = self.cursor_over_dock(0.0);
+        let carried: Vec<bool> = self.pinned.iter().map(|p| p.carry.is_some() || self.under_cursor(&p.panel)).collect();
+        for (p, here) in self.pinned.iter_mut().zip(&carried) {
+            let on = held && on_bar && *here;
+            if p.over_bar != on {
+                p.over_bar = on;
+                p.panel.redraw();
+                crate::trace(format!("trace: card {}: over the bar {on}", p.item.widget));
+            }
+        }
+        let near = self.cursor_over_dock(40.0);
         for bar in &mut self.bars {
             let s = bar.scale as f32;
             let (l, t) = (bar.window_rect.left as f32, bar.window_rect.top as f32);
-            let lure = self.pinned.iter().map(|p| &p.panel).chain(self.island.as_ref().map(|is| &is.panel)).map(|p| {
+            let rect = |p: &panel::Panel| {
                 let ps = p.scale as f32;
                 [(p.pos.0 as f32 - l) / s, (p.pos.1 as f32 - t) / s, p.card.0 * ps / s, p.card.1 * ps / s]
-            }).find(|r| {
-                let pill = bar.dock.pill();
-                let cx = r[0] + r[2] / 2.0;
-                cx >= pill[0] - 40.0 && cx <= pill[0] + pill[2] + 40.0 && (r[1] + r[3] / 2.0 - (pill[1] + pill[3] / 2.0)).abs() < dock::DROP_REACH
-            });
+            };
+            let lure = self
+                .pinned
+                .iter()
+                .zip(&carried)
+                .find(|(_, here)| near && **here)
+                .map(|(p, _)| rect(&p.panel))
+                .or_else(|| self.island.as_ref().filter(|_| near).map(|is| rect(&is.panel)));
             if lure != bar.dock.lure {
                 bar.dock.lure = lure;
+                bar.force();
+            }
+            // The card being carried opens its gap in this bar, under the cursor.
+            let cursor = crate::overlay::cursor();
+            let ghost = held
+                .then(|| self.pinned.iter().zip(&carried).find(|(_, here)| **here))
+                .flatten()
+                .and_then(|(p, _)| {
+                    let (cx, cy) = cursor?;
+                    let (x, y) = ((cx as f32 - l) / s, (cy as f32 - t) / s);
+                    let pill = bar.dock.pill();
+                    (x >= pill[0] && x <= pill[0] + pill[2] && y >= pill[1] - 40.0 && y <= pill[1] + pill[3] + 40.0)
+                        .then(|| (p.item.clone(), x, crate::pinned::card(&p.item, &bar.dock.size).0))
+                });
+            let same = match (&ghost, &bar.dock.ghost) {
+                (Some(a), Some(b)) => a.1 == b.1 && a.0.instance == b.0.instance,
+                (None, None) => true,
+                _ => false,
+            };
+            if !same {
+                bar.dock.ghost = ghost;
                 bar.force();
             }
         }
     }
 
-    /// The centre of this floating card lies on a shown dock capsule (24 px of slack above and below).
+    /// The pointer is on a shown dock capsule — `slack` px of give around it. A card carried by the cursor: this is
+    /// where it becomes a button, and where letting go puts it back on the bar.
+    fn cursor_over_dock(&self, slack: f32) -> bool {
+        let Some((cx, cy)) = crate::overlay::cursor() else { return false };
+        self.bars.iter().filter(|b| b.visible()).any(|b| {
+            let r = b.to_screen(b.dock.pill());
+            cx as f32 >= r[0] - slack && cx as f32 <= r[0] + r[2] + slack && cy as f32 >= r[1] - slack && cy as f32 <= r[1] + r[3] + slack
+        })
+    }
+
+    /// The cursor is inside this floating card: the card it carries.
+    fn under_cursor(&self, p: &panel::Panel) -> bool {
+        let Some((cx, cy)) = crate::overlay::cursor() else { return false };
+        let s = p.scale as f32;
+        let (x, y, w, h) = (p.pos.0 as f32, p.pos.1 as f32, p.card.0 * s, p.card.1 * s);
+        cx as f32 >= x && cx as f32 <= x + w && cy as f32 >= y && cy as f32 <= y + h
+    }
+
+    /// This floating card is let go onto a shown dock capsule: its foot touches the capsule, 24 px of slack above and
+    /// below. The card's centre is what a tall card never brings near the bar — its foot is what the user aims.
     fn over_dock(&self, p: &panel::Panel) -> bool {
         let s = p.scale as f32;
-        let c = (p.pos.0 as f32 + p.card.0 * s / 2.0, p.pos.1 as f32 + p.card.1 * s / 2.0);
+        let (x, bottom) = (p.pos.0 as f32, p.pos.1 as f32 + p.card.1 * s);
+        let right = x + p.card.0 * s;
         self.bars.iter().filter(|b| b.visible()).any(|b| {
             let r = b.to_screen(b.dock.pill());
             let pad = 24.0 * b.scale as f32;
-            c.0 >= r[0] && c.0 <= r[0] + r[2] && c.1 >= r[1] - pad && c.1 <= r[1] + r[3] + pad
+            right >= r[0] && x <= r[0] + r[2] && bottom >= r[1] - pad && bottom <= r[1] + r[3] + pad
         })
     }
 
@@ -2390,9 +2474,31 @@ impl App {
     fn tear_off(&mut self, event_loop: &ActiveEventLoop, i: usize, cmd: Command) {
         let count = self.pinned.len();
         self.command(i, Some(cmd), event_loop);
+        // No Windows move loop for a card born out of the bar: the press belongs to the bar, and the loop on the new
+        // window never sees the mouse — the card sat where it was born and appeared under the cursor only at release.
+        // The card is carried by hand instead (`about_to_wait`), which also keeps it where the cursor holds it.
         if self.pinned.len() > count {
-            if let Some(p) = self.pinned.last() {
-                overlay::drag_keeping_clip(&p.panel.window);
+            let cursor = overlay::cursor();
+            let top = self.bars.get(i).map(|b| b.dock.top());
+            if let (Some(p), Some((cx, cy))) = (self.pinned.last_mut(), cursor) {
+                let s = p.panel.scale as f32;
+                let (w, h) = (p.panel.card.0 * s, p.panel.card.1 * s);
+                // Held by its near corner: the card opens away from the bar, so it stays on screen. Born at the tile's
+                // place it opened toward the bar with the cursor 70 px outside its top, which broke both the button it
+                // shows over the bar and the drop (the cursor has to be inside the card for either).
+                let inset = (20.0 * s).round() as i32;
+                let gx = inset.min((w as i32 - inset).max(1));
+                let gy = if top.unwrap_or(false) { inset } else { (h as i32 - inset).max(1) };
+                p.carry = Some((gx, gy));
+                p.panel.shift((cx - gx, cy - gy));
+                crate::trace(format!(
+                    "trace: card {}: born at {:?} {}x{}, cursor ({cx}, {cy}), held by ({gx}, {gy})",
+                    p.item.widget, p.panel.pos, p.panel.card.0, p.panel.card.1
+                ));
+                overlay::set_topmost(p.panel.hwnd, false);
+                overlay::to_top_band(p.panel.hwnd);
+            } else {
+                crate::trace("trace: card born with no cursor to hold it".to_string());
             }
         }
         if let Some(bar) = self.bars.get_mut(i) {
@@ -2405,7 +2511,15 @@ impl App {
         let Some(size) = self.bars.first().map(|b| b.dock.size) else { return };
         let exclude = self.panels_excluded();
         match pinned::Pinned::new(event_loop, &mut self.gpus, saved, &size, self.lang, exclude) {
-            Ok(p) => self.pinned.push(p),
+            Ok(mut p) => {
+                // Born at its size: the card never grows once it is on screen.
+                if let Some(bar) = self.bars.first() {
+                    let theme = bar.dock.music_theme().unwrap_or_else(|| bar.dock.theme.clone());
+                    let style = panel::Style { settings: &self.settings, theme: &theme, size: &bar.dock.size, lang: self.lang };
+                    p.fit(&style, &bar.dock.widgets.data);
+                }
+                self.pinned.push(p);
+            }
             Err(e) => eprintln!("lucent-obsidian: pinned widget {}: {e}", saved.item.widget),
         }
     }
@@ -2419,7 +2533,7 @@ impl App {
             let mon = overlay::areas(unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) }).map(|(_, m)| m);
             let pos = mon.map_or((0, 0), |m| ((m.left + m.right) / 2, m.top));
             let item = widgets::Item { instance: pinned::NOTCH_MEDIA.into(), widget: "media".into(), span: widgets::Span::Two };
-            self.open_pinned(event_loop, &pinned::Saved { item, pos, notch: true, desk: false });
+            self.open_pinned(event_loop, &pinned::Saved { item, pos, notch: true, desk: false, on_top: false });
         } else if !self.settings.dynamic_notch {
             while let Some(k) = self.pinned.iter().position(|p| p.notch) {
                 let p = self.pinned.remove(k);
@@ -2480,19 +2594,52 @@ impl App {
             return;
         }
         let Some(bar) = self.bars.first() else { return };
-        // Floating widgets look like the bar: its music colours, and live liquid glass when the bar has it.
+        // Floating widgets look like the bar: its music colours, over the blurred cover it was handed.
         // The notch is always solid black (Pure OLED), whatever the bar looks like.
         let notch = self.pinned[k].notch;
         let theme = if notch { ui::theme::theme("black", &self.settings.accent) } else { bar.dock.music_theme().unwrap_or_else(|| bar.dock.theme.clone()) };
-        let live = !notch && matches!(bar.dock.theme.id.as_str(), "liquid-glass" | "matte-glass");
+        let snap = self.snapshot();
         let pin = &mut self.pinned[k];
         // The notch: the playing track's cover, blurred, fills it (black while nothing plays).
         let track = bar.dock.widgets.data.get("media:state").get("thumbnail").and_then(|v| v.as_str()).filter(|t| !t.is_empty()).map(str::to_string);
         pin.cover = if notch { track } else { bar.dock.backdrop_thumb() };
         pin.panel.ambient = if notch { None } else { bar.dock.ambient };
-        // The music widget stays opaque off the bar, no glass behind it.
-        let live = live && pin.item.widget != "media";
+        // No live glass on a card. Windows hands out one Desktop Duplication client per output and the bar holds it, so
+        // a second one only fails (`DuplicateOutput` → `E_INVALIDARG`, or the bar's own capture is refused instead);
+        // who wins depends on which window asked first, and the card flipped between glass and flat as a result.
+        // The card draws the blurred cover instead, the same way the media widget does off the bar.
+        let live = false;
+        let was_live = pin.panel.is_live();
         pin.panel.set_live(live.then(|| format!("pinned-{}", pin.item.instance)));
+        // A card that should be glass asks the capture for its frame itself: the "a frame is ready" event can be missed
+        // by a window that is being dragged as it is born, and the card would stay flat until something else repaints it.
+        if live && !pin.panel.is_live() {
+            pin.panel.on_frame();
+        }
+        // What the card actually draws: live capture or not, which part of the frame, how opaque the theme is.
+        let state = format!(
+            "live {} | inner {:?} | alpha {:.2} | zoom {:.2} | theme {} | snapshot {}",
+            pin.panel.is_live(),
+            pin.panel.inner.map(|v| v.round() as i32),
+            pin.panel.alpha,
+            pin.panel.zoom,
+            theme.id,
+            snap
+        );
+        if pin.trace != state {
+            crate::trace(format!("trace: card {} draws: {state}", pin.item.widget));
+            pin.trace = state;
+        }
+        if pin.panel.is_live() != was_live {
+            crate::trace(format!(
+                "trace: card {}: glass {} (asked {}) | snapshot {} | status {}",
+                pin.item.widget,
+                if pin.panel.is_live() { "on" } else { "off" },
+                live,
+                snap,
+                graphics::status()
+            ));
+        }
         let style = panel::Style { settings: &self.settings, theme: &theme, size: &bar.dock.size, lang: self.lang };
         let frame = self.pinned[k].draw(&style, &bar.dock.widgets.data);
         let p = &mut self.pinned[k];
@@ -2523,6 +2670,19 @@ impl App {
             p.panel.redraw();
         }
         p.wake = frame.wake.map(|w| Instant::now() + Duration::from_secs_f32(w));
+        // Read before the borrow of the card ends: both are clicks of this frame.
+        let pin_click = p.pin_click;
+        let back = p.back;
+        // The pin is a setting of the card, not of the session.
+        if pin_click {
+            self.save_pinned();
+        }
+        // The chevron at the foot puts the widget back on the bar, where it came from.
+        if back {
+            let p = self.pinned.remove(k);
+            self.save_pinned();
+            return self.dock_widget_back(p.item);
+        }
     }
 
     fn open_floater(&mut self, event_loop: &ActiveEventLoop, saved: &floating::Saved) {
@@ -2829,6 +2989,18 @@ impl App {
         let same_docks = new.dock_all_monitors == old.dock_all_monitors && new.glass_all_monitors == old.glass_all_monitors;
         let swappable = |b: Body| matches!(b, Body::Live | Body::Solid);
         let rebuild = rebuild && (gpu_changed || !(same_docks && swappable(body) && swappable(self.body) && !self.bars.is_empty()));
+        if new.capture_visible != old.capture_visible {
+            // Cards were created with the old answer: the docks follow the setting on their own, a card has to be told.
+            for p in &self.pinned {
+                overlay::set_capture_visible(p.panel.hwnd, new.capture_visible);
+            }
+        }
+        if new.capture_visible != old.capture_visible || body != self.body {
+            crate::trace(format!(
+                "trace: settings: capture visible {} -> {} | body {:?} -> {:?} | snapshot {} | rebuild {}",
+                old.capture_visible, new.capture_visible, self.body, body, self.snapshot(), rebuild
+            ));
+        }
         if !rebuild && (body != self.body || new.capture_visible != old.capture_visible) {
             self.swap_glass(body);
         }
@@ -3334,7 +3506,12 @@ impl ApplicationHandler<UserEvent> for App {
                     return;
                 }
                 let Some(i) = self.bars.iter().position(|b| b.label == label) else { return };
+                let was = self.bars[i].frame_size;
                 self.bars[i].on_frame();
+                if was == (0, 0) && self.bars[i].frame_size != (0, 0) {
+                    let f = self.bars[i].frame_size;
+                    crate::trace(format!("trace: {label} got its first picture {}x{} (glass {})", f.0, f.1, graphics::status()));
+                }
             }
             UserEvent::Cursor(i, x, y) => {
                 let Some(bar) = self.bars.get_mut(i) else { return };
@@ -3557,7 +3734,7 @@ impl ApplicationHandler<UserEvent> for App {
                     let n = self.pinned.iter().filter(|p| p.desk).count() as f64;
                     let pos = (work.right - (380.0 * s) as i32, work.top + ((40.0 + 48.0 * n) * s) as i32);
                     let item = widgets::Item { instance: format!("desk-{id}"), widget: id.into(), span: widgets::Span::Two };
-                    self.open_pinned(event_loop, &pinned::Saved { item, pos, notch: false, desk: true });
+                    self.open_pinned(event_loop, &pinned::Saved { item, pos, notch: false, desk: true, on_top: false });
                 }
                 self.save_pinned();
                 self.sync_demand();
@@ -3603,6 +3780,11 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
                 // The picker's previews and Settings read the main dock's data (an identical frame is never presented).
+                // Cards always: a widget pulled off the bar reads the same store, whether or not a bar shows it, and a
+                // card restored at startup otherwise kept the empty frame it was born with.
+                for p in &self.pinned {
+                    p.panel.redraw();
+                }
                 if changed {
                     for p in &self.pinned {
                         p.panel.redraw();
@@ -3908,6 +4090,38 @@ impl ApplicationHandler<UserEvent> for App {
                 p.panel.redraw();
             }
         }
+        // A card carried out of the bar follows the cursor here, frame by frame (`Panel::shift` only moves the
+        // window), and is let go where the button comes up: onto the bar if the cursor is on the capsule, else where
+        // it was dropped.
+        if self.pinned.iter().any(|p| p.carry.is_some()) {
+            if let Some((cx, cy)) = overlay::cursor() {
+                let (mut moved, held) = (false, key_down(VK_LBUTTON.0));
+                for p in &mut self.pinned {
+                    if let Some((gx, gy)) = p.carry {
+                        p.panel.shift((cx - gx, cy - gy));
+                        moved = true;
+                    }
+                }
+                if held {
+                    self.update_lures();
+                } else {
+                    let on_bar = self.cursor_over_dock(0.0);
+                    let under: Vec<bool> = self.pinned.iter().map(|p| p.carry.is_some() || self.under_cursor(&p.panel)).collect();
+                    for (p, here) in self.pinned.iter_mut().zip(&under) {
+                        if p.carry.take().is_some() {
+                            p.save_at = Some(now);
+                            crate::trace(format!(
+                                "trace: card {}: let go at ({cx}, {cy}) | on the bar {on_bar} | under the cursor {here} | over the bar {}",
+                                p.item.widget, p.over_bar
+                            ));
+                        }
+                    }
+                }
+                if moved {
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(8)));
+                }
+            }
+        }
         // Still dragging (Windows move loop): look again shortly, dock it the moment the button is let go.
         if key_down(VK_LBUTTON.0) && self.pinned.iter().any(|p| p.save_at.is_some_and(|t| now >= t)) {
             for p in self.pinned.iter_mut().filter(|p| p.save_at.is_some()) {
@@ -3917,9 +4131,11 @@ impl ApplicationHandler<UserEvent> for App {
             for p in &mut self.pinned {
                 p.save_at = None;
             }
-            // A card dragged back onto a capsule goes back on the dock (not the notch: a bar at the top lies under it).
-            if let Some(k) = self.pinned.iter().position(|p| !p.notch && !p.desk && self.over_dock(&p.panel)) {
+            // A card let go with the cursor on a capsule goes back on the dock (not the notch: a bar at the top lies under it).
+            let on_bar = self.cursor_over_dock(0.0);
+            if let Some(k) = self.pinned.iter().position(|p| !p.notch && !p.desk && on_bar && (p.carry.is_some() || self.under_cursor(&p.panel))) {
                 let p = self.pinned.remove(k);
+                crate::trace(format!("trace: card {}: let go on the bar", p.item.widget));
                 self.dock_widget_back(p.item);
             }
             if let Some(k) = self.pinned.iter().position(|p| !p.notch && !p.desk && in_notch_zone(&p.panel)) {
@@ -4011,7 +4227,7 @@ impl ApplicationHandler<UserEvent> for App {
             let _ = self.host.db().kv_set(KV_ISLAND, "");
             if let Some(item) = self.island_item.take() {
                 let n = self.pinned.len();
-                self.open_pinned(event_loop, &pinned::Saved { item, pos, notch: false, desk: false });
+                self.open_pinned(event_loop, &pinned::Saved { item, pos, notch: false, desk: false, on_top: false });
                 if self.pinned.len() > n {
                     self.hang_notch(event_loop, n);
                 }
@@ -4062,7 +4278,23 @@ impl ApplicationHandler<UserEvent> for App {
         let save = self.island.as_ref().and_then(|is| is.save_at);
         let next = self.bars.iter().filter_map(|b| b.wake_at).chain(self.media_due).chain(self.anims.values().map(|a| a.2)).chain(self.floaters.iter().filter_map(|f| f.due)).chain(self.pinned.iter().flat_map(|p| [p.wake, p.save_at]).flatten()).chain(self.island_wake).chain(save).chain(self.toast_due).chain(self.prayer_due).chain(self.calendar_due).chain(self.picker.as_ref().and_then(|p| p.wake)).chain(self.settings_panel.as_ref().and_then(|p| p.wake)).chain(self.settings_save).chain(self.switcher.as_ref().and_then(|s| s.due)).min();
         let next = next.into_iter().chain(self.ambiance.due()).chain(self.ambient_cover_due).min();
+        // A card carried by hand is moved here, not by Windows: the loop has to come back for it even when nothing
+        // else is due, or the card (and the button it shows over the bar) waits for the next mouse event.
+        let next = if self.pinned.iter().any(|p| p.carry.is_some()) {
+            let tick = now + Duration::from_millis(8);
+            Some(next.map_or(tick, |n| n.min(tick)))
+        } else {
+            next
+        };
         event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+    }
+}
+
+/// `LUCENT_TRACE=1`: one line per state change worth knowing about later (the glass of a dock or a card, what a card
+/// draws, its pin and z-order, a card carried in and out of the bar), into `exit.log`. Off unless the variable is set.
+pub fn trace(msg: String) {
+    if std::env::var_os("LUCENT_TRACE").is_some() {
+        lucent_core::win32::exit_log(&msg);
     }
 }
 

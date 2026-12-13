@@ -20,13 +20,16 @@ use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowLevel};
 
 use crate::dock::{Button, PAD};
+
+/// The room a measure pass draws into: bigger than any card a widget asks for.
+const MEASURE: (f32, f32) = (560.0, 620.0);
 use crate::overlay;
 use crate::ui::icons::{Layers, Pictures};
 use crate::ui::paint::Painter;
 use crate::ui::theme::{Size, Theme};
 use crate::widgets::data::Data;
 use crate::widgets::ui::{Input, KeyIn, Ui};
-use crate::widgets::{Act, CxParts};
+use crate::widgets::{Cx, Act, CxParts};
 
 /// What one frame of a panel's content asked for.
 #[derive(Default)]
@@ -65,6 +68,12 @@ pub struct Panel {
     pub icons: Layers,
     pub pictures: Pictures,
     /// Enter / exit motion: the glass scales about the card centre, the content fades.
+    /// Whether this window floats over every other app (`AlwaysOnTop`) or behaves like an ordinary window (`Normal`).
+    pub level: WindowLevel,
+    /// Under every other window: a card that stays out of the way between two apps.
+    pub bottom: bool,
+    /// The region the window is cut to while it shows the button it becomes over the bar, in the card's own CSS px.
+    clip: Option<[f32; 4]>,
     pub zoom: f32,
     pub alpha: f32,
     last_scene: u64,
@@ -83,7 +92,8 @@ pub struct Panel {
     /// Live glass: the capture label behind the card (None = the flat frosted frame), and the card's rect inside the
     /// last captured frame (frame px), with its mean luminance.
     pub live: Option<String>,
-    inner: [f32; 4],
+    /// The part of the captured frame the card shows (all zeros-size when it has none).
+    pub inner: [f32; 4],
     lum: f32,
     /// Deep matte frost over the live desktop (Settings, System Settings style): heavy blur, no lens refraction.
     pub matte: bool,
@@ -96,7 +106,9 @@ impl Panel {
             .with_title("Lucent Obsidian")
             .with_transparent(true)
             .with_decorations(false)
-            .with_resizable(false)
+            // Resizable: a winit window that is not clamps every later SetWindowPos to its first size, and a widget
+            // card grows to its content (`Panel::resize`). There is no frame to drag: the borders answer as client area.
+            .with_resizable(true)
             .with_window_level(WindowLevel::AlwaysOnTop)
             .with_visible(false)
             .with_active(false)
@@ -138,6 +150,9 @@ impl Panel {
             input: Input::default(),
             icons: Layers::default(),
             pictures: Pictures::default(),
+            level: WindowLevel::AlwaysOnTop,
+            bottom: false,
+            clip: None,
             zoom: 1.0,
             alpha: 1.0,
             last_scene: 0,
@@ -162,6 +177,27 @@ impl Panel {
         let pad = (PAD as f64 * s).round() as i32;
         let (w, h) = ((self.card.0 as f64 * s).round() as i32, (self.card.1 as f64 * s).round() as i32);
         RECT { left: pos.0 - pad, top: pos.1 - pad, right: pos.0 + w + pad, bottom: pos.1 + h + pad }
+    }
+
+    /// Just move the window (a card carried by the cursor, once per frame): no renderer work.
+    pub fn shift(&mut self, pos: (i32, i32)) {
+        if self.pos == pos {
+            return;
+        }
+        self.pos = pos;
+        let r = self.window_rect(pos);
+        overlay::place(self.hwnd, r);
+        self.sync_region();
+        self.sync_capture();
+        self.follow_cursor(pos);
+    }
+
+    /// The pointer did not move, the window did: what the card thinks where the cursor is inside it has to follow,
+    /// or the button it draws over the bar lands outside its own clipped region and nothing shows.
+    fn follow_cursor(&mut self, pos: (i32, i32)) {
+        let Some((cx, cy)) = crate::overlay::cursor() else { return };
+        let s = self.scale as f32;
+        self.input.cursor = ((cx - pos.0) as f32 / s, (cy - pos.1) as f32 / s);
     }
 
     /// Move the card's top-left to `pos` (screen px); the size follows `card` and the monitor's scale.
@@ -244,6 +280,20 @@ impl Panel {
         }
     }
 
+    /// The window follows its card. A panel made on the fly can miss the size it is first asked for — the window is
+    /// still being created when the card is fitted — and since the card already holds that size, nothing asks again
+    /// and the card stays cut. Ask until the window agrees.
+    pub fn enforce(&mut self) -> bool {
+        let s = self.scale;
+        let want = (((self.card.0 + 2.0 * PAD) as f64 * s).round() as i64, ((self.card.1 + 2.0 * PAD) as f64 * s).round() as i64);
+        let have = self.window.inner_size();
+        if (have.width as i64 - want.0).abs() <= 2 && (have.height as i64 - want.1).abs() <= 2 {
+            return false;
+        }
+        self.place(self.pos);
+        true
+    }
+
     /// The window moved itself (a drag) or changed monitor: follow it.
     pub fn moved(&mut self, window_pos: (i32, i32)) {
         let pad = (PAD as f64 * self.scale).round() as i32;
@@ -273,6 +323,12 @@ impl Panel {
     /// Clicks beside the card go through: the window's region is the card's rounded rect.
     fn sync_region(&mut self) {
         use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
+        // A card cut to the button it shows over the bar stays cut: laying the card's own region here would flash the
+        // whole card back for a frame, every tick the card is moved.
+        if let Some(c) = self.clip {
+            self.apply_clip(c);
+            return;
+        }
         let s = self.scale;
         let v = self.shape();
         let (x, y) = (((PAD + v[0]) as f64 * s).round() as i32, ((PAD + v[1]) as f64 * s).round() as i32);
@@ -293,13 +349,74 @@ impl Panel {
         }
     }
 
+    /// Keep only `r` (CSS px inside the window) as the window's region: a card carried over the bar shows the button it
+    /// is about to become, the rest of it not being there at all. `None` gives the whole card back.
+    pub fn clip_to(&mut self, r: Option<[f32; 4]>) {
+        if self.clip == r {
+            return;
+        }
+        self.clip = r;
+        match r {
+            Some(r) => self.apply_clip(r),
+            None => {
+                // Back to the card's own shape.
+                self.region = (-1, -1, -1, -1, -1);
+                self.sync_region();
+            }
+        }
+    }
+
+    /// Cuts the window to `r` (the card's CSS px): exactly the shape, with no give (a grown region would show a rim of
+    /// the card's own glass around the button).
+    fn apply_clip(&mut self, r: [f32; 4]) {
+        use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
+        let s = self.scale;
+        let (x, y) = ((r[0] as f64 * s).round() as i32, (r[1] as f64 * s).round() as i32);
+        let (w, h) = ((r[2] as f64 * s).round() as i32, (r[3] as f64 * s).round() as i32);
+        let d = (2.0 * (r[3] * 0.36).min(12.0) as f64 * s).round() as i32;
+        unsafe {
+            let rgn = CreateRoundRectRgn(x, y, x + w + 1, y + h + 1, d, d);
+            let _ = SetWindowRgn(self.hwnd, Some(rgn), true);
+        }
+        // The card's own region is gone; the next sync_region has to lay it again.
+        self.region = (-1, -1, -1, -1, -1);
+    }
+
     pub fn show(&mut self) {
         if !self.shown {
             self.shown = true;
-            overlay::show_no_activate(self.hwnd);
+            if self.level == WindowLevel::AlwaysOnTop {
+                overlay::show_no_activate(self.hwnd);
+            } else if self.bottom {
+                overlay::show_at_bottom(self.hwnd);
+            } else {
+                overlay::show_plain(self.hwnd);
+            }
             self.dirty = true;
             self.window.request_redraw();
         }
+    }
+
+    /// Under every other window (`true`), or back to the top of the ordinary band (`false`).
+    pub fn set_bottom(&mut self, bottom: bool) {
+        if self.bottom == bottom {
+            return;
+        }
+        self.bottom = bottom;
+        if !self.shown {
+            return;
+        }
+        if bottom {
+            overlay::to_bottom(self.hwnd);
+        } else {
+            overlay::to_top_band(self.hwnd);
+        }
+    }
+
+    /// A card that behaves like an ordinary window instead of floating over everything: level, and how it is shown.
+    pub fn set_level(&mut self, level: WindowLevel) {
+        self.level = level;
+        self.window.set_window_level(level);
     }
 
     pub fn hide(&mut self) {
@@ -388,6 +505,32 @@ impl Panel {
             },
             _ => false,
         }
+    }
+
+    /// Measure content without drawing it: `f` gets the card's context and a scratch UI over a roomy painter and
+    /// answers the card size it needs. A card that is born at its size never has to grow on screen.
+    pub fn measure(&mut self, style: &Style, data: &Data, f: impl FnOnce(&Cx, &mut Ui) -> (f32, f32)) -> (f32, f32) {
+        let s = self.scale as f32;
+        let mut p = Painter::new(s, (MEASURE.0 + 2.0 * PAD, MEASURE.1 + 2.0 * PAD));
+        let parts = CxParts {
+            settings: style.settings,
+            theme: style.theme,
+            size: style.size,
+            lang: style.lang,
+            now: chrono::Local::now(),
+            card_radius: (self.radius - 8.0).max(6.0),
+            icons: &self.icons,
+            pictures: &self.pictures,
+        };
+        let cx = parts.cx(data, &self.instance);
+        let mut acts = Vec::new();
+        let out = {
+            let mut ui = Ui::new(&mut p, self.renderer.text(), &mut self.input, &mut acts, &cx, 1.0);
+            ui.open = true;
+            f(&cx, &mut ui)
+        };
+        self.input = Input::default();
+        out
     }
 
     /// The card's rect inside the window, CSS px.
