@@ -1,6 +1,10 @@
 import type { Dictionary } from "../translations";
 
 export const ja: Dictionary = {
+  "settings.dockSounds": "操作音",
+  "settings.dockVolume": "マスター音量",
+  "settings.dockTheme": "サウンドテーマ",
+  "settings.dockPreview": "テーマを試聴",
   "widget.day-timeline.name": "今日のタイムライン",
   "widget.day-timeline.desc": "今日の予定を1本の線に。現在時刻のマーカー付き",
   "widget.mic.name": "マイク",

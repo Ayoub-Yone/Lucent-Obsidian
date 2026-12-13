@@ -1,6 +1,10 @@
 import type { Dictionary } from "../translations";
 
 export const ru: Dictionary = {
+  "settings.dockSounds": "Звуки взаимодействия",
+  "settings.dockVolume": "Общая громкость",
+  "settings.dockTheme": "Звуковая тема",
+  "settings.dockPreview": "Прослушать тему",
   "widget.day-timeline.name": "Лента дня",
   "widget.day-timeline.desc": "Сегодняшние события на одной линии с отметкой текущего момента",
   "widget.mic.name": "Микрофон",

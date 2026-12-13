@@ -1,6 +1,10 @@
 import type { Dictionary } from "../translations";
 
 export const ko: Dictionary = {
+  "settings.dockSounds": "조작 효과음",
+  "settings.dockVolume": "전체 음량",
+  "settings.dockTheme": "소리 테마",
+  "settings.dockPreview": "미리 듣기",
   "widget.day-timeline.name": "하루 타임라인",
   "widget.day-timeline.desc": "오늘 일정을 한 줄에, 지금 시각 표시와 함께",
   "widget.mic.name": "마이크",

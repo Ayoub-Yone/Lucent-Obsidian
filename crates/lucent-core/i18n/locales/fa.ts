@@ -1,6 +1,10 @@
 import type { Dictionary } from "../translations";
 
 export const fa: Dictionary = {
+  "settings.dockSounds": "صداهای تعامل",
+  "settings.dockVolume": "بلندی صدای اصلی",
+  "settings.dockTheme": "تم صدا",
+  "settings.dockPreview": "پیش‌شنوی تم",
   "widget.day-timeline.name": "خط زمانی روز",
   "widget.day-timeline.desc": "رویدادهای امروز روی یک خط، با نشانگر زمان حال",
   "widget.mic.name": "میکروفون",

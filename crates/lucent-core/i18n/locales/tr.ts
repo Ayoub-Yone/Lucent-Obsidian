@@ -1,6 +1,10 @@
 import type { Dictionary } from "../translations";
 
 export const tr: Dictionary = {
+  "settings.dockSounds": "Etkileşim sesleri",
+  "settings.dockVolume": "Ana ses düzeyi",
+  "settings.dockTheme": "Ses teması",
+  "settings.dockPreview": "Temayı dinle",
   "widget.day-timeline.name": "Gün Çizelgesi",
   "widget.day-timeline.desc": "Bugünün etkinlikleri tek bir çizgide, şu anı gösteren işaretle",
   "widget.mic.name": "Mikrofon",
