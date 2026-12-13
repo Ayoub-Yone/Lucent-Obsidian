@@ -287,6 +287,80 @@ static EXTRA_ENABLED: AtomicBool = AtomicBool::new(false);
 /// One live capture per extra dock, by window label.
 static EXTRAS: Lazy<Mutex<HashMap<String, Arc<ExtraSlot>>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 
+/// An additional crop of a frame acquired by the display's existing worker.
+/// Lucent registers at most one companion per display.
+static COMPANIONS: Lazy<Mutex<HashMap<String, (String, Arc<Companion>)>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+
+struct Companion {
+    hwnd: isize,
+    request: Mutex<(RECT, Instant)>,
+    frame: Mutex<FrameBuffer>,
+    force: AtomicBool,
+}
+
+pub fn set_companion(leader: &str, label: &str, hwnd: isize, rect: RECT) {
+    let mut slots = COMPANIONS.lock();
+    if let Some((_, slot)) = slots.get(leader).filter(|(name, slot)| name == label && slot.hwnd == hwnd) {
+        let mut request = slot.request.lock();
+        if request.0 != rect {
+            request.0 = rect;
+            slot.force.store(true, Ordering::Release);
+        }
+        return;
+    }
+    if let Some((_, old)) = slots.remove(leader) {
+        set_affinity(old.hwnd, WDA_NONE);
+    }
+    set_affinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+    slots.insert(leader.into(), (label.into(), Arc::new(Companion {
+        hwnd, request: Mutex::new((rect, Instant::now())),
+        frame: Mutex::new(FrameBuffer::empty()), force: AtomicBool::new(true),
+    })));
+    drop(slots);
+    wake();
+}
+
+pub fn clear_companion(leader: &str, hwnd: isize) {
+    let mut slots = COMPANIONS.lock();
+    if slots.get(leader).is_some_and(|(_, slot)| slot.hwnd == hwnd) {
+        slots.remove(leader);
+        set_affinity(hwnd, WDA_NONE);
+        drop(slots);
+        wake();
+    }
+}
+
+pub fn with_companion<T>(leader: &str, f: impl FnOnce(&FrameBuffer) -> T) -> Option<T> {
+    let slot = COMPANIONS.lock().get(leader)?.1.clone();
+    let frame = slot.frame.lock();
+    (frame.seq != 0).then(|| f(&frame))
+}
+
+fn companion(leader: &str) -> Option<(String, Arc<Companion>, RECT)> {
+    if SNAPSHOT.load(Ordering::Relaxed) { return None; }
+    let (label, slot) = COMPANIONS.lock().get(leader)?.clone();
+    let (rect, added) = *slot.request.lock();
+    (added.elapsed() >= EXCLUDE_SETTLE).then_some((label, slot, rect))
+}
+
+fn crop_companion(cap: &mut Capture, extra: &(String, Arc<Companion>, RECT), texture: &ID3D11Texture2D,
+                  info: &DXGI_OUTDUPL_FRAME_INFO, force: bool, presented: bool, last: &mut Instant) {
+    let (label, slot, rect) = extra;
+    let Some((local, pill)) = cap.local_rect(&inflate(rect, BLUR_MARGIN)).zip(cap.local_rect(rect)) else { return };
+    if !force && !(presented && (last.elapsed() >= STALE_READ || cap.region_changed(info, &local))) {
+        return;
+    }
+    match cap.read_region(texture, &local, inner_rect(&local, &pill), 2, &slot.frame) {
+        Ok(seq) => {
+            *last = Instant::now();
+            if let Some(seq) = seq {
+                notify(label, "glass:frame", seq);
+            }
+        }
+        Err(_) => slot.force.store(true, Ordering::Release),
+    }
+}
+
 struct ExtraSlot {
     hwnd: isize,
     rect: Mutex<RECT>,
@@ -355,6 +429,7 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
     let hwnd = HWND(slot.hwnd as *mut core::ffi::c_void);
     let mut capture: Option<Capture> = None;
     let mut failures = 0u32;
+    let mut last_companion = Instant::now();
     // Floating cards (island, pinned widgets) keep glass in snapshot mode: one still per placement, then capturable
     // (like Settings). Extra docks stay on their theme surface there.
     let overlay = !label.starts_with("dock");
@@ -382,6 +457,7 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
         }
         let glass = ENABLED.load(Ordering::SeqCst) && (!snap || overlay);
         let active = glass && unsafe { IsWindowVisible(hwnd) }.as_bool();
+        let extra = if glass && !overlay { companion(&label) } else { None };
         // Excluded only while its live glass is on screen (see the module notes on NVIDIA capture).
         if set_affinity(slot.hwnd, if active { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE }) && active {
             // DWM applies the exclusion on a later composition: a capture now would still contain the dock.
@@ -389,7 +465,7 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
             std::thread::sleep(EXCLUDE_SETTLE);
             continue;
         }
-        if !active {
+        if !active && extra.is_none() {
             capture = None;
             slot.force.store(true, Ordering::SeqCst);
             std::thread::sleep(Duration::from_millis(250));
@@ -402,6 +478,7 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
                 Ok(c) => {
                     capture = Some(c);
                     slot.force.store(true, Ordering::SeqCst);
+                    if let Some((_, slot, _)) = &extra { slot.force.store(true, Ordering::Release); }
                 }
                 Err(_) => {
                     capture = None;
@@ -417,13 +494,17 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
             continue;
         };
         let started = Instant::now();
-        let force = slot.force.load(Ordering::SeqCst);
+        let force = active && slot.force.load(Ordering::SeqCst);
+        let extra_force = extra.as_ref().is_some_and(|(_, slot, _)| slot.force.swap(false, Ordering::AcqRel));
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
-        match unsafe { cap.duplication.AcquireNextFrame(if force { 100 } else { ACQUIRE_TIMEOUT_MS }, &mut info, &mut resource) } {
+        match unsafe { cap.duplication.AcquireNextFrame(if force || extra_force { 100 } else { ACQUIRE_TIMEOUT_MS }, &mut info, &mut resource) } {
             Ok(()) => failures = 0,
             Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                if force {
+                if extra_force {
+                    if let Some((_, slot, _)) = &extra { slot.force.store(true, Ordering::Release); }
+                    capture = None;
+                } else if force {
                     // Static desktop: the frame held is still current, republished if the pill fits in it (see
                     // `republish`). Otherwise a new duplication, whose first frame is the whole image.
                     match cap.dock_read.and_then(|read| republish(&slot.frame, &read, &pill)) {
@@ -446,7 +527,7 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
         let presented = info.AccumulatedFrames > 0 && info.LastPresentTime != 0;
         if let Some(texture) = resource.as_ref().and_then(|r| r.cast::<ID3D11Texture2D>().ok()) {
             let watch = cap.dock_read.map_or(local, |read| union(&read, &local));
-            if force || (presented && (cap.read_at.elapsed() >= STALE_READ || cap.region_changed(&info, &watch))) {
+            if active && (force || (presented && (cap.read_at.elapsed() >= STALE_READ || cap.region_changed(&info, &watch)))) {
                 if let Ok(seq) = cap.read_region(&texture, &local, inner_rect(&local, &pill), 0, &slot.frame) {
                     cap.dock_read = Some(local);
                     cap.read_at = Instant::now();
@@ -458,6 +539,11 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
                         notify(&label, "glass:frame", seq);
                     }
                 }
+            }
+            if let Some(extra) = &extra {
+                crop_companion(cap, extra, &texture, &info, extra_force, presented, &mut last_companion);
+            } else {
+                cap.staging[2] = None;
             }
         }
         drop(resource);
@@ -590,7 +676,7 @@ struct Capture {
     duplication: IDXGIOutputDuplication,
     desktop: RECT,
     /// One reused staging texture per region (0 = dock, 1 = Settings window).
-    staging: [Option<(ID3D11Texture2D, u32, u32)>; 2],
+    staging: [Option<(ID3D11Texture2D, u32, u32)>; 3],
     metadata: Vec<u8>,
     /// Settings frame being built; swapped with the published buffer (no per-frame allocation).
     scratch: Vec<u8>,
@@ -684,7 +770,7 @@ impl Capture {
             let device = device.ok_or("no D3D11 device")?;
             let context = context.ok_or("no D3D11 context")?;
             let duplication = output.DuplicateOutput(&device).map_err(|e| format!("DuplicateOutput: {e}"))?;
-            Ok(Capture { device, context, duplication, desktop: desc.DesktopCoordinates, staging: [None, None], metadata: Vec::new(), scratch: Vec::new(), dock_read: None, read_at: Instant::now() })
+            Ok(Capture { device, context, duplication, desktop: desc.DesktopCoordinates, staging: [None, None, None], metadata: Vec::new(), scratch: Vec::new(), dock_read: None, read_at: Instant::now() })
         }
     }
 
@@ -911,16 +997,20 @@ pub fn start(sink: Sink) {
         .spawn(move || {
             let mut capture: Option<Capture> = None;
             let mut last_panel = Instant::now() - PANEL_MIN_INTERVAL;
+            let mut last_companion = Instant::now();
             let mut failures = 0u32;
             loop {
                 let (dock, panel) = targets();
-                let Some(anchor) = dock.or(panel) else {
+                let extra = companion("dock");
+                let Some(anchor) = dock.or(extra.as_ref().map(|(_, _, rect)| *rect)).or(panel) else {
                     // Fully paused: release the duplication + device and park until woken.
                     capture = None;
                     set_status(if PAUSED.load(Ordering::SeqCst) && ENABLED.load(Ordering::SeqCst) { "paused (fullscreen)" } else { "idle" });
                     let mut guard = WAKE.0.lock();
                     if targets() == (None, None) {
-                        WAKE.1.wait_for(&mut guard, PARK_TIMEOUT);
+                        let waiting_for_companion = COMPANIONS.lock().contains_key("dock") && !SNAPSHOT.load(Ordering::Relaxed);
+                        let wait = if waiting_for_companion { EXCLUDE_SETTLE } else { PARK_TIMEOUT };
+                        WAKE.1.wait_for(&mut guard, wait);
                     }
                     continue;
                 };
@@ -939,6 +1029,7 @@ pub fn start(sink: Sink) {
                             capture = Some(c);
                             FORCE_FULL.store(true, Ordering::SeqCst);
                             PANEL_FORCE.store(true, Ordering::SeqCst);
+                            if let Some((_, slot, _)) = &extra { slot.force.store(true, Ordering::Release); }
                             set_status("running");
                         }
                         Err(err) => {
@@ -967,7 +1058,10 @@ pub fn start(sink: Sink) {
                     // Not read meanwhile (Settings alone keeps the duplication): the dock frame may go stale.
                     cap.dock_read = None;
                 }
-                if dock_region.is_none() && panel_region.is_none() {
+                if extra.is_none() {
+                    cap.staging[2] = None;
+                }
+                if dock_region.is_none() && panel_region.is_none() && extra.is_none() {
                     std::thread::sleep(Duration::from_millis(200));
                     continue;
                 }
@@ -989,14 +1083,15 @@ pub fn start(sink: Sink) {
                     std::thread::sleep(Duration::from_millis(30));
                     continue;
                 }
-                let forced = dock_force || panel_force;
+                let extra_force = extra.as_ref().is_some_and(|(_, slot, _)| slot.force.swap(false, Ordering::AcqRel));
+                let forced = dock_force || panel_force || extra_force;
                 let timeout = if forced { 100 } else { ACQUIRE_TIMEOUT_MS };
                 match unsafe { cap.duplication.AcquireNextFrame(timeout, &mut info, &mut resource) } {
                     Ok(()) => failures = 0,
                     Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                         // Static desktop: the frame held is still current, republished if the new pill fits in it.
                         // (Snapshot mode needs its real capture: the exclusion flips around it.)
-                        if dock_force && !panel_force && !SNAPSHOT.load(Ordering::SeqCst) {
+                        if dock_force && !panel_force && !extra_force && !SNAPSHOT.load(Ordering::SeqCst) {
                             if let Some(seq) = cap.dock_read.zip(dock_region).and_then(|(read, (_, pill))| republish(&LATEST, &read, &pill)) {
                                 FORCE_FULL.store(false, Ordering::SeqCst);
                                 notify("dock", "glass:frame", seq);
@@ -1028,6 +1123,9 @@ pub fn start(sink: Sink) {
 
                 let presented = info.AccumulatedFrames > 0 && info.LastPresentTime != 0;
                 let texture = resource.as_ref().and_then(|r| r.cast::<ID3D11Texture2D>().ok());
+                if let (Some(texture), Some(extra)) = (texture.as_ref(), extra.as_ref()) {
+                    crop_companion(cap, extra, texture, &info, extra_force, presented, &mut last_companion);
+                }
                 if let (Some(texture), Some((local, pill))) = (texture.as_ref(), dock_region) {
                     // After a republish the frame still holds the older region: a change in either refreshes it.
                     let watch = cap.dock_read.map_or(local, |read| union(&read, &local));

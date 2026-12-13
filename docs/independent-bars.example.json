@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "bars": [
+    {
+      "id": "status",
+      "display": "primary",
+      "edge": "top",
+      "size": "medium",
+      "liquidGlass": true,
+      "fullWidth": false,
+      "hide": "immersive",
+      "widgets": [
+        { "instanceId": "status-clock", "widgetId": "clock", "span": "2x1" },
+        { "instanceId": "status-media", "widgetId": "media", "span": "2x1" }
+      ]
+    }
+  ]
+}

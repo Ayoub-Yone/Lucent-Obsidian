@@ -322,6 +322,7 @@ pub struct Frame {
 }
 
 pub struct Dock {
+    pub companion: bool,
     pub settings: Settings,
     pub lang: Lang,
     pub theme: Theme,
@@ -552,6 +553,7 @@ impl Dock {
             max_room: f32::MAX,
             full: 0.0,
             wide: false,
+            companion: false,
             grab: None,
             resize: None,
             pull: None,
@@ -1182,7 +1184,7 @@ impl Dock {
     /// The bar's layout. Wider than the screen: the app strip keeps its icon size and scrolls (`app_scroll`, the
     /// wheel over it) inside the room left, everything after it moves in.
     fn fit_layout(&mut self, start_w: f32, strip: &[layout::Strip], empty_w: f32) -> layout::DockLayout {
-        let mut l = layout::dock(&self.size, start_w, self.settings.start_slot as usize, strip, empty_w, self.rtl());
+        let mut l = layout::dock(&self.size, if self.companion { 0.0 } else { start_w }, self.settings.start_slot as usize, strip, empty_w, self.rtl());
         self.views = [None, None];
         let mut excess = l.width - (self.window.0 - 16.0);
         // The apps give way first, then the widgets; each keeps a little of itself on show.

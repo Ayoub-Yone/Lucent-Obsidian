@@ -32,6 +32,7 @@ use crate::widgets::ui::{KeyIn, Ui, glyph, inside};
 use crate::widgets::{Act, Data, Item, Need};
 
 mod workspace_editor;
+pub(crate) mod bars_editor;
 
 const W: f32 = 1000.0;
 const H: f32 = 680.0;
@@ -182,6 +183,7 @@ pub fn tab_label(lang: Lang, tab: Tab) -> &'static str {
 
 #[derive(Clone, Copy, Debug)]
 enum Label {
+    BarLayouts,
     ScreenHide,
     Workspaces,
     Key(&'static str),
@@ -203,6 +205,7 @@ impl Label {
     fn text(self, lang: Lang) -> String {
         match self {
             Label::Workspaces => lucent_core::i18n::bi(lang, "Espaces de travail", "Workspaces").to_owned(),
+            Label::BarLayouts => lucent_core::i18n::bi(lang, "Barres indépendantes et fenêtres", "Independent bars and windows").to_owned(),
             Label::ScreenHide => lucent_core::i18n::bi(lang, "Masquer cette barre", "Hide this bar").to_owned(),
             Label::Key(k) => tr(lang, k).to_string(),
             Label::Native(t) => native(lang, t).to_string(),
@@ -297,6 +300,7 @@ enum Cmd {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Custom {
+    BarLayouts,
     Workspaces,
     Modules,
     Recipes,
@@ -1245,6 +1249,8 @@ fn build() -> Table {
 
     // ------------------------------------------------ Automations & shortcuts
     b.tab = Tab::Automations;
+    b.sec(Label::BarLayouts, None);
+    b.row(Label::None, None, Ctl::Custom(Custom::BarLayouts));
     b.sec(Label::Workspaces, None);
     b.row(Label::None, None, Ctl::Custom(Custom::Workspaces));
     b.sec(K("settings.rule1"), Some("settings.rule1Desc"));
@@ -1397,6 +1403,9 @@ struct Ctx<'a> {
 
 /// What a frame of Settings asked of the app.
 pub enum Do {
+    CompanionBars(crate::bar_layouts::Document, Option<crate::bar_layouts::PrimaryChange>),
+    CompanionFile(bool),
+    Windows(crate::window_layouts::Action),
     Workspace(crate::widgets::act::ProfileOp),
     Rules(lucent_core::storage::workspaces::Rules),
     WorkspaceFile(bool),
@@ -1433,6 +1442,7 @@ struct Pending {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Focus {
+    BarWidget,
     WorkspaceApp,
     WorkspaceHours,
     WorkspaceName,
@@ -1462,6 +1472,7 @@ struct Geo {
 }
 
 struct State {
+    bar_editor: bars_editor::Editor,
     workspaces: workspace_editor::Editor,
     /// Screens with a bar, and the one Appearance edits (0 = all bars, n = screen n).
     screens: usize,
@@ -1534,6 +1545,7 @@ impl SettingsPanel {
         crate::overlay::set_focusable(panel.hwnd, true);
         let hwnd = panel.hwnd.0 as isize;
         let st = State {
+            bar_editor: bars_editor::Editor::default(),
             workspaces: workspace_editor::Editor::default(),
             screens: 1,
             target: 0,
@@ -1824,6 +1836,13 @@ impl State {
 
     fn key(&mut self, k: KeyIn, s: &mut Settings, p: &mut Pending, lang: Lang) {
         match self.focus {
+            Some(Focus::BarWidget) => {
+                if matches!(k, KeyIn::Escape | KeyIn::Tab | KeyIn::Enter) {
+                    self.focus = None;
+                } else {
+                    self.caret.key(&mut self.bar_editor.query, &k);
+                }
+            }
             Some(f @ (Focus::WorkspaceApp | Focus::WorkspaceHours | Focus::WorkspaceName)) => {
                 if matches!(k, KeyIn::Enter | KeyIn::Tab | KeyIn::Escape) {
                     self.focus = None;
@@ -2126,6 +2145,7 @@ impl State {
 
     fn custom_h(&self, k: Custom, s: &Settings, c: &Ctx) -> f32 {
         match k {
+            Custom::BarLayouts => self.bar_editor.height(),
             Custom::Workspaces => self.workspaces.height(),
             Custom::Modules => {
                 let n = picker::search(&self.modules, None, c.lang, &[]).len();
@@ -2665,6 +2685,7 @@ impl State {
         let lang = c.lang;
         let t = ui.t().clone();
         match k {
+            Custom::BarLayouts => self.bar_layout_editor(ui, r, s, lang, p),
             Custom::Workspaces => self.workspace_block(ui, r, s, lang, p),
             Custom::Modules => {
                 let f = [r[0], r[1], r[2], FIELD_H];

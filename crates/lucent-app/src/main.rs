@@ -47,6 +47,8 @@ mod update;
 mod widgets;
 mod watch;
 mod workspaces;
+mod bar_layouts;
+mod window_layouts;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -114,6 +116,7 @@ const MAIN: &str = "dock";
 #[derive(Debug)]
 enum UserEvent {
     WorkspaceFile(Result<workspaces::FileResult, String>),
+    CompanionFile(Result<Option<bar_layouts::Document>, String>),
     /// DXGI published a new frame behind the pill of the dock with that label.
     Frame(String),
     /// The cursor moved near dock `0` (screen physical px).
@@ -519,6 +522,8 @@ fn run(cmd: Command, icon: Option<[i32; 4]>, wake: Sender<()>) {
 
 /// One dock: its window on one monitor, its renderer, its UI state.
 struct Bar {
+    companion: Option<bar_layouts::Spec>,
+    capture_leader: Option<String>,
     /// `dock` (primary, main capture) or `dock-<n>` (extra capture of that label).
     label: String,
     monitor: MonitorHandle,
@@ -577,6 +582,9 @@ const FIRST_PICTURE_WAIT: Duration = Duration::from_millis(1500);
 
 impl Drop for Bar {
     fn drop(&mut self) {
+        if let Some(leader) = &self.capture_leader {
+            dxgi_capture::clear_companion(leader, self.hwnd.0 as isize);
+        }
         self.shared.gone.store(true, Ordering::Relaxed);
         if !self.thumbs.is_empty() {
             let _ = window_previews::set_live(self.hwnd.0 as isize, self.scale, Vec::new());
@@ -662,6 +670,10 @@ impl Bar {
         if !self.shown {
             self.shown = true;
             overlay::show_no_activate(self.hwnd);
+            if self.capture_leader.is_some() {
+                self.capture_rect = None;
+                self.sync_capture();
+            }
         }
         if self.main() && self.live() {
             graphics::set_paused(false);
@@ -672,6 +684,10 @@ impl Bar {
     fn hide(&mut self) {
         self.shown = false;
         overlay::hide(self.hwnd);
+        if let Some(leader) = &self.capture_leader {
+            dxgi_capture::clear_companion(leader, self.hwnd.0 as isize);
+            self.capture_rect = None;
+        }
         if self.main() && self.live() {
             graphics::set_paused(true);
         }
@@ -713,7 +729,13 @@ impl Bar {
             let inner = [x, y, ((pill.right - pill.left).max(0) as u32).min(f.width - x), ((pill.bottom - pill.top).max(0) as u32).min(f.height - y)];
             (f.origin, (f.width, f.height), pill_luminance(&f.bgra, f.width, inner))
         };
-        let got = if self.label == MAIN { dxgi_capture::with_latest(read) } else { dxgi_capture::with_extra(&self.label, read) };
+        let got = if let Some(leader) = &self.capture_leader {
+            dxgi_capture::with_companion(leader, read)
+        } else if self.label == MAIN {
+            dxgi_capture::with_latest(read)
+        } else {
+            dxgi_capture::with_extra(&self.label, read)
+        };
         if let Some((origin, size, lum)) = got {
             // Live glass is excluded from screenshots: this line is the proof a dock gets its capture.
             if cfg!(debug_assertions) && self.frame_size == (0, 0) {
@@ -777,12 +799,19 @@ impl Bar {
     /// Also called from `layout`: a live dock draws nothing before its first frame, so it must ask for one first.
     fn sync_capture(&mut self) {
         if !self.live() {
+            if let Some(leader) = &self.capture_leader {
+                dxgi_capture::clear_companion(leader, self.hwnd.0 as isize);
+            }
+            self.capture_rect = None;
             return;
         }
+        if self.capture_leader.is_some() && !self.shown { return; }
         let target = Self::rect_of(self.to_screen(self.dock.screen_target_pill()));
         if self.capture_rect != Some(target) {
             self.capture_rect = Some(target);
-            if self.main() {
+            if let Some(leader) = &self.capture_leader {
+                dxgi_capture::set_companion(leader, &self.label, self.hwnd.0 as isize, target);
+            } else if self.main() {
                 graphics::set_rect(target);
             } else {
                 dxgi_capture::set_extra_rect(&self.label, self.hwnd.0 as isize, target);
@@ -935,6 +964,11 @@ impl Bar {
 }
 
 struct App {
+    companion_bars: bar_layouts::Document,
+    bars_message: String,
+    bars_file_busy: bool,
+    window_layouts: window_layouts::Scenes,
+    window_layout_undo: Vec<window_layouts::Window>,
     options: Options,
     proxy: EventLoopProxy<UserEvent>,
     settings: Settings,
@@ -1434,25 +1468,33 @@ impl App {
     /// The stored layout (modules turned off included) of the bar being edited.
     fn edit_stored_layout(&self) -> Vec<widgets::Item> {
         match self.edit_bar.checked_sub(1).and_then(|n| self.bars.get(n)) {
-            Some(b) => self.stored_layout_of(&b.monitor),
+            Some(b) => b.companion.as_ref().map(|spec| spec.layout(&[])).unwrap_or_else(|| self.stored_layout_of(&b.monitor)),
             None => widgets::layout(self.host.db().kv_get("layout").as_deref(), &[]),
         }
     }
 
     fn edit_layout(&self) -> Vec<widgets::Item> {
         match self.edit_bar.checked_sub(1).and_then(|n| self.bars.get(n)) {
-            Some(b) => self.layout_of(&b.monitor),
+            Some(b) => self.layout_for_bar(b),
             None => self.layout.clone(),
         }
     }
 
-    fn create_bar(&mut self, event_loop: &ActiveEventLoop, monitor: MonitorHandle, index: usize) -> Result<Bar, String> {
+    fn layout_for_bar(&self, bar: &Bar) -> Vec<widgets::Item> {
+        bar.companion.as_ref().map(|spec| spec.layout(&self.settings.disabled_modules)).unwrap_or_else(|| self.layout_of(&bar.monitor))
+    }
+
+    fn create_bar(&mut self, event_loop: &ActiveEventLoop, monitor: MonitorHandle, index: usize, extra: Option<(usize, bar_layouts::Spec)>) -> Result<Bar, String> {
         let (base, full) = self.base(&monitor).ok_or("GetMonitorInfo failed")?;
-        let mut dock = Dock::new(self.settings_for(&monitor), self.lang);
+        let mut settings = self.settings_for(&monitor);
+        if let Some((_, spec)) = &extra { spec.apply(&mut settings); }
+        let mut dock = Dock::new(settings, self.lang);
+        dock.companion = extra.is_some();
         dock.media = self.media.clone();
         dock.set_start_list(self.start_list.clone());
         let r = overlay::bar_rect(base, monitor.scale_factor(), dock.window_height() as f64, PAD as f64, dock.settings.edge_offset(), &dock.settings.position);
-        let label = if index == 0 { MAIN.to_string() } else { format!("{MAIN}-{index}") };
+        let label = if let Some((_, spec)) = &extra { format!("{MAIN}-x-{}", spec.id) }
+            else if index == 0 { MAIN.to_string() } else { format!("{MAIN}-{index}") };
         let attrs = Window::default_attributes()
             .with_title("Lucent Obsidian")
             .with_transparent(true)
@@ -1477,7 +1519,9 @@ impl App {
         };
         let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
         // Extra docks get live glass of their own only with « Verre liquide sur tous les écrans ».
-        let shared = if index > 0 && self.body == Body::Live && (self.snapshot() || !self.settings.glass_all_monitors) { Body::Solid } else { self.body };
+        let shared = if let Some((leader, _)) = &extra {
+            if self.snapshot() { Body::Solid } else { self.bars[*leader].body }
+        } else if index > 0 && self.body == Body::Live && (self.snapshot() || !self.settings.glass_all_monitors) { Body::Solid } else { self.body };
         let body = own_body(shared, &dock.settings);
         // The main dock is excluded right away (snapshot mode lets the core drop it once its still is taken); an
         // extra dock's capture thread sets its own exclusion before its first read.
@@ -1515,6 +1559,8 @@ impl App {
         let renderer = GlassRenderer::new(&gpu, surface, size.width, size.height, self.lang.code())?;
         let shared = Arc::new(Shared::default());
         let mut bar = Bar {
+            capture_leader: extra.as_ref().map(|(leader, _)| self.bars[*leader].label.clone()),
+            companion: extra.map(|(_, spec)| spec),
             label,
             monitor,
             dock,
@@ -1551,7 +1597,7 @@ impl App {
             last_scene: 0,
             stone: None,
         };
-        bar.dock.set_layout(self.layout_of(&bar.monitor));
+        bar.dock.set_layout(self.layout_for_bar(&bar));
         if let Some(m) = &bar.dock.media {
             bar.renderer.set_media(m.w, m.h, &m.frames[self.media_due.map_or(0, |_| bar.dock.media_frame)].0);
         }
@@ -1581,9 +1627,19 @@ impl App {
     fn sync_bars(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
         // Settings › Avancé › « GPU »: what every dock's device is asked for (a change rebuilds the docks).
         lucent_render::set_gpu_choice(gpu_choice(&self.settings));
-        let wanted = self.wanted(event_loop)?;
+        let monitors = self.wanted(event_loop)?;
+        let mut wanted: Vec<_> = monitors.iter().map(|m| (m.clone(), None)).collect();
+        for (index, m) in monitors.iter().enumerate() {
+            let name = m.name();
+            let specific = self.companion_bars.bars.iter().find(|s| name.as_ref().is_some_and(|n| s.display.eq_ignore_ascii_case(n)));
+            let spec = specific.or_else(|| (index == 0).then(|| self.companion_bars.bars.iter().find(|s| s.display == bar_layouts::PRIMARY)).flatten());
+            if let Some(spec) = spec {
+                wanted.push((m.clone(), Some((index, spec.clone()))));
+            }
+        }
         let same = wanted.len() == self.bars.len()
-            && wanted.iter().zip(&self.bars).all(|(m, b)| m.hmonitor() == b.monitor.hmonitor() && self.base(m).map(|x| x.1) == Some(b.monitor_rect));
+            && wanted.iter().zip(&self.bars).all(|((m, spec), b)| m.hmonitor() == b.monitor.hmonitor()
+                && self.base(m).map(|x| x.1) == Some(b.monitor_rect) && spec.as_ref().map(|(_, spec)| spec) == b.companion.as_ref());
         if same {
             for i in 0..self.bars.len() {
                 if let Some((base, _)) = self.base(&self.bars[i].monitor.clone()) {
@@ -1596,8 +1652,9 @@ impl App {
             // Windows (and their capture slots) go before the new ones come.
             let data = self.bars.first_mut().map(|b| std::mem::take(&mut b.dock.widgets.data));
             self.bars.clear();
-            for (i, m) in wanted.into_iter().enumerate() {
-                let bar = self.create_bar(event_loop, m, i)?;
+            self.picker = None;
+            for (i, (m, extra)) in wanted.into_iter().enumerate() {
+                let bar = self.create_bar(event_loop, m, i, extra)?;
                 self.bars.push(bar);
             }
             self.seed_bars(data);
@@ -1749,10 +1806,13 @@ impl App {
         self.body = body;
         let snapshot = self.snapshot();
         let extras_live = !snapshot && self.settings.glass_all_monitors;
-        for (i, bar) in self.bars.iter_mut().enumerate() {
+        for i in 0..self.bars.len() {
             // Same rule as `create_bar`: extra docks keep live glass only with their own capture.
-            let shared = if i > 0 && body == Body::Live && !extras_live { Body::Solid } else { body };
-            bar.body = own_body(shared, &bar.dock.settings);
+            let shared = if let Some(leader) = &self.bars[i].capture_leader {
+                if snapshot { Body::Solid } else { self.bars.iter().find(|b| b.label == *leader).map_or(Body::Solid, |b| b.body) }
+            } else if i > 0 && body == Body::Live && !extras_live { Body::Solid } else { body };
+            self.bars[i].body = own_body(shared, &self.bars[i].dock.settings);
+            self.bars[i].sync_capture();
         }
         if body == Body::Live {
             if !self.capture_started {
@@ -1783,6 +1843,7 @@ impl App {
         let bands = if s.reserves_space() {
             self.bars
                 .iter()
+                .filter(|b| b.companion.is_none())
                 .map(|b| {
                     let m = b.monitor_rect;
                     let o = &b.dock.settings;
@@ -1800,6 +1861,7 @@ impl App {
     fn sync_icon_rects(&mut self) {
         let mut map: HashMap<i64, (usize, RECT)> = HashMap::new();
         for (bi, bar) in self.bars.iter().enumerate() {
+            if bar.companion.is_some() { continue; }
             for (hwnd, r) in bar.dock.window_icons() {
                 let rect = Bar::rect_of(bar.to_screen(r));
                 let here = bi == 0 || monitor_rect_of(HWND(hwnd as isize as *mut core::ffi::c_void)) == Some(bar.monitor_rect);
@@ -1841,7 +1903,7 @@ impl App {
 
     fn command(&mut self, i: usize, cmd: Option<Command>, event_loop: &ActiveEventLoop) {
         // A bar's own widget edits stay on that bar when each screen has its own.
-        self.edit_bar = if self.settings.bars_per_screen && self.bars.len() > 1 { i + 1 } else { 0 };
+        self.edit_bar = if self.bars.get(i).is_some_and(|b| b.companion.is_some()) || (self.settings.bars_per_screen && self.bars.len() > 1) { i + 1 } else { 0 };
         let Some(cmd) = cmd else { return };
         if matches!(cmd, Command::Pin { .. } | Command::Unpin(_) | Command::SaveOrder(_) | Command::PinStart { .. } | Command::UnpinStart(_) | Command::ResetAppIcon(_)) {
             self.remember();
@@ -1854,6 +1916,10 @@ impl App {
             }
             Command::AddWidgets => return self.open_picker(event_loop),
             Command::Settings => {
+                if self.bars[i].companion.is_some() {
+                    self.settings_target = 0;
+                    return self.open_settings(event_loop, Some(settings::Tab::Automations));
+                }
                 // With a look per screen, a bar's Settings open on its own look.
                 if self.settings.bars_per_screen && self.bars.len() > 1 {
                     self.settings_target = i + 1;
@@ -1864,6 +1930,7 @@ impl App {
             Command::Launch(t) if t == widgets::act::GAMES_APP => return self.open_settings(event_loop, Some(settings::Tab::Gaming)),
             Command::Undo => return self.undo(event_loop),
             Command::Apply(new) => {
+                if self.bars[i].companion.is_some() { return; }
                 let new = (*new.0).clone();
                 // A bar resized or moved by hand: with a bar per screen, only that one.
                 return self.apply_for(event_loop, self.edit_bar, new);
@@ -2161,7 +2228,7 @@ impl App {
             hold: false, revealed: false, hwnd: b.hwnd.0 as isize,
             edge: Some(DockEdge::parse(&b.dock.settings.position)),
             hidden: b.full, wide: b.dock.wide,
-            policy: if self.settings.bars_per_screen { b.dock.settings.screen_hide } else { Default::default() },
+            policy: if self.settings.bars_per_screen || b.companion.is_some() { b.dock.settings.screen_hide } else { Default::default() },
         }).collect();
         let s = &self.settings;
         // Kept on the other screens, the covered one's bar is still a rest at the edge away.
@@ -2588,11 +2655,29 @@ impl App {
                 return;
             }
         }
-        if !self.settings.bars_per_screen || self.settings_target > self.bars.len() {
+        let display_bars = self.bars.iter().take_while(|b| b.companion.is_none()).count();
+        if !self.settings.bars_per_screen || self.settings_target > display_bars {
             self.settings_target = 0;
         }
-        p.set_screens(self.bars.len(), self.settings_target);
+        p.set_screens(display_bars, self.settings_target);
         p.set_workspaces(&self.workspaces.view);
+        if p.showing_workspaces() {
+            let key = if self.settings.bars_per_screen {
+                self.bars.first().and_then(|b| b.monitor.name()).map(|n| format!("layout:{n}"))
+            } else { None }.unwrap_or_else(|| "layout".to_owned());
+            let db = self.host.db();
+            let primary = db.kv_get(&key).or_else(|| db.kv_get("layout"));
+            p.show_bar_layouts(settings::bars_editor::View {
+                document: self.companion_bars.clone(),
+                primary: widgets::layout(primary.as_deref(), &[]),
+                primary_key: key,
+                displays: self.bars.iter().filter(|b| b.companion.is_none()).filter_map(|b| b.monitor.name()).collect(),
+                counts: std::array::from_fn(|i| self.window_layouts.slots[i].len()),
+                can_undo: !self.window_layout_undo.is_empty(),
+                message: self.bars_message.clone(),
+                busy: self.bars_file_busy,
+            });
+        }
         let Some(bar) = self.bars.first() else { return };
         // Editing one screen's bar: its own settings are shown and changed.
         let edited = match self.settings_target {
@@ -2634,6 +2719,50 @@ impl App {
 
     fn settings_do(&mut self, event_loop: &ActiveEventLoop, cmd: settings::Do) {
         match cmd {
+            settings::Do::CompanionBars(doc, primary) => {
+                let previous = self.companion_bars.clone();
+                self.bars_message.clear();
+                if let Err(e) = self.store_bar_edit(doc, primary.as_ref()) {
+                    self.bars_message = e;
+                } else if let Err(e) = self.sync_bars(event_loop) {
+                    self.bars_message = e;
+                    let undo = primary.as_ref().map(|change| bar_layouts::PrimaryChange {
+                        key: change.key.clone(), before: change.after.clone(), after: change.before.clone(),
+                    });
+                    let _ = self.store_bar_edit(previous, undo.as_ref());
+                    if let Err(error) = self.sync_bars(event_loop) {
+                        self.error = Some(error);
+                        self.quit(event_loop, concat!("main.rs:", line!()));
+                    }
+                }
+                if primary.is_some() {
+                    let layouts: Vec<_> = self.bars.iter().map(|b| self.layout_for_bar(b)).collect();
+                    for (bar, layout) in self.bars.iter_mut().zip(layouts) {
+                        bar.dock.reload_layout(layout);
+                        bar.force();
+                    }
+                }
+                self.sync_demand();
+                if let Some(p) = &self.settings_panel { p.panel.redraw(); }
+            }
+            settings::Do::CompanionFile(export) => {
+                if self.bars_file_busy { return; }
+                let Some(panel) = &self.settings_panel else { return };
+                let owner = panel.panel.hwnd.0 as isize;
+                let doc = export.then(|| self.companion_bars.clone());
+                let lang = self.lang;
+                let proxy = self.proxy.clone();
+                self.bars_file_busy = true;
+                self.bars_message.clear();
+                if let Err(e) = std::thread::Builder::new().name("bar-layout-json".into()).spawn(move || {
+                    let _ = proxy.send_event(UserEvent::CompanionFile(bar_layouts::file_dialog(owner, lang, doc)));
+                }) {
+                    self.bars_file_busy = false;
+                    self.bars_message = e.to_string();
+                }
+                panel.panel.redraw();
+            }
+            settings::Do::Windows(action) => self.window_layout(event_loop, action),
             settings::Do::Workspace(op) => self.profile(op, event_loop, false),
             settings::Do::Rules(rules) => self.set_workspace_rules(rules),
             settings::Do::WorkspaceFile(export) => {
@@ -2820,10 +2949,17 @@ impl App {
             let apps = new.apps_max != old.apps_max || new.app_order != old.app_order || new.apps_scope != old.apps_scope;
             let n_bars = self.bars.len();
             for i in 0..self.bars.len() {
-                let own = self.settings_for(&self.bars[i].monitor);
+                let mut own = self.settings_for(&self.bars[i].monitor);
+                let companion = &self.bars[i].companion;
+                if let Some(spec) = companion { spec.apply(&mut own); }
+                let shared = match &self.bars[i].capture_leader {
+                    Some(leader) if !self.snapshot() => self.bars.iter().find(|b| b.label == *leader).map_or(Body::Solid, |b| b.body),
+                    Some(_) => Body::Solid,
+                    None if i > 0 && self.body == Body::Live && (self.options.snapshot || new.capture_visible || !new.glass_all_monitors) => Body::Solid,
+                    None => self.body,
+                };
                 let bar = &mut self.bars[i];
                 // A screen with its own look may need another body (a matte theme over live glass).
-                let shared = if i > 0 && self.body == Body::Live && (self.options.snapshot || new.capture_visible || !new.glass_all_monitors) { Body::Solid } else { self.body };
                 let was = bar.body;
                 bar.body = own_body(shared, &own);
                 // The main bar left (or came back to) live glass on its own: its capture follows.
@@ -2833,7 +2969,7 @@ impl App {
                 }
                 bar.dock.apply_settings(own, lang);
                 if new.disabled_modules != old.disabled_modules || new.bars_per_screen != old.bars_per_screen {
-                    let l = self.layout_of(&self.bars[i].monitor);
+                    let l = self.layout_for_bar(&self.bars[i]);
                     self.bars[i].dock.reload_layout(l);
                 }
                 let bar = &mut self.bars[i];
@@ -3001,6 +3137,42 @@ impl App {
         }
     }
 
+    fn window_layout(&mut self, event_loop: &ActiveEventLoop, action: window_layouts::Action) {
+        use window_layouts::{Action, Display};
+        let displays: Vec<_> = ordered_monitors(event_loop).into_iter().filter_map(|m| {
+            let (work, full) = overlay::areas(hmonitor(&m))?;
+            Some(Display { key: m.name().unwrap_or_default(), handle: m.hmonitor() as isize, work, full })
+        }).collect();
+        let tr = |fr, en| i18n::bi(self.lang, fr, en);
+        self.bars_message = match action {
+            Action::Save(index) if index < window_layouts::SLOTS => {
+                let windows = window_layouts::capture(&displays);
+                if windows.is_empty() {
+                    tr("Aucune fenêtre à enregistrer", "No windows to save").into()
+                } else {
+                    let count = windows.len();
+                    let old = std::mem::replace(&mut self.window_layouts.slots[index], windows);
+                    match serde_json::to_string(&self.window_layouts).map_err(|e| e.to_string())
+                        .and_then(|json| self.host.db().kv_set(window_layouts::KEY, &json).map_err(|e| e.to_string())) {
+                        Ok(()) => format!("{count} {}", tr("fenêtres enregistrées", "windows saved")),
+                        Err(e) => { self.window_layouts.slots[index] = old; e }
+                    }
+                }
+            }
+            Action::Restore(_) | Action::Undo => {
+                let saved = match action {
+                    Action::Restore(index) => self.window_layouts.slots.get(index).map(Vec::as_slice).unwrap_or(&[]),
+                    _ => &self.window_layout_undo,
+                };
+                let result = window_layouts::restore(saved, &displays);
+                if !result.undo.is_empty() { self.window_layout_undo = result.undo; }
+                format!("{} {} · {} {}", result.moved, tr("déplacements demandés", "move requests sent"), result.skipped, tr("ignorées", "skipped"))
+            }
+            _ => return,
+        };
+        if let Some(panel) = &self.settings_panel { panel.panel.redraw(); }
+    }
+
     fn set_workspace_rules(&mut self, rules: lucent_core::storage::workspaces::Rules) {
         let mut ps = lucent_core::storage::profiles::Profiles::load(self.host.db());
         let result = rules.validate(&ps.names()).and_then(|_| {
@@ -3028,7 +3200,8 @@ impl App {
             return;
         }
         let blocked = self.picker.is_some() || self.wizard.is_some() || self.drag_hover.is_some()
-            || self.settings_panel.as_ref().is_some_and(|p| p.editing_workspace())
+            || self.settings_panel.as_ref().is_some_and(|p| p.editing_workspace() || p.editing_bar_layouts())
+            || self.bars_file_busy
             || self.workspaces.view.busy || self.bars.iter().any(|b| b.dock.holds());
         let target = self.workspaces.sample(screens, foreground, blocked);
         if let Some(name) = target {
@@ -3131,10 +3304,15 @@ impl App {
             let start: Option<Vec<serde_json::Value>> = db.kv_get("start_pins").and_then(|j| serde_json::from_str(&j).ok());
             apps_enum::load_pins(db);
             self.screen_settings = db.kv_get("screen_settings").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+            self.companion_bars = db.kv_get(bar_layouts::KEY).and_then(|j| bar_layouts::Document::parse(&j).ok()).unwrap_or_default();
             self.layout = widgets::layout(layout.as_deref(), &new.disabled_modules);
             self.apply_settings(event_loop, new, false);
+            if let Err(e) = self.sync_bars(event_loop) {
+                self.error = Some(e);
+                return self.quit(event_loop, concat!("main.rs:", line!()));
+            }
             self.edit_bar = 0;
-            let layouts: Vec<_> = self.bars.iter().map(|b| self.layout_of(&b.monitor)).collect();
+            let layouts: Vec<_> = self.bars.iter().map(|b| self.layout_for_bar(b)).collect();
             for (bar, items) in self.bars.iter_mut().zip(layouts) {
                 bar.dock.reload_layout(items);
                 bar.sync_capture();
@@ -3159,7 +3337,52 @@ impl App {
     }
 
     /// Save a layout from the picker and show it on every dock at once (no restart).
+    fn save_companions(&mut self, doc: bar_layouts::Document) -> Result<(), String> {
+        self.store_bar_edit(doc, None)
+    }
+
+    fn store_bar_edit(&mut self, doc: bar_layouts::Document, primary: Option<&bar_layouts::PrimaryChange>) -> Result<(), String> {
+        doc.validate()?;
+        let json = serde_json::to_string(&doc).map_err(|e| e.to_string())?;
+        let db = self.host.db();
+        let mut writes = vec![(bar_layouts::KEY, json)];
+        if let Some(change) = primary {
+            let current_key = self.bars.first().and_then(|bar| self.layout_key(&bar.monitor)).unwrap_or_else(|| "layout".into());
+            let current = db.kv_get(&change.key).or_else(|| db.kv_get("layout"));
+            if current_key != change.key || widgets::layout(current.as_deref(), &[]) != change.before {
+                return Err(i18n::bi(self.lang, "La barre principale a changé. Rouvrez l’éditeur.", "The primary bar changed. Reopen the editor.").into());
+            }
+            writes.push((&change.key, widgets::layout_json(&change.after)));
+        }
+        db.kv_set_many(&writes).map_err(|e| e.to_string())?;
+        if let Some(change) = primary.filter(|c| c.key == "layout") {
+            self.layout = widgets::layout(Some(&widgets::layout_json(&change.after)), &self.settings.disabled_modules);
+        }
+        self.companion_bars = doc;
+        Ok(())
+    }
+
     fn apply_layout(&mut self, items: &[widgets::Item]) {
+        if let Some(id) = self.edit_bar.checked_sub(1).and_then(|n| self.bars.get(n)).and_then(|b| b.companion.as_ref()).map(|s| s.id.clone()) {
+            let mut doc = self.companion_bars.clone();
+            if let Some(spec) = doc.bars.iter_mut().find(|s| s.id == id) {
+                spec.widgets = items.iter().map(|w| bar_layouts::Widget {
+                    instance_id: w.instance.clone(), widget_id: w.widget.clone(), span: w.span.as_str().into(),
+                }).collect();
+            }
+            if let Err(err) = self.save_companions(doc) {
+                self.bars_message = err;
+                if let Some(p) = &self.settings_panel { p.panel.redraw(); }
+            } else if let Some(bar) = self.bars.iter_mut().find(|b| b.companion.as_ref().is_some_and(|s| s.id == id)) {
+                bar.companion = self.companion_bars.bars.iter().find(|s| s.id == id).cloned();
+                bar.dock.reload_layout(items.iter().filter(|w| !self.settings.disabled_modules.contains(&w.widget)).cloned().collect());
+                bar.force();
+                if self.picker_bar == self.edit_bar {
+                    if let Some(p) = &mut self.picker { p.set_items(items.to_vec()); }
+                }
+            }
+            return;
+        }
         self.remember();
         // Widgets that join the bar drop into it (the melt in reverse).
         let before = self.edit_layout();
@@ -3178,7 +3401,7 @@ impl App {
             eprintln!("lucent-obsidian: layout: {e}");
         }
         if key == "layout" {
-            for k in self.bars.iter().filter_map(|b| self.layout_key(&b.monitor)) {
+            for k in self.bars.iter().filter(|b| b.companion.is_none()).filter_map(|b| self.layout_key(&b.monitor)) {
                 let Some(j) = self.host.db().kv_get(&k) else { continue };
                 let mut own = widgets::layout(Some(&j), &[]);
                 follow_layout(&mut own, &stored, items);
@@ -3193,7 +3416,7 @@ impl App {
                 p.set_items(stored);
             }
         }
-        let layouts: Vec<Vec<widgets::Item>> = self.bars.iter().map(|b| self.layout_of(&b.monitor)).collect();
+        let layouts: Vec<Vec<widgets::Item>> = self.bars.iter().map(|b| self.layout_for_bar(b)).collect();
         for (bar, l) in self.bars.iter_mut().zip(layouts) {
             bar.dock.reload_layout(l);
             if let [one] = added.as_slice() {
@@ -3536,6 +3759,15 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(panel) = &self.settings_panel {
                     panel.panel.redraw();
                 }
+            }
+            UserEvent::CompanionFile(result) => {
+                self.bars_file_busy = false;
+                match result {
+                    Err(e) => self.bars_message = e,
+                    Ok(Some(doc)) => if let Some(p) = &mut self.settings_panel { p.preview_bar_layouts(doc); },
+                    Ok(None) => {}
+                }
+                if let Some(p) = &self.settings_panel { p.panel.redraw(); }
             }
             UserEvent::Watch(e) => self.on_watch(e, event_loop),
             UserEvent::Data(topic, v) if topic == "settings" => {
@@ -4381,6 +4613,11 @@ fn main() {
     let db_floats = host.db().kv_get("floating_pictures").map(|j| floating::parse(&j)).unwrap_or_default();
     let db_start_pins: Option<Vec<serde_json::Value>> = host.db().kv_get("start_pins").and_then(|j| serde_json::from_str(&j).ok());
     let mut app = App {
+        companion_bars: host.db().kv_get(bar_layouts::KEY).and_then(|j| bar_layouts::Document::parse(&j).ok()).unwrap_or_default(),
+        bars_message: String::new(),
+        bars_file_busy: false,
+        window_layouts: host.db().kv_get(window_layouts::KEY).and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default(),
+        window_layout_undo: Vec::new(),
         options,
         proxy,
         settings,

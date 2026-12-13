@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use super::db::Db;
 
 /// The kv keys a profile copies.
-pub const KV_KEYS: [&str; 4] = ["settings", "layout", "pinned_apps", "start_pins"];
+pub const KV_KEYS: [&str; 5] = ["settings", "layout", "pinned_apps", "start_pins", "companion_bars"];
 /// The notes a profile copies (Start menu folders and order).
 pub const NOTE_KEYS: [&str; 2] = ["start-folders", "start-order"];
 
@@ -113,6 +113,7 @@ pub fn snapshot(db: &Db, name: &str) -> Profile {
             data.insert(k.to_string(), v);
         }
     }
+    data.entry("companion_bars".into()).or_insert_with(|| r#"{"version":1,"bars":[]}"#.into());
     for k in NOTE_KEYS {
         data.insert(format!("note:{k}"), db.get_note(k));
     }

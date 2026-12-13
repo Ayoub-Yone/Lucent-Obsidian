@@ -180,7 +180,7 @@ fn read_rules(path: &Path) -> Result<Rules, String> {
     serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes)).map_err(|e| e.to_string())
 }
 
-fn write_rules(path: &Path, rules: &Rules) -> Result<(), String> {
+pub(crate) fn write_rules(path: &Path, rules: &impl serde::Serialize) -> Result<(), String> {
     let data = serde_json::to_vec_pretty(rules).map_err(|e| e.to_string())?;
     if data.len() as u64 > FILE_LIMIT {
         return Err("JSON > 256 KiB".into());

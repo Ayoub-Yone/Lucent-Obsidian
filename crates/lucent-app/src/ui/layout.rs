@@ -100,12 +100,12 @@ pub fn dock(size: &Size, start_ratio: f32, start_slot: usize, strip: &[Strip], e
     // The Start button goes before strip entry `start_slot` (past the end: last, before Show desktop).
     let slot = start_slot.min(strip.len());
     let mut children = Vec::new();
-    if slot == 0 {
+    if start_ratio > 0.0 && slot == 0 {
         children.push(Child { node: Node::Start, w: start_w, before: 0.0, after: size.gap });
     }
     let mut first = true;
     for (n, entry) in strip.iter().enumerate() {
-        if n == slot && slot > 0 {
+        if start_ratio > 0.0 && n == slot && slot > 0 {
             children.push(Child { node: Node::Start, w: start_w, before: if first { 0.0 } else { size.gap }, after: 0.0 });
             first = false;
         }
@@ -129,7 +129,7 @@ pub fn dock(size: &Size, start_ratio: f32, start_slot: usize, strip: &[Strip], e
             Strip::Widget(..) => {}
         }
     }
-    if slot > 0 && slot == strip.len() {
+    if start_ratio > 0.0 && slot > 0 && slot == strip.len() {
         children.push(Child { node: Node::Start, w: start_w, before: if first { 0.0 } else { size.gap }, after: 0.0 });
     }
     children.push(Child { node: Node::Desktop, w: DESKTOP_W, before: 2.0, after: 0.0 });

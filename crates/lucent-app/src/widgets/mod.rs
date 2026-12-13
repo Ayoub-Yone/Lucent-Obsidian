@@ -66,7 +66,7 @@ pub enum Span {
 }
 
 impl Span {
-    fn parse(s: &str) -> Option<Span> {
+    pub(crate) fn parse(s: &str) -> Option<Span> {
         Some(match s {
             "auto" => Span::Auto,
             "1x1" => Span::One,
