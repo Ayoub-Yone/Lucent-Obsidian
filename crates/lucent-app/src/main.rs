@@ -2967,46 +2967,89 @@ impl App {
         // Settings are saved 250 ms after a change: write them now so the snapshot has them.
         if let Err(e) = self.settings.save(self.host.db()) {
             eprintln!("lucent-obsidian: settings: {e}");
+            return;
         }
         let mut ps = Profiles::load(self.host.db());
+        let op = match op {
+            ProfileOp::Previous => {
+                let Some(previous) = ps.previous.clone() else { return };
+                ProfileOp::Switch(previous)
+            }
+            op => op,
+        };
         let mut switched = false;
         match op {
             ProfileOp::New => {
                 let base = lucent_core::i18n::bi(self.lang, "Profil", "Profile");
                 let name = ps.free_name(base);
+                if let Some(active) = ps.active.clone() {
+                    ps.upsert(profiles::snapshot(self.host.db(), &active));
+                }
                 ps.upsert(profiles::snapshot(self.host.db(), &name));
+                ps.previous = ps.active.take();
                 ps.active = Some(name);
             }
+            ProfileOp::Duplicate(name) => {
+                let Some(mut copy) = ps.list.iter().find(|p| p.name == name).cloned() else { return };
+                if ps.active.as_deref() == Some(name.as_str()) {
+                    copy = profiles::snapshot(self.host.db(), &name);
+                }
+                let suffix = lucent_core::i18n::bi(self.lang, "copie", "copy");
+                copy.name = ps.free_name(&format!("{name} ({suffix})"));
+                ps.upsert(copy);
+            }
             ProfileOp::Switch(name) => {
+                if ps.active.as_deref() == Some(name.as_str()) {
+                    return;
+                }
                 let Some(target) = ps.list.iter().find(|p| p.name == name).cloned() else { return };
                 // What changed since the last switch stays in the profile being left.
                 if let Some(a) = ps.active.clone() {
                     ps.upsert(profiles::snapshot(self.host.db(), &a));
                 }
-                if let Err(e) = profiles::restore(self.host.db(), &target) {
+                ps.previous = ps.active.take();
+                ps.active = Some(name);
+                if let Err(e) = profiles::restore(self.host.db(), &ps, &target) {
                     eprintln!("lucent-obsidian: profile: {e}");
                     return;
                 }
-                ps.active = Some(name);
                 switched = true;
             }
             ProfileOp::Delete(name) => ps.remove(&name),
             ProfileOp::Rename(old, new) => {
                 ps.rename(&old, &new);
             }
+            ProfileOp::Previous => unreachable!(),
         }
-        if let Err(e) = ps.save(self.host.db()) {
-            eprintln!("lucent-obsidian: profiles: {e}");
+        if !switched {
+            if let Err(e) = ps.save(self.host.db()) {
+                eprintln!("lucent-obsidian: profiles: {e}");
+                return;
+            }
         }
         if switched {
             let db = self.host.db();
             let new = Settings::load(db);
-            let items = widgets::layout(db.kv_get("layout").as_deref(), &[]);
+            let layout = db.kv_get("layout");
             let start: Option<Vec<serde_json::Value>> = db.kv_get("start_pins").and_then(|j| serde_json::from_str(&j).ok());
             apps_enum::load_pins(db);
+            self.screen_settings = db.kv_get("screen_settings").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+            self.layout = widgets::layout(layout.as_deref(), &new.disabled_modules);
             self.apply_settings(event_loop, new, false);
             self.edit_bar = 0;
-            self.apply_layout(&items);
+            let layouts: Vec<_> = self.bars.iter().map(|b| self.layout_of(&b.monitor)).collect();
+            for (bar, items) in self.bars.iter_mut().zip(layouts) {
+                bar.dock.reload_layout(items);
+                bar.sync_capture();
+            }
+            if self.picker.is_some() {
+                self.edit_bar = self.picker_bar;
+                let items = self.edit_stored_layout();
+                self.edit_bar = 0;
+                if let Some(picker) = &mut self.picker {
+                    picker.set_items(items);
+                }
+            }
             self.set_start_list(start);
             for k in profiles::NOTE_KEYS {
                 self.runner.send(Act::LoadNote(k.into()));
