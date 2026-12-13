@@ -4079,14 +4079,21 @@ impl ApplicationHandler<UserEvent> for App {
                 if overlay::restore_if_minimized(bar.hwnd, bar.window_rect) {
                     return;
                 }
+                // Winit can deliver an earlier startup resize after SetWindowPos placed the dock.
+                // A stale size moves a bottom capsule and its DXGI crop outside the display.
+                let mut client = RECT::default();
+                let size = if unsafe { windows::Win32::UI::WindowsAndMessaging::GetClientRect(bar.hwnd, &mut client) }.is_ok() {
+                    PhysicalSize::new((client.right - client.left).max(0) as u32, (client.bottom - client.top).max(0) as u32)
+                } else { size };
                 bar.renderer.resize(size.width, size.height);
                 // Windows (a DPI change, a size clamp, another program) gave the window another size than the one placed:
                 // draw for the real one. Drawing for the planned size stretched the bar into the window (squashed icons).
                 let r = bar.window_rect;
-                if size.width > 0 && size.height > 0 && (size.width as i32, size.height as i32) != (r.right - r.left, r.bottom - r.top) {
+                if size.width > 0 && size.height > 0 {
                     // `window_rect` stays the planned one: the next placement asks for it again.
                     bar.shared.set_window(RECT { left: r.left, top: r.top, right: r.left + size.width as i32, bottom: r.top + size.height as i32 });
                     bar.dock.set_window(size.width as f32 / bar.scale as f32, size.height as f32 / bar.scale as f32);
+                    bar.sync_capture();
                 }
                 bar.force();
             }

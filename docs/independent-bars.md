@@ -12,7 +12,7 @@ Use **Export JSON** to save just the additional bars. **Import JSON** opens a dr
 
 See [a sample document](independent-bars.example.json). Version 1 supports up to eight entries and sixteen widgets per bar. Widget IDs and spans use Lucent's existing catalog. JSON files are limited to 256 KiB. Invalid layouts stay in the editor and cannot be applied.
 
-Each extra bar can use the regular bar's Liquid Glass capture on its display, with a separate crop and surface. If the regular bar uses a flat theme, snapshot mode is on, or live capture is disabled for that display, the extra bar uses the theme surface. A hidden extra bar unregisters its crop. The existing worker can keep capturing a visible extra bar even while the regular bar hides.
+Each extra bar can use the regular bar's Liquid Glass capture on its display, with a separate crop and surface. The **Transparent** option disables that crop and clears the bar background. If the regular bar uses a flat theme, snapshot mode is on, or live capture is disabled for that display, the extra bar uses the theme surface. A hidden extra bar unregisters its crop. The existing worker can keep capturing a visible extra bar even while the regular bar hides.
 
 ## Window layouts
 
@@ -23,3 +23,5 @@ Lucent matches by app and exact title first. If the title changed, it moves the 
 ## Validation
 
 Run `cargo test --locked --workspace --exclude glyphon`. On a two-screen machine, add an extra bar on both displays, test Liquid Glass on each, unplug and reconnect a display, and check fullscreen behavior and Explorer's reserved work area. Save and restore a window layout with mixed DPI, then test a missing display and Undo.
+
+[Liquid Glass CPU, RAM and VRAM measurements](independent-bars-benchmark.md).

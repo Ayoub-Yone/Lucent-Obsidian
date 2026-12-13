@@ -1,0 +1,148 @@
+[
+  {
+    "mode": "before",
+    "duration": 20.02263550000498,
+    "samples": 41,
+    "bounds": [
+      [
+        0,
+        -13,
+        1920,
+        279
+      ]
+    ],
+    "frames": {
+      "dock": "208x122"
+    },
+    "cpu_pct": 1.0469921238221338,
+    "working_set_mib": 155.625,
+    "private_commit_mib": 169.34375,
+    "dedicated_mib": 44.28515625,
+    "shared_mib": 47.03125,
+    "sha256": "7e3645702cc4e20567f6c40dded8441431de6457e9798e2792def93aa5b59afd"
+  },
+  {
+    "mode": "after-one",
+    "duration": 20.027307600001222,
+    "samples": 41,
+    "bounds": [
+      [
+        0,
+        -13,
+        1920,
+        279
+      ]
+    ],
+    "frames": {
+      "dock": "208x122"
+    },
+    "cpu_pct": 1.0857571122872922,
+    "working_set_mib": 148.296875,
+    "private_commit_mib": 167.53125,
+    "dedicated_mib": 44.28125,
+    "shared_mib": 47.03125,
+    "sha256": "fe50c55a3dac305b412f79c99ffb30d2edf191143834d71b6707e8bbab44ffe0"
+  },
+  {
+    "mode": "after-two",
+    "duration": 20.022689899997204,
+    "samples": 41,
+    "bounds": [
+      [
+        0,
+        -13,
+        1920,
+        279
+      ],
+      [
+        0,
+        811,
+        1920,
+        1103
+      ]
+    ],
+    "frames": {
+      "dock-x-status": "166x112",
+      "dock": "208x122"
+    },
+    "cpu_pct": 2.126493753469455,
+    "working_set_mib": 161.97265625,
+    "private_commit_mib": 198.234375,
+    "dedicated_mib": 65.05078125,
+    "shared_mib": 53.12890625,
+    "sha256": "fe50c55a3dac305b412f79c99ffb30d2edf191143834d71b6707e8bbab44ffe0"
+  },
+  {
+    "mode": "after-two",
+    "duration": 20.02180099999532,
+    "samples": 41,
+    "bounds": [
+      [
+        0,
+        -13,
+        1920,
+        279
+      ],
+      [
+        0,
+        811,
+        1920,
+        1103
+      ]
+    ],
+    "frames": {
+      "dock-x-status": "166x112",
+      "dock": "208x122"
+    },
+    "cpu_pct": 1.8794617094307413,
+    "working_set_mib": 158.25,
+    "private_commit_mib": 199.2734375,
+    "dedicated_mib": 65.0546875,
+    "shared_mib": 53.25390625,
+    "sha256": "fe50c55a3dac305b412f79c99ffb30d2edf191143834d71b6707e8bbab44ffe0"
+  },
+  {
+    "mode": "after-one",
+    "duration": 20.022698200002196,
+    "samples": 41,
+    "bounds": [
+      [
+        0,
+        -13,
+        1920,
+        279
+      ]
+    ],
+    "frames": {
+      "dock": "208x122"
+    },
+    "cpu_pct": 1.1055161719744764,
+    "working_set_mib": 147.66796875,
+    "private_commit_mib": 167.90625,
+    "dedicated_mib": 44.28125,
+    "shared_mib": 47.03125,
+    "sha256": "fe50c55a3dac305b412f79c99ffb30d2edf191143834d71b6707e8bbab44ffe0"
+  },
+  {
+    "mode": "before",
+    "duration": 20.02601980000327,
+    "samples": 41,
+    "bounds": [
+      [
+        0,
+        -13,
+        1920,
+        279
+      ]
+    ],
+    "frames": {
+      "dock": "208x122"
+    },
+    "cpu_pct": 1.287387621577993,
+    "working_set_mib": 147.8671875,
+    "private_commit_mib": 166.515625,
+    "dedicated_mib": 44.28515625,
+    "shared_mib": 47.03125,
+    "sha256": "7e3645702cc4e20567f6c40dded8441431de6457e9798e2792def93aa5b59afd"
+  }
+]

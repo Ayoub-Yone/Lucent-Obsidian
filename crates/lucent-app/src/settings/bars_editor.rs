@@ -247,7 +247,7 @@ impl State {
             let glass = if bar.liquid_glass {
                 "Liquid Glass"
             } else {
-                tr("Surface fixe", "Flat surface")
+                tr("Transparent", "Transparent")
             };
             match actions(ui, row(area, 61.0), &[display, edge, &bar.size, glass]) {
                 Some(0) => {
@@ -476,4 +476,23 @@ impl State {
 
 fn released(ui: &Ui, rect: [f32; 4]) -> bool {
     ui.enabled && ui.input.release.is_some_and(|(x, y, b)| b == Button::Left && inside(rect, (x, y)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reordering_keeps_instance_ids_and_only_changes_the_draft() {
+        let doc = Document::parse(include_str!("../../../../docs/independent-bars.example.json")).unwrap();
+        let mut editor = Editor::default();
+        editor.view.document = doc.clone();
+        editor.start(doc, false);
+        let before = editor.view.document.bars[0].widgets.clone();
+        editor.change_order(0, 1);
+        editor.change_order(99, 1);
+        let after = &editor.draft.as_ref().unwrap().bars[0].widgets;
+        assert_eq!(after, &[before[1].clone(), before[0].clone()]);
+        assert_eq!(editor.view.document.bars[0].widgets, before);
+    }
 }
