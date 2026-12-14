@@ -230,11 +230,18 @@ Section "Uninstall"
     Pop $0
   ${EndIf}
   ; Remove only this user's logon task, including on silent uninstall. Keep it on in-place upgrades.
+  StrCpy $0 1
   ${If} ${FileExists} "$INSTDIR\${BIN}"
     nsExec::Exec '"$INSTDIR\${BIN}" --remove-login-task'
     Pop $0
+  ${EndIf}
+  ${If} $0 != 0
+    ; A damaged or missing executable must not strand the login task. Derive its name from this user only.
+    nsExec::Exec `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "$$ErrorActionPreference='Stop'; $$s=New-Object -ComObject Schedule.Service; $$s.Connect(); $$name='Lucent Obsidian Startup '+[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; try { $$s.GetFolder('\').DeleteTask($$name,0) } catch [System.IO.FileNotFoundException] {}"`
+    Pop $0
     ${If} $0 != 0
       DetailPrint "Could not remove Lucent Obsidian's login task ($0)"
+      SetErrorLevel 1
     ${EndIf}
   ${EndIf}
   ; The administrator key helper (Settings > General), if it was turned on: Windows asks for admin rights. Never asked in a
@@ -249,6 +256,7 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\${NAME}.lnk"
   Delete "$DESKTOP\${NAME}.lnk"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "LucentObsidian"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "LucentOptimized"
   DeleteRegKey HKCU "${UNINSTKEY}"
 
   ; Settings, widgets and the taskbar state stay unless asked: an uninstall is not a reset. The shared « lucent » folder is the Tauri

@@ -115,7 +115,9 @@ Start-Process "$env:LOCALAPPDATA\Lucent Obsidian\uninstall.exe" "/S" -Wait
 Check "uninstalling closes it" (Wait-For 40 { @(Get-Process lucent-obsidian -ErrorAction SilentlyContinue).Count -eq 0 })
 Check "the Windows taskbar is back" (Wait-For 10 { [Tray]::Visible() })
 Check "uninstall removes the login task" ($null -eq (Get-ScheduledTask -TaskPath '\' -TaskName $taskName -ErrorAction SilentlyContinue))
-Check "uninstall removes the Run entry" ($null -eq (Get-ItemPropertyValue -Path $run -Name LucentObsidian -ErrorAction SilentlyContinue))
+foreach ($valueName in 'LucentObsidian', 'LucentOptimized') {
+    Check "uninstall removes $valueName from Run" ($null -eq (Get-ItemPropertyValue -Path $run -Name $valueName -ErrorAction SilentlyContinue))
+}
 Save-Screen "3-uninstalled"
 Copy-Item "$env:APPDATA\lucent\exit.log" upgrade-log\ -ErrorAction SilentlyContinue
 if (Test-Path upgrade-log\exit.log) { Get-Content upgrade-log\exit.log }
