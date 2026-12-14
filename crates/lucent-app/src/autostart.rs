@@ -40,26 +40,21 @@ pub fn selected(s: &Settings) -> Method {
     s.launch_at_login.then_some(s.launch_method)
 }
 
-fn change(old: Method, new: Method, mut set: impl FnMut(LaunchMethod, bool) -> Result<(), String>) -> Result<(), String> {
+fn other(method: LaunchMethod) -> LaunchMethod {
+    match method { Registry => TaskScheduler, TaskScheduler => Registry }
+}
+
+// The backend reports whether it created a new entry. Roll back only that entry, never a pre-existing one.
+fn change(old: Method, new: Method, mut set: impl FnMut(LaunchMethod, bool) -> Result<bool, String>) -> Result<(), String> {
     let Some(target) = new else {
-        // Clear stale entries first so a failed switch-off leaves the previous choice intact.
         let active = old.unwrap_or(Registry);
-        let other = if active == Registry { TaskScheduler } else { Registry };
-        // An unavailable scheduler must not block turning off the registry fallback.
-        if let Err(e) = set(other, false) {
-            if active == TaskScheduler { return Err(e); }
-            eprintln!("lucent-obsidian: inactive task cleanup: {e}");
-        }
-        return set(active, false);
+        set(other(active), false)?;
+        set(active, false)?;
+        return Ok(());
     };
-    set(target, true)?;
-    let other = if target == Registry { TaskScheduler } else { Registry };
-    if let Err(e) = set(other, false) {
-        if other == TaskScheduler && old != Some(TaskScheduler) {
-            eprintln!("lucent-obsidian: inactive task cleanup: {e}");
-            return Ok(());
-        }
-        if old != new {
+    let created = set(target, true)?;
+    if let Err(e) = set(other(target), false) {
+        if created {
             set(target, false).map_err(|rollback| format!("{e} (rollback: {rollback})"))?;
         }
         return Err(e);
@@ -67,34 +62,42 @@ fn change(old: Method, new: Method, mut set: impl FnMut(LaunchMethod, bool) -> R
     Ok(())
 }
 
-fn set(method: LaunchMethod, on: bool, startup: bool) -> Result<(), String> {
+fn service_offline(code: windows::core::HRESULT) -> bool {
+    use windows::Win32::Foundation::{ERROR_SERVICE_DISABLED, ERROR_SERVICE_NOT_ACTIVE, SCHED_E_SERVICE_NOT_RUNNING, WIN32_ERROR};
+    use windows::Win32::System::Rpc::RPC_S_SERVER_UNAVAILABLE;
+    [ERROR_SERVICE_DISABLED.to_hresult(), ERROR_SERVICE_NOT_ACTIVE.to_hresult(), SCHED_E_SERVICE_NOT_RUNNING,
+        WIN32_ERROR(RPC_S_SERVER_UNAVAILABLE.0 as u32).to_hresult()].contains(&code)
+}
+
+fn set(method: LaunchMethod, on: bool, startup: bool, old: Method) -> Result<bool, String> {
     let exe = if on { Some(std::env::current_exe().map_err(|e| e.to_string())?) } else { None };
     match method {
         Registry => registry(exe.as_deref()),
-        TaskScheduler => task(exe.as_deref(), startup),
+        TaskScheduler => match task(exe.as_deref(), startup) {
+            // A disabled service must not prevent users from managing the registry fallback.
+            Err(e) if !on && old != Some(TaskScheduler) && service_offline(e.code()) => Ok(false),
+            result => result,
+        },
     }.map_err(|e| format!("{method:?}: {e}"))
 }
 
 pub fn apply(old: Method, new: Method) -> Result<(), String> {
-    change(old, new, |method, on| set(method, on, false))
+    change(old, new, |method, on| set(method, on, false, old))
 }
 
 // Only a new installation has no previous choice to retain when creation is denied.
-fn refresh(current: Method, fresh: bool, mut update: impl FnMut(LaunchMethod, bool) -> Result<(), String>) -> Result<bool, String> {
-    if current == Some(TaskScheduler) {
-        match update(TaskScheduler, true) {
-            Ok(()) => update(Registry, false)?,
-            Err(e) if fresh => {
-                eprintln!("lucent-obsidian: startup task unavailable: {e}");
-                update(Registry, true)?;
-                return Ok(true);
-            }
-            Err(e) => return Err(e),
-        }
-    } else {
-        change(current, current, update)?;
+fn refresh(current: Method, fresh: bool, mut update: impl FnMut(LaunchMethod, bool) -> Result<bool, String>) -> Result<bool, String> {
+    let mut creation_failed = false;
+    let result = change(current, current, |method, on| {
+        let result = update(method, on);
+        creation_failed = method == TaskScheduler && on && result.is_err();
+        result
+    });
+    if fresh && creation_failed {
+        update(Registry, true)?;
+        return Ok(true);
     }
-    Ok(false)
+    result.map(|()| false)
 }
 
 pub type Startup = std::thread::JoinHandle<Result<bool, String>>;
@@ -102,10 +105,10 @@ pub type Startup = std::thread::JoinHandle<Result<bool, String>>;
 /// Never put a Task Scheduler RPC on the path to the dock's first frame.
 pub fn start(s: &Settings, fresh: bool) -> Startup {
     let current = selected(s);
-    std::thread::spawn(move || refresh(current, fresh, |method, on| set(method, on, true)))
+    std::thread::spawn(move || refresh(current, fresh, |method, on| set(method, on, true, current)))
 }
 
-fn registry(exe: Option<&std::path::Path>) -> WinResult<()> {
+fn registry(exe: Option<&std::path::Path>) -> WinResult<bool> {
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW};
     let run = RUN;
@@ -115,13 +118,15 @@ fn registry(exe: Option<&std::path::Path>) -> WinResult<()> {
             ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(()),
             code => code.ok(),
         };
-        delete(w!("LucentOptimized"))?;
+        let created = exe.is_some() && !has_run_entry()?;
         if let Some(path) = exe {
             let text: Vec<u16> = [34].into_iter().chain(path.as_os_str().encode_wide()).chain([34, 0]).collect();
             RegSetKeyValueW(HKEY_CURRENT_USER, run, name, REG_SZ.0, Some(text.as_ptr().cast()), (text.len() * 2) as u32).ok()
         } else {
             delete(name)
-        }
+        }?;
+        delete(w!("LucentOptimized"))?;
+        Ok(created)
     }
 }
 
@@ -188,12 +193,13 @@ fn action_path(definition: &ITaskDefinition) -> WinResult<String> {
 }
 
 pub fn remove_task() -> WinResult<()> {
-    task(None, false)
+    task(None, false).map(|_| ())
 }
 
-fn task(exe: Option<&std::path::Path>, startup: bool) -> WinResult<()> {
+fn task(exe: Option<&std::path::Path>, startup: bool) -> WinResult<bool> {
     let sid = user_sid()?;
     let name = BSTR::from(format!("Lucent Obsidian Startup {sid}"));
+    let mut created = false;
     scheduler(|service| unsafe {
         let root = service.GetFolder(&BSTR::from("\\"))?;
         let Some(exe) = exe else {
@@ -204,16 +210,18 @@ fn task(exe: Option<&std::path::Path>, startup: bool) -> WinResult<()> {
         };
         let path = exe.to_string_lossy();
         // A manual launch must not undo a user's Disable in Task Scheduler.
-        if startup && let Ok(existing) = root.GetTask(&name) {
-            if !existing.Enabled()?.as_bool() || action_path(&existing.Definition()?)? == path {
-                return Ok(());
-            }
+        match root.GetTask(&name) {
+            Ok(existing) if startup && (!existing.Enabled()?.as_bool() || action_path(&existing.Definition()?)? == path) => return Ok(()),
+            Ok(_) => {}
+            Err(e) if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() => created = true,
+            Err(e) => return Err(e),
         }
         let xml = BSTR::from(task_xml(&sid, &path));
         let empty = VARIANT::default();
         root.RegisterTask(&name, &xml, TASK_CREATE_OR_UPDATE.0, &empty, &empty, TASK_LOGON_INTERACTIVE_TOKEN, &empty)?;
         Ok(())
-    })
+    })?;
+    Ok(created)
 }
 
 #[cfg(test)]
@@ -236,14 +244,14 @@ mod tests {
             change(Some(old), Some(new), |method, on| {
                 if on { entries.push(method); } else { entries.retain(|m| *m != method); }
                 assert!(!entries.is_empty());
-                Ok(())
+                Ok(on)
             }).unwrap();
             assert_eq!(entries, [new]);
             entries.push(old);
             change(Some(new), None, |method, on| {
                 assert!(!on);
                 entries.retain(|m| *m != method);
-                Ok(())
+                Ok(on)
             }).unwrap();
             assert!(entries.is_empty());
         }
@@ -256,7 +264,7 @@ mod tests {
             let result = change(Some(Registry), Some(TaskScheduler), |method, on| {
                 if method == fail { return Err("denied".to_owned()); }
                 if on { entries.push(method); } else { entries.retain(|m| *m != method); }
-                Ok(())
+                Ok(on)
             });
             assert!(result.is_err());
             assert_eq!(entries, [Registry]);
@@ -264,12 +272,41 @@ mod tests {
     }
 
     #[test]
+    fn denied_cleanup_is_not_treated_as_a_disabled_service() {
+        let mut entry = false;
+        let result = change(None, Some(Registry), |method, on| {
+            if method == TaskScheduler { return Err("access denied".into()); }
+            entry = on;
+            Ok(on)
+        });
+        assert!(result.is_err());
+        assert!(!entry);
+    }
+
+    #[test]
+    fn refresh_undoes_a_new_task_when_run_cleanup_fails() {
+        let mut entry = false;
+        let result = refresh(Some(TaskScheduler), true, |method, on| {
+            if method == Registry { return Err("access denied".into()); }
+            entry = on;
+            Ok(on)
+        });
+        assert!(result.is_err());
+        assert!(!entry);
+    }
+
+    #[test]
     fn registry_still_works_when_the_scheduler_is_unavailable() {
         let mut entry = false;
-        let mut set = |method, on| {
-            if method == TaskScheduler { return Err("service disabled".into()); }
+        let mut set = |method, on: bool| {
+            if method == TaskScheduler {
+                assert!(!on);
+                assert!(service_offline(windows::Win32::Foundation::ERROR_SERVICE_DISABLED.to_hresult()));
+                assert!(!service_offline(windows::Win32::Foundation::ERROR_ACCESS_DENIED.to_hresult()));
+                return Ok(false);
+            }
             entry = on;
-            Ok(())
+            Ok(on)
         };
         change(None, Some(Registry), &mut set).unwrap();
         refresh(Some(Registry), false, &mut set).unwrap();
@@ -284,7 +321,7 @@ mod tests {
             let result = refresh(Some(TaskScheduler), fresh, |method, on| {
                 if method == TaskScheduler { return Err("unavailable".into()); }
                 registry = on;
-                Ok(())
+                Ok(on)
             });
             assert_eq!(registry, fresh);
             assert_eq!(result.is_ok(), fresh);
