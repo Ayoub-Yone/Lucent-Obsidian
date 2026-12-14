@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use lucent_core::graphics;
 use lucent_core::i18n::{Lang, Text, tr as native, ui as tr, ui_dyn, ui_fill};
 use lucent_core::providers::prayer_times;
-use lucent_core::storage::settings::{MAX_BAR_HEIGHT, MIN_BAR_HEIGHT, Settings, WorldClock};
+use lucent_core::storage::settings::{LaunchMethod, MAX_BAR_HEIGHT, MIN_BAR_HEIGHT, Settings, WorldClock};
 use lucent_render::{Gpu, Quad, Rgba};
 use windows::Win32::Foundation::RECT;
 use winit::event::{ElementState, MouseButton, WindowEvent};
@@ -327,6 +327,18 @@ struct Row {
     hint: Option<&'static str>,
     ctl: Ctl,
     show: GetB,
+}
+
+impl Row {
+    fn hint_key(&self, s: &Settings) -> Option<&'static str> {
+        match self.label {
+            Label::Key("settings.launchMethod") => Some(match s.launch_method {
+                LaunchMethod::Registry => "settings.launchRegistryHint",
+                LaunchMethod::TaskScheduler => "settings.launchTaskSchedulerHint",
+            }),
+            _ => self.hint,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -953,8 +965,21 @@ fn build() -> Table {
             .into()
         }),
     );
-    // shortcut: only the setting is saved here; writing the Run key needs the user's go-ahead and lands in Step 4b.
     b.row(K("settings.launchAtLogin"), None, toggle!(launch_at_login));
+    b.row(
+        K("settings.launchMethod"),
+        None,
+        seg(
+            &["registry", "taskScheduler"],
+            |s| match s.launch_method {
+                LaunchMethod::Registry => "registry".into(),
+                LaunchMethod::TaskScheduler => "taskScheduler".into(),
+            },
+            |s, v| s.launch_method = if v == "taskScheduler" { LaunchMethod::TaskScheduler } else { LaunchMethod::Registry },
+            |l, v| tr(l, if v == "taskScheduler" { "settings.launchTaskScheduler" } else { "settings.launchRegistry" }).into(),
+        ),
+    )
+    .show = |s| s.launch_at_login;
     // One lone Win press cannot do both.
     b.row(
         K("settings.winKeyMenu"),
@@ -1337,14 +1362,16 @@ fn update_notes(v: &serde_json::Value) -> Vec<String> {
 }
 
 /// Rows matching the sidebar search, best first: titles, hints and section names, in `lang` and English.
-fn search(lang: Lang, q: &str) -> Vec<usize> {
+fn search(lang: Lang, q: &str, s: &Settings) -> Vec<usize> {
     let tb = table();
-    let all: Vec<usize> = (0..tb.rows.len()).collect();
+    let all: Vec<usize> = (0..tb.rows.len())
+        .filter(|&i| !matches!(tb.rows[i].label, Label::Key("settings.launchMethod")) || (tb.rows[i].show)(s))
+        .collect();
     let mut hits = lucent_core::search::filter(all, q, |&i| {
         let r = &tb.rows[i];
         let sec = tb.secs[r.sec].title;
         let mut v = vec![row_title(lang, i), row_title(Lang::En, i), sec.text(lang), sec.text(Lang::En)];
-        if let Some(h) = r.hint {
+        if let Some(h) = r.hint_key(s) {
             v.push(tr(lang, h).into());
             v.push(tr(Lang::En, h).into());
         }
@@ -1792,7 +1819,7 @@ impl State {
                 if k == KeyIn::Enter {
                     match f {
                         Focus::Search => {
-                            if let Some(&i) = search(lang, &self.query).first() {
+                            if let Some(&i) = search(lang, &self.query, s).first() {
                                 self.go(i);
                             }
                         }
@@ -1879,7 +1906,7 @@ impl State {
         let bottom = sb[1] + sb[3] - 40.0;
         let area = [sb[0] + 6.0, top, sb[2] - 12.0, bottom - top];
         if !self.query.trim().is_empty() {
-            let hits = search(lang, &self.query);
+            let hits = search(lang, &self.query, s);
             if hits.is_empty() {
                 ui.label(tr(lang, "settings.noMatch"), 12.0, 400, area[0], area[2], top + 16.0, Align::Center, t.muted);
             }
@@ -1962,13 +1989,13 @@ impl State {
         })
     }
 
-    fn hint(&self, row: &Row, lang: Lang) -> Option<(String, bool)> {
+    fn hint(&self, row: &Row, lang: Lang, s: &Settings) -> Option<(String, bool)> {
         if let (Ctl::Rule(rule, ..), Some((tested, line))) = (row.ctl, &self.tested) {
             if rule == *tested {
                 return Some((line.clone(), true));
             }
         }
-        row.hint.map(|h| (tr(lang, h).to_string(), false))
+        row.hint_key(s).map(|h| (tr(lang, h).to_string(), false))
     }
 
     fn place_results(&self, kind: Custom, s: &Settings, c: &Ctx) -> (Vec<(String, String, Place)>, bool) {
@@ -2103,7 +2130,7 @@ impl State {
         let natural = self.natural(ui, row, s, c);
         let below = !labelled || natural.0 > inner * 0.58;
         let label_w = if below { inner } else { inner - natural.0 - 18.0 };
-        let hint_lines = match self.hint(row, c.lang) {
+        let hint_lines = match self.hint(row, c.lang, s) {
             Some((h, _)) => self.wrap_text(ui, &h, 11.5, label_w).len(),
             None => 0,
         };
@@ -2258,7 +2285,7 @@ impl State {
         let inner = [rect[0] + INSET, rect[1], rect[2] - 2.0 * INSET, rect[3]];
         let labelled = !matches!(row.label, Label::None);
         if labelled {
-            let hint = self.hint(row, lang);
+            let hint = self.hint(row, lang, s);
             let lines = hint.as_ref().map(|(h, _)| self.wrap_text(ui, h, 11.5, g.label_w)).unwrap_or_default();
             let th = 18.0 + lines.len() as f32 * 15.0;
             let top = if g.below { rect[1] + 14.0 } else { rect[1] + (rect[3] - th) / 2.0 };
@@ -2769,6 +2796,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn launch_method_selector_follows_the_switch_and_keeps_the_choice() {
+        let rows = &table().rows;
+        let i = rows.iter().position(|r| matches!(r.label, Label::Key("settings.launchAtLogin"))).unwrap();
+        let Ctl::Toggle(_, enable) = rows[i].ctl else { panic!("launch switch missing") };
+        let row = &rows[i + 1];
+        assert!(matches!(row.label, Label::Key("settings.launchMethod")));
+        let Ctl::Seg { values, get, set, .. } = row.ctl else { panic!("launch method selector missing") };
+        let mut s = Settings::default();
+        let title = row.label.text(Lang::En);
+        for (choice, method, hint) in [
+            ("registry", LaunchMethod::Registry, "settings.launchRegistryHint"),
+            ("taskScheduler", LaunchMethod::TaskScheduler, "settings.launchTaskSchedulerHint"),
+        ] {
+            assert!(values.contains(&choice));
+            enable(&mut s, true);
+            assert!((row.show)(&s));
+            assert!(search(Lang::En, &title, &s).contains(&(i + 1)));
+            set(&mut s, choice);
+            assert!(s.launch_at_login);
+            assert_eq!(s.launch_method, method);
+            assert_eq!(row.hint_key(&s), Some(hint));
+            assert!(has(hint));
+            enable(&mut s, false);
+            assert!(!(row.show)(&s));
+            assert!(!search(Lang::En, &title, &s).contains(&(i + 1)));
+            enable(&mut s, true);
+            assert_eq!(get(&s), choice);
+        }
+    }
+
+    #[test]
     fn choosing_always_visible_clears_desktop_only_without_changing_fullscreen() {
         let row = table().rows.iter().find(|r| matches!(r.label, Label::Key("settings.visibility"))).unwrap();
         let Ctl::Seg { get, set, .. } = row.ctl else { panic!("visibility selector missing") };
@@ -2887,11 +2945,12 @@ mod tests {
 
     #[test]
     fn search_finds_settings_in_both_languages() {
-        let first = |lang, q| search(lang, q).first().map(|&i| table().rows[i].label).map(|l| l.text(Lang::En));
+        let s = Settings::default();
+        let first = |lang, q| search(lang, q, &s).first().map(|&i| table().rows[i].label).map(|l| l.text(Lang::En));
         assert_eq!(first(Lang::Fr, "plein écran").as_deref(), Some(tr(Lang::En, "settings.hideFullscreen")));
         assert_eq!(first(Lang::Fr, "fullscreen").as_deref(), Some(tr(Lang::En, "settings.hideFullscreen")));
-        assert!(search(Lang::En, "deepseek").iter().any(|&i| matches!(table().rows[i].ctl, Ctl::Secret("deepseek_api_key"))));
-        assert!(search(Lang::En, "zzzzqqq").is_empty());
+        assert!(search(Lang::En, "deepseek", &s).iter().any(|&i| matches!(table().rows[i].ctl, Ctl::Secret("deepseek_api_key"))));
+        assert!(search(Lang::En, "zzzzqqq", &s).is_empty());
     }
 
     #[test]
