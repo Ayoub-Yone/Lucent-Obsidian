@@ -1,5 +1,7 @@
 //! Live top-level windows (EnumWindows) + taskbar pinned shortcuts + HICON -> PNG icons.
 
+mod desktop;
+
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -1213,7 +1215,13 @@ pub fn focus(hwnd: HWND) {
 /// `target` must already be validated by the caller (`commands::launch_app`).
 pub fn launch(target: &str) -> Result<(), String> {
     let target = target.to_string();
-    on_launch_thread(move || launch_on_sta(&target))
+    on_launch_thread(move || launch_on_sta(&target, false))
+}
+
+/// An ordinary click on a dock icon, without changing explicit new-window or profile actions.
+pub fn launch_from_dock(target: &str) -> Result<(), String> {
+    let target = target.to_string();
+    on_launch_thread(move || launch_on_sta(&target, true))
 }
 
 /// The switch that makes a running browser open a new window instead of focusing its last one: `--new-window` for the
@@ -1471,7 +1479,7 @@ fn on_launch_thread(job: impl FnOnce() -> Result<(), String> + Send + 'static) -
 
 const LAUNCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
-fn launch_on_sta(target: &str) -> Result<(), String> {
+fn launch_on_sta(target: &str, from_dock: bool) -> Result<(), String> {
     // The click on the dock was the last input, so this process may set the foreground: pass that
     // right on. The dock is never activated, and a consent prompt or window requested from the
     // background only flashes a button on the (hidden) taskbar: the "nothing happens" launch bug.
@@ -1496,6 +1504,9 @@ fn launch_on_sta(target: &str) -> Result<(), String> {
         None
     };
     if exe.as_deref().is_some_and(surface_existing) {
+        return Ok(());
+    }
+    if from_dock && desktop::try_launch(target) {
         return Ok(());
     }
     shell_open(target, None)

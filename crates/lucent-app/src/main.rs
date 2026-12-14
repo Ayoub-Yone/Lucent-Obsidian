@@ -483,7 +483,7 @@ fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
 fn run(cmd: Command, icon: Option<[i32; 4]>, wake: Sender<()>) {
     let _ = std::thread::Builder::new().name("lucent-action".into()).spawn(move || {
         let result = match &cmd {
-            Command::Launch(target) => apps_enum::launch(target),
+            Command::Launch(target) => apps_enum::launch_from_dock(target),
             Command::NewWindow(target) => apps_enum::launch_new_window(target),
             Command::RunAsAdmin(target) => apps_enum::launch_elevated(target),
             Command::Activate(hwnd) => genie::activate_window(*hwnd, icon.filter(|_| !motion::reduced())),
