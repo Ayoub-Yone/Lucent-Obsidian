@@ -49,10 +49,53 @@ pub fn prepare(hwnd: HWND, exclude_from_capture: bool) {
     }
 }
 
+/// A window of ours in screenshots (`visible`) or kept out of them, the way the docks follow the setting. Cards are
+/// created once, so the setting has to reach them when it changes.
+pub fn set_capture_visible(hwnd: HWND, visible: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::WDA_NONE;
+    let affinity = if visible { WDA_NONE } else { WDA_EXCLUDEFROMCAPTURE };
+    let _ = unsafe { SetWindowDisplayAffinity(hwnd, affinity) };
+}
+
 pub fn show_no_activate(hwnd: HWND) {
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
+/// Shown under every other window (a widget card that must not show between two apps while they are switched).
+pub fn show_at_bottom(hwnd: HWND) {
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+    to_bottom(hwnd);
+}
+
+/// Over every other app (`true`), or back out of the topmost band (`false`, which lands it at the top of the band
+/// below, so `to_bottom` has to follow).
+pub fn set_topmost(hwnd: HWND, on: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE};
+    let after = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    let _ = unsafe { SetWindowPos(hwnd, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
+}
+
+/// Under every other window: any app in front hides it.
+pub fn to_bottom(hwnd: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::{HWND_BOTTOM, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE};
+    let _ = unsafe { SetWindowPos(hwnd, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
+}
+
+/// Out of the bottom: the top of the ordinary band, under anything topmost.
+pub fn to_top_band(hwnd: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::{HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE};
+    let _ = unsafe { SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
+}
+
+/// The same, for a window that is not meant to sit above other apps (a widget card): shown where the z-order puts it.
+pub fn show_plain(hwnd: HWND) {
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
 }
 
@@ -596,11 +639,23 @@ pub fn raise_floats() {
 /// it runs and frees it at the end, which dropped League of Legends' own clip (the mouse left its screen). When a
 /// clip narrower than the whole desktop was set, it is put back once the button is released.
 pub fn drag_keeping_clip(window: &winit::window::Window) {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture, SetCapture, VK_LBUTTON};
     use windows::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClipCursor, GetForegroundWindow, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN};
     let mut clip = RECT::default();
     let had = unsafe { GetClipCursor(&mut clip) }.is_ok();
     let before = unsafe { GetForegroundWindow() }.0 as isize;
+    // A card pulled off the bar is born under a press the bar owns: the bar still holds the capture, and Windows' move
+    // loop on the card never sees the mouse — the card stayed where it was born and landed wherever it was let go.
+    if let Ok(handle) = winit::raw_window_handle::HasWindowHandle::window_handle(window) {
+        if let winit::raw_window_handle::RawWindowHandle::Win32(h) = handle.as_raw() {
+            let hwnd = HWND(h.hwnd.get() as *mut core::ffi::c_void);
+            unsafe {
+                let _ = ReleaseCapture();
+                SetCapture(hwnd);
+            }
+            crate::trace(format!("trace: move loop on {:#x} (capture taken)", h.hwnd.get()));
+        }
+    }
     let _ = window.drag_window();
     let (vx, vy) = unsafe { (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN)) };
     let (vw, vh) = unsafe { (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN)) };

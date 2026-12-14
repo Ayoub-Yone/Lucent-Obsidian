@@ -403,9 +403,19 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
                     capture = Some(c);
                     slot.force.store(true, Ordering::SeqCst);
                 }
-                Err(_) => {
+                Err(e) => {
+                    // A card whose glass never turns on lands here: log why, once per run of failures.
+                    if failures < 3 {
+                        crate::win32::exit_log(&format!("{label}: capture: {e}"));
+                    }
                     capture = None;
                     failures += 1;
+                    // A card that cannot get a client at all gives up and stays flat: retrying forever made it flip
+                    // between glass and flat every few seconds, which reads as the card changing colour on its own.
+                    if failures >= 5 {
+                        crate::win32::exit_log(&format!("{label}: no capture after {failures} tries, the card stays flat"));
+                        return;
+                    }
                     std::thread::sleep(backoff(failures).max(Duration::from_millis(1000)));
                     continue;
                 }
@@ -413,6 +423,11 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
         }
         let Some(cap) = capture.as_mut() else { continue };
         let Some((local, pill)) = cap.local_rect(&inflate(&rect, BLUR_MARGIN)).zip(cap.local_rect(&rect)) else {
+            // The card sits outside what this duplication covers (another monitor, a region it does not reach).
+            if failures < 3 {
+                crate::win32::exit_log(&format!("{label}: outside the captured desktop {:?}", rect));
+                failures += 1;
+            }
             std::thread::sleep(Duration::from_millis(200));
             continue;
         };

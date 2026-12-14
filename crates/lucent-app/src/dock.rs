@@ -411,6 +411,9 @@ pub struct Dock {
     leaving: Option<(usize, String)>,
     /// A floating widget card being carried near this bar (CSS px in this window), for the liquid reach.
     pub lure: Option<[f32; 4]>,
+    /// A card carried over the bar: the widget, the pointer's X in the dock's CSS px and the width it takes, so the bar
+    /// opens the gap it would land in — the same shift a dragged tile makes.
+    pub ghost: Option<(widgets::Item, f32, f32)>,
     /// Lucent's Start menu pins (launch paths), for the Â« Ã‰pingler au menu DÃ©marrer Â» choice.
     pub start_pins: Vec<String>,
     start_list: Option<Vec<serde_json::Value>>,
@@ -561,6 +564,7 @@ impl Dock {
             melt: None,
             leaving: None,
             lure: None,
+            ghost: None,
             start_pins: Vec::new(),
             start_list: None,
             placed: 0.0,
@@ -1217,6 +1221,27 @@ impl Dock {
         l
     }
 
+    /// Open the gap a carried card would land in: the widget slots and whatever follows them move right by `gap`, and
+    /// `self.pos` walks every tile there — the bar parts the way it does for a dragged button.
+    fn open_gap(&mut self, x: f32, gap: f32) {
+        let at = x - self.pill()[0];
+        let slots: Vec<(f32, f32)> = self.layout.items.iter().filter(|p| matches!(p.node, Node::Widget(_))).map(|p| (p.x, p.w)).collect();
+        let edge = slots
+            .iter()
+            .find(|(sx, sw)| at < sx + sw * 0.5)
+            .map(|(sx, _)| *sx)
+            .unwrap_or_else(|| slots.last().map_or(0.0, |(sx, sw)| sx + sw));
+        if edge <= 0.0 {
+            return;
+        }
+        for p in &mut self.layout.items {
+            if p.x >= edge - 0.5 {
+                p.x += gap;
+            }
+        }
+        self.layout.width += gap;
+    }
+
     /// Strip `k`'s scroll bar: (track rect, thumb x, thumb width), screen px.
     fn sbar_geom(&self, k: usize) -> Option<([f32; 4], f32, f32)> {
         let (x, w) = self.strip_window(k)?;
@@ -1418,6 +1443,10 @@ impl Dock {
         let start_w = if self.side() { 1.0 } else { self.settings.start_button_width as f32 };
         let _ = rtl;
         self.layout = self.fit_layout(start_w, &strip, empty_w);
+        // The card the cursor carries opens its place on the bar.
+        if let Some((_, x, gap)) = self.ghost.clone() {
+            self.open_gap(x, gap);
+        }
         let mut moving = false;
         if first {
             self.pill_w = self.layout.width;
@@ -2737,12 +2766,17 @@ impl Dock {
     }
 
     /// The widget a floating card carried over this bar would land in front of (its instance); None = at the end.
-    pub fn drop_before(&self) -> Option<String> {
-        let l = self.lure?;
-        let cx = l[0] + l[2] / 2.0;
+    /// The widget a card released at `x` (window CSS px) goes in front of, else `None` for the end of the bar. Read
+    /// from the cursor, not from the card's centre (400 px wide: its centre is far from where the user aims), and with
+    /// the gap the card opened taken back out of the slots past it.
+    pub fn drop_before_at(&self, x: f32) -> Option<String> {
+        let cursor = x - self.pill()[0];
+        let (gx, gap) = self.ghost.as_ref().map_or((f32::MAX, 0.0), |(_, gx, g)| (*gx - self.pill()[0], *g));
         self.widgets.items.iter().enumerate().find(|(k, _)| {
-            let r = self.rect_of(&Key::Widget(*k), self.widgets.widths.get(*k).copied().unwrap_or(0.0));
-            r[2] > 0.0 && r[0] + r[2] / 2.0 > cx
+            let Some(p) = self.layout.get(Node::Widget(*k)).filter(|p| p.w > 0.0) else { return false };
+            let centre = p.x + p.w / 2.0;
+            let centre = if centre > gx { centre - gap } else { centre };
+            centre > cursor
         }).map(|(_, it)| it.instance.clone())
     }
 
