@@ -44,6 +44,7 @@ mod utility;
 mod weather;
 mod workspace;
 
+use lucent_core::dock_sounds::Action as DockSound;
 use lucent_core::i18n::Lang;
 use lucent_core::storage::settings::Settings;
 use serde::Deserialize;
@@ -524,14 +525,25 @@ impl Widgets {
         self.open_index().is_some_and(|i| self.inst[i].wants_focus())
     }
 
-    pub fn close(&mut self) -> bool {
-        match &mut self.flyout {
-            Some(f) if !f.closing => {
-                f.closing = true;
-                true
-            }
-            _ => false,
+    fn flyout_sound(&self, index: usize) -> Option<(DockSound, DockSound)> {
+        if index == self.menu_index() {
+            Some((DockSound::StartOpen, DockSound::StartClose))
+        } else if self.items.get(index).is_some_and(|item| item.widget == "hidden-tray") {
+            Some((DockSound::TrayOpen, DockSound::TrayClose))
+        } else {
+            None
         }
+    }
+
+    pub fn close(&mut self) -> bool {
+        let Some(index) = self.open_index() else { return false };
+        if let Some(flyout) = &mut self.flyout {
+            flyout.closing = true;
+        }
+        if let Some((_, sound)) = self.flyout_sound(index) {
+            self.pending.push(Act::DockSound(sound));
+        }
+        true
     }
 
     fn toggle(&mut self, i: usize, has_flyout: bool, acts: &mut Vec<Act>) {
@@ -541,11 +553,15 @@ impl Widgets {
             self.close();
         } else {
             self.inst[i].opened(acts);
+            let previous = self.open_index().and_then(|index| self.flyout_sound(index));
             // From a shown neighbour: no fade, the card slides over from where that one is.
             let slide = self.flyout.as_ref().filter(|f| !f.closing && f.alpha > 0.5 && f.rect[3] > 0.0).map(|f| (f.rect, 0.0));
             let (alpha, fits) = if slide.is_some() { (1.0, true) } else { (0.0, false) };
             self.flyout = Some(Flyout { index: i, rect: [0.0; 4], alpha, closing: false, fits, need: 0.0, slide });
             self.input.scroll.clear();
+            if let Some(sound) = self.flyout_sound(i).map(|(open, _)| open).or_else(|| previous.map(|(_, close)| close)) {
+                acts.push(Act::DockSound(sound));
+            }
         }
     }
 
@@ -834,6 +850,18 @@ mod tests {
         assert_eq!(got, [("apps", Span::Auto), ("search", Span::Two), ("hidden-tray", Span::Auto)]);
         assert_eq!(layout(None, &[]).len(), DEFAULT_LAYOUT.len());
         assert_eq!(layout(Some("{bad"), &[]).first().map(|i| i.widget.as_str()), Some("apps"));
+    }
+
+    #[test]
+    fn tray_open_and_close_request_different_sounds() {
+        let mut widgets = Widgets::new(vec![Item { instance: "tray".into(), widget: "hidden-tray".into(), span: Span::Auto }]);
+        let mut acts = Vec::new();
+        widgets.toggle(0, true, &mut acts);
+        assert_eq!(widgets.open_index(), Some(0));
+        assert_eq!(acts, vec![Act::DockSound(DockSound::TrayOpen)]);
+        assert!(widgets.close());
+        assert!(!widgets.close());
+        assert_eq!(widgets.pending, vec![Act::DockSound(DockSound::TrayClose)]);
     }
 
     #[test]

@@ -1372,6 +1372,8 @@ impl App {
 
     /// Settings changed for bar `n` (0 = all bars): that screen keeps its own look, everything else is the app's.
     fn apply_for(&mut self, event_loop: &ActiveEventLoop, n: usize, s: Settings) {
+        let before = n.checked_sub(1).and_then(|i| self.bars.get(i)).map_or(&self.settings.theme, |b| &b.dock.settings.theme);
+        let theme_changed = s.theme != *before;
         let s = match n {
             0 => {
                 self.all_looks_follow(&s);
@@ -1388,6 +1390,9 @@ impl App {
             }
         };
         self.apply_settings(event_loop, s, true);
+        if theme_changed {
+            self.runner.send(Act::DockSound(lucent_core::dock_sounds::Action::Theme));
+        }
     }
 
     fn save_screen_settings(&self) {

@@ -6,12 +6,14 @@ use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
+use lucent_core::dock_sounds::{Action as DockSound, Voice};
 use lucent_core::host::HostRef;
 use lucent_core::providers::{api_poller, prayer_times};
 use lucent_core::storage::{media, secrets, shelf};
 use lucent_core::win32::file_drag::Dropped;
 use lucent_core::win32::games;
 use lucent_core::win32::media_smtc::{self, MediaCommand};
+use lucent_core::win32::notify;
 use lucent_core::win32::power::{self, PowerAction};
 use lucent_core::win32::{app_search, apps_enum, audio, bluetooth, brightness, clipboard, desktops, microphone, notifications, recent, telemetry, tray_icons, usb, wifi, working_set};
 use serde::Serialize;
@@ -37,6 +39,8 @@ pub enum PrayerPlace {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Act {
+    DockSound(DockSound),
+    PreviewDockTheme([(Voice, u8); 3]),
     Volume(u32),
     /// Louder / quieter by that many percent.
     VolumeStep(i32),
@@ -563,6 +567,11 @@ fn open_game(target: &str, args: &str) -> Result<(), String> {
 fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
     let emit = |topic: &str, v: Value| host.emit(topic, v);
     match act {
+        Act::DockSound(sound) => {
+            let settings = host.settings();
+            notify::dock_sound(settings.dock_sounds.voice(sound), settings.dock_sounds.playback_volume(sound));
+        }
+        Act::PreviewDockTheme(cues) => notify::preview_dock_theme(cues),
         // Audio and media answer through their own push events.
         Act::Volume(v) => report("volume", audio::set_volume(v).map(drop)),
         Act::VolumeStep(d) => report("volume", audio::step(d).map(drop)),

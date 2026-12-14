@@ -1,6 +1,10 @@
 import type { Dictionary } from "../translations";
 
 export const ar: Dictionary = {
+  "settings.dockSounds": "أصوات التفاعل",
+  "settings.dockVolume": "مستوى الصوت الرئيسي",
+  "settings.dockTheme": "سمة الصوت",
+  "settings.dockPreview": "معاينة السمة",
   "widget.day-timeline.name": "خط اليوم",
   "widget.day-timeline.desc": "أحداث اليوم على خط واحد، مع مؤشر للوقت الحالي",
   "widget.mic.name": "الميكروفون",

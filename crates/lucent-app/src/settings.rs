@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use lucent_core::dock_sounds::{Action as DockSound, ORIGINAL_THEME_COUNT, PRESETS};
 use lucent_core::graphics;
 use lucent_core::i18n::{Lang, Text, tr as native, ui as tr, ui_dyn, ui_fill};
 use lucent_core::providers::prayer_times;
@@ -307,6 +308,7 @@ enum Custom {
 #[derive(Clone, Copy)]
 enum Ctl {
     Toggle(GetB, SetB),
+    SoundTheme,
     /// Segmented pills (wrapped onto lines when they do not fit): stored values, their names, an optional swatch.
     Seg { values: &'static [&'static str], get: GetS, set: SetS, name: Name, dot: Option<Dot> },
     Slider { get: GetF, set: SetF, min: f64, max: f64, step: f64, fmt: Fmt },
@@ -1024,6 +1026,14 @@ fn build() -> Table {
     b.row(K("settings.adminKeys"), Some("settings.adminKeysHint"), toggle!(admin_keys)).show = |s| s.alt_tab || s.win_key_menu;
     b.row(K("settings.searchHotkey"), Some("settings.searchHotkeyHint"), toggle!(search_hotkey));
 
+    b.sec(K("settings.dockSounds"), None);
+    b.row(K("settings.dockVolume"), None, Ctl::Slider {
+        get: |s| f64::from(s.dock_sounds.volume),
+        set: |s, v| s.dock_sounds.volume = v.round().clamp(0.0, 100.0) as u8,
+        min: 0.0, max: 100.0, step: 1.0, fmt: format::percent,
+    });
+    b.row(K("settings.dockTheme"), None, Ctl::SoundTheme);
+
     // ------------------------------------------------ Appearance
     b.tab = Tab::Appearance;
     b.sec(Label::Screens, None);
@@ -1505,6 +1515,7 @@ struct State {
     app: String,
     app_asked: String,
     confirm: Option<usize>,
+    sound_picker_open: bool,
     tested: Option<(&'static str, String)>,
     secrets: Vec<String>,
     hwnd: isize,
@@ -1557,6 +1568,7 @@ impl SettingsPanel {
             app: String::new(),
             app_asked: String::new(),
             confirm: None,
+            sound_picker_open: false,
             tested: None,
             secrets,
             hwnd,
@@ -1712,6 +1724,21 @@ fn pill_w(ui: &mut Ui, label: &str, dot: bool) -> f32 {
         return PILL_H;
     }
     ui.measure(label, 12.0, 500) + 24.0 + if dot { 16.0 } else { 0.0 }
+}
+
+fn sound_themes() -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
+    PRESETS[ORIGINAL_THEME_COUNT..].iter().chain(&PRESETS[..ORIGINAL_THEME_COUNT]).copied()
+}
+
+fn sound_theme_label(id: Option<&str>, lang: Lang) -> String {
+    let (_, en, zh) = sound_themes().find(|(key, _, _)| Some(*key) == id)
+        .unwrap_or(PRESETS[ORIGINAL_THEME_COUNT]);
+    (if lang == Lang::Zh { zh } else { en }).to_string()
+}
+
+fn sound_theme_grid_height(ui: &mut Ui, lang: Lang, width: f32) -> f32 {
+    let widths: Vec<f32> = sound_themes().map(|(_, en, zh)| pill_w(ui, &(if lang == Lang::Zh { zh } else { en }).to_string(), false)).collect();
+    pills_h(wrap(&widths, width).1)
 }
 
 fn pills_h(lines: usize) -> f32 {
@@ -2077,6 +2104,13 @@ impl State {
         let lang = c.lang;
         match row.ctl {
             Ctl::Toggle(..) => (46.0, 26.0),
+            Ctl::SoundTheme => {
+                let current = sound_theme_label(s.dock_sounds.preset(), lang);
+                let pick_w = pill_w(ui, &format!("{current}  ▾"), false);
+                let demo_w = pill_w(ui, &tr(lang, "settings.dockPreview").to_string(), false);
+                let width = if self.sound_picker_open { f32::MAX } else { pick_w + demo_w + 6.0 };
+                (width, PILL_H)
+            }
             Ctl::Rule(..) => (46.0 + 10.0 + pill_w(ui, tr(lang, "common.test"), false), PILL_H),
             // The accent hue keeps its rainbow track; every other slider is a dial on its own line.
             Ctl::Slider { get, .. } if get as usize == (accent_hue as GetF) as usize => (250.0, 20.0),
@@ -2114,6 +2148,7 @@ impl State {
                 pills_h(wrap(&widths, w).1)
             }
             Ctl::Custom(k) => self.custom_h(k, s, c),
+            Ctl::SoundTheme if self.sound_picker_open => PILL_H + 8.0 + sound_theme_grid_height(ui, lang, w),
             _ => self.natural(ui, row, s, c).1,
         }
     }
@@ -2340,13 +2375,16 @@ impl State {
                 if ui.toggle_large(r[0], cy, on) {
                     set(s, !on);
                     p.changed = true;
+                    p.acts.push(Act::DockSound(DockSound::Toggle));
                 }
             }
+            Ctl::SoundTheme => self.sound_theme_control(ui, r, s, lang, p),
             Ctl::Rule(rule, get, set) => {
                 let on = get(s);
                 if ui.toggle_large(ui.at(r, r[2] - 46.0, 46.0), cy, on) {
                     set(s, !on);
                     p.changed = true;
+                    p.acts.push(Act::DockSound(DockSound::Toggle));
                 }
                 let label = tr(lang, "common.test").to_string();
                 let w = pill_w(ui, &label, false);
@@ -2474,6 +2512,37 @@ impl State {
         if ui.clicked(r) && !focused {
             let initial = (f.get)(s);
             self.focus_on(Focus::Field(i, sub), initial, s, p);
+        }
+    }
+
+    fn sound_theme_control(&mut self, ui: &mut Ui, r: [f32; 4], s: &mut Settings, lang: Lang, p: &mut Pending) {
+        let current = s.dock_sounds.preset();
+        let expanded = self.sound_picker_open;
+        let marker = if expanded { "▴" } else { "▾" };
+        let selected = format!("{}  {marker}", sound_theme_label(current, lang));
+        let preview = tr(lang, "settings.dockPreview").to_string();
+        let header = [r[0], r[1], r[2], PILL_H];
+        match pills(ui, header, &[(selected, None, expanded), (preview, None, false)], false) {
+            Some(0) => {
+                self.sound_picker_open = !expanded;
+                ui.moving = true;
+            }
+            Some(1) => p.acts.push(Act::PreviewDockTheme(s.dock_sounds.preview())),
+            _ => {}
+        }
+        if !expanded {
+            return;
+        }
+
+        let grid = [r[0], r[1] + PILL_H + 8.0, r[2], sound_theme_grid_height(ui, lang, r[2])];
+        let items: Vec<_> = sound_themes().map(|(id, en, zh)| {
+            ((if lang == Lang::Zh { zh } else { en }).to_string(), None, Some(id) == current)
+        }).collect();
+        if let Some((id, _, _)) = pills(ui, grid, &items, false).and_then(|index| sound_themes().nth(index)) {
+            s.dock_sounds.apply_preset(id);
+            self.sound_picker_open = false;
+            p.changed |= Some(id) != current;
+            ui.moving = true;
         }
     }
 
@@ -2949,6 +3018,17 @@ mod tests {
         // A pill wider than the line still gets one of its own.
         assert_eq!(wrap(&[150.0, 20.0], 100.0).1, 2);
         assert_eq!(wrap(&[], 100.0).1, 1);
+    }
+
+    #[test]
+    fn sound_panel_has_only_theme_picker_and_master_volume() {
+        let rows = search(Lang::Zh, "交互音效");
+        assert_eq!(rows.len(), 2);
+        let controls: Vec<_> = rows.into_iter().map(|i| table().rows[i].ctl).collect();
+        assert_eq!(controls.iter().filter(|c| matches!(c, Ctl::Slider { .. })).count(), 1);
+        assert_eq!(controls.iter().filter(|c| matches!(c, Ctl::SoundTheme)).count(), 1);
+        assert_eq!(sound_themes().count(), 23);
+        assert_eq!(sound_themes().next().map(|(id, _, _)| id), Some("uisfx-glass"));
     }
 
     #[test]
