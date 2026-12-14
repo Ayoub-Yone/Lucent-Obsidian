@@ -229,6 +229,14 @@ Section "Uninstall"
     nsExec::Exec '"$INSTDIR\${BIN}" --quit'
     Pop $0
   ${EndIf}
+  ; Remove only this user's logon task, including on silent uninstall. Keep it on in-place upgrades.
+  ${If} ${FileExists} "$INSTDIR\${BIN}"
+    nsExec::Exec '"$INSTDIR\${BIN}" --remove-login-task'
+    Pop $0
+    ${If} $0 != 0
+      DetailPrint "Could not remove Lucent Obsidian's login task ($0)"
+    ${EndIf}
+  ${EndIf}
   ; The administrator key helper (Settings > General), if it was turned on: Windows asks for admin rights. Never asked in a
   ; silent run.
   ${IfNot} ${Silent}

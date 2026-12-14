@@ -22,6 +22,7 @@
 
 mod ambiance;
 mod automations;
+mod autostart;
 mod diag;
 mod dock;
 mod floating;
@@ -992,6 +993,7 @@ struct App {
     /// Settings while it is open; when its last change is written to lucent.db (a slider drag is one write).
     settings_panel: Option<settings::SettingsPanel>,
     settings_save: Option<Instant>,
+    login_sync: Option<autostart::Startup>,
     /// The Setup Wizard while it is open.
     wizard: Option<wizard::Wizard>,
     /// Alerts already fired, AI burn samples, last revenue; when the next prayer alert and calendar window are due.
@@ -2034,6 +2036,9 @@ impl App {
                 }
             }
             watch::Event::Tick => {
+                if self.login_sync.as_ref().is_some_and(|sync| sync.is_finished()) {
+                    self.finish_login_sync(event_loop);
+                }
                 // A lost GPU device draws nothing again: a new copy of Lucent takes over (it closes this one, taskbar first).
                 if lucent_render::device_lost() && !self.restarting {
                     self.restarting = true;
@@ -2670,18 +2675,47 @@ impl App {
         }
     }
 
+    fn login_error(&mut self, event_loop: &ActiveEventLoop, err: &str) {
+        lucent_core::win32::exit_log(&format!("lucent-obsidian: login settings: {err}"));
+        self.toast(event_loop, toast::Toast::new("login", "warning", i18n::ui(self.lang, "settings.launchError"), None));
+    }
+
+    fn finish_login_sync(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(sync) = self.login_sync.take() else { return };
+        match sync.join().unwrap_or_else(|_| Err("login worker stopped".into())) {
+            Ok(false) => {}
+            Ok(true) => {
+                self.settings.launch_method = lucent_core::storage::settings::LaunchMethod::Registry;
+                self.host.set_settings(self.settings.clone());
+                self.save_settings();
+                if let Some(p) = &self.settings_panel {
+                    p.panel.window.request_redraw();
+                }
+                self.toast(event_loop, toast::Toast::new("login", "warning", i18n::ui(self.lang, "settings.launchFallback"), None));
+            }
+            Err(e) => self.login_error(event_loop, &e),
+        }
+    }
+
     /// New settings from Settings (`save`: written shortly, a slider drag is one write) or from a widget (saved
     /// already): every dock, panel and service follows at once, nothing restarts.
-    fn apply_settings(&mut self, event_loop: &ActiveEventLoop, new: Settings, save: bool) {
+    fn apply_settings(&mut self, event_loop: &ActiveEventLoop, mut new: Settings, mut save: bool) {
+        if autostart::selected(&new) != autostart::selected(&self.settings) {
+            // Serialize user changes with the initial path refresh, including a possible fallback.
+            self.finish_login_sync(event_loop);
+            if let Err(e) = autostart::apply(autostart::selected(&self.settings), autostart::selected(&new)) {
+                new.launch_at_login = self.settings.launch_at_login;
+                new.launch_method = self.settings.launch_method;
+                self.login_error(event_loop, &e);
+                save = true; // A profile switch may already have written the requested value.
+            }
+        }
         if save {
             self.remember();
         }
         let old = std::mem::replace(&mut self.settings, new.clone());
         if new.capture_visible != old.capture_visible {
             self.capture_off_at = new.capture_visible.then(|| Instant::now() + CAPTURE_VISIBLE_FOR);
-        }
-        if new.launch_at_login != old.launch_at_login {
-            set_autostart(new.launch_at_login);
         }
         if new.music_ambiance != old.music_ambiance {
             self.sync_ambient();
@@ -3218,9 +3252,6 @@ impl App {
 
 impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        // Re-points the Run value at this exe on every start (a moved build keeps launching).
-        static AUTOSTART: std::sync::Once = std::sync::Once::new();
-        AUTOSTART.call_once(|| set_autostart(self.settings.launch_at_login));
         static UPDATES: std::sync::Once = std::sync::Once::new();
         UPDATES.call_once(|| {
             self.rt.spawn(update::watch(self.host.clone()));
@@ -4071,35 +4102,13 @@ fn kill_windows(hwnds: &[i64]) -> Result<(), String> {
     Ok(())
 }
 
-/// « Lancer au démarrage de la session »: HKCU Run value, set to this exe or removed.
-fn set_autostart(on: bool) {
-    use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, REG_SZ, RegCloseKey, RegCreateKeyW, RegDeleteValueW, RegSetValueExW};
-    use windows::core::w;
-    let mut key = HKEY::default();
-    unsafe {
-        // Opens it, or makes it: an account where no program ever asked to start has no Run key.
-        if RegCreateKeyW(HKEY_CURRENT_USER, w!(r"Software\Microsoft\Windows\CurrentVersion\Run"), &mut key).is_err() {
-            return;
-        }
-        if on {
-            if let Ok(exe) = std::env::current_exe() {
-                let v: Vec<u16> = format!("\"{}\"", exe.display()).encode_utf16().chain([0]).collect();
-                let bytes = std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2);
-                let _ = RegSetValueExW(key, w!("LucentObsidian"), None, REG_SZ, Some(bytes));
-            }
-        } else {
-            let _ = RegDeleteValueW(key, w!("LucentObsidian"));
-        }
-        // The app's former name: never two entries starting two copies.
-        let _ = RegDeleteValueW(key, w!("LucentOptimized"));
-        let _ = RegCloseKey(key);
-    }
-}
-
 fn main() {
     // The key helper copy (`--lucent-winkey …`) only hooks the keyboard for the dock. First of all: it may run as
     // administrator, where nothing below may touch the user's files.
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--remove-login-task") {
+        std::process::exit(i32::from(autostart::remove_task().is_err()));
+    }
     if args.first().is_some_and(|a| a == win_key::WINKEY_FLAG) {
         return win_key::run_helper(&args[1..]);
     }
@@ -4154,6 +4163,7 @@ fn main() {
         }
     };
     apps_enum::load_pins(&db);
+    let fresh_install = db.kv_get("settings").is_none();
     let mut settings = Settings::load(&db);
     if let Some(theme) = &options.theme {
         settings.theme = theme.clone();
@@ -4218,6 +4228,7 @@ fn main() {
     let db_island = host.db().kv_get(KV_ISLAND).filter(|j| !j.trim().is_empty()).and_then(|j| widgets::layout(Some(&j), &[]).into_iter().find(|it| it.widget == "media"));
     let db_floats = host.db().kv_get("floating_pictures").map(|j| floating::parse(&j)).unwrap_or_default();
     let db_start_pins: Option<Vec<serde_json::Value>> = host.db().kv_get("start_pins").and_then(|j| serde_json::from_str(&j).ok());
+    let login_sync = Some(autostart::start(&settings, fresh_install));
     let mut app = App {
         options,
         proxy,
@@ -4270,6 +4281,7 @@ fn main() {
         picker: None,
         settings_panel: None,
         settings_save: None,
+        login_sync,
         wizard: None,
         automations,
         prayer_due: None,
