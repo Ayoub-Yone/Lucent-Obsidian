@@ -244,16 +244,25 @@ impl Pinned {
                 if let Some(at) = self.press {
                     let c = self.panel.input.cursor;
                     if self.panel.input.active.is_none() && (c.0 - at.0).hypot(c.1 - at.1) > MOVE_PX {
-                        // Carried away: a normal card while it moves (let go in the zone, it hangs again).
-                        if self.notch {
-                            self.unnotch_for_drag();
-                        }
                         // Windows' move loop eats the release: the widget never sees this press as a click.
                         self.press = None;
                         self.panel.input.down = false;
                         self.panel.input.press_at = None;
                         self.panel.input.press = None;
+                        // Carried away: a normal card while it moves (let go in the zone, it hangs again).
+                        // The notch is let go after the loop, not before: the loop blocks the event loop, so no frame
+                        // is drawn while it runs — released early, the window shrinks to the card's size while the
+                        // surface still holds the frame drawn for the notch's larger one, and it is carried cut.
+                        let notch = self.notch;
                         crate::overlay::drag_keeping_clip(&self.panel.window);
+                        if notch {
+                            // The move loop moved the window behind the event loop's back: read where it is now, or
+                            // the released card is put back at the notch it came from.
+                            if let Ok(p) = self.panel.window.outer_position() {
+                                self.panel.moved((p.x, p.y));
+                            }
+                            self.unnotch_for_drag();
+                        }
                     }
                 }
                 self.panel.redraw();
