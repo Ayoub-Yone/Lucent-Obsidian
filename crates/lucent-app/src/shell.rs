@@ -167,6 +167,74 @@ pub fn start_sentinel<E: From<Event> + 'static + Send + std::fmt::Debug>(proxy: 
 
 static HIDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn takeover_waits_for_both_explorer_and_a_presented_dock() {
+        assert!(!ready_to_apply(false, || true));
+        assert!(!ready_to_apply(true, || false));
+        assert!(ready_to_apply(true, || true));
+    }
+
+    #[test]
+    fn startup_intervals_ignore_missing_or_reversed_timestamps() {
+        assert_eq!(elapsed_ms(100_000, 135_000), Some(3));
+        assert_eq!(elapsed_ms(0, 135_000), None);
+        assert_eq!(elapsed_ms(140_000, 135_000), None);
+        let (login, first) = startup_times(unsafe { windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime() });
+        assert!(first.is_some());
+        eprintln!("login to process {login:?} ms, process to sample {first:?} ms");
+    }
+}
+
+fn ready_to_apply(presented: bool, explorer_ready: impl FnOnce() -> bool) -> bool {
+    presented && explorer_ready()
+}
+
+// FILETIME and WTS logon times count 100 ns intervals. A missing logon time is not a zero delay.
+fn elapsed_ms(start: u64, end: u64) -> Option<u64> {
+    (start != 0 && end >= start).then(|| (end - start) / 10_000)
+}
+
+fn startup_times(first: windows::Win32::Foundation::FILETIME) -> (Option<u64>, Option<u64>) {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::RemoteDesktop::{WTS_CURRENT_SESSION, WTSFreeMemory, WTSINFOW, WTSQuerySessionInformationW, WTSSessionInfo};
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    unsafe {
+        let mut created = FILETIME::default();
+        if GetProcessTimes(GetCurrentProcess(), &mut created, &mut FILETIME::default(), &mut FILETIME::default(), &mut FILETIME::default()).is_err() {
+            return (None, None);
+        }
+        let mut info = windows::core::PWSTR::null();
+        let mut len = 0;
+        let mut login = None;
+        if WTSQuerySessionInformationW(None, WTS_CURRENT_SESSION, WTSSessionInfo, &mut info, &mut len).is_ok() && !info.is_null() {
+            if len as usize >= size_of::<WTSINFOW>() {
+                let start = (*info.0.cast::<WTSINFOW>()).LogonTime;
+                login = elapsed_ms(start as u64, ticks(created));
+            }
+            WTSFreeMemory(info.0.cast());
+        }
+        (login, elapsed_ms(ticks(created), ticks(first)))
+    }
+}
+
+/// Sample immediately after the main dock's first successful present. Session queries run off the UI thread.
+pub fn log_first_frame(configured: Option<lucent_core::storage::settings::LaunchMethod>) {
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| {
+        let first = unsafe { windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime() };
+        let _ = std::thread::Builder::new().name("login-timing".into()).spawn(move || {
+            let (login, frame) = startup_times(first);
+            let ms = |t: Option<u64>| t.map_or_else(|| "n/a".into(), |v| v.to_string());
+            exit_log(&format!("lucent-obsidian: startup configured={configured:?} login_to_process_ms={} process_to_first_frame_ms={}", ms(login), ms(frame)));
+        });
+    });
+}
+
 fn taskbar_modified() -> bool {
     HIDING.load(std::sync::atomic::Ordering::SeqCst)
 }
@@ -175,6 +243,7 @@ fn taskbar_modified() -> bool {
 /// auto-hide state, the work areas).
 pub struct TaskbarGuard {
     mode: TaskbarMode,
+    initialized: bool,
     applied: bool,
 }
 
@@ -186,6 +255,15 @@ impl TaskbarGuard {
             eprintln!("lucent-obsidian: Lucent (Tauri) is running and owns the taskbar: --hide-taskbar ignored");
             return None;
         }
+        let mut guard = TaskbarGuard { mode: TaskbarMode::parse(mode), initialized: false, applied: false };
+        if taskbar::primary().is_some() {
+            guard.initialize();
+        }
+        Some(guard)
+    }
+
+    // A logon task can beat Explorer. Never capture an absent shell's state as the user's original.
+    fn initialize(&mut self) {
         guardian::install_crash_guards();
         // Dropping the previous guard (the mode changed in Settings) latched « quitting », which refuses every hide.
         taskbar::cancel_quit();
@@ -193,16 +271,21 @@ impl TaskbarGuard {
         appbar::repair_from_persisted();
         guardian::spawn();
         HIDING.store(true, std::sync::atomic::Ordering::SeqCst);
-        Some(TaskbarGuard { mode: TaskbarMode::parse(mode), applied: false })
+        self.initialized = true;
     }
 
-    /// The dock is up: hide / auto-hide the taskbar now (once).
-    pub fn apply(&mut self) {
-        if !self.applied {
-            self.applied = true;
-            exit_log(&format!("lucent-obsidian: taskbar mode {:?}", self.mode));
-            taskbar::apply(self.mode);
+    /// Returns true once, when the docks need to reflow into the released work area.
+    pub fn apply(&mut self, presented: bool) -> bool {
+        if self.applied || !ready_to_apply(presented, || taskbar::primary().is_some()) {
+            return false;
         }
+        if !self.initialized {
+            self.initialize();
+        }
+        self.applied = true;
+        exit_log(&format!("lucent-obsidian: taskbar mode {:?}", self.mode));
+        taskbar::apply(self.mode);
+        true
     }
 
     /// The mode was applied, « native » (which hides nothing) included.
@@ -239,6 +322,9 @@ impl TaskbarGuard {
 
 impl Drop for TaskbarGuard {
     fn drop(&mut self) {
+        if !self.initialized {
+            return;
+        }
         taskbar::restore_for_exit();
         HIDING.store(false, std::sync::atomic::Ordering::SeqCst);
         exit_log("lucent-obsidian: taskbar restored");
