@@ -8,6 +8,34 @@ use windows::core::{BSTR, Interface, PWSTR, Result as WinResult, w};
 
 type Method = Option<LaunchMethod>;
 
+const RUN: windows::core::PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+
+fn has_run_entry() -> WinResult<bool> {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_ANY, RegGetValueW};
+    for name in [w!("LucentObsidian"), w!("LucentOptimized")] {
+        match unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN, name, RRF_RT_ANY, None, None, Some(&mut 0)) } {
+            ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => continue,
+            code => return code.ok().map(|_| true),
+        }
+    }
+    Ok(false)
+}
+
+fn initial_method(existing_db: bool, existing_run: bool) -> LaunchMethod {
+    if existing_db || existing_run { Registry } else { TaskScheduler }
+}
+
+pub fn load(db: &lucent_core::storage::db::Db, existing_db: bool) -> Result<(Settings, bool), String> {
+    if let Some(s) = Settings::try_load(db)? {
+        return Ok((s, false));
+    }
+    // An older release can already own a Run value even if its setup wizard never saved settings.
+    let method = initial_method(existing_db, has_run_entry().map_err(|e| e.to_string())?);
+    let settings = Settings { launch_method: method, ..Settings::default() };
+    settings.save(db)?;
+    Ok((settings, method == TaskScheduler))
+}
+
 pub fn selected(s: &Settings) -> Method {
     s.launch_at_login.then_some(s.launch_method)
 }
@@ -80,7 +108,7 @@ pub fn start(s: &Settings, fresh: bool) -> Startup {
 fn registry(exe: Option<&std::path::Path>) -> WinResult<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW};
-    let run = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+    let run = RUN;
     let name = w!("LucentObsidian");
     unsafe {
         let delete = |value| match RegDeleteKeyValueW(HKEY_CURRENT_USER, run, value) {
@@ -192,6 +220,14 @@ fn task(exe: Option<&std::path::Path>, startup: bool) -> WinResult<()> {
 mod tests {
     use super::*;
     use lucent_core::storage::settings::LaunchMethod::{Registry, TaskScheduler};
+
+    #[test]
+    fn missing_settings_alone_does_not_mean_a_fresh_install() {
+        assert_eq!(initial_method(false, false), TaskScheduler);
+        assert_eq!(initial_method(false, true), Registry);
+        assert_eq!(initial_method(true, false), Registry);
+        assert_eq!(initial_method(true, true), Registry);
+    }
 
     #[test]
     fn switches_replace_the_old_entry_and_off_removes_both() {

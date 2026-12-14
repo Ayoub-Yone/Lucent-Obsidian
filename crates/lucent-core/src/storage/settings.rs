@@ -473,12 +473,17 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load(db: &Db) -> Settings {
-        let Some(json) = db.kv_get("settings") else { return Settings::default() };
-        let (settings, migrated) = Settings::parse(&json);
+        Self::try_load(db).ok().flatten().unwrap_or_default()
+    }
+
+    /// Startup must not register a default login method when the saved choice is unreadable.
+    pub fn try_load(db: &Db) -> Result<Option<Settings>, String> {
+        let Some(json) = db.try_kv_get("settings").map_err(|e| e.to_string())? else { return Ok(None) };
+        let (settings, migrated) = Self::try_parse(&json).map_err(|e| e.to_string())?;
         if migrated {
             let _ = settings.save(db);
         }
-        settings
+        Ok(Some(settings))
     }
 
     /// Parse a stored document, upgrading older revisions. Returns `(settings, changed)`.
@@ -494,7 +499,11 @@ impl Settings {
     }
 
     pub fn parse(json: &str) -> (Settings, bool) {
-        let Ok(mut settings) = serde_json::from_str::<Settings>(json) else { return (Settings::default(), false) };
+        Self::try_parse(json).unwrap_or_default()
+    }
+
+    fn try_parse(json: &str) -> serde_json::Result<(Settings, bool)> {
+        let mut settings = serde_json::from_str::<Settings>(json)?;
         // `#[serde(default)]` fills a missing `schema` with the current one, so read it raw.
         let raw = serde_json::from_str::<serde_json::Value>(json).ok();
         let stored = raw.as_ref().and_then(|v| v.get("schema").and_then(|s| s.as_u64())).unwrap_or(1) as u32;
@@ -599,7 +608,7 @@ impl Settings {
             settings.theme = "frost".into();
         }
         settings.schema = SCHEMA;
-        (settings, migrated)
+        Ok((settings, migrated))
     }
 
     pub fn save(&self, db: &Db) -> Result<(), String> {
@@ -770,6 +779,16 @@ mod tests {
         assert!(s.launch_at_login);
         assert_eq!(s.taskbar_mode, "completely_hidden");
         assert_eq!(s.position, "bottom");
+    }
+
+    #[test]
+    fn startup_load_distinguishes_absent_and_damaged_settings() {
+        let db = super::Db::open_file(std::path::Path::new(":memory:")).unwrap();
+        assert!(Settings::try_load(&db).unwrap().is_none());
+        db.kv_set("settings", "{").unwrap();
+        assert!(Settings::try_load(&db).is_err());
+        db.kv_set("settings", r#"{"launchAtLogin":false}"#).unwrap();
+        assert!(!Settings::try_load(&db).unwrap().unwrap().launch_at_login);
     }
 
     #[test]

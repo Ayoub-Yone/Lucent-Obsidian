@@ -2698,6 +2698,9 @@ impl App {
             Ok(false) => {}
             Ok(true) => {
                 self.settings.launch_method = lucent_core::storage::settings::LaunchMethod::Registry;
+                for bar in &mut self.bars {
+                    bar.dock.settings.launch_method = self.settings.launch_method;
+                }
                 self.host.set_settings(self.settings.clone());
                 self.save_settings();
                 if let Some(p) = &self.settings_panel {
@@ -4175,6 +4178,7 @@ fn main() {
     // invariant 4b), before anything opens it.
     lucent_core::storage::db::migrate_legacy_data();
     // Lucent's settings, pins and widget layout come from its database.
+    let existing_db = lucent_core::storage::db::data_dir().join("lucent.db").try_exists().unwrap_or(true);
     let db = match Db::open() {
         Ok(db) => db,
         Err(e) => {
@@ -4183,8 +4187,16 @@ fn main() {
         }
     };
     apps_enum::load_pins(&db);
-    let fresh_install = db.kv_get("settings").is_none();
-    let mut settings = Settings::load(&db);
+    let (mut settings, login_sync) = match autostart::load(&db, existing_db) {
+        Ok((settings, fresh)) => {
+            let sync = autostart::start(&settings, fresh);
+            (settings, Some(sync))
+        }
+        Err(e) => {
+            lucent_core::win32::exit_log(&format!("lucent-obsidian: keeping login entries, settings unavailable: {e}"));
+            (Settings { launch_at_login: false, ..Settings::default() }, None)
+        }
+    };
     if let Some(theme) = &options.theme {
         settings.theme = theme.clone();
     }
@@ -4248,7 +4260,6 @@ fn main() {
     let db_island = host.db().kv_get(KV_ISLAND).filter(|j| !j.trim().is_empty()).and_then(|j| widgets::layout(Some(&j), &[]).into_iter().find(|it| it.widget == "media"));
     let db_floats = host.db().kv_get("floating_pictures").map(|j| floating::parse(&j)).unwrap_or_default();
     let db_start_pins: Option<Vec<serde_json::Value>> = host.db().kv_get("start_pins").and_then(|j| serde_json::from_str(&j).ok());
-    let login_sync = Some(autostart::start(&settings, fresh_install));
     let mut app = App {
         options,
         proxy,
