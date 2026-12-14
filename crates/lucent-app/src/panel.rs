@@ -464,6 +464,8 @@ impl Panel {
         // Live: the iOS glass over what is behind, softened over bright backdrops like the dock.
         let lum = if live { (10.0 * crate::smoothstep(0.4, 0.8, self.lum)).round() / 10.0 } else { 0.0 };
         let mut frost = bright_diffusion(frost, lum);
+        let resolved = crate::ui::theme::current_resolved(&style.settings.theme_preset);
+        crate::ui::theme::apply_theme_override(&mut frost, &resolved, style.settings.bar_outline);
         if let (true, Some(p)) = (live, &self.ambient) {
             crate::dock::music_veil(&mut frost, p);
         }

@@ -17,6 +17,8 @@ pub struct Frost {
     pub clarity: f32,
     /// Specular rim / bevel / glint strength.
     pub rim: f32,
+    /// Specular Fresnel rim thickness in logical px (0.5 ..= 4.0, default 1.0).
+    pub rim_width: f32,
     /// Luminance-preserving saturation boost.
     pub vibrancy: f32,
     /// 1 = flat body in the solid surface colour.
@@ -55,6 +57,7 @@ pub fn frost_preset(theme: &str, level: f32) -> Frost {
         refraction: (40.0 - 18.0 * t) * o.refraction,
         clarity: 0.9 * (1.0 - t).powf(1.5),
         rim: (1.15 - 0.5 * t) * o.rim,
+        rim_width: 1.0,
         vibrancy: o.vibrancy,
         pure: 0.0,
     }

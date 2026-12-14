@@ -325,6 +325,8 @@ pub struct Dock {
     pub settings: Settings,
     pub lang: Lang,
     pub theme: Theme,
+    /// Clamped preset and `theme.json` overrides resolved for this dock.
+    pub theme_override: lucent_core::storage::theme_override::ResolvedTheme,
     pub size: Size,
     pub apps: Vec<AppEntry>,
     pub icons: Layers,
@@ -501,7 +503,8 @@ pub fn in_capsule(r: [f32; 4], radius: f32, p: (f32, f32)) -> bool {
 impl Dock {
     pub fn new(settings: Settings, lang: Lang) -> Dock {
         let theme = theme::theme(&settings.theme, &settings.accent);
-        let size = theme::size(&settings.size);
+        let theme_override = theme::current_resolved(&settings.theme_preset);
+        let size = theme::scaled_size(theme::size(&settings.size), theme_override.spacing_scale);
         let side = settings.side();
         let mut dock = Dock {
             droplet: Droplet::new(size.height),
@@ -511,6 +514,7 @@ impl Dock {
             settings,
             lang,
             theme,
+            theme_override,
             size,
             apps: Vec::new(),
             icons: Layers::default(),
@@ -646,8 +650,10 @@ impl Dock {
     /// an open menu closes (its labels and size are stale).
     pub fn apply_settings(&mut self, settings: Settings, lang: Lang) {
         self.theme = theme::theme(&settings.theme, &settings.accent);
-        if settings.size != self.settings.size {
-            self.size = theme::size(&settings.size);
+        self.theme_override = theme::current_resolved(&settings.theme_preset);
+        let scaled = theme::scaled_size(theme::size(&settings.size), self.theme_override.spacing_scale);
+        if scaled != self.size {
+            self.size = scaled;
             self.droplet = Droplet::new(self.size.height);
         }
         if lang != self.lang {
@@ -779,9 +785,20 @@ impl Dock {
         self.window = (w.max(1.0), h.max(1.0));
     }
 
+    /// Refreshes resolved preset + `theme.json` overrides and updates scaled spacing.
+    pub fn refresh_theme_override(&mut self) {
+        self.theme_override = theme::current_resolved(&self.settings.theme_preset);
+        let scaled = theme::scaled_size(theme::size(&self.settings.size), self.theme_override.spacing_scale);
+        if scaled != self.size {
+            self.size = scaled;
+            self.droplet = Droplet::new(self.size.height);
+        }
+    }
+
     /// Capsule corner radius (the setting, clamped to a full pill); square corners once stretched edge to edge.
     pub fn radius(&self) -> f32 {
-        (self.settings.dock_radius as f32).clamp(0.0, self.size.height / 2.0) * (1.0 - self.full)
+        let base = self.theme_override.corner_radius.unwrap_or(self.settings.dock_radius as f32);
+        base.clamp(0.0, self.size.height / 2.0) * (1.0 - self.full)
     }
 
     /// How far an adaptive capsule floats above its window's edge now (0 once stretched).
@@ -818,10 +835,11 @@ impl Dock {
 
     /// The whole dock's opacity (auto-hide Â« Fondu Â» / Â« Moderne Â»).
     pub fn opacity(&self) -> f32 {
-        match self.settings.auto_hide_style.as_str() {
+        let base = match self.settings.auto_hide_style.as_str() {
             "fade" | "scale" => 1.0 - self.slide,
             _ => 1.0,
-        }
+        };
+        (base * self.theme_override.glass_opacity).clamp(0.0, 1.0)
     }
 
     /// The capsule as drawn now.
@@ -2127,7 +2145,7 @@ impl Dock {
                 };
                 if size != self.settings.size {
                     self.settings.size = size;
-                    self.size = theme::size(&self.settings.size);
+                    self.size = theme::scaled_size(theme::size(&self.settings.size), self.theme_override.spacing_scale);
                     self.droplet = Droplet::new(self.size.height);
                     self.settings.start_button_width = self.kept_start(tiles, b.start) as f64;
                 }

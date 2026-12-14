@@ -148,6 +148,8 @@ enum UserEvent {
     WinKey(u64),
     /// An Alt+Tab key, the windows when it opens the switcher, and when it came.
     AltTab(win_key::AltKey, Option<Vec<switcher::Win>>, Instant),
+    /// `%APPDATA%\lucent-obsidian\theme.json` changed on disk: reload glass overrides live.
+    ThemeReload,
 }
 
 impl From<shell::Event> for UserEvent {
@@ -739,6 +741,8 @@ impl Bar {
         let mut frost = frost_preset(&t.id, d.settings.glass_frost_level as f32);
         frost.refraction *= d.settings.glass_refraction as f32;
         let mut frost = bright_diffusion(frost, (10.0 * smoothstep(0.4, 0.8, self.lum)).round() / 10.0);
+        // Apply preset & `%APPDATA%\lucent-obsidian\theme.json` overrides plus `bar_outline`.
+        ui::theme::apply_theme_override(&mut frost, &d.theme_override, d.settings.bar_outline);
         let mut body = [0.0; 3];
         if self.test_pill {
             frost.pure = 1.0;
@@ -1048,6 +1052,7 @@ struct App {
 /// window, auto-hide and everything app-wide stay shared.
 fn copy_look(to: &mut Settings, from: &Settings) {
     to.theme = from.theme.clone();
+    to.theme_preset = from.theme_preset.clone();
     to.accent = from.accent.clone();
     to.glass_tint = from.glass_tint.clone();
     to.glass_frost_level = from.glass_frost_level;
@@ -2742,6 +2747,14 @@ impl App {
                 }
             }
             settings::Do::Layout(items) => self.apply_layout(&items),
+            settings::Do::OpenThemeJson => {
+                let path = lucent_core::storage::theme_override::theme_file_path();
+                if let Err(err) = lucent_core::storage::theme_override::write_template_if_missing(&path, &self.settings.theme_preset) {
+                    eprintln!("lucent-obsidian: theme.json template: {err}");
+                } else {
+                    self.runner.send(Act::Open(path.to_string_lossy().into_owned()));
+                }
+            }
         }
     }
 
@@ -3537,6 +3550,31 @@ impl ApplicationHandler<UserEvent> for App {
                     bar.redraw();
                 }
             }
+            UserEvent::ThemeReload => {
+                // Re-read `%APPDATA%\lucent-obsidian\theme.json` and update every dock and panel immediately.
+                ui::theme::reload_theme_override();
+                for bar in &mut self.bars {
+                    bar.dock.refresh_theme_override();
+                    let base = bar.base;
+                    bar.layout(base);
+                    if !bar.live() {
+                        bar.upload_flat();
+                    }
+                    bar.force();
+                }
+                if let Some(p) = &mut self.settings_panel {
+                    p.panel.redraw();
+                }
+                if let Some(p) = &mut self.picker {
+                    p.panel.redraw();
+                }
+                if let Some(s) = &mut self.switcher {
+                    s.panel.redraw();
+                }
+                if let Some(is) = &mut self.island {
+                    is.panel.redraw();
+                }
+            }
             UserEvent::Data(topic, v) if topic == "widget:add" => {
                 // From the search: the picker's « + », at the end of the dock in the widget's default size.
                 let Some(d) = v.as_str().and_then(picker::def) else { return };
@@ -4321,6 +4359,12 @@ fn main() {
     win_key::set_alt_handler(move |key| {
         let at = Instant::now();
         let _ = keys.lock().send_event(UserEvent::AltTab(key, switcher::opening(key), at));
+    });
+    // Load `%APPDATA%\lucent-obsidian\theme.json` overrides and start the Win32 directory watcher for live edits.
+    ui::theme::reload_theme_override();
+    let theme_tx = Mutex::new(proxy.clone());
+    lucent_core::storage::theme_override::watch_theme_file(move || {
+        let _ = theme_tx.lock().send_event(UserEvent::ThemeReload);
     });
     let sink: Sink = Arc::new(ProxySink(Mutex::new(proxy.clone())));
     let host: HostRef = Arc::new(SimpleHost { db, settings: parking_lot::RwLock::new(settings.clone()), sink: sink.clone() });

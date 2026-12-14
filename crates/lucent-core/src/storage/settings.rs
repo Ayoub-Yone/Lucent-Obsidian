@@ -327,6 +327,8 @@ pub struct Settings {
     pub adaptive_bar: bool,
     /// Auto-hide motion: "slide" | "fade" | "scale" (« Moderne »: sinks while it shrinks and fades).
     pub auto_hide_style: String,
+    /// Preferred Liquid Glass style preset (`obsidian-default`, `frosted-light`, `crystal-clear`, `midnight`).
+    pub theme_preset: String,
     /// « Contour » (every theme): the bar border, its inner lip, the tile rings and the glass rim. Off = no line at all.
     pub bar_outline: bool,
     /// Clock format: "auto" (the language decides) | "12h" | "24h" (any language).
@@ -439,6 +441,7 @@ impl Default for Settings {
             full_width: false,
             adaptive_bar: false,
             auto_hide_style: "slide".into(),
+            theme_preset: "obsidian-default".into(),
             bar_outline: true,
             time_format: "auto".into(),
             date_format: "auto".into(),
@@ -580,6 +583,8 @@ impl Settings {
         if settings.window_overlap != "reserve" {
             settings.window_overlap = "float".into();
         }
+        // Normalize theme_preset onto the supported preset table.
+        settings.theme_preset = crate::storage::theme_override::ThemePreset::from_id(&settings.theme_preset).id().to_string();
         // Only a file this app stored itself (never a path) is shown as the Start button.
         settings.start_button_image_path.take_if(|name| !crate::storage::media::valid_name(name));
         if settings.start_button_fit != "contain" {
