@@ -238,7 +238,7 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             // window otherwise left no taskbar at all (reported: « gamemode hides my taskbar and i cant get it back »). Not
             // over a fullscreen game: aiming low brought the bar up mid-game (#73).
             // No edge reveal over games any more (2026-12-13: nobody used it, and it brought the bar up mid-game).
-            if full && reveal {
+            if full && reveal && !d3d && !gaming {
                 if let Some(c) = cursor {
                     let margin = (AUTO_HIDE_MARGIN * d.scale).round() as i32;
                     let at_edge = d.touches_reveal_edge(c, edge);
