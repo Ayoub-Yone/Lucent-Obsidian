@@ -181,6 +181,16 @@ pub const MAX_DRAG_OFFSET: f64 = 4000.0;
 /// Largest « CSS personnalisé » kept (bytes).
 pub const MAX_CUSTOM_CSS: usize = 32 * 1024;
 
+/// Missing in settings from older releases, which used HKCU Run exclusively.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LaunchMethod {
+    TaskScheduler,
+    #[default]
+    #[serde(other)]
+    Registry,
+}
+
 /// Current settings document revision.
 pub const SCHEMA: u32 = 11;
 /// Start button width in tiles: 4 in Lucent, five times that here (edge drag or the slider).
@@ -242,6 +252,9 @@ pub struct Settings {
     pub simulation: bool,
     pub do_not_disturb: bool,
     pub launch_at_login: bool,
+    // A stored document uses LaunchMethod::default() for a missing field, not the fresh-install choice.
+    #[serde(default)]
+    pub launch_method: LaunchMethod,
     /// « Mode économie (PC peu puissant) »: live glass at 15 fps, slower hardware sampling. A missing
     /// value (fresh install or an older settings document) starts on when the PC is low-end.
     pub eco_mode: bool,
@@ -393,6 +406,7 @@ impl Default for Settings {
             do_not_disturb: false,
             // « Lancer au démarrage de Windows » is on for a fresh install.
             launch_at_login: true,
+            launch_method: LaunchMethod::TaskScheduler,
             eco_mode: crate::win32::os::low_end_pc(),
             accent: "#0A84FF".into(),
             language: "fr".into(),
@@ -756,6 +770,24 @@ mod tests {
         assert!(s.launch_at_login);
         assert_eq!(s.taskbar_mode, "completely_hidden");
         assert_eq!(s.position, "bottom");
+    }
+
+    #[test]
+    fn login_method_defaults_only_new_installs_to_the_scheduler() {
+        let fresh = serde_json::to_value(Settings::default()).unwrap();
+        assert_eq!(fresh["launchMethod"], "taskScheduler");
+        for enabled in [false, true] {
+            let old = format!(r#"{{"schema":11,"launchAtLogin":{enabled}}}"#);
+            let (s, _) = Settings::parse(&old);
+            assert_eq!(s.launch_at_login, enabled);
+            assert_eq!(serde_json::to_value(s).unwrap()["launchMethod"], "registry");
+        }
+        for (method, expected) in [("taskScheduler", "taskScheduler"), ("registry", "registry"), ("invalid", "registry")] {
+            let stored = format!(r#"{{"launchAtLogin":false,"launchMethod":"{method}"}}"#);
+            let (s, _) = Settings::parse(&stored);
+            assert!(!s.launch_at_login);
+            assert_eq!(serde_json::to_value(s).unwrap()["launchMethod"], expected);
+        }
     }
 
     #[test]
