@@ -181,6 +181,16 @@ pub const MAX_DRAG_OFFSET: f64 = 4000.0;
 /// Largest « CSS personnalisé » kept (bytes).
 pub const MAX_CUSTOM_CSS: usize = 32 * 1024;
 
+/// Missing in settings from older releases, which used HKCU Run exclusively.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LaunchMethod {
+    TaskScheduler,
+    #[default]
+    #[serde(other)]
+    Registry,
+}
+
 /// Current settings document revision.
 pub const SCHEMA: u32 = 11;
 /// Start button width in tiles: 4 in Lucent, five times that here (edge drag or the slider).
@@ -242,6 +252,9 @@ pub struct Settings {
     pub simulation: bool,
     pub do_not_disturb: bool,
     pub launch_at_login: bool,
+    // A stored document uses LaunchMethod::default() for a missing field, not the fresh-install choice.
+    #[serde(default)]
+    pub launch_method: LaunchMethod,
     /// « Mode économie (PC peu puissant) »: live glass at 15 fps, slower hardware sampling. A missing
     /// value (fresh install or an older settings document) starts on when the PC is low-end.
     pub eco_mode: bool,
@@ -399,6 +412,7 @@ impl Default for Settings {
             do_not_disturb: false,
             // « Lancer au démarrage de Windows » is on for a fresh install.
             launch_at_login: true,
+            launch_method: LaunchMethod::TaskScheduler,
             eco_mode: crate::win32::os::low_end_pc(),
             accent: "#0A84FF".into(),
             language: "fr".into(),
@@ -468,12 +482,17 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load(db: &Db) -> Settings {
-        let Some(json) = db.kv_get("settings") else { return Settings::default() };
-        let (settings, migrated) = Settings::parse(&json);
+        Self::try_load(db).ok().flatten().unwrap_or_default()
+    }
+
+    /// Startup must not register a default login method when the saved choice is unreadable.
+    pub fn try_load(db: &Db) -> Result<Option<Settings>, String> {
+        let Some(json) = db.try_kv_get("settings").map_err(|e| e.to_string())? else { return Ok(None) };
+        let (settings, migrated) = Self::try_parse(&json).map_err(|e| e.to_string())?;
         if migrated {
             let _ = settings.save(db);
         }
-        settings
+        Ok(Some(settings))
     }
 
     /// Parse a stored document, upgrading older revisions. Returns `(settings, changed)`.
@@ -489,7 +508,11 @@ impl Settings {
     }
 
     pub fn parse(json: &str) -> (Settings, bool) {
-        let Ok(mut settings) = serde_json::from_str::<Settings>(json) else { return (Settings::default(), false) };
+        Self::try_parse(json).unwrap_or_default()
+    }
+
+    fn try_parse(json: &str) -> serde_json::Result<(Settings, bool)> {
+        let mut settings = serde_json::from_str::<Settings>(json)?;
         // `#[serde(default)]` fills a missing `schema` with the current one, so read it raw.
         let raw = serde_json::from_str::<serde_json::Value>(json).ok();
         let stored = raw.as_ref().and_then(|v| v.get("schema").and_then(|s| s.as_u64())).unwrap_or(1) as u32;
@@ -594,7 +617,7 @@ impl Settings {
             settings.theme = "frost".into();
         }
         settings.schema = SCHEMA;
-        (settings, migrated)
+        Ok((settings, migrated))
     }
 
     pub fn save(&self, db: &Db) -> Result<(), String> {
@@ -765,6 +788,34 @@ mod tests {
         assert!(s.launch_at_login);
         assert_eq!(s.taskbar_mode, "completely_hidden");
         assert_eq!(s.position, "bottom");
+    }
+
+    #[test]
+    fn startup_load_distinguishes_absent_and_damaged_settings() {
+        let db = super::Db::open_file(std::path::Path::new(":memory:")).unwrap();
+        assert!(Settings::try_load(&db).unwrap().is_none());
+        db.kv_set("settings", "{").unwrap();
+        assert!(Settings::try_load(&db).is_err());
+        db.kv_set("settings", r#"{"launchAtLogin":false}"#).unwrap();
+        assert!(!Settings::try_load(&db).unwrap().unwrap().launch_at_login);
+    }
+
+    #[test]
+    fn login_method_defaults_only_new_installs_to_the_scheduler() {
+        let fresh = serde_json::to_value(Settings::default()).unwrap();
+        assert_eq!(fresh["launchMethod"], "taskScheduler");
+        for enabled in [false, true] {
+            let old = format!(r#"{{"schema":11,"launchAtLogin":{enabled}}}"#);
+            let (s, _) = Settings::parse(&old);
+            assert_eq!(s.launch_at_login, enabled);
+            assert_eq!(serde_json::to_value(s).unwrap()["launchMethod"], "registry");
+        }
+        for (method, expected) in [("taskScheduler", "taskScheduler"), ("registry", "registry"), ("invalid", "registry")] {
+            let stored = format!(r#"{{"launchAtLogin":false,"launchMethod":"{method}"}}"#);
+            let (s, _) = Settings::parse(&stored);
+            assert!(!s.launch_at_login);
+            assert_eq!(serde_json::to_value(s).unwrap()["launchMethod"], expected);
+        }
     }
 
     #[test]

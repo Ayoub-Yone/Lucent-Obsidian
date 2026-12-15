@@ -22,6 +22,7 @@
 
 mod ambiance;
 mod automations;
+mod autostart;
 mod diag;
 mod dock;
 mod floating;
@@ -549,6 +550,7 @@ struct Bar {
     last_frame: Option<Instant>,
     /// ShowWindow done (a hidden window's swapchain only ever reports Occluded).
     shown: bool,
+    presented: bool,
     /// Hidden behind a fullscreen app on its monitor / slid away by auto-hide.
     full: bool,
     auto_hidden: bool,
@@ -859,7 +861,12 @@ impl Bar {
             self.last_scene = scene;
             self.window.pre_present_notify();
             let started = Instant::now();
-            if !self.renderer.render(&glass, &frame.quads, &frame.texts, frame.over) && cfg!(debug_assertions) {
+            if self.renderer.render(&glass, &frame.quads, &frame.texts, frame.over) {
+                if index == 0 && !self.presented {
+                    shell::log_first_frame(autostart::selected(&self.dock.settings));
+                }
+                self.presented = true;
+            } else if cfg!(debug_assertions) {
                 eprintln!("lucent-obsidian: {} frame not presented", self.label);
             }
             // LUCENT_PERF=1: a dock frame that took long enough to compete with a genie on the same device.
@@ -999,6 +1006,7 @@ struct App {
     /// Settings while it is open; when its last change is written to lucent.db (a slider drag is one write).
     settings_panel: Option<settings::SettingsPanel>,
     settings_save: Option<Instant>,
+    login_sync: Option<autostart::Startup>,
     /// The Setup Wizard while it is open.
     wizard: Option<wizard::Wizard>,
     /// Alerts already fired, AI burn samples, last revenue; when the next prayer alert and calendar window are due.
@@ -1544,6 +1552,7 @@ impl App {
             lum_target: 0.0,
             last_frame: None,
             shown: false,
+            presented: false,
             full: false,
             auto_hidden: false,
             peek: false,
@@ -2051,6 +2060,9 @@ impl App {
                 }
             }
             watch::Event::Tick => {
+                if self.login_sync.as_ref().is_some_and(|sync| sync.is_finished()) {
+                    self.finish_login_sync(event_loop);
+                }
                 // A lost GPU device draws nothing again: a new copy of Lucent takes over (it closes this one, taskbar first).
                 if lucent_render::device_lost() && !self.restarting {
                     self.restarting = true;
@@ -2086,6 +2098,11 @@ impl App {
                     }
                     bar.force();
                 }
+                // Also covers an Explorer that finished before the sentinel heard TaskbarCreated.
+                if let Some(bar) = self.bars.first_mut().filter(|b| b.shown && !b.presented) {
+                    bar.force();
+                }
+                self.try_takeover(event_loop);
                 if let Some(t) = &self.taskbar {
                     t.enforce();
                 }
@@ -2745,18 +2762,50 @@ impl App {
         }
     }
 
+    fn login_error(&mut self, event_loop: &ActiveEventLoop, err: &str) {
+        lucent_core::win32::exit_log(&format!("lucent-obsidian: login settings: {err}"));
+        self.toast(event_loop, toast::Toast::new("login", "warning", i18n::ui(self.lang, "settings.launchError"), None));
+    }
+
+    fn finish_login_sync(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(sync) = self.login_sync.take() else { return };
+        match sync.join().unwrap_or_else(|_| Err("login worker stopped".into())) {
+            Ok(false) => {}
+            Ok(true) => {
+                self.settings.launch_method = lucent_core::storage::settings::LaunchMethod::Registry;
+                for bar in &mut self.bars {
+                    bar.dock.settings.launch_method = self.settings.launch_method;
+                }
+                self.host.set_settings(self.settings.clone());
+                self.save_settings();
+                if let Some(p) = &self.settings_panel {
+                    p.panel.window.request_redraw();
+                }
+                self.toast(event_loop, toast::Toast::new("login", "warning", i18n::ui(self.lang, "settings.launchFallback"), None));
+            }
+            Err(e) => self.login_error(event_loop, &e),
+        }
+    }
+
     /// New settings from Settings (`save`: written shortly, a slider drag is one write) or from a widget (saved
     /// already): every dock, panel and service follows at once, nothing restarts.
-    fn apply_settings(&mut self, event_loop: &ActiveEventLoop, new: Settings, save: bool) {
+    fn apply_settings(&mut self, event_loop: &ActiveEventLoop, mut new: Settings, mut save: bool) {
+        if autostart::selected(&new) != autostart::selected(&self.settings) {
+            // Serialize user changes with the initial path refresh, including a possible fallback.
+            self.finish_login_sync(event_loop);
+            if let Err(e) = autostart::apply(autostart::selected(&self.settings), autostart::selected(&new)) {
+                new.launch_at_login = self.settings.launch_at_login;
+                new.launch_method = self.settings.launch_method;
+                self.login_error(event_loop, &e);
+                save = true; // A profile switch may already have written the requested value.
+            }
+        }
         if save {
             self.remember();
         }
         let old = std::mem::replace(&mut self.settings, new.clone());
         if new.capture_visible != old.capture_visible {
             self.capture_off_at = new.capture_visible.then(|| Instant::now() + CAPTURE_VISIBLE_FOR);
-        }
-        if new.launch_at_login != old.launch_at_login {
-            set_autostart(new.launch_at_login);
         }
         if new.music_ambiance != old.music_ambiance {
             self.sync_ambient();
@@ -2938,7 +2987,7 @@ impl App {
             self.taskbar = None;
             self.taskbar = shell::TaskbarGuard::arm(&new.taskbar_mode);
             if let Some(t) = &mut self.taskbar {
-                t.apply();
+                t.apply(self.bars.first().is_some_and(|b| b.shown && b.presented));
             }
             if let Err(e) = self.sync_bars(event_loop) {
                 self.error = Some(e);
@@ -3284,9 +3333,11 @@ impl App {
 
     /// The dock is on screen: now the taskbar may go (never before: a dock that never came up must not leave a PC
     /// with neither). The docks then move down onto the space it freed.
-    fn on_first_show(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(t) = self.taskbar.as_mut().filter(|t| !t.applied()) else { return };
-        t.apply();
+    fn try_takeover(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(t) = self.taskbar.as_mut() else { return };
+        if !t.apply(self.bars.first().is_some_and(|b| b.shown && b.presented)) {
+            return;
+        }
         if let Err(e) = self.sync_bars(event_loop) {
             self.error = Some(e);
             self.quit(event_loop, concat!("main.rs:", line!()));
@@ -3296,9 +3347,6 @@ impl App {
 
 impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        // Re-points the Run value at this exe on every start (a moved build keeps launching).
-        static AUTOSTART: std::sync::Once = std::sync::Once::new();
-        AUTOSTART.call_once(|| set_autostart(self.settings.launch_at_login));
         static UPDATES: std::sync::Once = std::sync::Once::new();
         UPDATES.call_once(|| {
             self.rt.spawn(update::watch(self.host.clone()));
@@ -3453,7 +3501,11 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Shell(shell::Event::TaskbarRecreated) => {
                 if let Some(t) = &self.taskbar {
-                    t.explorer_restarted();
+                    if t.applied() {
+                        t.explorer_restarted();
+                    } else {
+                        self.try_takeover(event_loop);
+                    }
                 }
             }
             UserEvent::Shell(shell::Event::Foreground) => {
@@ -3774,11 +3826,13 @@ impl ApplicationHandler<UserEvent> for App {
                         self.open_settings(event_loop, Some(tab));
                     }
                     self.sync_icon_rects();
-                    // The main dock is on screen (live or not): now the taskbar may go.
                     if i == 0 {
                         self.prepare_switcher(event_loop);
-                        self.on_first_show(event_loop);
                     }
+                }
+                // A playing track can keep the dock animating indefinitely. Only the first present matters here.
+                if i == 0 {
+                    self.try_takeover(event_loop);
                 }
             }
             WindowEvent::Resized(size) => {
@@ -4190,35 +4244,13 @@ fn kill_windows(hwnds: &[i64]) -> Result<(), String> {
     Ok(())
 }
 
-/// « Lancer au démarrage de la session »: HKCU Run value, set to this exe or removed.
-fn set_autostart(on: bool) {
-    use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, REG_SZ, RegCloseKey, RegCreateKeyW, RegDeleteValueW, RegSetValueExW};
-    use windows::core::w;
-    let mut key = HKEY::default();
-    unsafe {
-        // Opens it, or makes it: an account where no program ever asked to start has no Run key.
-        if RegCreateKeyW(HKEY_CURRENT_USER, w!(r"Software\Microsoft\Windows\CurrentVersion\Run"), &mut key).is_err() {
-            return;
-        }
-        if on {
-            if let Ok(exe) = std::env::current_exe() {
-                let v: Vec<u16> = format!("\"{}\"", exe.display()).encode_utf16().chain([0]).collect();
-                let bytes = std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2);
-                let _ = RegSetValueExW(key, w!("LucentObsidian"), None, REG_SZ, Some(bytes));
-            }
-        } else {
-            let _ = RegDeleteValueW(key, w!("LucentObsidian"));
-        }
-        // The app's former name: never two entries starting two copies.
-        let _ = RegDeleteValueW(key, w!("LucentOptimized"));
-        let _ = RegCloseKey(key);
-    }
-}
-
 fn main() {
     // The key helper copy (`--lucent-winkey …`) only hooks the keyboard for the dock. First of all: it may run as
     // administrator, where nothing below may touch the user's files.
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--remove-login-task") {
+        std::process::exit(i32::from(autostart::remove_task().is_err()));
+    }
     if args.first().is_some_and(|a| a == win_key::WINKEY_FLAG) {
         return win_key::run_helper(&args[1..]);
     }
@@ -4265,6 +4297,7 @@ fn main() {
     // invariant 4b), before anything opens it.
     lucent_core::storage::db::migrate_legacy_data();
     // Lucent's settings, pins and widget layout come from its database.
+    let existing_db = lucent_core::storage::db::data_dir().join("lucent.db").try_exists().unwrap_or(true);
     let db = match Db::open() {
         Ok(db) => db,
         Err(e) => {
@@ -4273,7 +4306,16 @@ fn main() {
         }
     };
     apps_enum::load_pins(&db);
-    let mut settings = Settings::load(&db);
+    let (mut settings, login_sync) = match autostart::load(&db, existing_db) {
+        Ok((settings, fresh)) => {
+            let sync = autostart::start(&settings, fresh);
+            (settings, Some(sync))
+        }
+        Err(e) => {
+            lucent_core::win32::exit_log(&format!("lucent-obsidian: keeping login entries, settings unavailable: {e}"));
+            (Settings { launch_at_login: false, ..Settings::default() }, None)
+        }
+    };
     if let Some(theme) = &options.theme {
         settings.theme = theme.clone();
     }
@@ -4389,6 +4431,7 @@ fn main() {
         picker: None,
         settings_panel: None,
         settings_save: None,
+        login_sync,
         wizard: None,
         automations,
         prayer_due: None,
