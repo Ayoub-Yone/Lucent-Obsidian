@@ -56,6 +56,8 @@ pub struct Toast {
 pub enum ToastAction {
     Open { target: String },
     Window { label: String },
+    #[serde(rename_all = "camelCase")]
+    TodoDone { list_id: String, id: i64 },
     Dismiss,
 }
 
@@ -88,6 +90,7 @@ fn kind_mark(kind: Option<&str>, accent: Rgba) -> (char, Rgba) {
         "ai" => (glyph::PULSE, rgba(0xD9, 0x77, 0x57, 1.0)),
         "revenue" => (glyph::UP, rgba(0x22, 0xC5, 0x5E, 1.0)),
         "renewal" => (glyph::REFRESH, AMBER),
+        "todo" => (glyph::LIST, accent),
         "prayer" => (glyph::MOON, oklch(0.80, 0.12, 85.0, 1.0)),
         "success" => (glyph::CHECK, rgba(0x22, 0xC5, 0x5E, 1.0)),
         "warning" => (glyph::WARNING, AMBER),
@@ -355,6 +358,7 @@ impl Toasts {
             match acted {
                 Some(Some(ToastAction::Open { target })) => ui.act(Act::OpenTarget(target)),
                 Some(Some(ToastAction::Window { label })) if label == "settings" => ui.act(Act::LucentSettings),
+                Some(Some(ToastAction::TodoDone { list_id, id })) => ui.act(Act::TodoDone(list_id, id, true)),
                 _ => {}
             }
             // Any click on the card ends it (the buttons included, once they ran).

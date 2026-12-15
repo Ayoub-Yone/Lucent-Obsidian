@@ -74,6 +74,11 @@ pub fn bps(lang: Lang, v: f64) -> String {
     }
 }
 
+/// Short minute label ("5 min" / "5 мин" / "5 分"), using the locale's dictionary.
+pub fn minutes_short(lang: Lang, minutes: i64) -> String {
+    lucent_core::i18n::ui_fill(lang, "prayer.minutesShort", &[("minutes", &minutes.to_string())])
+}
+
 /// `formatDuration`: 21900 -> "6h 05m" (fr) / "6h 5m".
 pub fn duration(lang: Lang, secs: f64) -> String {
     let s = secs.max(0.0).round() as i64;
