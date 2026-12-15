@@ -7,10 +7,10 @@
 use std::time::{Duration, Instant};
 
 use lucent_render::Quad;
-use serde_json::Value;
 
-use super::data::{flag, list, num, text};
+use super::focus;
 use super::format;
+use super::glass::GlassBank;
 use super::caret::Caret;
 use super::ui::{GREEN, KeyIn, RED, Ui, glyph};
 use super::{Act, Cx, DockWidget, Span};
@@ -20,7 +20,7 @@ pub fn make(id: &str) -> Option<Box<dyn DockWidget>> {
     Some(match id {
         "pomodoro" => Box::new(Pomodoro::default()),
         "stopwatch" => Box::new(Stopwatch::default()),
-        "todos" => Box::new(Todos::default()),
+        "todos" => Box::new(super::todos::Todos::default()),
         "notes" => Box::new(Notes::default()),
         "folders" => Box::new(Folders),
         "desk-widgets" => Box::new(DeskMenu),
@@ -38,97 +38,43 @@ pub(super) fn two_lines(ui: &mut Ui, r: [f32; 4], x: f32, w: f32, title: &str, s
 
 // ---------------------------------------------------------------- Pomodoro
 
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Phase {
-    Focus,
-    Break,
-}
-
-/// Focus n -> break n -> focus n + 1, four rounds then back to 1.
-fn next_phase(phase: Phase, round: u32) -> (Phase, u32) {
-    match phase {
-        Phase::Focus => (Phase::Break, round),
-        Phase::Break => (Phase::Focus, if round >= 4 { 1 } else { round + 1 }),
-    }
-}
-
-#[derive(Debug)]
+#[derive(Default)]
 struct Pomodoro {
-    phase: Phase,
-    round: u32,
-    ends: Option<Instant>,
-    /// Left when paused; None = a full round of the current phase (its length follows Settings).
-    remaining: Option<Duration>,
-}
-
-impl Default for Pomodoro {
-    fn default() -> Self {
-        Pomodoro { phase: Phase::Focus, round: 1, ends: None, remaining: None }
-    }
-}
-
-impl Pomodoro {
-    fn total(&self, cx: &Cx) -> Duration {
-        let m = if self.phase == Phase::Focus { cx.settings.pomodoro_focus_minutes } else { cx.settings.pomodoro_break_minutes };
-        Duration::from_secs(m.max(1) as u64 * 60)
-    }
-
-    fn left(&self, cx: &Cx) -> Duration {
-        match self.ends {
-            Some(e) => e.saturating_duration_since(Instant::now()),
-            None => self.remaining.unwrap_or_else(|| self.total(cx)),
-        }
-    }
-
-    /// The running phase ran out: the next one waits for a click, as in the WebView.
-    fn finish(&mut self, cx: &Cx) -> crate::toast::Toast {
-        let focus_done = self.phase == Phase::Focus;
-        let title = if focus_done { cx.tf("pomodoro.focusDone", &[("round", &self.round.to_string())]) } else { cx.t("pomodoro.breakDone").to_string() };
-        (self.phase, self.round) = next_phase(self.phase, self.round);
-        self.ends = None;
-        self.remaining = None;
-        let subtitle = if focus_done {
-            cx.tf("pomodoro.takeBreak", &[("minutes", &cx.settings.pomodoro_break_minutes.to_string())])
-        } else {
-            cx.tf("pomodoro.ready", &[("round", &self.round.to_string())])
-        };
-        crate::toast::Toast::new(format!("pomodoro-{}", cx.now.timestamp_millis()), "system", title, Some(subtitle))
-    }
+    glass: GlassBank,
 }
 
 impl DockWidget for Pomodoro {
     fn tile(&mut self, ui: &mut Ui, r: [f32; 4], span: Span) {
         let cx = ui.cx;
-        if self.ends.is_some_and(|e| Instant::now() >= e) {
-            let toast = self.finish(cx);
+        if let Some(toast) = focus::poll_finish(cx) {
             ui.act(Act::Toast(toast));
         }
         ui.card(r, false);
-        let running = self.ends.is_some();
-        let left = self.left(cx);
-        let total = self.total(cx);
-        let color = if self.phase == Phase::Focus { RED } else { GREEN };
+        let snap = focus::snapshot(cx);
+        let running = snap.running;
+        let left = snap.left;
+        let total = snap.total;
+        let color = if snap.phase == focus::Phase::Focus { RED } else { GREEN };
         let cy = r[1] + r[3] / 2.0;
         let one = span == Span::One;
-        // Buttons at the reading end: play / pause (28), reset (24) on 2x1.
+        // Liquid Glass buttons at the reading end: play / pause (28), reset (24) on 2x1.
         let play = [ui.at(r, r[2] - 8.0 - if one { 28.0 } else { 28.0 + 4.0 + 24.0 }, 28.0), cy - crate::widgets::ls(14.0), 28.0, 28.0];
-        if ui.icon_button(play, if running { glyph::PAUSE } else { glyph::PLAY }, 12.0, [1.0; 4], Some(color)) {
-            if running {
-                self.remaining = Some(left);
-                self.ends = None;
-            } else {
-                self.ends = Some(Instant::now() + left);
-            }
+        if self.glass.icon_button(ui, 0x9001, play, if running { glyph::PAUSE } else { glyph::PLAY }, 12.0, [1.0; 4], Some(color)) {
+            focus::toggle(cx);
         }
         let mut text_w = r[2] - 10.0 - 8.0 - 28.0 - 6.0;
         if !one {
             let reset = [ui.at(r, r[2] - 8.0 - 24.0, 24.0), cy - crate::widgets::ls(12.0), 24.0, 24.0];
-            if ui.icon_button(reset, glyph::REFRESH, 12.0, cx.theme.text, None) {
-                *self = Pomodoro::default();
+            if self.glass.icon_button(ui, 0x9002, reset, glyph::REFRESH, 12.0, cx.theme.text, None) {
+                focus::reset();
             }
             text_w -= 28.0;
         }
-        let label = if self.phase == Phase::Focus { cx.tf("pomodoro.focus", &[("round", &self.round.to_string())]) } else { cx.t("pomodoro.break").to_string() };
+        let label = match (&snap.task_title, snap.phase) {
+            (Some(t), focus::Phase::Focus) => t.clone(),
+            (_, focus::Phase::Focus) => cx.tf("pomodoro.focus", &[("round", &snap.round.to_string())]),
+            (_, focus::Phase::Break) => cx.t("pomodoro.break").to_string(),
+        };
         let big = cx.size.font + 4.0;
         let top = if one { cy - crate::widgets::ls(7.0) } else { cy - crate::widgets::ls(11.0) };
         ui.label(&label, cx.size.small, 400, ui.at(r, 10.0, text_w), text_w, top - 2.0, Align::Start, cx.theme.muted);
@@ -136,13 +82,12 @@ impl DockWidget for Pomodoro {
         ui.label_ltr(&clock, big, 600, ui.at(r, 10.0, text_w), text_w, top + big * 0.75, if cx.rtl { Align::End } else { Align::Start }, if running { color } else { cx.theme.text });
         if !one {
             let frac = 1.0 - left.as_secs_f32() / total.as_secs_f32().max(1.0);
-            ui.progress([ui.at(r, 10.0, text_w), top + big * 0.75 + 11.0, text_w, 3.0], frac.clamp(0.0, 1.0), color);
+            ui.progress_ltr([ui.at(r, 10.0, text_w), top + big * 0.75 + 11.0, text_w, 3.0], frac.clamp(0.0, 1.0), color);
         }
     }
 
     fn tick(&self, _cx: &Cx, _open: bool) -> Option<f32> {
-        // The seconds while it runs (and its end on time); nothing while stopped.
-        self.ends.map(|e| e.saturating_duration_since(Instant::now()).as_secs_f32().fract().max(0.02) + 0.01)
+        focus::next_tick()
     }
 }
 
@@ -198,169 +143,6 @@ impl DockWidget for Stopwatch {
 
     fn tick(&self, _cx: &Cx, _open: bool) -> Option<f32> {
         self.started.map(|_| 0.1)
-    }
-}
-
-// ---------------------------------------------------------------- Todos
-
-#[derive(Default)]
-struct Todos {
-    asked: bool,
-    draft: String,
-    caret: Caret,
-}
-
-impl Todos {
-    fn topic(cx: &Cx) -> String {
-        format!("todos:{}", cx.instance)
-    }
-}
-
-impl DockWidget for Todos {
-    fn tile(&mut self, ui: &mut Ui, r: [f32; 4], span: Span) {
-        let cx = ui.cx;
-        if !self.asked {
-            self.asked = true;
-            ui.act(Act::LoadTodos(cx.instance.to_string()));
-        }
-        if ui.card(r, true) {
-            ui.toggle_flyout = true;
-        }
-        let d = cx.data.get(&Self::topic(cx));
-        let items = list(d, "items");
-        let pending: Vec<&Value> = items.iter().filter(|t| !flag(t, "done")).collect();
-        let cy = r[1] + r[3] / 2.0;
-        let accent = cx.theme.accent;
-        ui.glyph(glyph::LIST, 17.0, ui.at(r, 10.0, 17.0) + 8.5, cy, accent);
-        let x = 10.0 + 17.0 + 8.0;
-        let w = r[2] - x - 10.0;
-        let title = if pending.is_empty() { cx.t("todos.allDone").to_string() } else { cx.tf("todos.count", &[("count", &pending.len().to_string())]) };
-        match (span != Span::One).then(|| pending.first()).flatten() {
-            Some(first) => {
-                ui.label(&title, cx.size.font, 600, ui.at(r, x, w), w, cy - crate::widgets::ls(7.0), Align::Start, cx.theme.text);
-                // The first open task, with a ring that marks it done.
-                let line = [ui.at(r, x, w), cy + crate::widgets::ls(1.0), w, 14.0];
-                let dot = [ui.at(line, 0.0, 9.0), cy + crate::widgets::ls(3.5), 9.0, 9.0];
-                let muted = cx.theme.muted;
-                let hover = ui.hovered(line);
-                ui.quad(Quad::new(dot[0], dot[1], 9.0, 9.0, if hover { with(accent, 0.25) } else { [0.0; 4] }).radius(4.5).border(1.0, muted));
-                ui.label(text(first, "text"), cx.size.small, 400, ui.at(line, 13.0, w - 13.0), w - 13.0, cy + crate::widgets::ls(8.0), Align::Start, muted);
-                if ui.clicked(line) {
-                    ui.toggle_flyout = false;
-                    if let Some(id) = num(first, "id") {
-                        ui.act(Act::TodoDone(cx.instance.to_string(), id as i64, true));
-                    }
-                }
-            }
-            None => {
-                ui.label(&title, cx.size.font, 600, ui.at(r, x, w), w, cy, Align::Start, cx.theme.text);
-            }
-        }
-    }
-
-    fn flyout_width(&self, _cx: &Cx) -> Option<f32> {
-        Some(300.0)
-    }
-
-    fn opened(&mut self, _acts: &mut Vec<Act>) {
-        self.draft.clear();
-    }
-
-    fn wants_focus(&self) -> bool {
-        true
-    }
-
-    fn flyout(&mut self, ui: &mut Ui, r: [f32; 4]) -> f32 {
-        let cx = ui.cx;
-        let list_id = cx.instance.to_string();
-        for k in ui.keys() {
-            match k {
-                KeyIn::Text(t) if self.draft.chars().count() + t.chars().count() > 500 => {}
-                KeyIn::Enter if !self.draft.trim().is_empty() => {
-                    ui.act(Act::TodoAdd(list_id.clone(), std::mem::take(&mut self.draft)));
-                }
-                KeyIn::Escape => ui.close_flyout = true,
-                k => {
-                    self.caret.key(&mut self.draft, &k);
-                }
-            }
-        }
-        let (text_c, muted, faint, accent) = (cx.theme.text, cx.theme.muted, cx.theme.faint, cx.theme.accent);
-        let mut y = r[1];
-        let field = [r[0], y, r[2] - 32.0 - 6.0, 32.0];
-        let field = [ui.at(r, 0.0, field[2]), y, field[2], 32.0];
-        ui.text_field(field, &self.draft, cx.t("todos.placeholder"), Some(&mut self.caret), 12.5);
-        let add = [ui.at(r, r[2] - 32.0, 32.0), y, 32.0, 32.0];
-        if ui.icon_button(add, glyph::ADD, 14.0, [1.0; 4], Some(accent)) && !self.draft.trim().is_empty() {
-            ui.act(Act::TodoAdd(list_id.clone(), std::mem::take(&mut self.draft)));
-        }
-        y += 32.0 + 8.0;
-        let d = cx.data.get(&format!("todos:{list_id}"));
-        if let Some(e) = d.get("error").and_then(Value::as_str) {
-            ui.label(e, 11.0, 400, r[0], r[2], y + 6.0, Align::Start, super::ui::RED);
-            y += 16.0;
-        }
-        let items = list(d, "items");
-        if items.is_empty() {
-            ui.label(cx.t("todos.empty"), 12.5, 400, r[0], r[2], y + 12.0, Align::Start, muted);
-            y += 26.0;
-        }
-        let row_h = 26.0;
-        let view_h = (items.len() as f32 * row_h).min(280.0);
-        let body = [r[0], y, r[2], view_h];
-        ui.scroll(1, body, items.len() as f32 * row_h, |ui, off| {
-            for (i, t) in items.iter().enumerate() {
-                let ry = body[1] - off + i as f32 * row_h;
-                if ry + row_h < body[1] || ry > body[1] + body[3] {
-                    continue;
-                }
-                let row = [r[0], ry, r[2], row_h - 2.0];
-                let hover = ui.hovered(row);
-                if hover {
-                    let c = ui.t().card;
-                    ui.quad(Quad::new(row[0], row[1], row[2], row[3], c).radius(8.0));
-                }
-                let done = flag(t, "done");
-                let id = num(t, "id").unwrap_or(0.0) as i64;
-                let cyr = ry + row_h / 2.0 - 1.0;
-                let check = [ui.at(row, 6.0, 16.0), cyr - 8.0, 16.0, 16.0];
-                ui.quad(Quad::new(check[0], check[1], 16.0, 16.0, if done { accent } else { [0.0; 4] }).radius(8.0).border(1.0, if done { accent } else { muted }));
-                if done {
-                    ui.glyph(glyph::CHECK, 9.0, check[0] + 8.0, cyr, [1.0; 4]);
-                }
-                if ui.clicked(check) {
-                    ui.act(Act::TodoDone(list_id.clone(), id, !done));
-                }
-                let tw = r[2] - 6.0 - 16.0 - 8.0 - 26.0;
-                let tx = ui.at(row, 6.0 + 16.0 + 8.0, tw);
-                let w = ui.label(text(t, "text"), 12.5, 400, tx, tw, cyr, Align::Start, if done { faint } else { text_c });
-                if done {
-                    let lx = if cx.rtl { tx + tw - w } else { tx };
-                    ui.quad(Quad::new(lx, cyr, w, 1.0, faint));
-                }
-                if hover {
-                    let del = [ui.at(row, r[2] - 22.0, 20.0), cyr - 10.0, 20.0, 20.0];
-                    if ui.icon_button(del, glyph::CLOSE, 10.0, muted, None) {
-                        ui.act(Act::TodoDelete(list_id.clone(), id));
-                    }
-                }
-            }
-        });
-        y += view_h;
-        if items.iter().any(|t| flag(t, "done")) {
-            y += 6.0;
-            let line = cx.t("todos.clear");
-            let w = ui.measure(line, cx.size.small, 400) + 16.0;
-            let b = [ui.at(r, 0.0, w), y, w, 18.0];
-            let c = if ui.hovered(b) { text_c } else { muted };
-            ui.glyph(glyph::DELETE, 10.0, ui.at(b, 0.0, 10.0) + 5.0, y + 9.0, c);
-            ui.label(line, cx.size.small, 400, ui.at(b, 14.0, w - 14.0), w - 14.0, y + 9.0, Align::Start, c);
-            if ui.clicked(b) {
-                ui.act(Act::TodoClearDone(list_id.clone()));
-            }
-            y += 18.0;
-        }
-        y - r[1]
     }
 }
 
@@ -613,6 +395,7 @@ mod tests {
 
     #[test]
     fn pomodoro_rounds_cycle_like_the_webview() {
+        use super::focus::{Phase, next_phase};
         assert_eq!(next_phase(Phase::Focus, 4), (Phase::Break, 4));
         assert_eq!(next_phase(Phase::Break, 4), (Phase::Focus, 1));
         assert_eq!(next_phase(Phase::Break, 2), (Phase::Focus, 3));

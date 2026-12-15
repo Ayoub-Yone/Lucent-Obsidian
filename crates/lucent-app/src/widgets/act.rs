@@ -115,12 +115,22 @@ pub enum Act {
     AddWidget(&'static str),
     /// Synced lyrics of a track (artist, title, album, duration in ms, sourceApp): answers `lyrics` with `{ key, lines }`.
     Lyrics(String, String, String, i64, String),
-    /// Todos of one list (the widget instance); every change answers with `todos:<list>`.
+    /// Todos lists and items; every change answers with `todos:<list>` and `todos:lists`.
+    LoadTodoLists(String),
+    TodoListCreate(String, String, String),
+    TodoListRename(String, String),
+    TodoListDelete(String),
+    TodoSelectList(String, String),
     LoadTodos(String),
-    TodoAdd(String, String),
+    TodoAdd(String, String, i64, bool, Option<i64>),
+    TodoUpdate(String, i64, String, i64, bool, Option<i64>),
     TodoDone(String, i64, bool),
+    TodoReorder(String, Vec<i64>),
     TodoDelete(String, i64),
     TodoClearDone(String),
+    TodoRestore(String, Vec<lucent_core::storage::db::Todo>),
+    TodoSaveDraft(String, String),
+    TodoCheckReminders,
     NoteSave(String, String),
     /// A quick folder, an https link or an allowed Windows URI (`apps_enum::open_target`).
     OpenTarget(String),
@@ -531,10 +541,25 @@ fn refresh(host: &HostRef, rt: &tokio::runtime::Handle, id: &str) {
     });
 }
 
+/// Emit the current lists + per-list open counts (`todos:lists`).
+fn emit_todo_lists(host: &HostRef) {
+    let lists = host.db().list_todo_lists().unwrap_or_default();
+    let entries: Vec<Value> = lists
+        .into_iter()
+        .map(|l| {
+            let open = host.db().list_todos(&l.id).map(|v| v.iter().filter(|t| !t.done).count()).unwrap_or(0);
+            serde_json::json!({ "id": l.id, "name": l.name, "color": l.color, "position": l.position, "open": open })
+        })
+        .collect();
+    host.emit("todos:lists", serde_json::json!({ "lists": entries }));
+}
+
 /// The list after a change (`todos:<list>`), with the change's error if it failed.
 fn todos(host: &HostRef, list: &str, r: Result<(), String>) {
     let items = host.db().list_todos(list).map(|l| value(&l)).unwrap_or_default();
-    host.emit(&format!("todos:{list}"), serde_json::json!({ "items": items, "error": r.err() }));
+    let draft = host.db().kv_get(&format!("todo_draft:{list}")).unwrap_or_default();
+    host.emit(&format!("todos:{list}"), serde_json::json!({ "items": items, "draft": draft, "error": r.err() }));
+    emit_todo_lists(host);
 }
 
 /// A shelf change: the new list (`shelf`) when it returned one, and its note (`shelf:note`: done key or error).
@@ -683,15 +708,95 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
             };
             emit("search", serde_json::json!({ "query": q, "hits": hits, "files": files, "paths": app_search::looks_like_path(&q) }));
         }
+        Act::LoadTodoLists(instance) => {
+            emit_todo_lists(host);
+            let chosen = host
+                .db()
+                .kv_get(&format!("todo_list:{instance}"))
+                .filter(|id| host.db().list_todo_lists().is_ok_and(|ls| ls.iter().any(|l| l.id == *id)))
+                .unwrap_or_else(|| lucent_core::storage::db::DEFAULT_TODO_LIST.to_string());
+            emit(&format!("todos:selected:{instance}"), Value::String(chosen.clone()));
+            todos(host, &chosen, Ok(()));
+        }
+        Act::TodoSelectList(instance, list) => {
+            let _ = host.db().kv_set(&format!("todo_list:{instance}"), &list);
+            emit(&format!("todos:selected:{instance}"), Value::String(list.clone()));
+            todos(host, &list, Ok(()));
+        }
+        Act::TodoListCreate(instance, name, color) => {
+            let name = name.trim().to_string();
+            if !name.is_empty() {
+                if let Ok(created) = host.db().create_todo_list(&name, &color) {
+                    let _ = host.db().kv_set(&format!("todo_list:{instance}"), &created.id);
+                    emit(&format!("todos:selected:{instance}"), Value::String(created.id.clone()));
+                    todos(host, &created.id, Ok(()));
+                }
+            }
+        }
+        Act::TodoListRename(id, name) => {
+            let name = name.trim().to_string();
+            if !name.is_empty() {
+                let _ = host.db().rename_todo_list(&id, &name);
+                emit_todo_lists(host);
+            }
+        }
+        Act::TodoListDelete(id) => {
+            let _ = host.db().delete_todo_list(&id);
+            emit_todo_lists(host);
+            todos(host, lucent_core::storage::db::DEFAULT_TODO_LIST, Ok(()));
+        }
         Act::LoadTodos(list) => todos(host, &list, Ok(())),
-        Act::TodoAdd(list, text) => {
+        Act::TodoAdd(list, text, priority, pinned, due_at) => {
             let text = text.trim().to_string();
-            let r = if text.is_empty() { Err("todo text is empty".into()) } else { host.db().add_todo(&list, &text).map(drop).map_err(|e| e.to_string()) };
+            let r = if text.is_empty() {
+                Err("todo text is empty".into())
+            } else {
+                let _ = host.db().kv_set(&format!("todo_draft:{list}"), "");
+                host.db().add_todo_full(&list, &text, priority, pinned, due_at).map(drop).map_err(|e| e.to_string())
+            };
+            todos(host, &list, r);
+        }
+        Act::TodoUpdate(list, id, text, priority, pinned, due_at) => {
+            let text = text.trim().to_string();
+            let r = if text.is_empty() {
+                Err("todo text is empty".into())
+            } else {
+                host.db().update_todo(id, &text, priority, pinned, due_at).map_err(|e| e.to_string())
+            };
             todos(host, &list, r);
         }
         Act::TodoDone(list, id, done) => todos(host, &list, host.db().set_todo_done(id, done).map_err(|e| e.to_string())),
+        Act::TodoReorder(list, ids) => todos(host, &list, host.db().reorder_todos(&list, &ids).map_err(|e| e.to_string())),
         Act::TodoDelete(list, id) => todos(host, &list, host.db().delete_todo(id).map_err(|e| e.to_string())),
         Act::TodoClearDone(list) => todos(host, &list, host.db().clear_done_todos(&list).map_err(|e| e.to_string())),
+        Act::TodoRestore(list, items) => todos(host, &list, host.db().restore_todos(&items).map_err(|e| e.to_string())),
+        Act::TodoSaveDraft(list, draft) => {
+            let _ = host.db().kv_set(&format!("todo_draft:{list}"), &draft);
+        }
+        Act::TodoCheckReminders => {
+            let now = chrono::Utc::now().timestamp();
+            if let Ok(due) = host.db().due_unreminded_todos(now) {
+                let lang = lucent_core::i18n::Lang::parse(&host.settings().language);
+                let mut touched = std::collections::HashSet::new();
+                for t in due {
+                    let _ = host.db().mark_todo_reminded(t.id);
+                    touched.insert(t.list_id.clone());
+                    let toast = serde_json::json!({
+                        "id": format!("todo-due-{}", t.id),
+                        "kind": "todo",
+                        "title": lucent_core::i18n::bi(lang, "Rappel de tâche", "Task reminder"),
+                        "subtitle": t.text,
+                        "actionLabel": lucent_core::i18n::bi(lang, "Marquer terminée", "Mark done"),
+                        "action": { "kind": "todoDone", "listId": t.list_id, "id": t.id },
+                        "durationMs": 15000,
+                    });
+                    host.emit("toast", toast);
+                }
+                for l in touched {
+                    todos(host, &l, Ok(()));
+                }
+            }
+        }
         Act::OpenTarget(t) => slow("open", move || report("open", apps_enum::open_target(&t))),
         Act::DesktopStep(d) => {
             let host = host.clone();

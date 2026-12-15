@@ -48,6 +48,7 @@ pub mod glyph {
     pub const MUSIC: char = '\u{EC4F}';
     pub const CALENDAR: char = '\u{E787}';
     pub const NOTE: char = '\u{E70B}';
+    pub const EDIT: char = '\u{E70F}';
     pub const DESKTOPS: char = '\u{E7C4}';
     pub const CODE: char = '\u{E943}';
     pub const PASTE: char = '\u{E77F}';

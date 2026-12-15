@@ -10,7 +10,18 @@ pub struct Db {
     conn: Mutex<Connection>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+pub const DEFAULT_TODO_LIST: &str = "default";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoList {
+    pub id: String,
+    pub name: String,
+    pub color: String,
+    pub position: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Todo {
     pub id: i64,
@@ -19,6 +30,14 @@ pub struct Todo {
     pub done: bool,
     pub position: i64,
     pub created_at: i64,
+    #[serde(default)]
+    pub priority: i64,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub due_at: Option<i64>,
+    #[serde(default)]
+    pub reminded: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,13 +192,24 @@ CREATE TABLE IF NOT EXISTS notes (
     content    TEXT NOT NULL,
     updated_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS todo_lists (
+    id         TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    color      TEXT NOT NULL DEFAULT '#0A84FF',
+    position   INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS todos (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     list_id    TEXT NOT NULL,
     text       TEXT NOT NULL,
     done       INTEGER NOT NULL DEFAULT 0,
     position   INTEGER NOT NULL,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    priority   INTEGER NOT NULL DEFAULT 0,
+    pinned     INTEGER NOT NULL DEFAULT 0,
+    due_at     INTEGER,
+    reminded   INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS todos_list ON todos(list_id, position);
 CREATE TABLE IF NOT EXISTS screen_time (
@@ -208,7 +238,7 @@ fn rebuild(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
         conn.execute_batch(SCHEMA)?;
         conn.execute("ATTACH ?1 AS old", params![path.to_string_lossy()])?;
         // `WHERE` turns off SQLite's bulk-copy shortcut, which would copy the broken index pages along.
-        for table in ["kv", "notes", "todos", "screen_time", "secrets"] {
+        for table in ["kv", "notes", "todo_lists", "todos", "screen_time", "secrets"] {
             if let Err(err) = conn.execute(&format!("INSERT OR IGNORE INTO main.{table} SELECT * FROM old.{table} NOT INDEXED WHERE true"), []) {
                 eprintln!("[lucent] {table} could not be recovered: {err}");
             }
@@ -261,7 +291,73 @@ impl Db {
             conn = Connection::open(path)?;
         }
         conn.execute_batch(SCHEMA)?;
+        Self::migrate_todos(&conn)?;
         Ok(Db { conn: Mutex::new(conn) })
+    }
+
+    /// Upgrade pre-existing `todos` tables with new columns and adopt legacy instance-scoped tasks so
+    /// removing and re-adding a Todos widget never strands items in orphaned `list_id`s.
+    fn migrate_todos(conn: &Connection) -> rusqlite::Result<()> {
+        let mut cols = std::collections::HashSet::new();
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(todos)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for c in rows.flatten() {
+                cols.insert(c);
+            }
+        }
+        for (col, ddl) in [
+            ("priority", "ALTER TABLE todos ADD COLUMN priority INTEGER NOT NULL DEFAULT 0"),
+            ("pinned", "ALTER TABLE todos ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0"),
+            ("due_at", "ALTER TABLE todos ADD COLUMN due_at INTEGER"),
+            ("reminded", "ALTER TABLE todos ADD COLUMN reminded INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            if !cols.contains(col) {
+                conn.execute(ddl, [])?;
+            }
+        }
+        conn.execute(
+            "INSERT OR IGNORE INTO todo_lists(id, name, color, position, created_at) VALUES (?1, '', '#0A84FF', 0, ?2)",
+            params![DEFAULT_TODO_LIST, now_ts()],
+        )?;
+        // Adopt tasks left under legacy widget instance ids (`todos-...`) not registered in `todo_lists`.
+        let orphans: Vec<String> = {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT list_id FROM todos WHERE list_id NOT IN (SELECT id FROM todo_lists)",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.filter_map(Result::ok).collect()
+        };
+        if !orphans.is_empty() {
+            let default_count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM todos WHERE list_id = ?1",
+                params![DEFAULT_TODO_LIST],
+                |r| r.get(0),
+            )?;
+            if default_count == 0 && orphans.len() == 1 {
+                conn.execute(
+                    "UPDATE todos SET list_id = ?1 WHERE list_id = ?2",
+                    params![DEFAULT_TODO_LIST, orphans[0]],
+                )?;
+            } else {
+                let mut next_pos: i64 = conn.query_row(
+                    "SELECT COALESCE(MAX(position), 0) + 1 FROM todo_lists",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let palette = ["#BF5AF2", "#30D158", "#FFB340", "#FF453A", "#0A84FF"];
+                for (i, lid) in orphans.into_iter().enumerate() {
+                    let color = palette[i % palette.len()];
+                    let label = format!("List {}", next_pos + 1);
+                    conn.execute(
+                        "INSERT OR IGNORE INTO todo_lists(id, name, color, position, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![lid, label, color, next_pos, now_ts()],
+                    )?;
+                    next_pos += 1;
+                }
+            }
+        }
+        Ok(())
     }
 
     // ---------- key/value ----------
@@ -321,43 +417,134 @@ impl Db {
 
     // ---------- todos ----------
 
-    pub fn list_todos(&self, list_id: &str) -> rusqlite::Result<Vec<Todo>> {
+    pub fn list_todo_lists(&self) -> rusqlite::Result<Vec<TodoList>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, list_id, text, done, position, created_at FROM todos
-             WHERE list_id = ?1 ORDER BY done ASC, position ASC, id ASC",
+            "SELECT id, name, color, position FROM todo_lists ORDER BY position ASC, created_at ASC",
         )?;
-        let rows = stmt.query_map(params![list_id], |r| {
-            Ok(Todo {
+        let rows = stmt.query_map([], |r| {
+            Ok(TodoList {
                 id: r.get(0)?,
-                list_id: r.get(1)?,
-                text: r.get(2)?,
-                done: r.get::<_, i64>(3)? != 0,
-                position: r.get(4)?,
-                created_at: r.get(5)?,
+                name: r.get(1)?,
+                color: r.get(2)?,
+                position: r.get(3)?,
             })
         })?;
         rows.collect()
     }
 
+    pub fn create_todo_list(&self, name: &str, color: &str) -> rusqlite::Result<TodoList> {
+        let conn = self.conn.lock();
+        let next: i64 = conn.query_row("SELECT COALESCE(MAX(position), -1) + 1 FROM todo_lists", [], |r| r.get(0))?;
+        let ts = now_ts();
+        let id = format!("list-{ts}-{next}");
+        conn.execute(
+            "INSERT INTO todo_lists(id, name, color, position, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, name, color, next, ts],
+        )?;
+        Ok(TodoList { id, name: name.to_string(), color: color.to_string(), position: next })
+    }
+
+    pub fn rename_todo_list(&self, id: &str, name: &str) -> rusqlite::Result<()> {
+        let conn = self.conn.lock();
+        conn.execute("UPDATE todo_lists SET name = ?2 WHERE id = ?1", params![id, name])?;
+        Ok(())
+    }
+
+    pub fn delete_todo_list(&self, id: &str) -> rusqlite::Result<()> {
+        if id == DEFAULT_TODO_LIST {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM todos WHERE list_id = ?1", params![id])?;
+        tx.execute("DELETE FROM todo_lists WHERE id = ?1", params![id])?;
+        tx.commit()
+    }
+
+    fn map_todo(r: &rusqlite::Row<'_>) -> rusqlite::Result<Todo> {
+        Ok(Todo {
+            id: r.get(0)?,
+            list_id: r.get(1)?,
+            text: r.get(2)?,
+            done: r.get::<_, i64>(3)? != 0,
+            position: r.get(4)?,
+            created_at: r.get(5)?,
+            priority: r.get(6)?,
+            pinned: r.get::<_, i64>(7)? != 0,
+            due_at: r.get(8)?,
+            reminded: r.get::<_, i64>(9)? != 0,
+        })
+    }
+
+    pub fn list_todos(&self, list_id: &str) -> rusqlite::Result<Vec<Todo>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, list_id, text, done, position, created_at, priority, pinned, due_at, reminded FROM todos
+             WHERE list_id = ?1 ORDER BY done ASC, pinned DESC, position ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![list_id], Self::map_todo)?;
+        rows.collect()
+    }
+
     pub fn add_todo(&self, list_id: &str, text: &str) -> rusqlite::Result<i64> {
+        self.add_todo_full(list_id, text, 0, false, None)
+    }
+
+    pub fn add_todo_full(&self, list_id: &str, text: &str, priority: i64, pinned: bool, due_at: Option<i64>) -> rusqlite::Result<i64> {
         let conn = self.conn.lock();
         let next: i64 = conn.query_row(
             "SELECT COALESCE(MAX(position), -1) + 1 FROM todos WHERE list_id = ?1",
             params![list_id],
             |r| r.get(0),
         )?;
+        let prio = priority.clamp(0, 2);
         conn.execute(
-            "INSERT INTO todos(list_id, text, done, position, created_at) VALUES (?1, ?2, 0, ?3, ?4)",
-            params![list_id, text, next, now_ts()],
+            "INSERT INTO todos(list_id, text, done, position, created_at, priority, pinned, due_at, reminded)
+             VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6, ?7, 0)",
+            params![list_id, text, next, now_ts(), prio, pinned as i64, due_at],
         )?;
         Ok(conn.last_insert_rowid())
+    }
+
+    pub fn update_todo(&self, id: i64, text: &str, priority: i64, pinned: bool, due_at: Option<i64>) -> rusqlite::Result<()> {
+        let conn = self.conn.lock();
+        let old_due: Option<i64> = conn
+            .query_row("SELECT due_at FROM todos WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()?
+            .flatten();
+        let reset_reminded = old_due != due_at;
+        let prio = priority.clamp(0, 2);
+        if reset_reminded {
+            conn.execute(
+                "UPDATE todos SET text = ?2, priority = ?3, pinned = ?4, due_at = ?5, reminded = 0 WHERE id = ?1",
+                params![id, text, prio, pinned as i64, due_at],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE todos SET text = ?2, priority = ?3, pinned = ?4, due_at = ?5 WHERE id = ?1",
+                params![id, text, prio, pinned as i64, due_at],
+            )?;
+        }
+        Ok(())
     }
 
     pub fn set_todo_done(&self, id: i64, done: bool) -> rusqlite::Result<()> {
         let conn = self.conn.lock();
         conn.execute("UPDATE todos SET done = ?2 WHERE id = ?1", params![id, done as i64])?;
         Ok(())
+    }
+
+    pub fn reorder_todos(&self, list_id: &str, ordered_ids: &[i64]) -> rusqlite::Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        for (pos, id) in ordered_ids.iter().enumerate() {
+            tx.execute(
+                "UPDATE todos SET position = ?2 WHERE id = ?1 AND list_id = ?3",
+                params![id, pos as i64, list_id],
+            )?;
+        }
+        tx.commit()
     }
 
     pub fn delete_todo(&self, id: i64) -> rusqlite::Result<()> {
@@ -369,6 +556,38 @@ impl Db {
     pub fn clear_done_todos(&self, list_id: &str) -> rusqlite::Result<()> {
         let conn = self.conn.lock();
         conn.execute("DELETE FROM todos WHERE list_id = ?1 AND done = 1", params![list_id])?;
+        Ok(())
+    }
+
+    /// Re-insert previously deleted todos (Undo of delete or clear-done), keeping metadata and order.
+    pub fn restore_todos(&self, items: &[Todo]) -> rusqlite::Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        for t in items {
+            tx.execute(
+                "INSERT OR REPLACE INTO todos(id, list_id, text, done, position, created_at, priority, pinned, due_at, reminded)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![t.id, t.list_id, t.text, t.done as i64, t.position, t.created_at, t.priority.clamp(0, 2), t.pinned as i64, t.due_at, t.reminded as i64],
+            )?;
+        }
+        tx.commit()
+    }
+
+    /// Open tasks whose reminder timestamp has arrived and haven't fired yet.
+    pub fn due_unreminded_todos(&self, now_ts: i64) -> rusqlite::Result<Vec<Todo>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, list_id, text, done, position, created_at, priority, pinned, due_at, reminded FROM todos
+             WHERE done = 0 AND due_at IS NOT NULL AND due_at <= ?1 AND reminded = 0
+             ORDER BY due_at ASC",
+        )?;
+        let rows = stmt.query_map(params![now_ts], Self::map_todo)?;
+        rows.collect()
+    }
+
+    pub fn mark_todo_reminded(&self, id: i64) -> rusqlite::Result<()> {
+        let conn = self.conn.lock();
+        conn.execute("UPDATE todos SET reminded = 1 WHERE id = ?1", params![id])?;
         Ok(())
     }
 
@@ -562,6 +781,65 @@ mod tests {
         std::fs::write(root.join("wingloss").join("wingloss.db"), "db").unwrap();
         assert!(migrate_dir(&root.join("wingloss"), &root.join("lucent")).unwrap());
         assert_eq!(std::fs::read_to_string(root.join("lucent").join("lucent.db")).unwrap(), "db");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn todos_migrate_orphans_sort_reorder_restore_and_remind() {
+        let root = std::env::temp_dir().join(format!("lucent-todos-mig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("lucent.db");
+        // Simulate legacy DB with old 6-column todos table and an instance-scoped list_id.
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE todos (id INTEGER PRIMARY KEY AUTOINCREMENT, list_id TEXT NOT NULL, text TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0, position INTEGER NOT NULL, created_at INTEGER NOT NULL);
+                 INSERT INTO todos(list_id, text, done, position, created_at) VALUES ('todos-legacy-1', 'Legacy task', 0, 0, 100);",
+            ).unwrap();
+        }
+        let db = Db::open_file(&path).unwrap();
+        // Legacy orphan was adopted into the default shared list.
+        let items = db.list_todos(super::DEFAULT_TODO_LIST).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].text, "Legacy task");
+
+        // Add high-priority and pinned tasks, check ordering: pinned > manual position > done.
+        let id_hi = db.add_todo_full(super::DEFAULT_TODO_LIST, "High prio", 2, false, Some(1_000)).unwrap();
+        let id_pin = db.add_todo_full(super::DEFAULT_TODO_LIST, "Pinned task", 0, true, None).unwrap();
+        let ordered = db.list_todos(super::DEFAULT_TODO_LIST).unwrap();
+        assert_eq!(ordered[0].id, id_pin);
+        // Manual drag reorder moves high-priority task ahead of legacy task without mutating priority.
+        let legacy_id = ordered[1].id;
+        db.reorder_todos(super::DEFAULT_TODO_LIST, &[id_pin, id_hi, legacy_id]).unwrap();
+        let reordered = db.list_todos(super::DEFAULT_TODO_LIST).unwrap();
+        assert_eq!(reordered[0].id, id_pin);
+        assert_eq!(reordered[1].id, id_hi);
+        assert_eq!(reordered[2].id, legacy_id);
+
+        // Update & due reminder detection.
+        db.update_todo(id_hi, "High prio edited", 2, false, Some(500)).unwrap();
+        let due = db.due_unreminded_todos(600).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].text, "High prio edited");
+        db.mark_todo_reminded(id_hi).unwrap();
+        assert!(db.due_unreminded_todos(600).unwrap().is_empty());
+
+        // Delete & Undo restore.
+        let backup = db.list_todos(super::DEFAULT_TODO_LIST).unwrap();
+        db.delete_todo(id_hi).unwrap();
+        assert_eq!(db.list_todos(super::DEFAULT_TODO_LIST).unwrap().len(), 2);
+        db.restore_todos(&backup).unwrap();
+        assert_eq!(db.list_todos(super::DEFAULT_TODO_LIST).unwrap().len(), 3);
+
+        // Reorder & custom lists.
+        let l2 = db.create_todo_list("Work", "#BF5AF2").unwrap();
+        db.rename_todo_list(&l2.id, "Office").unwrap();
+        assert!(db.list_todo_lists().unwrap().iter().any(|l| l.id == l2.id && l.name == "Office"));
+        db.delete_todo_list(&l2.id).unwrap();
+        assert!(!db.list_todo_lists().unwrap().iter().any(|l| l.id == l2.id));
+
+        drop(db);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
