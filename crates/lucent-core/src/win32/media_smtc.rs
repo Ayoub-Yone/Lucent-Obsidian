@@ -126,6 +126,7 @@ struct Request {
 enum Msg {
     Command(Request),
     Wake,
+    Timeline,
 }
 
 static SENDER: OnceCell<parking_lot::Mutex<Sender<Msg>>> = OnceCell::new();
@@ -697,7 +698,7 @@ impl SessionHook {
         let w3 = wake.clone();
         let timeline = session
             .TimelinePropertiesChanged(&TypedEventHandler::<GlobalSystemMediaTransportControlsSession, TimelinePropertiesChangedEventArgs>::new(move |_, _| {
-                let _ = w3.lock().send(Msg::Wake);
+                let _ = w3.lock().send(Msg::Timeline);
                 Ok(())
             }))
             .ok();
@@ -758,6 +759,7 @@ fn run(app: Sink, rx: Receiver<Msg>, wake: WakeSink) {
     let mut first = true;
     let mut quick_recheck = false;
     loop {
+        let mut controls_changed = false;
         if !first {
             let wait = Duration::from_millis(if quick_recheck { 120 } else { 1000 });
             quick_recheck = false;
@@ -772,7 +774,8 @@ fn run(app: Sink, rx: Receiver<Msg>, wake: WakeSink) {
                     }
                     let _ = request.reply.send(result);
                 }
-                Msg::Wake => {}
+                Msg::Wake => controls_changed = true,
+                Msg::Timeline => {}
             };
             match rx.recv_timeout(wait) {
                 Ok(msg) => {
@@ -800,6 +803,10 @@ fn run(app: Sink, rx: Receiver<Msg>, wake: WakeSink) {
         }
         if let Some(m) = &manager {
             sync_session_hooks(m, &mut session_hooks, &wake);
+        }
+        // Coalesce the drained batch. Playback position does not change transport buttons.
+        if controls_changed {
+            app.emit("media:controls", serde_json::Value::Null);
         }
         let state = match &manager {
             Some(m) => poller.snapshot(m),

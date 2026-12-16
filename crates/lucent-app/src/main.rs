@@ -2249,13 +2249,17 @@ impl App {
             bar.preview_checked = None;
             return;
         };
-        if bar.preview_pending || bar.preview_checked.as_ref().is_some_and(|(last, at)| last == target && at.elapsed() < Duration::from_secs(1)) {
+        if !preview_actions::refresh_due(bar.preview_pending, bar.preview_checked.as_ref().filter(|(last, _)| last == target).map(|(_, at)| at.elapsed())) {
             return;
         }
         let req = preview_actions::Request { bar: bar.window.id(), target: target.clone(), action: None };
         if self.preview_actions.send(req).is_ok() {
             bar.preview_pending = true;
             bar.preview_checked = Some((target.clone(), Instant::now()));
+            // The first visible preview can be the only consumer of session events.
+            if self.started.insert(Need::Media) {
+                self.start_service(Need::Media);
+            }
         }
     }
 
@@ -4086,9 +4090,11 @@ impl ApplicationHandler<UserEvent> for App {
                         }
                     } else {
                         bar.preview_pending = false;
-                        if bar.dock.set_preview_controls(&target, actions) {
+                        if bar.preview_checked.is_some() && bar.dock.set_preview_controls(&target, actions) {
                             bar.redraw();
                         }
+                        // A change during this query needs just one follow-up, even if the dock is idle.
+                        self.sync_preview_actions(i);
                     }
                 }
             }
@@ -4411,6 +4417,14 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Ambient(key, cover) => {
                 if key == self.ambient_key && self.ambiance.retarget(cover, Instant::now(), motion::reduced()) {
                     self.apply_ambient();
+                }
+            }
+            UserEvent::Data(topic, _) if topic == "media:controls" => {
+                for i in 0..self.bars.len() {
+                    if self.bars[i].dock.preview_target().is_some() {
+                        self.bars[i].preview_checked = None;
+                        self.sync_preview_actions(i);
+                    }
                 }
             }
             UserEvent::Data(topic, v) => {

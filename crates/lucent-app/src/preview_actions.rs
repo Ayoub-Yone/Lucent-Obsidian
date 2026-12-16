@@ -1,5 +1,6 @@
 //! Playback buttons of a window preview: those of the hovered app's own media session. WinRT stays off the UI thread.
 
+use std::time::Duration;
 use std::sync::mpsc::{self, Sender};
 
 use lucent_core::win32::{apps_enum::{self, AppEntry}, media_smtc::{self, MediaCommand}};
@@ -32,6 +33,11 @@ impl Action {
             Self::Next => MediaCommand::Next,
         }
     }
+}
+
+/// A new target or a session event clears the age. Keep a fallback for missed Windows events.
+pub fn refresh_due(pending: bool, age: Option<Duration>) -> bool {
+    !pending && age.is_none_or(|age| age >= Duration::from_secs(15))
 }
 
 /// The app a preview shows, as media sessions name it.
@@ -151,6 +157,14 @@ pub fn start(proxy: EventLoopProxy<UserEvent>) -> Sender<Request> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_events_invalidate_the_cache_and_wait_for_an_inflight_query() {
+        assert!(refresh_due(false, None));
+        assert!(!refresh_due(false, Some(Duration::from_secs(1))));
+        assert!(!refresh_due(true, None));
+        assert!(refresh_due(false, Some(Duration::from_secs(15))));
+    }
 
     #[test]
     fn spotify_sessions_match_without_targeting_the_current_browser_tab() {
