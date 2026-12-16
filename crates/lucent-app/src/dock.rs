@@ -76,6 +76,11 @@ const VOL_SHOWN: f32 = 1.4;
 /// The app-name label's gap above the capsule (clears the magnified icon and the glass bulge).
 const LABEL_GAP: f32 = 12.0;
 const ATTENTION_HALF_PERIOD: Duration = Duration::from_millis(500);
+/// « Bounce »: a jump, a small hop and a pause (s), this many times, then the icon rests until the app asks again.
+const BOUNCE_JUMP: f32 = 0.42;
+const BOUNCE_HOP: f32 = 0.22;
+const BOUNCE_CYCLE: f32 = 1.2;
+const BOUNCES: f32 = 3.0;
 
 /// Text shaping for layout; `lucent_render::Text` in the app, a stub in tests.
 pub trait Measure {
@@ -513,6 +518,8 @@ pub struct Dock {
     window_y: f32,
     attention_apps: HashSet<String>,
     attention_phase: Option<(bool, Instant)>,
+    /// « Bounce »: when each app asking for attention started to jump.
+    attention_starts: HashMap<String, Instant>,
     /// A second command an action asked for (Â« Ã‰pingler au dock et au menu DÃ©marrer Â»).
     pub pending_cmd: Option<Command>,
     /// Widget side effects chosen in the dock's own menu (hidden icons, Start power): sent with the next frame.
@@ -683,6 +690,7 @@ impl Dock {
             window_y: 0.0,
             attention_apps: HashSet::new(),
             attention_phase: None,
+            attention_starts: HashMap::new(),
             pending_cmd: None,
             pending_acts: Vec::new(),
             fold: None,
@@ -1426,7 +1434,37 @@ impl Dock {
             return false;
         }
         self.attention_apps = apps;
+        // Each app has its own jumps: a new one does not start the others again.
+        self.attention_starts.retain(|id, _| self.attention_apps.contains(id));
         true
+    }
+
+    /// « Bounce »: how high (CSS px) each icon asking for attention is now, and when to draw again.
+    fn attention_lifts(&mut self, now: Instant, slots: &[(usize, f32, f32)]) -> (HashMap<String, f32>, Option<f32>) {
+        let (mut lifts, mut wake) = (HashMap::new(), None::<f32>);
+        if !self.settings.app_attention_flash || self.attention_apps.is_empty() || self.slide_target != 0.0 {
+            return (lifts, None);
+        }
+        let height = self.size.icon * 0.42;
+        let arc = |u: f32| 4.0 * u * (1.0 - u);
+        for app in slots.iter().filter_map(|&(i, _, _)| self.apps.get(i)).filter(|a| self.attention_apps.contains(&a.id)) {
+            let start = *self.attention_starts.entry(app.id.clone()).or_insert(now);
+            let elapsed = now.saturating_duration_since(start).as_secs_f32();
+            if elapsed >= BOUNCE_CYCLE * BOUNCES {
+                continue;
+            }
+            let t = elapsed % BOUNCE_CYCLE;
+            let (lift, next) = if t < BOUNCE_JUMP {
+                (height * arc(t / BOUNCE_JUMP), 1.0 / 60.0)
+            } else if t < BOUNCE_JUMP + BOUNCE_HOP {
+                (height * 0.28 * arc((t - BOUNCE_JUMP) / BOUNCE_HOP), 1.0 / 60.0)
+            } else {
+                (0.0, BOUNCE_CYCLE - t)
+            };
+            lifts.insert(app.id.clone(), lift);
+            wake = Some(wake.map_or(next, |w| w.min(next)));
+        }
+        (lifts, wake)
     }
 
     fn attention_frame(&mut self, now: Instant, slots: &[(usize, f32, f32)]) -> (f32, Option<f32>) {
@@ -1906,7 +1944,15 @@ impl Dock {
         let (cx, cy) = (self.cursor.0 - pill[0], self.cursor.1 - pill[1]);
         let over = in_capsule(pill, self.radius(), self.cursor);
         let slots: Vec<(usize, f32, f32)> = self.layout.slots();
-        let (attention_opacity, attention_wake) = self.attention_frame(Instant::now(), &slots);
+        // With Windows' animation effects off, « bounce » flashes instead of moving.
+        let bounce = self.settings.app_attention_style == "bounce" && !crate::motion::reduced();
+        let (attention_lifts, attention_opacity, attention_wake) = if bounce {
+            let (lifts, wake) = self.attention_lifts(Instant::now(), &slots);
+            (lifts, 1.0, wake)
+        } else {
+            let (opacity, wake) = self.attention_frame(Instant::now(), &slots);
+            (HashMap::new(), opacity, wake)
+        };
         let strip: Vec<(f32, f32)> = slots.iter().map(|&(i, _, w)| (pill[2] / 2.0 + self.pos.get(&self.key(Node::App(i))).copied().unwrap_or(0.0) - w / 2.0, w)).collect();
         let bulge = if self.settings.glass_bulge { magnify::GLASS_BULGE } else { 0.0 };
         let cap = magnify::max_icon_scale(self.size.height / 2.0, self.size.icon / 2.0, 0.0, self.size.height, bulge, magnify::MAG_LIFT);
@@ -2040,10 +2086,10 @@ impl Dock {
             Some((x, w)) => {
                 let pill = self.pill();
                 let (r, from) = ([x, pill[1] - 200.0, w, pill[3] + 400.0], (p.quads.len(), p.texts.len()));
-                p.clipped(r, |p| self.paint_apps(p, m, &slots, hovered.as_ref(), attention_opacity));
+                p.clipped(r, |p| self.paint_apps(p, m, &slots, hovered.as_ref(), attention_opacity, &attention_lifts));
                 p.fade_ends(m, from, r, self.fades(0));
             }
-            None => self.paint_apps(&mut p, m, &slots, hovered.as_ref(), attention_opacity),
+            None => self.paint_apps(&mut p, m, &slots, hovered.as_ref(), attention_opacity, &attention_lifts),
         }
         self.paint_end(&mut p, m, hovered.as_ref());
         // Widget tiles: their slot, the card height centred in the capsule.
@@ -2271,7 +2317,7 @@ impl Dock {
         }
     }
 
-    fn paint_apps(&self, p: &mut Painter, m: &mut dyn Measure, slots: &[(usize, f32, f32)], hovered: Option<&Key>, attention_opacity: f32) {
+    fn paint_apps(&self, p: &mut Painter, m: &mut dyn Measure, slots: &[(usize, f32, f32)], hovered: Option<&Key>, attention_opacity: f32, attention_lifts: &HashMap<String, f32>) {
         let t = &self.theme;
         let pill = self.pill();
         let pill_cy = pill[1] + pill[3] / 2.0;
@@ -2290,7 +2336,9 @@ impl Dock {
                 quads.push(Quad::new(r[0], r[1], r[2], r[3], t.card_hover).radius(12.0).scaled(press).opacity(a));
             }
             let size = self.size.icon * mo.scale * press;
-            let (icx, icy) = (r[0] + r[2] / 2.0, if self.top() { pill_cy - mo.lift } else { pill_cy + mo.lift });
+            // `lift` is negative away from the screen edge; a jump adds to it.
+            let lift = mo.lift - attention_lifts.get(&app.id).copied().unwrap_or(0.0);
+            let (icx, icy) = (r[0] + r[2] / 2.0, if self.top() { pill_cy - lift } else { pill_cy + lift });
             let all_min = !app.windows.is_empty() && app.windows.iter().all(|w| w.is_minimized);
             let glyph_alpha = if self.attention_apps.contains(&app.id) { a * attention_opacity } else { a };
             let icon = Quad::new(icx - size / 2.0, icy - size / 2.0, size, size, [0.0; 4]).opacity(glyph_alpha * if all_min && self.settings.dim_minimized { self.settings.minimized_opacity as f32 } else { 1.0 });
@@ -3975,6 +4023,29 @@ mod tests {
         assert_eq!(anchor_fraction(0.0, 10.0, 200.0, 250.0), 0.5);
         assert_eq!(anchored_position(650.0, 250.0, 1.0), 400.0);
         assert_eq!(anchored_position(200.0, 250.0, 1.0), 0.0);
+    }
+
+    #[test]
+    fn a_bouncing_icon_jumps_three_times_then_rests() {
+        let mut d = dock(Lang::En);
+        d.settings.app_attention_flash = true;
+        let slots = d.layout.slots();
+        let now = Instant::now();
+        let at = |s: f32| now + Duration::from_secs_f32(s);
+        d.set_attention_apps(HashSet::from(["a".to_string()]));
+        assert_eq!(d.attention_lifts(now, &slots).0["a"], 0.0);
+        assert!(d.attention_lifts(at(BOUNCE_JUMP / 2.0), &slots).0["a"] > d.size.icon * 0.4);
+        let (lifts, wake) = d.attention_lifts(at(1.0), &slots);
+        assert_eq!(lifts["a"], 0.0);
+        assert!(wake.is_some_and(|w| w > 0.1), "nothing is drawn during the pause");
+        let (lifts, wake) = d.attention_lifts(at(BOUNCE_CYCLE * BOUNCES + 0.1), &slots);
+        assert!(lifts.is_empty() && wake.is_none(), "at rest, though the app still asks");
+        // Another app asking does not start this one again; asking anew does.
+        d.set_attention_apps(HashSet::from(["a".to_string(), "absent".to_string()]));
+        assert!(d.attention_lifts(at(5.0), &slots).0.is_empty());
+        d.set_attention_apps(HashSet::new());
+        d.set_attention_apps(HashSet::from(["a".to_string()]));
+        assert!(d.attention_lifts(at(6.0), &slots).1.is_some());
     }
 
     #[test]
