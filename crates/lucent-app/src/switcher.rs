@@ -86,6 +86,7 @@ pub fn opening(key: AltKey) -> Option<Vec<Win>> {
     let fg = foreground();
     let wins = apps_enum::list_apps()
         .into_iter()
+        .flat_map(apps_enum::AppEntry::into_members)
         .flat_map(|a| a.windows.into_iter().map(move |w| Win { active: w.hwnd == fg, hwnd: w.hwnd, title: w.title, icon: a.icon_key.clone(), minimized: w.is_minimized }))
         .collect();
     Some(by_recent(wins, &RECENT.lock()))

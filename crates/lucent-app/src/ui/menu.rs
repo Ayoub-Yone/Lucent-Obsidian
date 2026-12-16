@@ -15,6 +15,12 @@ pub enum Action {
     EndTask,
     Pin,
     Unpin,
+    /// Choose a second launcher on the dock to start a group.
+    CreateGroup,
+    RenameGroup,
+    Ungroup,
+    /// Return a group member to the dock as an individual pin.
+    RemoveFromGroup,
     /// The widget picker.
     AddWidgets,
     Settings,
@@ -86,6 +92,8 @@ pub struct Entry {
 pub enum Target {
     /// An app, by dock id.
     App(String),
+    Group(String),
+    Member { group: String, app: String },
     /// A widget tile, by its index on this dock.
     Widget(usize),
     /// The Start button.
@@ -123,6 +131,10 @@ impl Action {
             Action::EndTask => "circle-x",
             Action::Pin | Action::PinStart | Action::PinBoth => "pin",
             Action::Unpin | Action::UnpinStart => "pin-off",
+            Action::CreateGroup => "layers",
+            Action::RenameGroup => return None,
+            Action::Ungroup => "layout-grid",
+            Action::RemoveFromGroup => "external-link",
             Action::AddWidgets => "layout-grid",
             Action::Settings => "settings",
             Action::Quit => "power",
@@ -188,9 +200,21 @@ pub fn app_entries_with(lang: Lang, windows: usize, can_launch: bool, pinned: bo
         None => {}
     }
     if can_launch {
+        e.push(entry(Action::CreateGroup, i18n::ui(lang, "groups.createAppGroup"), '\u{E81E}', true, false));
         e.push(entry(Action::Uninstall, i18n::ui(lang, "apps.uninstall"), '', true, true));
     }
     e
+}
+
+pub fn group_entries(lang: Lang) -> Vec<Entry> {
+    vec![
+        entry(Action::RenameGroup, i18n::ui(lang, "groups.rename"), '\u{E70F}', true, false),
+        entry(Action::Ungroup, i18n::ui(lang, "groups.ungroup"), '\u{E81E}', true, false),
+    ]
+}
+
+pub fn member_entries(lang: Lang) -> Vec<Entry> {
+    vec![entry(Action::RemoveFromGroup, i18n::ui(lang, "groups.remove"), '\u{E8A7}', true, false)]
 }
 
 /// On a widget (Lucent's « Retirer Cadre image » menu): remove it, then the bar's own entries.
@@ -268,7 +292,12 @@ impl Menu {
         let w = (2.0 * ROW_INSET + LABEL_X + label_w + 8.0).max(MIN_W).min(bounds.0 - 16.0);
         // The edge choices share one row of four cells (icons only).
         let joined = |i: usize| i > 0 && entries[i].action.is_edge() && entries[i - 1].action.is_edge();
-        let h = 2.0 * PAD_Y + entries.iter().enumerate().filter(|&(i, _)| !joined(i)).map(|(_, e)| ROW_H + if e.separator_before { SEP_H } else { 0.0 }).sum::<f32>();
+        // A pinned running app can have a long menu. Keep the final actions on screen.
+        let visible = entries.iter().enumerate().filter(|&(i, _)| !joined(i));
+        let count = visible.clone().count() as f32;
+        let fixed = 2.0 * PAD_Y + visible.filter(|(_, e)| e.separator_before).count() as f32 * SEP_H;
+        let row_h = ((bounds.1 - 16.0 - fixed) / count.max(1.0)).floor().clamp(16.0, ROW_H);
+        let h = fixed + count * row_h;
         let x = if rtl { anchor.0 - w } else { anchor.0 };
         let left = x.min(bounds.0 - w - 8.0).max(8.0);
         let top = if below { (anchor.1 + 4.0).min(bounds.1 - h - 8.0).max(8.0) } else { (anchor.1 - h - 4.0).max(8.0) };
@@ -278,15 +307,15 @@ impl Menu {
         for (i, e) in entries.iter().enumerate() {
             if joined(i) {
                 let prev: [f32; 4] = rows[i - 1];
-                rows.push([prev[0] + cell, prev[1], cell, ROW_H]);
+                rows.push([prev[0] + cell, prev[1], cell, row_h]);
                 continue;
             }
             if e.separator_before {
                 seps.push([left + 8.0, y + 4.0, w - 16.0, 1.0]);
                 y += SEP_H;
             }
-            rows.push([left + ROW_INSET, y, if e.action.is_edge() { cell } else { w - 2.0 * ROW_INSET }, ROW_H]);
-            y += ROW_H;
+            rows.push([left + ROW_INSET, y, if e.action.is_edge() { cell } else { w - 2.0 * ROW_INSET }, row_h]);
+            y += row_h;
         }
         Menu { target, entries, rect: [left, top, w, h], rows, seps, hover: None }
     }
@@ -324,13 +353,43 @@ mod tests {
     #[test]
     fn app_menus_follow_the_app_state() {
         let actions = |e: Vec<Entry>| e.iter().map(|e| e.action).collect::<Vec<_>>();
-        assert_eq!(actions(app_entries(Lang::En, 0, true, false)), [Action::Open, Action::RunAsAdmin, Action::Pin, Action::Uninstall]);
-        assert_eq!(actions(app_entries(Lang::En, 2, true, true)), [Action::NewWindow, Action::RunAsAdmin, Action::Close, Action::EndTask, Action::Unpin, Action::Uninstall]);
+        assert_eq!(actions(app_entries(Lang::En, 0, true, false)), [Action::Open, Action::RunAsAdmin, Action::Pin, Action::CreateGroup, Action::Uninstall]);
+        assert_eq!(actions(app_entries(Lang::En, 2, true, true)), [Action::NewWindow, Action::RunAsAdmin, Action::Close, Action::EndTask, Action::Unpin, Action::CreateGroup, Action::Uninstall]);
         assert_eq!(app_entries(Lang::En, 2, true, true)[2].label, "Close all windows");
         assert_eq!(app_entries(Lang::Fr, 0, true, false)[0].label, "Ouvrir");
         // Nothing can start it again (web app with no Start entry): Open and Pin are greyed out.
         assert!(app_entries(Lang::En, 0, false, false).iter().all(|e| !e.enabled));
-        assert_eq!(dock_entries(Lang::Ar)[4].label, "استعادة شريط المهام والخروج");
+        assert_eq!(dock_entries(Lang::Ar).last().unwrap().label, "استعادة شريط المهام والخروج");
+    }
+
+    #[test]
+    fn groups_and_members_offer_distinct_management_actions() {
+        let group = group_entries(Lang::De);
+        assert_eq!((group[0].action, group[0].label), (Action::RenameGroup, "Gruppe umbenennen"));
+        assert_eq!((group[1].action, group[1].label), (Action::Ungroup, "Gruppe auflösen"));
+        let member = member_entries(Lang::De);
+        assert_eq!((member[0].action, member[0].label), (Action::RemoveFromGroup, "Aus Gruppe entfernen"));
+        assert!(app_entries(Lang::De, 1, false, false).iter().all(|e| e.action != Action::CreateGroup));
+    }
+
+    #[test]
+    fn create_group_is_reachable_in_a_full_app_menu_on_either_edge() {
+        for below in [true, false] {
+            let mut entries = app_entries_with(Lang::De, 2, true, false, Some(false));
+            // Dock::open_menu inserts both icon actions when a custom icon is set.
+            let at = entries.iter().position(|e| e.action == Action::Uninstall).unwrap();
+            entries.splice(at..at, [
+                entry(Action::AppIcon, "Change icon…", '\u{EB9F}', true, true),
+                entry(Action::AppIconReset, "Original icon", '\u{E7A7}', true, false),
+            ]);
+            let anchor = (210.0, if below { 40.0 } else { 230.0 });
+            let m = Menu::placed(Target::App("test".into()), entries, 270.0, anchor, (420.0, 270.0), false, below);
+            assert!(m.rect[1] >= 8.0 && m.rect[1] + m.rect[3] <= 270.0 - 8.0);
+            let i = m.entries.iter().position(|e| e.action == Action::CreateGroup).unwrap();
+            assert_eq!(m.entries[i].label, "App-Gruppe erstellen");
+            let [x, y, w, h] = m.rows[i];
+            assert_eq!(m.row_at((x + w / 2.0, y + h / 2.0)), Some(i));
+        }
     }
 
     #[test]

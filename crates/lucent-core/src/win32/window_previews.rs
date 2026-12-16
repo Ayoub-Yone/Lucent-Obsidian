@@ -140,7 +140,7 @@ fn capture(hwnd: HWND) -> Option<String> {
 
 /// Every open window of the dock entry `app_id`, with a fresh thumbnail each.
 pub fn previews(app_id: &str) -> Vec<WindowPreview> {
-    let Some(app) = apps_enum::list_apps().into_iter().find(|a| a.id == app_id) else { return Vec::new() };
+    let Some(app) = apps_enum::list_apps().into_iter().flat_map(apps_enum::AppEntry::into_members).find(|a| a.id == app_id) else { return Vec::new() };
     app.windows
         .into_iter()
         .map(|w| WindowPreview {
@@ -197,7 +197,7 @@ pub fn fit_in(boxed: RECT, src_w: i32, src_h: i32) -> RECT {
 /// inside the window `dest`; its other live thumbnails are removed. An empty list removes them all.
 pub fn set_live(dest: isize, scale: f64, mut items: Vec<(i64, [f64; 4])>) -> Result<(), String> {
     if !items.is_empty() {
-        let listed_now: Vec<i64> = apps_enum::list_apps().iter().flat_map(|a| a.windows.iter().map(|w| w.hwnd)).collect();
+        let listed_now: Vec<i64> = apps_enum::list_apps().iter().flat_map(apps_enum::AppEntry::members).flat_map(|a| a.windows.iter().map(|w| w.hwnd)).collect();
         items.retain(|(h, _)| listed_now.contains(h));
     }
     show_live(dest, scale, items)
