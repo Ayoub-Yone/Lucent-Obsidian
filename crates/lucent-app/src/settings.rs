@@ -1016,6 +1016,14 @@ fn build() -> Table {
     b.row(K("settings.desktopDoubleClickIcons"), None, toggle!(desktop_double_click_icons));
     b.row(K("settings.dockSnap"), None, toggle!(dock_snap));
     b.row(K("settings.appAttentionFlash"), None, toggle!(app_attention_flash));
+    b.row(
+        K("settings.attentionStyle"),
+        None,
+        seg(&["flash", "bounce"], |s| s.app_attention_style.clone(), |s, v| s.app_attention_style = v.into(), |l, v| {
+            tr(l, if v == "bounce" { "settings.attentionBounce" } else { "settings.attentionFlash" }).into()
+        }),
+    )
+    .show = |s| s.app_attention_flash;
     b.row(K("settings.desktopOnly"), Some("settings.desktopOnlyHint"), toggle!(desktop_only));
     b.row(
         K("settings.windowOverlap"),

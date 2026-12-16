@@ -247,6 +247,8 @@ pub struct Settings {
     pub dock_snap: bool,
     pub floating_dock_anchor: Option<DockAnchor>,
     pub app_attention_flash: bool,
+    /// What the icon does then: « flash » or « bounce ».
+    pub app_attention_style: String,
     pub monitor: Option<String>,
     /// The screen was picked in Settings › Dock: the dock stays there instead of following the cursor to another
     /// screen's edge (auto-hide then reacts on that screen only). Off: it follows, as before.
@@ -459,6 +461,7 @@ impl Default for Settings {
             dock_snap: true,
             floating_dock_anchor: None,
             app_attention_flash: false,
+            app_attention_style: "flash".into(),
             monitor: None,
             monitor_pinned: false,
             app_preview_controls: true,
@@ -687,6 +690,9 @@ impl Settings {
                 });
         if !valid_tray {
             settings.tray_icon_size = "medium".into();
+        }
+        if settings.app_attention_style != "bounce" {
+            settings.app_attention_style = "flash".into();
         }
         if !matches!(settings.auto_hide_style.as_str(), "fade" | "scale") {
             settings.auto_hide_style = "slide".into();
