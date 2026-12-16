@@ -12,6 +12,8 @@ use lucent_core::win32::media_smtc::MediaCommand;
 use lucent_render::Quad;
 use serde_json::{Value, json};
 
+use super::glass::{Clock, Spring};
+use super::transport::{Backdrop, Strip, Transport};
 use super::audio::{Pending, resolve, wheel_step};
 use super::data::{flag, num, text};
 use super::format;
@@ -39,7 +41,7 @@ fn hash_key(prefix: &str, s: &str) -> String {
 pub(crate) use lucent_core::win32::meter::{exe_key, same_app};
 
 /// The source app's display name from its AUMID (`sourceName`).
-fn source_name(aumid: &str) -> String {
+pub(super) fn source_name(aumid: &str) -> String {
     // The players people use most, by name (Deezer's AUMID ends in « Music », browsers in their exe).
     let low = aumid.to_ascii_lowercase();
     for (needle, name) in [("liner", "Liner"), ("spotifast", "Spotifast"), ("spotify", "Spotify"), ("deezer", "Deezer"), ("zunemusic", "Media Player"), ("msedge", "Edge"), ("chrome", "Chrome"), ("firefox", "Firefox"), ("opera", "Opera"), ("brave", "Brave")] {
@@ -52,17 +54,6 @@ fn source_name(aumid: &str) -> String {
     let name = base.split(['.', '_']).filter(|s| !s.is_empty()).last().unwrap_or("");
     let mut c = name.chars();
     c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
-}
-
-/// Small « open the app that plays » button in the corner `b` (bar tile, floating player).
-pub(crate) fn open_source(ui: &mut Ui, b: [f32; 4], m: &Value, color: lucent_render::Rgba) {
-    let aumid = text(m, "sourceApp");
-    if aumid.is_empty() {
-        return;
-    }
-    if ui.icon_button(b, '\u{E8A7}', 10.0, color, None) {
-        ui.act(Act::ShowPlayer(aumid.to_string()));
-    }
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -78,16 +69,63 @@ pub(crate) fn live_position(m: &Value, now: i64) -> i64 {
     (num(m, "positionMs").unwrap_or(0.0) as i64 + elapsed).min(dur)
 }
 
+/// Keep cache keys only. Reusing an atlas slot after eviction would show an unrelated cover.
+#[derive(Default)]
+struct CoverChange {
+    current: String,
+    previous: String,
+    since: Option<Instant>,
+}
+
+impl CoverChange {
+    fn update(&mut self, ui: &mut Ui, key: &str) -> f32 {
+        if self.current != key && ui.cx.pictures.peek(key).is_some() {
+            self.previous = std::mem::replace(&mut self.current, key.into());
+            self.since = (!self.previous.is_empty()).then(Instant::now);
+        }
+        let Some(at) = self.since else { return 1.0 };
+        let t = (at.elapsed().as_secs_f32() / 0.36).min(1.0);
+        if t >= 1.0 || crate::motion::reduced() {
+            self.since = None;
+            self.previous.clear();
+            return 1.0;
+        }
+        ui.moving = true;
+        t * t * (3.0 - 2.0 * t)
+    }
+}
+
+#[derive(Default)]
+struct SeekMotion {
+    lift: Spring,
+    clock: Clock,
+}
+
+fn track_id(m: &Value) -> u64 {
+    let mut h = DefaultHasher::new();
+    (text(m, "sourceApp"), text(m, "title"), text(m, "artist"), num(m, "durationMs").unwrap_or(0.0) as i64).hash(&mut h);
+    h.finish()
+}
+
 #[derive(Default)]
 pub(crate) struct Media {
+    cover: CoverChange,
     /// A seek the player has not reported back yet: (target ms, when, the report it answered).
-    held: Option<(i64, Instant, i64)>,
+    held: Option<(i64, Instant, i64, u64)>,
     last_wheel: Option<Instant>,
     /// The source app's volume after the last wheel notch, and the badge's deadline.
     app_volume: Option<(u32, Pending)>,
     badge_until: Option<Instant>,
     /// The track lyrics were last asked for (`lyrics_key`).
     asked: String,
+    compact: Transport,
+    large: Transport,
+    tile_seek: SeekMotion,
+    panel_seek: SeekMotion,
+    seek_track: Option<u64>,
+    art_scale: Option<Spring>,
+    art_clock: Clock,
+    opening: Option<Instant>,
 }
 
 impl Media {
@@ -97,7 +135,7 @@ impl Media {
         let playing = text(m, "status") == "Playing";
         let dur = num(m, "durationMs").unwrap_or(0.0) as i64;
         match self.held {
-            Some((ms, at, rep)) if rep == reported && at.elapsed().as_millis() < 2500 => {
+            Some((ms, at, rep, track)) if rep == reported && track == track_id(m) && at.elapsed().as_millis() < 2500 => {
                 (ms + if playing { at.elapsed().as_millis() as i64 } else { 0 }).min(dur)
             }
             _ => {
@@ -107,30 +145,73 @@ impl Media {
         }
     }
 
-    /// The seek bar along `r`: a click seeks there (never mirrored).
-    fn seek_bar(&mut self, ui: &mut Ui, r: [f32; 4], m: &Value) {
+    /// Scrub locally. Only a left release belonging to this bar may send a seek.
+    fn seek_bar(&mut self, ui: &mut Ui, r: [f32; 4], m: &Value, ink: lucent_render::Rgba) -> (i64, bool) {
+        use crate::dock::Button;
+        use super::ui::inside;
         let dur = num(m, "durationMs").unwrap_or(0.0) as i64;
         let pos = self.position(m);
+        if r[2] <= 0.0 || dur <= 0 { return (pos, false); }
         let hit = [r[0], r[1] - 5.0, r[2], r[3] + 8.0];
-        // Pressed on the bar, the pointer is the bar's: the card / dock never moves with it. Scrubs while held, seeks
-        // on release.
         let id = ui.id(0x5ee6);
-        if ui.enabled && ui.input.press.is_some_and(|(x, y, b)| b == crate::dock::Button::Left && crate::widgets::ui::inside(hit, (x, y))) {
-            ui.input.active = Some(id);
+        let enabled = ui.enabled && flag(m, "canSeek");
+        if ui.input.active == Some(id) && (!enabled || self.seek_track != Some(track_id(m))) {
+            ui.input.active = None;
+            self.seek_track = None;
         }
-        let scrub = (ui.input.active == Some(id)).then(|| ((ui.input.cursor.0 - r[0]) / r[2]).clamp(0.0, 1.0));
-        if let Some(frac) = scrub {
-            if ui.input.down {
-                ui.moving = true;
-            } else {
-                let target = (frac as f64 * dur as f64) as i64;
-                self.held = Some((target, Instant::now(), num(m, "positionAt").unwrap_or(0.0) as i64));
-                ui.act(Act::Seek(target));
+        if enabled && ui.input.active.is_none() && ui.input.press.is_some_and(|(x, y, b)| b == Button::Left && inside(hit, (x, y))) {
+            self.seek_track = Some(track_id(m));
+            ui.input.active = Some(id);
+            ui.input.press_at = None;
+        }
+        let captured = ui.input.active == Some(id);
+        let hot = enabled && ui.hovered(hit);
+        let mut shown = pos;
+        if captured && enabled {
+            let frac = ((ui.input.cursor.0 - r[0]) / r[2]).clamp(0.0, 1.0);
+            shown = (frac as f64 * dur as f64).round() as i64;
+        }
+        let focused = enabled && ui.named_slider(hit, ui.cx.t("media.seek"), (shown as f32 / dur as f32).clamp(0.0, 1.0));
+        let step = focused && !captured && ui.input.kb_step != 0.0;
+        if step {
+            shown = (shown + (ui.input.kb_step.signum() * 5000.0) as i64).clamp(0, dur);
+        }
+        if step || (captured && matches!(ui.input.release, Some((_, _, Button::Left)))) {
+            self.seek_track = None;
+            self.held = Some((shown, Instant::now(), num(m, "positionAt").unwrap_or(0.0) as i64, track_id(m)));
+            ui.act(Act::Seek(shown));
+        }
+        let active = captured && enabled && ui.input.down;
+        let motion = if r[3] < 4.0 { &mut self.tile_seek } else { &mut self.panel_seek };
+        let dt = motion.clock.tick();
+        let reduced = crate::motion::reduced();
+        ui.moving |= motion.lift.follow(if active { 1.0 } else if hot { 0.4 } else { 0.0 }, dt, 37.0, 0.78, reduced);
+        let lift = motion.lift.value.clamp(0.0, 1.08);
+        let frac = (shown as f32 / dur as f32).clamp(0.0, 1.0);
+        let cy = r[1] + r[3] * 0.5;
+        let h = r[3] + lift * if r[3] >= 4.0 { 3.0 } else { 1.0 };
+        let track = Quad::new(r[0], cy - h * 0.5, r[2], h, with_alpha(ink, 0.21)).radius(h * 0.5);
+        ui.quad(track);
+        let fill = ui.media_ink(ink);
+        if frac > 0.0 {
+            ui.quad(Quad::new(r[0], cy - h * 0.5, (r[2] * frac).max(h), h, fill).radius(h * 0.5));
+        }
+        if enabled {
+            let compact = r[3] < 4.0;
+            let d = if compact { 4.0 + lift * 4.0 } else { 7.0 + lift * 10.0 };
+            let w = d * (1.0 + 0.53 * lift);
+            let x = r[0] + (r[2] * frac - 0.5 * w).clamp(0.0, (r[2] - w).max(0.0));
+            let lens = [x, cy - d * 0.5, w, d];
+            let base = Quad::new(x, lens[1], w, d, ink).radius(d * 0.5);
+            ui.quad(Quad::new(x, lens[1] + 1.0, w, d, [0.0, 0.0, 0.0, 0.27]).radius(d * 0.5).soft(1.5));
+            ui.quad(base.opacity(1.0 - 0.86 * lift.min(1.0)));
+            if lift > 0.01 {
+                let mut params = super::glass::ButtonLens::default().params(0.0, super::glass::glass_light(lens, ui.input.cursor, hot), 0.0);
+                params.presence = lift;
+                ui.quad(Quad::new(x, lens[1], w, d, with_alpha(ink, 0.38)).liquid_lens(params, None));
             }
         }
-        let frac = scrub.unwrap_or(if dur > 0 { pos as f32 / dur as f32 } else { 0.0 });
-        let accent = ui.t().accent;
-        ui.progress_ltr(r, frac, accent);
+        (shown, captured || ui.hovered(hit))
     }
 
     /// Wheel over the tile: the source app's own mixer volume, with a short « Spotify 45% » badge.
@@ -196,57 +277,79 @@ impl Media {
         ui.label_ltr(&label, small, 600, b[0], b[2], b[1] + b[3] / 2.0, Align::Center, theme.text);
     }
 
-    /// Prev / play / next, left to right whatever the language, the group at the reading end. `reserve` is the room
-    /// kept past the group for the open-app button. True: one was hit.
-    fn transport(&mut self, ui: &mut Ui, r: [f32; 4], m: &Value, full: bool, on_cover: bool, reserve: f32) -> bool {
+    /// Tint the panel without replacing the live desktop. Crossfade the old picture as the new one arrives.
+    pub(crate) fn wash(&mut self, ui: &mut Ui, r: [f32; 4], radius: f32, key: &str, src: &str, opacity: f32) -> bool {
+        if src.is_empty() { return false; }
+        let mix = self.cover.update(ui, key);
+        let alpha = ui.alpha;
+        if mix < 1.0 && ui.cx.pictures.peek(&self.cover.previous).is_some() {
+            ui.alpha = alpha * opacity * (1.0 - mix);
+            ui.picture_blurred(&self.cover.previous, "", r, radius, 4.0);
+        }
+        ui.alpha = alpha * opacity * mix;
+        let ready = ui.picture_blurred(key, src, r, radius, 4.0);
+        ui.alpha = alpha;
+        if ready {
+            let tint = |a| [0.026, 0.030, 0.050, a];
+            let white = |a| [1.0, 1.0, 1.0, a];
+            let dark = if opacity < 0.4 { 0.42 } else { 1.0 };
+            ui.quad(Quad::new(r[0], r[1], r[2], r[3], [0.0; 4]).radius(radius)
+                .ramp(0.0, [0.0, 0.49, 1.0], [tint(0.42 * dark), tint(0.56 * dark), tint(0.61 * dark)])
+                .border_ramp(1.0, [white(0.25), white(0.07), white(0.11)]));
+            let x = if ui.rtl() { 0.84 } else { 0.16 };
+            ui.quad(Quad::new(r[0], r[1], r[2], r[3], white(0.065)).radius(radius)
+                .liquid_light([x, 0.03], 1.15, white(0.22), tint(0.18)));
+        }
+        ready
+    }
+
+    pub(crate) fn begin_expand(&mut self) {
+        self.opening = Some(Instant::now());
+    }
+
+    /// Animate from the current scale when playback reverses mid-transition.
+    pub(crate) fn art_scale(&mut self, ui: &mut Ui, m: &Value, large: bool) -> f32 {
         let playing = text(m, "status") == "Playing";
-        let cy = r[1] + r[3] / 2.0;
-        let (small_b, play_b, gap, end) = controls(r[3]);
-        let w = if full { small_b * 2.0 + play_b + gap * 2.0 } else { play_b };
-        let x0 = ui.at(r, r[2] - end - reserve - w, w);
-        let ink = if on_cover { [1.0; 4] } else { ui.t().text };
-        let faint = with_alpha(ink, 0.3);
-        let mut hit = false;
-        let mut x = x0;
-        if full {
-            let can = flag(m, "canPrevious");
-            if ui.icon_button([x, cy - small_b / 2.0, small_b, small_b], glyph::PREV, small_b * 0.5, if can { ui.media_ink(ink) } else { faint }, None) && can {
-                ui.act(Act::Media(MediaCommand::Previous));
-                hit = true;
-            }
-            x += small_b + gap;
+        let target = playing as u8 as f32;
+        let scale = self.art_scale.get_or_insert_with(|| Spring::new(target));
+        ui.moving |= scale.follow(target, self.art_clock.tick(), 21.0, 0.74, crate::motion::reduced());
+        1.0 - (1.0 - scale.value) * if large { 0.13 } else { 0.09 }
+    }
+
+    fn artwork(&mut self, ui: &mut Ui, m: &Value, key: &str, r: [f32; 4], radius: f32, ink: lucent_render::Rgba) {
+        let k = self.art_scale(ui, m, r[2] > 100.0);
+        let mix = self.cover.update(ui, key);
+        let side = r[2] * k * (1.0 - 0.065 * (std::f32::consts::PI * mix).sin());
+        let x = r[0] + (r[2] - side) * 0.5;
+        let y = r[1] + (r[3] - side) * 0.5;
+        let cover = text(m, "thumbnail");
+        let radius = radius.min(side * 0.5);
+        let rect = [x, y, side, side];
+        let blur = (side * 0.045).clamp(1.0, 10.0);
+        ui.quad(Quad::new(x + 1.0, y + blur * 0.7, side - 2.0, side, [0.0, 0.0, 0.0, 0.26]).radius(radius).soft(blur));
+        ui.quad(Quad::new(x, y, side, side, ui.t().card_hover).radius(radius));
+        let alpha = ui.alpha;
+        if mix < 1.0 && ui.cx.pictures.peek(&self.cover.previous).is_some() {
+            ui.picture(&self.cover.previous, "", rect, true, radius);
+            ui.alpha *= mix;
         }
-        // « Mode Legacy »: the 2.x play button, white on an accent disc.
-        let legacy = ui.cx.settings.legacy_mode;
-        if legacy {
-            let accent = ui.t().accent;
-            ui.quad(Quad::new(x, cy - play_b / 2.0, play_b, play_b, accent).radius(play_b / 2.0));
-        }
-        let play_ink = if legacy { [1.0; 4] } else { ui.media_ink(ink) };
-        if ui.icon_button([x, cy - play_b / 2.0, play_b, play_b], if playing { glyph::PAUSE } else { glyph::PLAY }, play_b * if legacy { 0.46 } else { 0.5 }, play_ink, None) {
-            ui.act(Act::Media(MediaCommand::TogglePlayPause));
-            hit = true;
-        }
-        x += play_b + gap;
-        if full {
-            let can = flag(m, "canNext");
-            if ui.icon_button([x, cy - small_b / 2.0, small_b, small_b], glyph::NEXT, small_b * 0.5, if can { ui.media_ink(ink) } else { faint }, None) && can {
-                ui.act(Act::Media(MediaCommand::Next));
-                hit = true;
-            }
-        }
-        hit
+        let loaded = !cover.is_empty() && ui.picture(key, cover, rect, true, radius);
+        ui.alpha = alpha;
+        if !loaded { ui.music_note(rect, ink); }
+        let white = |a| [1.0, 1.0, 1.0, a];
+        ui.quad(Quad::new(x, y, side, side, [0.0; 4]).radius(radius)
+            .border_ramp(1.0, [white(0.39), white(0.08), white(0.19)]));
+    }
+
+    pub(crate) fn compact_controls(&mut self, ui: &mut Ui, r: [f32; 4], m: &Value, full: bool, ink: lucent_render::Rgba, key: &str) -> Option<MediaCommand> {
+        let strip = Strip::edge(r, ui.rtl(), full, !text(m, "sourceApp").is_empty());
+        let cover = ui.cx.pictures.peek(key).map(|(layer, uv)| Backdrop { rect: r, layer, uv });
+        self.compact.draw(ui, strip, m, ink, cover)
     }
 }
 
-/// Transport sizes for a tile `h` px tall: small button, play button, gap, end margin. They follow the tile so the
-/// controls stay inside a short one — a 30 px bar makes a 24 px tile, where 24/28 px buttons touched the edges.
-fn controls(h: f32) -> (f32, f32, f32, f32) {
-    let play = (h * 0.74).clamp(14.0, 28.0);
-    let small = play * 0.86;
-    let gap = play * 0.28;
-    let end = (h * 0.21).min(8.0);
-    (small, play, gap, end)
+pub(crate) fn compact_width(r: [f32; 4], m: &Value) -> f32 {
+    Strip::edge(r, false, true, !text(m, "sourceApp").is_empty()).width
 }
 
 impl DockWidget for Media {
@@ -267,15 +370,18 @@ impl DockWidget for Media {
         // No card of its own: the window behind it (island backdrop, pinned glass) is the background.
         let card_click = ui.clicked(r);
         let pad = 14.0;
-        let side = 64.0;
-        let art = [ui.at(r, pad, side), r[1] + pad, side, side];
+        // The window resizes once. Move the artwork from the compact inset and reveal the controls in place.
+        let t = self.opening.map_or(1.0, |at| (at.elapsed().as_secs_f32() / 0.26).min(1.0));
+        let t = if crate::motion::reduced() { 1.0 } else { t };
+        if t < 1.0 { ui.moving = true; } else { self.opening = None; }
+        let enter = 1.0 - (1.0 - t).powi(3);
+        let side = 36.0 + 22.0 * enter;
+        let inset = 6.0 + (pad - 6.0) * enter;
+        let art = [ui.at(r, inset, side), r[1] + inset, side, side];
         let thumb = text(m, "thumbnail");
-        ui.quad(Quad::new(art[0], art[1], side, side, cx.theme.card_hover).radius(12.0));
-        // The floating player's own key: the one its small card already loaded.
-        if thumb.is_empty() || !ui.picture(&crate::island::cover_key(thumb), thumb, art, true, 12.0) {
-            ui.music_note(art, text_c);
-        }
-        let tx = pad + side + 12.0;
+        let key = crate::island::cover_key(thumb);
+        self.artwork(ui, m, &key, art, 12.0, text_c);
+        let tx = inset + side + 12.0;
         let tw = r[2] - tx - pad;
         let title = match text(m, "title") {
             "" => cx.t("media.notPlaying"),
@@ -285,39 +391,31 @@ impl DockWidget for Media {
             "" => source_name(text(m, "sourceApp")),
             a => a.to_string(),
         };
-        ui.label(title, 15.0, 700, ui.at(r, tx, tw), tw, art[1] + 20.0, Align::Start, text_c);
-        ui.label(&second, 12.0, 400, ui.at(r, tx, tw), tw, art[1] + 40.0, Align::Start, muted);
+        ui.label(title, 15.0, 700, ui.at(r, tx, tw), tw, art[1] + side * 0.5 - 9.0, Align::Start, text_c);
+        ui.label(&second, 12.0, 400, ui.at(r, tx, tw), tw, art[1] + side * 0.5 + 11.0, Align::Start, muted);
         // Seek bar with both times, then the transport centred under it.
-        let sy = art[1] + side + 14.0;
+        let sy = r[1] + 84.0;
+        let alpha = ui.alpha;
+        ui.alpha *= crate::smoothstep(0.05, 0.83, t);
         let seek = [r[0] + pad, sy, r[2] - 2.0 * pad, 4.0];
         let dur = num(m, "durationMs").unwrap_or(0.0);
+        let mut seeking = false;
         if dur > 0.0 {
-            self.seek_bar(ui, seek, m);
-            let pos = self.position(m);
+            let (pos, busy) = self.seek_bar(ui, seek, m, text_c);
+            seeking = busy;
             ui.label_ltr(&format::clock(pos as f64 / 1000.0), 10.5, 500, seek[0], seek[2], sy + 14.0, Align::Start, muted);
             ui.label_ltr(&format::clock(dur / 1000.0), 10.5, 500, seek[0], seek[2], sy + 14.0, Align::End, muted);
         }
         let ty = r[1] + r[3] - 26.0;
         let mid = r[0] + r[2] / 2.0;
-        let ink = ui.media_ink(text_c);
         let playing = text(m, "status") == "Playing";
-        let mut hit = false;
-        if ui.icon_button([mid - 66.0, ty - 16.0, 32.0, 32.0], glyph::PREV, 15.0, ink, None) {
-            ui.act(Act::Media(MediaCommand::Previous));
-            hit = true;
-        }
-        if ui.icon_button([mid - 20.0, ty - 20.0, 40.0, 40.0], if playing { glyph::PAUSE } else { glyph::PLAY }, 20.0, ink, None) {
-            ui.act(Act::Media(MediaCommand::TogglePlayPause));
-            hit = true;
-        }
-        if ui.icon_button([mid + 34.0, ty - 16.0, 32.0, 32.0], glyph::NEXT, 15.0, ink, None) {
-            ui.act(Act::Media(MediaCommand::Next));
-            hit = true;
-        }
+        let strip = Strip::center(mid, ty, 40.0, 34.0, 13.0);
+        let backing = ui.cx.pictures.peek(&key).map(|(layer, uv)| Backdrop { rect: r, layer, uv });
+        let hit = self.large.draw(ui, strip, m, text_c, backing).is_some() || strip.contains(ui.input.cursor);
+        ui.alpha = alpha;
         self.wheel(ui, r, m);
         self.badge(ui, r, m);
-        let on_seek = ui.hovered([seek[0], seek[1] - 8.0, seek[2], 20.0]);
-        if card_click && !hit && !on_seek {
+        if card_click && !hit && !seeking {
             ui.toggle_flyout = true;
         }
         if playing {
@@ -378,42 +476,42 @@ impl DockWidget for Media {
         let seek = full && flag(m, "canSeek") && num(m, "durationMs").unwrap_or(0.0) > 0.0;
         // Card first (the click lands on it unless a control took it).
         let card_click = ui.card(r, true);
+        let key = hash_key("cover", thumb);
+        let strip = Strip::edge(r, ui.rtl(), full, !text(m, "sourceApp").is_empty());
+        let show_art = r[2] - strip.width >= art_side + 59.0 || !full;
         let backdrop = ui.backdrop_cover && !thumb.is_empty();
-        let on_cover = backdrop || (!thumb.is_empty() && full && ui.picture(&hash_key("cover", thumb), thumb, r, true, cx.card_radius));
-        if on_cover && !backdrop {
-            // `.lb-cover-scrim`: keeps white text readable over any cover.
-            ui.quad(Quad::new(r[0], r[1], r[2], r[3], [0.0; 4]).radius(cx.card_radius).ramp(1.0, [0.0, 0.55, 1.0], [[0.0, 0.0, 0.0, 0.62], [0.0, 0.0, 0.0, 0.42], [0.0, 0.0, 0.0, 0.3]]));
-        } else {
-            ui.quad(Quad::new(art[0], art[1], art[2], art[3], cx.theme.card_hover).radius(inner_radius));
-            if thumb.is_empty() || !ui.picture(&hash_key("cover", thumb), thumb, art, true, inner_radius) {
-                ui.music_note(art, text_c);
+        let live = cx.theme.body == crate::ui::theme::Body::Live;
+        let on_cover = backdrop || (full && self.wash(ui, r, cx.card_radius, &key, thumb, if live { 0.50 } else { 0.90 }));
+        let (ink, ink2) = if on_cover { ([1.0; 4], [1.0, 1.0, 1.0, 0.80]) } else { (text_c, muted_c) };
+        let single = !full && r[2] < art_side + strip.width + 10.0;
+        if show_art {
+            let mut slot = art;
+            if single {
+                let d = (r[2] - strip.width - 6.0).clamp(0.0, art_side);
+                slot = [ui.at(r, 3.0, d), cy - d * 0.5, d, d];
             }
+            if slot[2] >= 12.0 { self.artwork(ui, m, &key, slot, inner_radius, ink); }
         }
-        let (ink, ink2) = if on_cover { ([1.0; 4], [1.0, 1.0, 1.0, 0.72]) } else { (text_c, muted_c) };
-        // Transport and the open-app button scale with the tile; the open button gets a slot of its own at the
-        // reading end instead of a corner box painted over the next button. It only shows under the pointer.
-        let (small_b, play_b, gap, end) = controls(r[3]);
-        let open_b = (small_b * 2.0 / 3.0).max(12.0);
-        let open_w = if text(m, "sourceApp").is_empty() { 0.0 } else { open_b + gap };
-        let corner = [ui.at(r, r[2] - end - open_b, open_b), cy - open_b / 2.0, open_b, open_b];
-        let hit = self.transport(ui, r, m, full, on_cover, open_w) | ui.hovered(corner);
-        if ui.hovered(r) {
-            open_source(ui, corner, m, ui.media_ink(ink));
+        let hit = self.compact_controls(ui, r, m, full, ink, &key).is_some() || strip.contains(ui.input.cursor);
+        if !full {
+            self.wheel(ui, r, m);
+            self.badge(ui, r, m);
+            if card_click && !hit { ui.toggle_flyout = true; }
+            return;
         }
-        let x = if on_cover { 12.0 } else { art_side + 12.0 };
-        let controls_w = (if full { small_b * 2.0 + play_b + gap * 2.0 } else { play_b }) + open_w;
-        let tw = end + controls_w + 4.0;
-        let w = (r[2] - x - tw).max(10.0);
+        let x = if show_art { art_side + 12.0 } else { 9.0 };
+        let w = (r[2] - x - strip.width - 5.0).max(0.0);
         let second = match text(m, "artist") {
             "" => source_name(text(m, "sourceApp")),
             a => a.to_string(),
         };
         let text_bottom = if seek { seek_y - (small * 0.18).max(1.0) } else { r[1] + r[3] };
-        let (title_cy, second_cy) = lines(font, small, true, text_bottom);
+        let two = text_bottom - r[1] - top_pad >= font + small + 1.0;
+        let (title_cy, second_cy) = lines(font, small, two, text_bottom);
         ui.label(text(m, "title"), font, 600, ui.at(r, x, w), w, title_cy, Align::Start, ink);
         // A wide tile shows the sung line in place of the artist (same LRCLIB lines as the floating player).
         let mut line = None;
-        if full && cx.settings.show_lyrics {
+        if two && cx.settings.show_lyrics {
             let key = lyrics_key(text(m, "artist"), text(m, "title"));
             if key != self.asked {
                 self.asked = key.clone();
@@ -446,6 +544,7 @@ impl DockWidget for Media {
             }
         }
         match line {
+            _ if !two => 0.0,
             Some((l, t, p)) => {
                 let full_w = ui.measure(&l, small, 700);
                 let x0 = ui.at(r, x, w);
@@ -478,13 +577,10 @@ impl DockWidget for Media {
             }
             None => ui.label(&second, small, 400, ui.at(r, x, w), w, second_cy, Align::Start, ink2),
         };
-        if seek {
-            let inset = cx.card_radius.min(14.0);
-            self.seek_bar(ui, [r[0] + inset, seek_y, r[2] - 2.0 * inset, bar_h], m);
-        }
+        let seeking = seek && w >= 22.0 && self.seek_bar(ui, [ui.at(r, x, w), seek_y - 1.0, w, bar_h], m, ink).1;
         self.wheel(ui, r, m);
         self.badge(ui, r, m);
-        if card_click && !hit {
+        if card_click && !hit && !seeking {
             ui.toggle_flyout = true;
         }
     }
@@ -504,11 +600,15 @@ impl DockWidget for Media {
         if let Some(c) = cx.data.get("ambient:palette").get(0).and_then(|c| serde_json::from_value::<[f32; 3]>(c.clone()).ok()) {
             ui.quad(Quad::new(r[0] + 8.0, y + 14.0, side - 16.0, side - 8.0, [c[0], c[1], c[2], 0.55]).radius(18.0).soft(22.0));
         }
-        ui.quad(Quad::new(r[0], y, side, side, hover).radius(12.0));
         let thumb = text(m, "thumbnail");
-        if thumb.is_empty() || !ui.picture(&hash_key("cover", thumb), thumb, [r[0], y, side, side], true, 12.0) {
-            ui.music_note([r[0], y, side, side], text_c);
+        let key = hash_key("cover", thumb);
+        if !thumb.is_empty() {
+            let alpha = ui.alpha;
+            ui.alpha *= 0.20;
+            ui.picture_blurred(&key, thumb, [r[0], y, side, side], 18.0, 4.0);
+            ui.alpha = alpha;
         }
+        self.artwork(ui, m, &key, [r[0], y, side, side], 18.0, text_c);
         y += side + 12.0;
         let title = match text(m, "title") {
             "" => cx.t("media.notPlaying"),
@@ -523,38 +623,27 @@ impl DockWidget for Media {
         ui.label(&second, small, 400, r[0], r[2], y + 8.0, Align::Start, muted_c);
         y += 26.0;
         if flag(m, "canSeek") && num(m, "durationMs").unwrap_or(0.0) > 0.0 {
-            self.seek_bar(ui, [r[0], y, r[2], 4.0], m);
-            let pos = self.position(m);
+            let (pos, _) = self.seek_bar(ui, [r[0], y, r[2], 4.0], m, text_c);
             let dur = num(m, "durationMs").unwrap_or(0.0) as i64;
             y += 14.0;
             ui.label_ltr(&format::clock(pos as f64 / 1000.0), small, 500, r[0], r[2], y, Align::Start, muted_c);
             ui.label_ltr(&format::clock(dur as f64 / 1000.0), small, 500, r[0], r[2], y, Align::End, muted_c);
             y += 14.0;
         }
-        // Transport, centred, left to right.
-        let playing = text(m, "status") == "Playing";
-        let cyt = y + 22.0;
-        let mid = r[0] + r[2] / 2.0;
-        let faint = with_alpha(text_c, 0.3);
-        let ink = ui.media_ink(text_c);
-        let (cp, cn) = (flag(m, "canPrevious"), flag(m, "canNext"));
-        if ui.icon_button([mid - 22.0 - 16.0 - 36.0, cyt - 18.0, 36.0, 36.0], glyph::PREV, 16.0, if cp { ink } else { faint }, None) && cp {
-            ui.act(Act::Media(MediaCommand::Previous));
-        }
-        if ui.icon_button([mid - 22.0, cyt - 22.0, 44.0, 44.0], if playing { glyph::PAUSE } else { glyph::PLAY }, 20.0, ink, None) {
-            ui.act(Act::Media(MediaCommand::TogglePlayPause));
-        }
-        if ui.icon_button([mid + 22.0 + 16.0, cyt - 18.0, 36.0, 36.0], glyph::NEXT, 16.0, if cn { ink } else { faint }, None) && cn {
-            ui.act(Act::Media(MediaCommand::Next));
-        }
+        let strip = Strip::center(r[0] + r[2] * 0.5, y + 22.0, 44.0, 38.0, 15.0);
+        self.large.draw(ui, strip, m, text_c, None);
         y += 44.0;
-        if flag(m, "isLiner") {
+        let src = text(m, "sourceApp");
+        let liner = flag(m, "isLiner");
+        if liner || !src.is_empty() {
             y += 12.0;
             let b = [r[0], y, r[2], 32.0];
-            ui.quad(Quad::new(b[0], b[1], b[2], b[3], if ui.hovered(b) { hover } else { track }).radius(8.0));
-            ui.label(cx.t("media.showLiner"), 12.0, 600, b[0], b[2], b[1] + 16.0, Align::Center, text_c);
-            if ui.clicked(b) {
-                ui.act(Act::OpenLiner);
+            let label = if liner { cx.t("media.showLiner").to_string() } else { source_name(src) };
+            ui.quad(Quad::new(b[0], b[1], b[2], b[3], if ui.hovered(b) { hover } else { track }).radius(16.0).border(1.0, cx.theme.border));
+            ui.label(&label, 12.0, 600, b[0] + 30.0, b[2] - 60.0, y + 16.0, Align::Center, text_c);
+            ui.glyph('\u{E8A7}', 11.0, ui.at(b, b[2] - 25.0, 14.0) + 7.0, y + 16.0, muted_c);
+            if ui.named_click(b, &label) {
+                ui.act(if liner { Act::OpenLiner } else { Act::ShowPlayer(src.into()) });
             }
             y += 32.0;
         }
@@ -821,6 +910,123 @@ impl DockWidget for Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn frame(player: &mut Media, input: &mut super::super::ui::Input, m: Value, expanded: bool) -> (Vec<Act>, bool, Vec<super::super::ui::A11y>) {
+        use crate::ui::{paint::Painter, theme};
+        struct MeasureText;
+        impl Measure for MeasureText {
+            fn measure(&mut self, s: &str, style: lucent_render::TextStyle) -> [f32; 2] {
+                [s.chars().count() as f32 * style.size * 0.5, style.size]
+            }
+            fn has_icons(&self) -> bool { false }
+        }
+        let mut data = crate::widgets::Data::default();
+        data.apply("media:state", m);
+        let settings = lucent_core::storage::settings::Settings { show_lyrics: false, ..Default::default() };
+        let cx = Cx {
+            data: &data, settings: &settings, theme: &theme::theme("liquid-glass", "#007aff"),
+            size: &theme::size("medium"), lang: lucent_core::i18n::Lang::En, rtl: false, now: chrono::Local::now(),
+            instance: "media", card_radius: 12.0, icons: &Default::default(), pictures: &Default::default(),
+        };
+        let mut p = Painter::new(1.5, (340.0, 150.0));
+        let mut acts = Vec::new();
+        let mut measure = MeasureText;
+        let mut ui = Ui::new(&mut p, &mut measure, input, &mut acts, &cx, 1.0);
+        if expanded { player.expanded(&mut ui, [0.0, 0.0, 340.0, 150.0]); }
+        else { player.tile(&mut ui, [0.0, 0.0, 312.0, 38.0], Span::Three); }
+        let result = (ui.toggle_flyout, ui.take_a11y());
+        drop(ui);
+        input.end_frame();
+        (acts, result.0, result.1)
+    }
+
+    fn session() -> Value {
+        json!({"title":"Track", "artist":"Artist", "sourceApp":"Spotify.exe", "status":"Playing",
+            "canNext":true, "canPrevious":true, "canSeek":true, "available":true, "durationMs":100000})
+    }
+
+    #[test]
+    fn dock_buttons_dispatch_once_even_at_their_lower_edges() {
+        use crate::dock::Button;
+        let mut player = Media::default();
+        let mut input = Default::default();
+        let (_, _, controls) = frame(&mut player, &mut input, session(), false);
+        for name in ["Next", "Spotify", "Previous", "Pause"] {
+            let b = controls.iter().find(|c| c.name == name && c.role == accesskit::Role::Button).unwrap().rect;
+            let at = (b[0] + b[2] * 0.5, b[1] + b[3] - 0.1);
+            input.pointer_down(Button::Left, at);
+            input.pointer_up(Button::Left, at);
+            let (actions, toggle, _) = frame(&mut player, &mut input, session(), false);
+            assert!(!toggle);
+            assert!(matches!((name, actions.as_slice()),
+                ("Spotify", [Act::ShowPlayer(_)]) | ("Next", [Act::Media(MediaCommand::Next)]) |
+                ("Previous", [Act::Media(MediaCommand::Previous)]) | ("Pause", [Act::Media(MediaCommand::TogglePlayPause)])));
+        }
+    }
+
+    #[test]
+    fn scrubbing_across_playback_controls_never_opens_the_card_or_skips() {
+        use crate::dock::Button;
+        let mut player = Media::default();
+        let mut input = super::super::ui::Input::default();
+        input.pointer_down(Button::Left, (65.0, 34.0));
+        let (acts, toggle, _) = frame(&mut player, &mut input, session(), false);
+        assert!(acts.is_empty() && !toggle);
+        input.cursor = (264.0, 19.0);
+        assert!(frame(&mut player, &mut input, session(), false).0.is_empty());
+        input.pointer_up(Button::Left, input.cursor);
+        let (acts, toggle, _) = frame(&mut player, &mut input, session(), false);
+        assert!(matches!(acts.as_slice(), [Act::Seek(100000)]));
+        assert!(!toggle);
+    }
+
+    #[test]
+    fn expanded_seek_previews_time_and_cancels_when_song_changes() {
+        use crate::dock::Button;
+        let mut input = super::super::ui::Input::default();
+        let mut player = Media::default();
+        input.pointer_down(Button::Left, (170.0, 86.0));
+        let (acts, _, nodes) = frame(&mut player, &mut input, session(), true);
+        assert!(acts.is_empty());
+        assert!(nodes.iter().any(|c| c.name == "00:50"));
+        let mut next = session();
+        next["title"] = json!("Another track");
+        input.pointer_up(Button::Left, (220.0, 86.0));
+        let (acts, toggle, _) = frame(&mut player, &mut input, next, true);
+        assert!(acts.is_empty() && !toggle);
+    }
+
+    #[test]
+    fn focused_slider_steps_and_drops_a_pending_seek_on_track_change() {
+        let mut input = super::super::ui::Input::default();
+        let mut player = Media::default();
+        let (_, _, nodes) = frame(&mut player, &mut input, session(), true);
+        let slider = nodes.iter().find(|c| c.role == accesskit::Role::Slider).unwrap();
+        assert_eq!(slider.name, "Playback position");
+        input.kb_focus = slider.stop;
+        input.kb_step = 1.0;
+        let (acts, toggle, _) = frame(&mut player, &mut input, session(), true);
+        assert!(matches!(acts.as_slice(), [Act::Seek(5000)]) && !toggle);
+        let mut next = session();
+        next["title"] = json!("Another track");
+        assert_eq!(player.position(&next), 0);
+    }
+
+    #[test]
+    fn unavailable_actions_never_dispatch_or_expand() {
+        use crate::dock::Button;
+        let mut input = super::super::ui::Input::default();
+        let mut player = Media::default();
+        let mut m = session();
+        m["canSeek"] = json!(false);
+        m["canNext"] = json!(false);
+        for p in [(220.0, 124.0), (170.0, 86.0)] {
+            input.pointer_down(Button::Left, p);
+            input.pointer_up(Button::Left, p);
+            let (acts, toggle, _) = frame(&mut player, &mut input, m.clone(), true);
+            assert!(acts.is_empty() && !toggle);
+        }
+    }
 
     #[test]
     fn source_names_and_mixer_keys_match_the_webview() {

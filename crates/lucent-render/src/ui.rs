@@ -22,6 +22,27 @@ pub const NO_CLIP: [f32; 4] = [-1.0e6, -1.0e6, 1.0e6, 1.0e6];
 
 pub type Rgba = [f32; 4];
 
+/// Optical and spring-physics parameters for a single refractive Liquid Glass lens (`Quad::liquid_lens`).
+#[derive(Clone, Copy, Debug)]
+pub struct LensParams {
+    /// Emerge / presence spring (0..1.1).
+    pub presence: f32,
+    /// Signed press spring: negative = compressed inward (`-1..0`), positive = elastic release rebound (`0..0.45`).
+    pub press: f32,
+    /// Signed horizontal glide velocity (`-1..1`) driving asymmetric liquid teardrop inertia.
+    pub vel: f32,
+    /// Localized touch-point internal illumination intensity (`0..1`).
+    pub flash: f32,
+    /// Expanding internal caustic wave progress (`0..1`; `1` = dissipated).
+    pub ripple: f32,
+    /// Normalized click impact point inside the lens (`-1..1`, `-1..1`).
+    pub touch: [f32; 2],
+    /// Unit specular light direction (rests at `[-0.48, -0.86]`, subtly leaning toward cursor).
+    pub light: [f32; 2],
+    /// Cover backdrop opacity (`0..1`) so translucent Live Liquid Glass tiles keep live glass visible through the lens.
+    pub cover_alpha: f32,
+}
+
 /// One rounded rectangle, px in the target. Colours are straight (not premultiplied) sRGB values with alpha.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
@@ -33,7 +54,7 @@ pub struct Quad {
     pub stops: [f32; 4],
     pub fill: [Rgba; 3],
     pub edge: [Rgba; 3],
-    /// Texture kind (0 none, 1 icon layer, 2 media, 3 picture layer), layer, inset px, mask.
+    /// Texture kind (-2 lens, 0 none, 1 icon, 2 media, 3 picture), layer, inset px, mask.
     pub tex: [f32; 4],
     pub uv: [f32; 4],
     /// Clip rect `[left, top, right, bottom]` px in the target (scrolling lists).
@@ -99,6 +120,26 @@ impl Quad {
         self.fill[1] = rim;
         self.fill[2] = shade;
         self
+    }
+    /// A spring-driven lens. The optional backdrop holds a picture layer, UV bounds and blur bias.
+    pub fn liquid_lens(mut self, p: LensParams, backdrop: Option<(u32, [f32; 4], f32)>) -> Quad {
+        match backdrop {
+            Some((layer, uv_rect, lod)) => {
+                self.tex = [-2.0, layer as f32, 0.0, 1.0];
+                self.edge[0] = uv_rect;
+                self.stops[2] = lod.max(0.0);
+            }
+            None => {
+                self.tex = [-2.0, 0.0, 0.0, 0.0];
+                self.edge[0] = [0.0, 0.0, 1.0, 1.0];
+            }
+        }
+        self.uv = [p.presence, p.press, p.vel.clamp(-1.0, 1.0), p.flash.clamp(0.0, 1.0)];
+        self.edge[1] = [p.light[0], p.light[1], p.touch[0].clamp(-1.0, 1.0), p.touch[1].clamp(-1.0, 1.0)];
+        self.stops[0] = p.ripple.clamp(0.0, 1.0);
+        self.stops[1] = p.cover_alpha.clamp(0.0, 1.0);
+        // Reserve room around the lens for velocity stretch, elastic rebound, and Z-coupled drop shadow.
+        self.soft((self.rect[3].min(self.rect[2]) * 0.45).clamp(6.0, 14.0))
     }
     /// The icon in array `layer`, drawn over the fill.
     pub fn icon(mut self, layer: u32) -> Quad {
