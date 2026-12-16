@@ -9,22 +9,26 @@
 //! * Their handles are mirrored to `%APPDATA%\lucent\appbars.json`; the guardian removes them after a hard kill
 //!   (Explorer keeps a dead appbar's band otherwise), and so does the next launch.
 //!
-//! One appbar per docked monitor, each a 1x1 click-through window owned by the sentinel thread (an appbar needs a
+//! One appbar per docked monitor, each a click-through window owned by the sentinel thread (an appbar needs a
 //! window whose thread pumps messages for the shell's ABN_POSCHANGED). Other threads only post the wanted bands.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Shell::{ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABN_POSCHANGED, APPBARDATA, SHAppBarMessage};
+use windows::Win32::UI::Shell::{
+    ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_ACTIVATE, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS,
+    ABM_WINDOWPOSCHANGED, ABN_POSCHANGED, APPBARDATA, SHAppBarMessage,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, LWA_ALPHA, RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetLayeredWindowAttributes,
-    SetWindowPos, ShowWindow, WM_APP, WM_CLOSE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    SetWindowPos, ShowWindow, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_WINDOWPOSCHANGED, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
 
@@ -88,10 +92,47 @@ static DESIRED: Lazy<Mutex<Vec<Band>>> = Lazy::new(|| Mutex::new(Vec::new()));
 static REGISTERED: [AtomicIsize; MAX_BANDS] = [const { AtomicIsize::new(0) }; MAX_BANDS];
 static CLASS_READY: AtomicBool = AtomicBool::new(false);
 
-/// Sentinel-thread state: each slot's window and the rect last set for it.
+// A restart or release invalidates queued repairs, even if the same bands are requested again.
+static GENERATION: AtomicU32 = AtomicU32::new(0);
+
+#[derive(Default)]
+struct Retry {
+    next: Option<Instant>,
+    delay: Duration,
+}
+
+impl Retry {
+    fn waiting(&self, now: Instant) -> bool {
+        self.next.is_some_and(|next| now < next)
+    }
+
+    fn failed(&mut self, now: Instant) {
+        self.delay = (self.delay * 2).clamp(Duration::from_millis(500), Duration::from_secs(30));
+        self.next = Some(now + self.delay);
+    }
+}
+
+/// Sentinel-thread state. One slow monitor must not hold up the others.
 struct Slot {
     hwnd: HWND,
+    target: Option<Band>,
+    generation: u32,
     applied: Option<RECT>,
+    retry: Retry,
+}
+
+impl Slot {
+    /// A layout change or a new Explorer always gets an immediate attempt.
+    fn retarget(&mut self, band: Band, generation: u32) -> bool {
+        if self.target == Some(band) && self.generation == generation {
+            return false;
+        }
+        self.target = Some(band);
+        self.generation = generation;
+        self.applied = None;
+        self.retry = Retry::default();
+        true
+    }
 }
 
 thread_local! {
@@ -113,6 +154,7 @@ pub fn set_bands(bands: Vec<Band>) {
 
 /// Explorer restarted: it forgot every appbar. Register them again.
 pub fn explorer_restarted() {
+    GENERATION.fetch_add(1, Ordering::SeqCst);
     for slot in &REGISTERED {
         slot.store(0, Ordering::SeqCst);
     }
@@ -125,9 +167,10 @@ fn appbar_data(hwnd: HWND) -> APPBARDATA {
 
 fn remove(hwnd: isize) {
     let mut abd = appbar_data(HWND(hwnd as *mut core::ffi::c_void));
-    super::tray_host::bypass_for_shell(|| unsafe {
+    let _bypass = super::tray_host::bypass_for_shell();
+    unsafe {
         SHAppBarMessage(ABM_REMOVE, &mut abd);
-    });
+    }
 }
 
 /// Some band reserves screen space right now (« Réserver l'espace »).
@@ -142,6 +185,7 @@ pub fn release_all() {
     if let Some(mut d) = DESIRED.try_lock() {
         d.clear();
     }
+    GENERATION.fetch_add(1, Ordering::SeqCst);
     let mut any = false;
     for slot in &REGISTERED {
         let hwnd = slot.swap(0, Ordering::SeqCst);
@@ -198,6 +242,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             LRESULT(0)
         }
+        // SetWindowPos can call us synchronously while sync holds SLOTS. Only consult the atomic handles.
+        WM_WINDOWPOSCHANGED | WM_ACTIVATE => {
+            if REGISTERED.iter().any(|slot| slot.load(Ordering::SeqCst) == hwnd.0 as isize) {
+                let message = if msg == WM_ACTIVATE { ABM_ACTIVATE } else { ABM_WINDOWPOSCHANGED };
+                let bypass = super::tray_host::bypass_for_shell();
+                if bypass.ready() {
+                    unsafe { SHAppBarMessage(message, &mut appbar_data(hwnd)) };
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         // A graceful `taskkill` closes every window: the sentinel quits the app, this one just stays until then.
         WM_CLOSE => LRESULT(0),
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -239,8 +294,11 @@ fn work_area_reserves(band: &Band, rect: RECT) -> bool {
     if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
         return true;
     }
-    let w = info.rcWork;
-    match band.edge {
+    covers(band.edge, rect, info.rcWork)
+}
+
+fn covers(edge: u32, rect: RECT, w: RECT) -> bool {
+    match edge {
         ABE_BOTTOM => w.bottom <= rect.top,
         ABE_TOP => w.top >= rect.bottom,
         ABE_LEFT => w.left >= rect.right,
@@ -248,25 +306,36 @@ fn work_area_reserves(band: &Band, rect: RECT) -> bool {
     }
 }
 
-/// Re-sync if Explorer dropped any reserved work-area band (e.g. after the taskbar switches to ABS_AUTOHIDE).
+/// Check on the sentinel thread so the 500 ms watch and ABN_POSCHANGED share each slot's retry deadline.
 pub fn verify_reserved() {
-    if super::taskbar::quitting() {
-        return;
+    if !super::taskbar::quitting() && !DESIRED.lock().is_empty() {
+        super::sentinel::post_appbar_check();
     }
-    let desired = DESIRED.lock();
-    if desired.is_empty() {
-        return;
+}
+
+/// FALSE can mean this HWND is already registered. Clean up the stale entry, then wait for the watch.
+fn register(abd: &mut APPBARDATA, mut send: impl FnMut(u32, &mut APPBARDATA) -> usize) -> bool {
+    abd.uCallbackMessage = WM_APPBAR_NOTIFY;
+    if send(ABM_NEW, abd) == 0 {
+        send(ABM_REMOVE, abd);
+        return false;
     }
-    let missing = desired.iter().any(|band| !work_area_reserves(band, band.proposed()));
-    drop(desired);
-    if missing {
-        super::sentinel::post_appbar_sync();
+    true
+}
+
+fn position(hwnd: HWND, rect: RECT) {
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd, None, rect.left, rect.top, (rect.right - rect.left).max(1), (rect.bottom - rect.top).max(1),
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
     }
 }
 
 /// Sentinel thread only: register / move / remove appbars until they match the wanted bands. Each rect is set only when
 /// it changes (or Explorer dropped the work-area reservation), so a re-check is cheap and loop-free.
-pub(crate) fn sync() {
+pub(crate) fn sync(check_only: bool) {
+    let generation = GENERATION.load(Ordering::SeqCst);
     let desired = DESIRED.lock().clone();
     let mut changed = false;
     let icons = std::cell::OnceCell::new();
@@ -274,7 +343,7 @@ pub(crate) fn sync() {
         let mut slots = slots.borrow_mut();
         while slots.len() < desired.len() {
             let Some(hwnd) = create_window() else { break };
-            slots.push(Slot { hwnd, applied: None });
+            slots.push(Slot { hwnd, target: None, generation, applied: None, retry: Retry::default() });
         }
         for (i, slot) in slots.iter_mut().enumerate() {
             let Some(band) = desired.get(i) else {
@@ -284,73 +353,94 @@ pub(crate) fn sync() {
                     remove(hwnd);
                     changed = true;
                 }
-                slot.applied = None;
+                slot.target = None;
                 continue;
             };
-            let proposed = band.proposed();
-            // Position on the target monitor *before* ABM_NEW / ABM_QUERYPOS / ABM_SETPOS: the shell looks up
-            // an appbar's monitor from its window, and create_window starts off-screen at (-32000, -32000).
-            unsafe {
-                let _ = SetWindowPos(
-                    slot.hwnd,
-                    None,
-                    proposed.left,
-                    proposed.top,
-                    (proposed.right - proposed.left).max(1),
-                    (proposed.bottom - proposed.top).max(1),
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
+            if super::taskbar::quitting() || GENERATION.load(Ordering::SeqCst) != generation {
+                break;
             }
-            let mut abd = appbar_data(slot.hwnd);
-            let mut rect = proposed;
-            super::tray_host::bypass_for_shell(|| {
-                if REGISTERED[i].load(Ordering::SeqCst) == 0 {
-                    abd.uCallbackMessage = WM_APPBAR_NOTIFY;
-                    unsafe {
-                        SHAppBarMessage(ABM_NEW, &mut abd);
+            let proposed = band.proposed();
+            let registered = &REGISTERED[i];
+            if slot.retarget(*band, generation) {
+                // Explorer picks the monitor from the window. Do not move it on every ABN_POSCHANGED.
+                position(slot.hwnd, proposed);
+            } else if check_only || slot.retry.next.is_some() {
+                if slot.applied.is_some() && registered.load(Ordering::SeqCst) != 0 && work_area_reserves(band, proposed) {
+                    // Explorer can finish applying the band after ABM_SETPOS returns.
+                    slot.retry = Retry::default();
+                    if check_only {
+                        continue;
                     }
-                    REGISTERED[i].store(slot.hwnd.0 as isize, Ordering::SeqCst);
-                    slot.applied = None;
+                } else if slot.retry.waiting(Instant::now()) {
+                    continue;
                 }
-                abd.uEdge = band.edge;
-                abd.rc = proposed;
-                unsafe {
-                    SHAppBarMessage(ABM_QUERYPOS, &mut abd);
+            }
+
+            // Only re-register a missing band after giving Explorer time to apply the last request.
+            if slot.retry.next.is_some() && registered.load(Ordering::SeqCst) != 0 {
+                icons.get_or_init(super::desktop_icons::snapshot);
+                let hwnd = registered.swap(0, Ordering::SeqCst);
+                if hwnd != 0 {
+                    remove(hwnd);
+                    changed = true;
                 }
-                rect = band_rect(band, abd.rc);
-                if (rect.right <= rect.left || rect.bottom <= rect.top) && !work_area_reserves(band, proposed) {
-                    rect = proposed;
+            }
+
+            let mut abd = appbar_data(slot.hwnd);
+            let bypass = super::tray_host::bypass_for_shell();
+            if !bypass.ready() {
+                slot.applied = None;
+                slot.retry.failed(Instant::now());
+                continue;
+            }
+            if registered.load(Ordering::SeqCst) == 0 {
+                slot.applied = None;
+                changed = true;
+                if !register(&mut abd, |msg, data| unsafe { SHAppBarMessage(msg, data) }) {
+                    slot.retry.failed(Instant::now());
+                    continue;
                 }
-            });
-            if slot.applied == Some(rect) && work_area_reserves(band, rect) {
+                registered.store(slot.hwnd.0 as isize, Ordering::SeqCst);
+                if GENERATION.load(Ordering::SeqCst) != generation || super::taskbar::quitting() {
+                    if registered.swap(0, Ordering::SeqCst) != 0 {
+                        unsafe { SHAppBarMessage(ABM_REMOVE, &mut abd) };
+                    }
+                    break;
+                }
+            }
+            abd.uEdge = band.edge;
+            abd.rc = proposed;
+            unsafe { SHAppBarMessage(ABM_QUERYPOS, &mut abd) };
+            drop(bypass);
+
+            let mut rect = band_rect(band, abd.rc);
+            let reserved = work_area_reserves(band, proposed);
+            if (rect.right <= rect.left || rect.bottom <= rect.top) && !reserved {
+                rect = proposed;
+            }
+            if slot.applied == Some(rect) && reserved {
                 continue;
             }
             icons.get_or_init(super::desktop_icons::snapshot);
-            abd.rc = rect;
-            super::tray_host::bypass_for_shell(|| unsafe {
-                SHAppBarMessage(ABM_SETPOS, &mut abd);
-                if !work_area_reserves(band, rect) {
-                    SHAppBarMessage(ABM_REMOVE, &mut abd);
-                    abd.uCallbackMessage = WM_APPBAR_NOTIFY;
-                    SHAppBarMessage(ABM_NEW, &mut abd);
-                    abd.uEdge = band.edge;
-                    abd.rc = rect;
-                    SHAppBarMessage(ABM_SETPOS, &mut abd);
-                }
-            });
-            unsafe {
-                let _ = SetWindowPos(
-                    slot.hwnd,
-                    None,
-                    rect.left,
-                    rect.top,
-                    (rect.right - rect.left).max(1),
-                    (rect.bottom - rect.top).max(1),
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
+            if registered.load(Ordering::SeqCst) == 0 || GENERATION.load(Ordering::SeqCst) != generation {
+                break;
             }
-            slot.applied = Some(rect);
-            changed = true;
+            abd.rc = rect;
+            let bypass = super::tray_host::bypass_for_shell();
+            if bypass.ready() {
+                unsafe { SHAppBarMessage(ABM_SETPOS, &mut abd) };
+                // Cache the request, but move the window to the rect Explorer actually granted.
+                slot.applied = Some(rect);
+                position(slot.hwnd, abd.rc);
+                changed = true;
+                if work_area_reserves(band, proposed) {
+                    slot.retry = Retry::default();
+                    continue;
+                }
+            } else {
+                slot.applied = None;
+            }
+            slot.retry.failed(Instant::now());
         }
     });
     if changed {
@@ -367,6 +457,62 @@ mod tests {
     use super::*;
 
     const QHD: MonitorRect = MonitorRect { x: 0, y: 0, width: 2560, height: 1440 };
+
+    #[test]
+    fn rejected_registration_cleans_up_without_retrying_inline() {
+        for accepted in [false, true] {
+            let mut calls = Vec::new();
+            let ok = register(&mut appbar_data(HWND::default()), |msg, data| {
+                assert_eq!(data.uCallbackMessage, WM_APPBAR_NOTIFY);
+                calls.push(msg);
+                usize::from(accepted)
+            });
+            assert_eq!(ok, accepted);
+            assert_eq!(calls, if accepted { vec![ABM_NEW] } else { vec![ABM_NEW, ABM_REMOVE] });
+        }
+    }
+
+    #[test]
+    fn retries_wait_even_when_the_shell_sends_more_notifications() {
+        let mut retry = Retry::default();
+        let mut now = Instant::now();
+        for ms in [500, 1000, 2000, 4000, 8000, 16000, 30000, 30000] {
+            assert!(!retry.waiting(now));
+            retry.failed(now);
+            now += Duration::from_millis(ms);
+            assert!(retry.waiting(now - Duration::from_millis(1)));
+        }
+        assert!(!retry.waiting(now));
+    }
+
+    #[test]
+    fn a_new_band_or_explorer_cancels_the_wait() {
+        let mut slot = Slot { hwnd: HWND::default(), target: None, generation: 0, applied: None, retry: Retry::default() };
+        let band = Band::new(QHD, DockEdge::Bottom, 65.0, 1.0);
+        let now = Instant::now();
+        assert!(slot.retarget(band, 0));
+        slot.retry.failed(now);
+        assert!(!slot.retarget(band, 0));
+        assert!(slot.retry.waiting(now));
+        assert!(slot.retarget(band, 1));
+        assert!(!slot.retry.waiting(now));
+        slot.retry.failed(now);
+        assert!(slot.retarget(Band { thickness: 80, ..band }, 1));
+        assert!(!slot.retry.waiting(now));
+    }
+
+    #[test]
+    fn a_short_inset_on_the_requested_edge_is_not_enough() {
+        let monitor = MonitorRect { x: -1920, y: 351, width: 1920, height: 1080 };
+        for edge in [DockEdge::Left, DockEdge::Top, DockEdge::Right, DockEdge::Bottom] {
+            let band = Band::new(monitor, edge, 58.0, 1.25);
+            assert_eq!(band.thickness, 73);
+            let work = |t: i32| RECT { left: -1920 + t, top: 351 + t, right: -t, bottom: 1431 - t };
+            assert!(!covers(band.edge, band.proposed(), work(72)));
+            assert!(covers(band.edge, band.proposed(), work(73)));
+            assert!(covers(band.edge, band.proposed(), work(80)));
+        }
+    }
 
     #[test]
     fn a_band_is_measured_from_the_monitor_edge_at_its_dpi() {

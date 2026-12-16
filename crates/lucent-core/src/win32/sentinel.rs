@@ -89,10 +89,19 @@ static SEARCH_STATE: AtomicU8 = AtomicU8::new(0);
 
 /// Let the sentinel thread apply the wanted appbars (no-op until it runs; it syncs once at start).
 pub fn post_appbar_sync() {
+    post_appbars(false);
+}
+
+/// The periodic check can skip healthy bands without querying Explorer.
+pub(super) fn post_appbar_check() {
+    post_appbars(true);
+}
+
+fn post_appbars(check_only: bool) {
     let hwnd = HWND_SENTINEL.load(Ordering::SeqCst);
     if hwnd != 0 {
         unsafe {
-            let _ = PostMessageW(Some(HWND(hwnd as *mut core::ffi::c_void)), WM_APP_APPBARS, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(Some(HWND(hwnd as *mut core::ffi::c_void)), WM_APP_APPBARS, WPARAM(check_only as usize), LPARAM(0));
         }
     }
 }
@@ -157,7 +166,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_APP_APPBARS => {
-            super::appbar::sync();
+            super::appbar::sync(wparam.0 != 0);
             LRESULT(0)
         }
         WM_APP_SEARCH_HOTKEY => {
@@ -379,7 +388,7 @@ pub fn start(callback: Callback) {
             HWND_SENTINEL.store(hwnd.0 as isize, Ordering::SeqCst);
             // Whatever was asked before this thread ran: Alt+Space and the reserved bands.
             apply_search_hotkey(hwnd, SEARCH_WANTED.load(Ordering::SeqCst));
-            super::appbar::sync();
+            super::appbar::sync(false);
             // Laptop panel brightness pushed by Windows (Fn keys): no polling. Desktops never send it.
             let brightness_note = RegisterPowerSettingNotification(HANDLE(hwnd.0), &brightness::VIDEO_CURRENT_BRIGHTNESS, DEVICE_NOTIFY_WINDOW_HANDLE).ok();
 

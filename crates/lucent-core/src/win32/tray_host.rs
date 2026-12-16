@@ -396,6 +396,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_COPYDATA => LRESULT(on_copy_data(wparam, lparam)),
         // Asked to close with the app (taskkill): the sentinel answers, this window lives as long as its thread.
         WM_CLOSE => LRESULT(0),
+        // Both directions run on the host thread, serialized with tick. A queued restore can be stale.
+        _ if msg != 0 && msg == *ORDER_MSG => {
+            if let Some(real) = taskbar::primary() {
+                if BYPASS.load(Ordering::SeqCst) != 0 {
+                    lower(hwnd, real);
+                } else if taskbar::replaced() && !super::dock::gaming() {
+                    raise(hwnd, real);
+                }
+            }
+            LRESULT(0)
+        }
         // Commands programs send to "the taskbar" (Show desktop, Run…, open Start). Registered messages (0xC000+) are
         // broadcasts Explorer gets on its own.
         _ if matches!(msg, WM_COMMAND | WM_USER..0xC000) || (msg == WM_SYSCOMMAND && wparam.0 as u32 & 0xFFF0 == SC_TASKLIST) => {
@@ -508,7 +519,11 @@ fn create_host(real: HWND) {
                 let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, None);
             }
             HOST.store(hwnd.0 as isize, Ordering::SeqCst);
-            raise(hwnd, real);
+            if BYPASS.load(Ordering::SeqCst) == 0 {
+                raise(hwnd, real);
+            } else {
+                lower(hwnd, real);
+            }
             ask_for_icons(real);
         }
         Err(err) => eprintln!("[lucent] could not create the tray host: {err}"),
@@ -534,37 +549,52 @@ fn raise(host: HWND, real: HWND) {
 /// Appbar calls running now: `tick` leaves the windows in this order until they are done.
 static BYPASS: AtomicU32 = AtomicU32::new(0);
 
-/// Temporarily place the tray host below Explorer's `Shell_TrayWnd` so `SHAppBarMessage` inside this process
-/// reaches Explorer directly instead of hitting our own `Shell_TrayWnd` proxy.
-pub(crate) fn bypass_for_shell<T>(f: impl FnOnce() -> T) -> T {
+// A registered message stays out of the range of taskbar commands forwarded to Explorer.
+static ORDER_MSG: Lazy<u32> = Lazy::new(|| unsafe { RegisterWindowMessageW(w!("LucentTrayHostAppBarOrder")) });
+
+fn lower(host: HWND, real: HWND) {
     use windows::Win32::UI::WindowsAndMessaging::{HWND_BOTTOM, SWP_NOMOVE, SWP_NOSIZE};
-    BYPASS.fetch_add(1, Ordering::SeqCst);
-    let host = HWND(HOST.load(Ordering::SeqCst) as *mut c_void);
-    let real = taskbar::primary();
-    let lowered = if !host.is_invalid() && unsafe { IsWindow(Some(host)) }.as_bool() {
-        if let Some(real) = real {
-            unsafe {
-                let _ = SetWindowPos(host, Some(real), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                // Behind a taskbar that is not topmost, a topmost host can still be found first.
-                if FindWindowW(w!("Shell_TrayWnd"), None).ok() == Some(host) {
-                    let _ = SetWindowPos(host, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                }
-            }
-            true
-        } else {
-            false
-        }
-    } else {
-        false
-    };
-    let out = f();
-    // Not while the taskbar is being given back: Explorer's own stays in front then.
-    if BYPASS.fetch_sub(1, Ordering::SeqCst) == 1 && lowered && taskbar::replaced() {
-        if let Some(real) = real {
-            raise(host, real);
+    unsafe {
+        let _ = SetWindowPos(host, Some(real), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        // Behind a taskbar that is not topmost, a topmost host can still be found first.
+        if FindWindowW(w!("Shell_TrayWnd"), None).ok() == Some(host) {
+            let _ = SetWindowPos(host, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
     }
-    out
+}
+
+pub(super) struct ShellBypass;
+
+impl ShellBypass {
+    /// A timeout or an Explorer restart can leave the proxy first. Defer registration in that case.
+    pub(super) fn ready(&self) -> bool {
+        taskbar::primary().is_some_and(|real| unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.ok() == Some(real))
+    }
+}
+
+impl Drop for ShellBypass {
+    fn drop(&mut self) {
+        if BYPASS.fetch_sub(1, Ordering::SeqCst) == 1 && taskbar::replaced() {
+            let host = HWND(HOST.load(Ordering::SeqCst) as *mut c_void);
+            if !host.is_invalid() && *ORDER_MSG != 0 {
+                let _ = unsafe { PostMessageW(Some(host), *ORDER_MSG, WPARAM(0), LPARAM(0)) };
+            }
+        }
+    }
+}
+
+/// Yield to Explorer for the duration of a shell call, including nested window notifications.
+/// Never wait indefinitely for the tray thread during panic or shutdown.
+pub(super) fn bypass_for_shell() -> ShellBypass {
+    BYPASS.fetch_add(1, Ordering::SeqCst);
+    let guard = ShellBypass;
+    let host = HWND(HOST.load(Ordering::SeqCst) as *mut c_void);
+    if !host.is_invalid() && *ORDER_MSG != 0 {
+        unsafe {
+            SendMessageTimeoutW(host, *ORDER_MSG, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 250, None);
+        }
+    }
+    guard
 }
 
 fn tick() {
@@ -572,7 +602,11 @@ fn tick() {
     let alive = !host.is_invalid() && unsafe { IsWindow(Some(host)) }.as_bool();
     let real = taskbar::primary().filter(|_| taskbar::replaced());
     match real {
-        Some(real) if !alive => create_host(real),
+        Some(real) if !alive => {
+            if BYPASS.load(Ordering::SeqCst) == 0 {
+                create_host(real);
+            }
+        }
         Some(real) => {
             // Not in the middle of an appbar call (`bypass_for_shell`), which needs Explorer's window first.
             if BYPASS.load(Ordering::SeqCst) == 0 && !super::dock::gaming() && unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.ok() != Some(host) {
@@ -635,6 +669,22 @@ pub fn start(app: HostRef) {
 mod tests {
     use super::*;
     use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+
+    #[test]
+    fn nested_shell_calls_release_the_bypass_on_unwind() {
+        let outer = bypass_for_shell();
+        assert_eq!(BYPASS.load(Ordering::SeqCst), 1);
+        let inner = bypass_for_shell();
+        assert_eq!(BYPASS.load(Ordering::SeqCst), 2);
+        let result = std::panic::catch_unwind(move || {
+            let _inner = inner;
+            panic!("nested call failed");
+        });
+        assert!(result.is_err());
+        assert_eq!(BYPASS.load(Ordering::SeqCst), 1);
+        drop(outer);
+        assert_eq!(BYPASS.load(Ordering::SeqCst), 0);
+    }
 
     #[test]
     fn a_starting_program_is_not_asked_for_its_icon() {
