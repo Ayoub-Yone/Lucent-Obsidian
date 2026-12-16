@@ -145,6 +145,7 @@ impl Pinned {
         };
         let mut panel = Panel::new(event_loop, gpus, saved.pos, c, (c.1 * 0.36).round(), lang, "LucentObsidianPinned", exclude)?;
         panel.instance = saved.item.instance.clone();
+        panel.dock_material = true;
         // The music widget pulled off the bar stays over every other app.
         crate::overlay::keep_on_top(panel.hwnd, !saved.desk && (saved.item.widget == "media" || saved.notch));
         if saved.desk {

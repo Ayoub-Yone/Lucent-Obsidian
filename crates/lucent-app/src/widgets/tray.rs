@@ -16,7 +16,7 @@ use super::ui::{RED, Ui, glyph};
 use super::{Act, Cx, DockWidget, Need, Span};
 use crate::dock::{Button, Measure};
 use crate::ui::paint::Align;
-use crate::ui::theme::{Size, with_alpha};
+use crate::ui::theme::Size;
 
 pub fn make(id: &str) -> Option<Box<dyn DockWidget>> {
     match id {
@@ -211,7 +211,7 @@ impl DockWidget for Tray {
 
     fn flyout(&mut self, ui: &mut Ui, r: [f32; 4]) -> f32 {
         let cx = ui.cx;
-        let (text_c, muted_c, hover_c) = (cx.theme.text, cx.theme.muted, cx.theme.card_hover);
+        let (muted_c, hover_c) = (cx.theme.muted, cx.theme.card_hover);
         let tray = cx.data.get("tray");
         // shortcut: Lucent's own entry is left out (its Open / Quit belong to the Settings window, Step 3b).
         self.quitting.retain(|(_, at)| at.elapsed().as_secs() < 5);
@@ -224,29 +224,11 @@ impl DockWidget for Tray {
             ui.label(cx.t(if tray.is_null() { "tray.loading" } else { "tray.none" }), cx.size.small, 400, r[0], r[2], y + 10.0 * u, Align::Center, muted_c);
             y += 24.0 * u;
         }
-        // The header: the hovered app's name, else the card's own title. Inside the card, so never cut off.
-        let grid_w = COLUMNS as f32 * cell + (COLUMNS as f32 - 1.0) * gap;
-        let gx = r[0] + (r[2] - grid_w) / 2.0;
-        let head = 30.0 * u;
-        let hovered_name = icons.iter().enumerate().find_map(|(i, icon)| {
-            let (col, row) = (i % COLUMNS, i / COLUMNS);
-            let col = if cx.rtl { COLUMNS - 1 - col } else { col };
-            let b = [gx + col as f32 * (cell + gap), y + head + row as f32 * (cell + gap), cell, cell];
-            ui.hovered(b).then(|| text(icon, "name").to_string())
-        });
+        let gx = r[0] + (r[2] - grid_w(&cx.size)) / 2.0;
         if !icons.is_empty() {
-            match hovered_name.filter(|n| !n.is_empty()) {
-                Some(name) => {
-                    let size = cx.size.small + 0.5;
-                    let w = (ui.measure(&name, size, 600) + 24.0).min(r[2]);
-                    let x = r[0] + (r[2] - w) / 2.0;
-                    ui.quad(Quad::new(x, y + 2.0, w, head - 8.0, with_alpha(text_c, 0.08)).radius((head - 8.0) / 2.0).border(1.0, with_alpha(text_c, 0.10)));
-                    ui.label(&name, size, 600, x + 12.0, w - 24.0, y + 2.0 + (head - 8.0) / 2.0, Align::Center, text_c);
-                }
-                None => {
-                    ui.label(cx.t("widget.hidden-tray.name"), cx.size.small, 500, r[0], r[2], y + 2.0 + (head - 8.0) / 2.0, Align::Center, muted_c);
-                }
-            }
+            // Keep the scaled header and grid position stable as the glass tooltip changes.
+            let head = 30.0 * u;
+            ui.label(cx.t("widget.hidden-tray.name"), cx.size.small, 500, r[0], r[2], y + 2.0 + (head - 8.0) / 2.0, Align::Center, muted_c);
             y += head;
         }
         for (i, icon) in icons.iter().enumerate() {
@@ -256,6 +238,10 @@ impl DockWidget for Tray {
             let b = [gx + col as f32 * (cell + gap), y + row as f32 * (cell + gap), cell, cell];
             let id = text(icon, "id").to_string();
             if ui.hovered(b) {
+                let name = text(icon, "name");
+                if !name.is_empty() {
+                    ui.tooltip = Some((b[0] + b[2] / 2.0, name.to_owned()));
+                }
                 ui.quad(Quad::new(b[0] - 3.0 * u, b[1] - 3.0 * u, b[2] + 6.0 * u, b[3] + 6.0 * u, hover_c).radius(8.0 * u));
             }
             let inner = [b[0] + 3.0 * u, b[1] + 3.0 * u, cell - 6.0 * u, cell - 6.0 * u];

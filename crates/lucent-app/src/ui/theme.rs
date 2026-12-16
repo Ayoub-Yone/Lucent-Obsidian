@@ -121,10 +121,6 @@ pub struct Theme {
     pub faint: Rgba,
     pub track: Rgba,
     pub menu: Rgba,
-    /// Glossy top sheen of glass menus: alpha at the top, alpha at `sheen_at`, then 0 at the bottom.
-    pub sheen: [f32; 3],
-    /// Drop shadow alpha under menus and labels.
-    pub shadow: f32,
     pub accent: Rgba,
 }
 
@@ -146,8 +142,6 @@ fn matte(id: &str, tile: &str, light: bool) -> Theme {
         faint: with_alpha(ink, 0.42),
         track: if light { rgba(0, 0, 0, 0.09) } else { rgba(255, 255, 255, 0.12) },
         menu: tile,
-        sheen: [0.0; 3],
-        shadow: if light { 0.14 } else { 0.4 },
         accent: [0.0; 4],
     }
 }
@@ -168,8 +162,6 @@ pub fn theme(id: &str, accent: &str) -> Theme {
         faint: rgba(235, 235, 245, 0.4),
         track: white(0.16),
         menu: rgba(28, 30, 36, 0.8),
-        sheen: [0.1, 0.02, 0.42],
-        shadow: 0.3,
         accent: [0.0; 4],
     };
     let mut t = match id {
@@ -184,8 +176,6 @@ pub fn theme(id: &str, accent: &str) -> Theme {
             faint: rgba(232, 232, 240, 0.38),
             track: white(0.13),
             menu: rgba(26, 27, 32, 0.88),
-            sheen: [0.06, 0.0, 0.45],
-            shadow: 0.36,
             ..glass.clone()
         },
         "beige" => matte(id, "#6C6151", false),
@@ -229,8 +219,6 @@ pub fn theme(id: &str, accent: &str) -> Theme {
             faint: rgba(228, 228, 231, 0.32),
             track: white(0.12),
             menu: [0.0, 0.0, 0.0, 1.0],
-            sheen: [0.0; 3],
-            shadow: 0.0,
             ..glass.clone()
         },
         // « Transparent »: no fill, the shader's hollow branch draws a 1 px white hairline (`Look.hollow`).
@@ -247,7 +235,6 @@ pub fn theme(id: &str, accent: &str) -> Theme {
             faint: white(0.55),
             track: white(0.28),
             menu: rgba(24, 26, 32, 0.86),
-            shadow: 0.0,
             ..glass.clone()
         },
         _ => glass,

@@ -7,9 +7,27 @@ use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIE
 static REDUCED: AtomicBool = AtomicBool::new(false);
 static READ_AT: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(test)]
+thread_local! {
+    static TEST_REDUCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Keep the test's motion preference local to this thread, even when tests run in parallel.
+#[cfg(test)]
+pub fn with_reduced_motion<T>(reduced: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) { TEST_REDUCED.set(self.0); }
+    }
+    let _reset = Reset(TEST_REDUCED.replace(Some(reduced)));
+    f()
+}
+
 /// True when the user turned animations off: no magnification, genie, switch or scroll glide
 /// (the glass bulge has its own switch).
 pub fn reduced() -> bool {
+    #[cfg(test)]
+    if let Some(value) = TEST_REDUCED.get() { return value; }
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
     if now.saturating_sub(READ_AT.load(Ordering::Relaxed)) > 2000 {
         READ_AT.store(now, Ordering::Relaxed);
