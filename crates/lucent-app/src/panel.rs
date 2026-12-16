@@ -256,6 +256,22 @@ impl Panel {
         }
     }
 
+    /// Just move the window (a card carried by the cursor, once per frame): no renderer work.
+    pub fn shift(&mut self, pos: (i32, i32)) {
+        if self.pos == pos {
+            return;
+        }
+        self.pos = pos;
+        overlay::place(self.hwnd, self.window_rect(pos));
+        self.sync_capture();
+        // The pointer did not move, the window did: what the card thinks where the cursor is inside it has to follow
+        // (`CursorMoved` never comes while the window follows the cursor).
+        if let Some((cx, cy)) = overlay::cursor() {
+            let s = self.scale as f32;
+            self.input.cursor = ((cx - pos.0) as f32 / s, (cy - pos.1) as f32 / s);
+        }
+    }
+
     /// The window moved itself (a drag) or changed monitor: follow it.
     pub fn moved(&mut self, window_pos: (i32, i32)) {
         // First, so `pad` is measured at the scale the window has now.
