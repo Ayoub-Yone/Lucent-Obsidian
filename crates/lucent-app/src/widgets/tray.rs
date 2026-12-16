@@ -2,8 +2,9 @@
 //!
 //! Hidden icons: a chevron tile; its card is a grid of compact tiles of the notification-area apps (lucent-core
 //! `tray_icons`, never the Windows tray itself). Click = Open, right click = Lucent's own Open / Settings / Quit menu,
-//! hover = the app's name. Kept icons open the same menu, including Unpin and the app's own menu if available.
-//! An icon is what the app shows now (`tray:icon:<exe>`). Plugged USB drives are listed under the grid. Icons are PNG data URLs, decoded into the
+//! including Unpin and access to the native menu for kept icons, when available. On the grid,
+//! hover = the app's name. Icons kept on the bar (`tray_pinned`) sit before the chevron and answer like on Windows'
+//! taskbar: click, double click, the app's own right-click menu. An icon is what the app shows now (`tray:icon:<exe>`). Plugged USB drives are listed under the grid. Icons are PNG data URLs, decoded into the
 //! dock's icon layers like app icons.
 
 use lucent_core::win32::tray_icons::Action;
