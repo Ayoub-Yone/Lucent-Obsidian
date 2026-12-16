@@ -107,15 +107,16 @@ impl Media {
         }
     }
 
-    /// The seek bar along `r`: a click seeks there (never mirrored).
-    fn seek_bar(&mut self, ui: &mut Ui, r: [f32; 4], m: &Value) {
+    /// The seek bar along `r`: a click seeks there (never mirrored). `controls`: buttons a short tile draws over the
+    /// bar's hit area; a press on them is theirs alone.
+    fn seek_bar(&mut self, ui: &mut Ui, r: [f32; 4], controls: [f32; 4], m: &Value) {
         let dur = num(m, "durationMs").unwrap_or(0.0) as i64;
         let pos = self.position(m);
         let hit = [r[0], r[1] - 5.0, r[2], r[3] + 8.0];
         // Pressed on the bar, the pointer is the bar's: the card / dock never moves with it. Scrubs while held, seeks
         // on release.
         let id = ui.id(0x5ee6);
-        if ui.enabled && ui.input.press.is_some_and(|(x, y, b)| b == crate::dock::Button::Left && crate::widgets::ui::inside(hit, (x, y))) {
+        if ui.enabled && ui.input.press.is_some_and(|(x, y, b)| b == crate::dock::Button::Left && crate::widgets::ui::inside(hit, (x, y)) && !crate::widgets::ui::inside(controls, (x, y))) {
             ui.input.active = Some(id);
         }
         let scrub = (ui.input.active == Some(id)).then(|| ((ui.input.cursor.0 - r[0]) / r[2]).clamp(0.0, 1.0));
@@ -292,7 +293,7 @@ impl DockWidget for Media {
         let seek = [r[0] + pad, sy, r[2] - 2.0 * pad, 4.0];
         let dur = num(m, "durationMs").unwrap_or(0.0);
         if dur > 0.0 {
-            self.seek_bar(ui, seek, m);
+            self.seek_bar(ui, seek, [0.0; 4], m);
             let pos = self.position(m);
             ui.label_ltr(&format::clock(pos as f64 / 1000.0), 10.5, 500, seek[0], seek[2], sy + 14.0, Align::Start, muted);
             ui.label_ltr(&format::clock(dur / 1000.0), 10.5, 500, seek[0], seek[2], sy + 14.0, Align::End, muted);
@@ -486,7 +487,8 @@ impl DockWidget for Media {
         };
         if seek {
             let inset = cx.card_radius.min(14.0);
-            self.seek_bar(ui, [r[0] + inset, seek_y, r[2] - 2.0 * inset, bar_h], m);
+            let controls = [ui.at(r, r[2] - end - controls_w, controls_w), cy - play_b / 2.0, controls_w, play_b];
+            self.seek_bar(ui, [r[0] + inset, seek_y, r[2] - 2.0 * inset, bar_h], controls, m);
         }
         self.wheel(ui, r, m);
         self.badge(ui, r, m);
@@ -529,7 +531,7 @@ impl DockWidget for Media {
         ui.label(&second, small, 400, r[0], r[2], y + 8.0, Align::Start, muted_c);
         y += 26.0;
         if flag(m, "canSeek") && num(m, "durationMs").unwrap_or(0.0) > 0.0 {
-            self.seek_bar(ui, [r[0], y, r[2], 4.0], m);
+            self.seek_bar(ui, [r[0], y, r[2], 4.0], [0.0; 4], m);
             let pos = self.position(m);
             let dur = num(m, "durationMs").unwrap_or(0.0) as i64;
             y += 14.0;

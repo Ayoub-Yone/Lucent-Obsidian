@@ -3196,6 +3196,11 @@ impl Dock {
         }
     }
 
+    /// A right-click menu is open (not a flyout).
+    pub fn context_menu_open(&self) -> bool {
+        self.menu.is_some()
+    }
+
     /// Escape, or a click in another window.
     pub fn dismiss(&mut self) -> bool {
         self.press = None;
@@ -3822,6 +3827,39 @@ mod tests {
         d.pointer_move(p);
         d.pointer_down(b, p, None);
         d.pointer_up(b, p, &mut Fixed, 1.0)
+    }
+
+    #[test]
+    fn a_press_on_a_playback_button_never_seeks_too() {
+        // A short bar: the buttons reach down into the seek bar's hit area.
+        for lang in [Lang::En, Lang::Ar] {
+            let mut d = dock(lang);
+            d.apply_settings(Settings { size: "xs".into(), ..d.settings.clone() }, lang);
+            d.set_layout(vec![Item { instance: "song".into(), widget: "media".into(), span: Span::Two }]);
+            d.widgets.data.apply("media:state", serde_json::json!({
+                "available":true, "artist":"Artist", "title":"Title", "status":"Paused", "canSeek":true,
+                "canNext":true, "canPrevious":true, "durationMs":10000, "positionMs":1500
+            }));
+            for _ in 0..5 { d.frame(1.0, &mut Fixed, 1.0); }
+            let pill = d.frame(1.0, &mut Fixed, 1.0).pill;
+            let (mut next, mut seek, mut both) = (0, 0, 0);
+            for x in (0..pill[2] as i32).step_by(3) {
+                for y in 0..pill[3] as i32 {
+                    let p = (pill[0] + x as f32 + 0.5, pill[1] + y as f32 + 0.5);
+                    d.pointer_move(p);
+                    d.pointer_down(Button::Left, p, None);
+                    let mut acts = d.frame(0.016, &mut Fixed, 1.0).acts;
+                    d.pointer_up(Button::Left, p, &mut Fixed, 1.0);
+                    acts.extend(d.frame(0.016, &mut Fixed, 1.0).acts);
+                    let n = acts.iter().any(|a| matches!(a, Act::Media(_)));
+                    let s = acts.iter().any(|a| matches!(a, Act::Seek(_)));
+                    (next, seek, both) = (next + n as u32, seek + s as u32, both + (n && s) as u32);
+                    d.dismiss();
+                }
+            }
+            assert!(next > 0 && seek > 0, "both still work: {next} {seek}");
+            assert_eq!(both, 0, "one press, one command");
+        }
     }
 
     #[test]

@@ -304,6 +304,8 @@ struct Shared {
     window: [AtomicI32; 4],
     shape: Mutex<Shape>,
     menu_open: AtomicBool,
+    /// A right-click menu is open (`menu_open` also counts the flyouts).
+    context_menu: AtomicBool,
     /// The dock has the keyboard (a focus-taking flyout): Escape reaches it as a key, the poll leaves it alone.
     keyboard: AtomicBool,
     /// Cleared when the dock is dropped (monitor change): its cursor thread ends.
@@ -339,6 +341,18 @@ fn key_down(vk: u16) -> bool {
     unsafe { GetAsyncKeyState(vk as i32) as u16 & 0x8000 != 0 }
 }
 
+/// Down now, or pressed and already let go since the last look: a touchpad tap is shorter than the poll.
+fn key_pressed(vk: u16) -> bool {
+    unsafe { GetAsyncKeyState(vk as i32) as u16 & 0x8001 != 0 }
+}
+
+/// Another program came to the front while a right-click menu is open. Windows hides the mouse buttons from Lucent over
+/// an administrator's window, so this is the only sign of a click there. `from` is the front window when the menu opened:
+/// Lucent's own (a flyout that closes hands the front back) does not count.
+fn front_changed(from: isize, now: isize, own: impl Fn(isize) -> bool) -> bool {
+    from != now && from != 0 && now != 0 && !own(from) && !own(now)
+}
+
 fn modified_app_click(scale: f32) -> Option<dock::ModifiedAppClick> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetDoubleClickTime, VK_CONTROL, VK_SHIFT};
     use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXDOUBLECLK, SM_CYDOUBLECLK};
@@ -362,6 +376,9 @@ fn start_cursor_thread(index: usize, proxy: EventLoopProxy<UserEvent>, shared: A
     let _ = std::thread::Builder::new().name(format!("lucent-cursor-{index}")).spawn(move || {
         let mut last = (i32::MIN, i32::MIN);
         let (mut was_near, mut was_down, mut was_esc) = (false, true, true);
+        let own_pid = unsafe { GetCurrentProcessId() };
+        let own = |h: isize| apps_enum::window_pid(HWND(h as *mut core::ffi::c_void)) == own_pid;
+        let mut front = None::<isize>;
         while !shared.gone.load(Ordering::Relaxed) {
             let p = overlay::cursor();
             let menu = shared.menu_open.load(Ordering::Relaxed);
@@ -383,14 +400,20 @@ fn start_cursor_thread(index: usize, proxy: EventLoopProxy<UserEvent>, shared: A
             }
             was_near = is_near;
             if menu {
-                let down = key_down(VK_LBUTTON.0) || key_down(VK_RBUTTON.0) || key_down(VK_MBUTTON.0);
+                // Every button is read each time (no short circuit): a press left unread would count at the next look.
+                let down = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].map(|b| key_pressed(b.0)).contains(&true);
                 let esc = key_down(VK_ESCAPE.0) && !shared.keyboard.load(Ordering::Relaxed);
-                if (esc && !was_esc) || (down && !was_down && p.is_some_and(|p| !shared.shape.lock().contains(p))) {
+                let now_front = unsafe { GetForegroundWindow() }.0 as isize;
+                let left = shared.context_menu.load(Ordering::Relaxed) && front.is_some_and(|f| front_changed(f, now_front, own));
+                if now_front != 0 {
+                    front = Some(now_front);
+                }
+                if left || (esc && !was_esc) || (down && !was_down && p.is_some_and(|p| !shared.shape.lock().contains(p))) {
                     let _ = proxy.send_event(UserEvent::Dismiss(index));
                 }
                 (was_down, was_esc) = (down, esc);
             } else {
-                (was_down, was_esc) = (true, true);
+                (was_down, was_esc, front) = (true, true, None);
             }
             std::thread::sleep(if in_window || menu { POLL_NEAR } else { POLL_FAR });
         }
@@ -791,6 +814,7 @@ impl Bar {
         let (pill, radius, popups, card) = self.dock.shape();
         let s = self.scale as f32;
         self.shared.menu_open.store(!popups.is_empty() || self.dock.tray_dragging(), Ordering::Relaxed);
+        self.shared.context_menu.store(self.dock.context_menu_open(), Ordering::Relaxed);
         let rects: Vec<RECT> = std::iter::once(pill).chain(popups.iter().copied()).chain(card).map(|r| Self::rect_of(self.to_screen(r))).collect();
         *self.shared.shape.lock() = Shape { pill: self.to_screen(pill), radius: radius * s, popups: popups.into_iter().map(|m| self.to_screen(m)).collect() };
         let hold = self.dock.holds();
@@ -5439,6 +5463,15 @@ fn pick_media_bar(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_menu_closes_when_another_program_comes_to_the_front() {
+        let own = |h: isize| h == 7;
+        assert!(front_changed(1, 2, own));
+        assert!(!front_changed(1, 1, own));
+        assert!(!front_changed(7, 2, own), "a closing flyout hands the front back");
+        assert!(!front_changed(1, 7, own) && !front_changed(1, 0, own) && !front_changed(0, 1, own));
+    }
 
     #[test]
     fn explorer_pins_keep_drop_order_and_skip_duplicates() {
