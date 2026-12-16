@@ -985,6 +985,8 @@ export const ja: Dictionary = {
   "recipes.error.version": "このレシピには新しいバージョンの Lucent が必要です。",
   "recipes.error.size": "レシピとしてはファイルが大きすぎます。",
   "recipes.error.empty": "このレシピには Lucent が認識できるウィジェットや設定がありません。",
+  "recipes.saveCurrent": "現在のドックを保存",
+  "recipes.nameField": "レシピ名",
   "recipes.minimal-dock.name": "ミニマルドック",
   "recipes.minimal-dock.desc": "アプリのみ、中央のガラス、端に時計",
   "recipes.power-dev.name": "開発者向けパワーバー",

@@ -968,6 +968,8 @@ export const he: Dictionary = {
   "recipes.error.version": "המתכון הזה דורש גרסה חדשה יותר של Lucent.",
   "recipes.error.size": "הקובץ הזה גדול מדי עבור מתכון.",
   "recipes.error.empty": "המתכון הזה אינו כולל ווידג'ט או הגדרה ש-Lucent מכיר.",
+  "recipes.saveCurrent": "שמירת הסרגל הנוכחי",
+  "recipes.nameField": "שם המתכון",
   "recipes.minimal-dock.name": "סרגל מינימליסטי",
   "recipes.minimal-dock.desc": "אפליקציות בלבד, זכוכית ממורכזת, שעון בקצה",
   "recipes.power-dev.name": "סרגל למפתחים מתקדמים",

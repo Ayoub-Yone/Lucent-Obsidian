@@ -985,6 +985,8 @@ export const ko: Dictionary = {
   "recipes.error.version": "이 레시피에는 최신 Lucent가 필요합니다.",
   "recipes.error.size": "레시피로 쓰기에는 파일이 너무 큽니다.",
   "recipes.error.empty": "이 레시피에는 Lucent가 아는 위젯이나 설정이 없습니다.",
+  "recipes.saveCurrent": "현재 Dock 저장",
+  "recipes.nameField": "레시피 이름",
   "recipes.minimal-dock.name": "미니멀 Dock",
   "recipes.minimal-dock.desc": "앱만, 가운데 유리, 끝에 시계",
   "recipes.power-dev.name": "개발자용 파워 바",

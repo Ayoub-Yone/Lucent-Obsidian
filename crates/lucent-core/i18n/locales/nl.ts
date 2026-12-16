@@ -998,6 +998,8 @@ export const nl: Dictionary = {
   "recipes.error.version": "Dit recept vereist een nieuwere Lucent.",
   "recipes.error.size": "Dit bestand is te groot voor een recept.",
   "recipes.error.empty": "Dit recept bevat geen widget of instelling die Lucent kent.",
+  "recipes.saveCurrent": "Huidig dock opslaan",
+  "recipes.nameField": "Receptnaam",
   "recipes.minimal-dock.name": "Minimalistisch dock",
   "recipes.minimal-dock.desc": "Alleen apps, gecentreerd glas, klok aan het einde",
   "recipes.power-dev.name": "Ontwikkelaarsbalk voor gevorderden",

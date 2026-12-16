@@ -985,6 +985,8 @@ export const de: Dictionary = {
   "recipes.error.version": "Dieses Rezept braucht ein neueres Lucent.",
   "recipes.error.size": "Diese Datei ist für ein Rezept zu groß.",
   "recipes.error.empty": "Dieses Rezept enthält kein Widget und keine Einstellung, die Lucent kennt.",
+  "recipes.saveCurrent": "Aktuelles Dock speichern",
+  "recipes.nameField": "Rezeptname",
   "recipes.minimal-dock.name": "Minimalistisches Dock",
   "recipes.minimal-dock.desc": "Nur Apps, zentriertes Glas, Uhr am Ende",
   "recipes.power-dev.name": "Leiste für Entwickler",

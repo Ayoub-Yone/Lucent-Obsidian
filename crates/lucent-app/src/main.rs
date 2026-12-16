@@ -55,6 +55,7 @@ fn in_notch_zone(p: &panel::Panel) -> bool {
 mod overlay;
 mod panel;
 mod picker;
+mod presets;
 mod settings;
 mod wizard;
 mod shell;
@@ -3185,6 +3186,7 @@ impl App {
         let tab = tab.or_else(|| row.and_then(settings::row_tab)).unwrap_or(settings::Tab::General);
         match settings::SettingsPanel::new(event_loop, &mut self.gpus, work, scale, self.lang, self.settings.settings_always_on_top, secrets, tab) {
             Ok(mut p) => {
+                p.set_presets(presets::load(self.host.db()));
                 if let Some(i) = row {
                     p.show_row(i);
                 }
@@ -3372,7 +3374,22 @@ impl App {
                     }
                 }
             }
-            settings::Do::Layout(items) => self.apply_layout(&items),
+            settings::Do::Preset(name, save) => {
+                let previous = self.edit_bar;
+                self.edit_bar = self.settings_target;
+                let layout = self.edit_layout();
+                self.edit_bar = previous;
+                let result = presets::update(self.host.db(), &name, save.as_deref().map(|settings| (settings, layout.as_slice())));
+                if let Some(panel) = &mut self.settings_panel {
+                    panel.set_presets(result);
+                }
+            }
+            settings::Do::Layout(items) => {
+                let previous = self.edit_bar;
+                self.edit_bar = self.settings_target;
+                self.apply_layout(&items);
+                self.edit_bar = previous;
+            }
             settings::Do::PreviewTray => self.open_tray_preview(),
             settings::Do::ExportLayout(hwnd) => {
                 // Run the Win32 IFileSaveDialog off the winit event loop so the UI stays responsive.

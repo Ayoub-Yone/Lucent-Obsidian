@@ -985,6 +985,8 @@ export const uk: Dictionary = {
   "recipes.error.version": "Для цього рецепта потрібна новіша версія Lucent.",
   "recipes.error.size": "Файл завеликий для рецепта.",
   "recipes.error.empty": "У рецепті немає жодного віджета чи параметра, відомого Lucent.",
+  "recipes.saveCurrent": "Зберегти поточний док",
+  "recipes.nameField": "Назва рецепта",
   "recipes.minimal-dock.name": "Мінімалістичний док",
   "recipes.minimal-dock.desc": "Лише застосунки, скло по центру, годинник у кінці",
   "recipes.power-dev.name": "Панель розробника",

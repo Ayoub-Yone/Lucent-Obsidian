@@ -985,6 +985,8 @@ export const pt: Dictionary = {
   "recipes.error.version": "Esta receita precisa de um Lucent mais novo.",
   "recipes.error.size": "Este arquivo é grande demais para uma receita.",
   "recipes.error.empty": "Esta receita não tem nenhum widget ou ajuste que o Lucent conheça.",
+  "recipes.saveCurrent": "Salvar dock atual",
+  "recipes.nameField": "Nome da receita",
   "recipes.minimal-dock.name": "Dock minimalista",
   "recipes.minimal-dock.desc": "Só apps, vidro centralizado, relógio no fim",
   "recipes.power-dev.name": "Barra para desenvolvedores",
