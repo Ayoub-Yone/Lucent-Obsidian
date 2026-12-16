@@ -1316,6 +1316,7 @@ fn build() -> Table {
     );
     b.row(Label::None, None, Ctl::Custom(Custom::Prayer));
     b.row(K("prayer.method"), None, seg(&["3", "12", "2", "4", "17"], |s| s.prayer.method.to_string(), |s, v| s.prayer.method = v.parse().unwrap_or(3), |_, v| method_name(v).into())).show = |s| s.prayer.source == "city";
+    b.row(Label::Bi("Asr hanafite (plus tard)", "Hanafi Asr (later)"), None, toggle!(prayer.asr_hanafi)).show = |s| s.prayer.source == "city" && s.prayer.method != 17;
     // JAKIM (Malaysia): the official zone, read from e-Solat; a state first, then its zones.
     b.row(K("prayer.jakimZone"), Some("prayer.jakimZoneHint"), seg(JAKIM_STATES, |s| s.prayer.jakim_zone.get(..3).unwrap_or("").into(), |s, v| if !s.prayer.jakim_zone.starts_with(v) { s.prayer.jakim_zone = format!("{v}01") }, |_, v| jakim_state_name(v).into())).show = |s| s.prayer.source == "city" && s.prayer.method == 17;
     b.row(Label::None, None, seg(JAKIM_JHR, |s| s.prayer.jakim_zone.clone(), |s, v| s.prayer.jakim_zone = v.into(), |_, v| jakim_zone_name(v).into())).show = |s| s.prayer.source == "city" && s.prayer.method == 17 && s.prayer.jakim_zone.starts_with("JHR");
@@ -2246,6 +2247,9 @@ impl State {
         }
         if matches!(row.label, Label::Key("settings.searchHotkey")) && lucent_core::win32::sentinel::search_hotkey_status() == "taken" {
             return Some((tr(lang, "settings.searchHotkeyTaken").to_string(), true));
+        }
+        if matches!(row.label, Label::Key("sysmenu.bulge" | "settings.iconMagnify")) && crate::motion::reduced() {
+            return Some((lucent_core::i18n::bi(lang, "En pause : les effets d'animation de Windows sont désactivés", "Paused: Windows' animation effects are off").to_string(), true));
         }
         row.hint.map(|h| (tr(lang, h).to_string(), false))
     }

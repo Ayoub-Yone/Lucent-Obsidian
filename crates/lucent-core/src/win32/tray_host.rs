@@ -68,7 +68,10 @@ pub struct LiveIcon {
     pub id: String,
     pub exe: String,
     pub tip: Option<String>,
+    /// PNG data URL, or the key of the larger picture it comes from (`apps_enum::resource_icon_key`).
     pub png: Option<String>,
+    /// The app has shown more than one picture: they tell its state (`tray_icons::sharpest`).
+    pub repainted: bool,
     pub hidden: bool,
     pub clickable: bool,
 }
@@ -118,6 +121,7 @@ struct Live {
     hidden: bool,
     tip: Option<String>,
     png: Option<String>,
+    repainted: bool,
     changed: Instant,
 }
 
@@ -172,8 +176,10 @@ fn record(n: &Notify) {
     let png = n
         .icon
         .filter(|h| *h != 0)
-        .and_then(|h| apps_enum::native_icon_png(HICON(h as usize as *mut c_void)))
-        .map(|bytes| format!("data:image/png;base64,{}", STANDARD.encode(bytes)));
+        .and_then(|h| {
+            let icon = HICON(h as usize as *mut c_void);
+            apps_enum::resource_icon_key(icon).or_else(|| Some(format!("data:image/png;base64,{}", STANDARD.encode(apps_enum::native_icon_png(icon)?))))
+        });
     let known = LIVE.lock().iter().any(|l| l.is(n));
     // Looked up outside the lock: a new icon only.
     let owner = if known {
@@ -182,8 +188,8 @@ fn record(n: &Notify) {
         let hwnd = HWND(n.hwnd as usize as *mut c_void);
         let pid = apps_enum::window_pid(hwnd);
         // An elevated app never hears `TaskbarCreated` from us: its first change is how it gets known.
-        let Some(exe) = apps_enum::process_image_path(pid) else { return };
-        Some((pid, exe.to_ascii_lowercase()))
+        let Some(exe) = super::tray_icons::exe_of(pid) else { return };
+        Some((pid, exe))
     };
     let event = {
         let mut live = LIVE.lock();
@@ -201,6 +207,7 @@ fn record(n: &Notify) {
                 hidden: false,
                 tip: None,
                 png: None,
+                repainted: false,
                 changed: Instant::now(),
             });
         }
@@ -222,15 +229,16 @@ fn record(n: &Notify) {
             l.tip = (!tip.is_empty()).then(|| tip.clone());
         }
         if png.is_some() && png != l.png {
-            l.png = png;
+            l.repainted |= l.png.is_some();
+            l.png = png.clone();
             l.changed = Instant::now();
-            Some((l.id.clone(), l.exe.clone(), l.png.clone()))
+            png.map(|png| (l.id.clone(), l.exe.clone(), png, l.repainted))
         } else {
             None
         }
     };
-    if let Some((id, exe, png)) = event {
-        announce_change(&id, &exe, png.as_deref());
+    if let Some((id, exe, png, repainted)) = event {
+        announce_change(&id, &exe, Some(&super::tray_icons::sharpest(png, &exe, repainted)));
     }
 }
 
@@ -243,6 +251,7 @@ pub fn live_icons() -> Vec<LiveIcon> {
             exe: l.exe.clone(),
             tip: l.tip.clone(),
             png: l.png.clone(),
+            repainted: l.repainted,
             hidden: l.hidden,
             clickable: l.callback != 0,
         })
@@ -268,9 +277,9 @@ pub fn shown_exes() -> Vec<String> {
     out
 }
 
-/// PNG data URL of the app's current tray icon.
-pub fn icon_of(exe_lower: &str) -> Option<String> {
-    with_icon(exe_lower, |l| l.png.clone()).flatten()
+/// The app's current tray icon (`LiveIcon::png` and `repainted`).
+pub fn icon_of(exe_lower: &str) -> Option<(String, bool)> {
+    with_icon(exe_lower, |l| Some((l.png.clone()?, l.repainted))).flatten()
 }
 
 /// The app told us where its clicks go: `click` reaches its own handler.
@@ -690,6 +699,7 @@ mod tests {
             hidden: false,
             tip: n.tip.clone(),
             png: None,
+            repainted: false,
             changed: Instant::now(),
         };
         assert_eq!(first.id, "live:app.exe:1", "no window handle, no version folder");

@@ -59,7 +59,7 @@ pub fn config_key(cfg: &PrayerConfig) -> Option<String> {
         "mawaqit" if !cfg.mosque_slug.is_empty() => Some(format!("mawaqit:{}", cfg.mosque_slug)),
         "city" if jakim_zone(cfg).is_some() => jakim_zone(cfg).map(|z| format!("jakim:{z}")),
         "city" if cfg.latitude != 0.0 || cfg.longitude != 0.0 => {
-            Some(format!("city:{:.4},{:.4}:{}", cfg.latitude, cfg.longitude, cfg.method))
+            Some(format!("city:{:.4},{:.4}:{}{}", cfg.latitude, cfg.longitude, cfg.method, if cfg.asr_hanafi { ":hanafi" } else { "" }))
         }
         _ => None,
     }
@@ -215,6 +215,7 @@ async fn fetch_aladhan(client: &Client, cfg: &PrayerConfig) -> Result<BTreeMap<S
                 ("latitude", cfg.latitude.to_string()),
                 ("longitude", cfg.longitude.to_string()),
                 ("method", cfg.method.to_string()),
+                ("school", u8::from(cfg.asr_hanafi).to_string()),
             ])
             .send()
             .await
@@ -353,6 +354,10 @@ mod tests {
         assert_eq!(super::config_key(&cfg).as_deref(), Some("jakim:SGR01"));
         cfg.method = 3;
         assert_eq!(super::jakim_zone(&cfg), None, "another method keeps Aladhan");
+        (cfg.source, cfg.latitude) = ("city".into(), 48.9);
+        let usual = super::config_key(&cfg);
+        cfg.asr_hanafi = true;
+        assert_ne!(super::config_key(&cfg), usual, "the saved timetable has the other Asr");
         cfg.method = 17;
         cfg.jakim_zone = "sgr1".into();
         assert_eq!(super::jakim_zone(&cfg), None);

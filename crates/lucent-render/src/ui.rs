@@ -1,14 +1,18 @@
 //! The dock UI drawn over the glass (`ui.wgsl`): one instanced draw of rounded rectangles in submission order.
-//! App icons live in one texture array (64 px layers with a full mip chain, premultiplied RGBA8, filled by the
+//! App icons live in one texture array (128 px layers with a full mip chain, premultiplied RGBA8, filled by the
 //! app's icon cache); the Start button picture in one 2D texture. The UI is rebuilt from scratch by the app each
 //! frame it draws; nothing here keeps per-item state.
 
 /// Edge of one icon layer (px). Icons are resampled to this size and mipmapped on the CPU.
-pub const ICON_SIZE: u32 = 64;
-/// Mip levels of an icon layer: 64 .. 1.
-pub const ICON_MIPS: u32 = 7;
-/// Layers in the icon array (the dock's icon cache never holds more).
+pub const ICON_SIZE: u32 = 128;
+/// Mip levels of an icon layer: 128 .. 1.
+pub const ICON_MIPS: u32 = 8;
+/// Most layers in the icon array (the dock's icon cache never holds more).
 pub const ICON_LAYERS: u32 = 64;
+/// Layers of the first icon array: it doubles when more icons show, so a window with a few icons stays small.
+const ICON_LAYERS_MIN: u32 = 16;
+/// Mip bias of a scaled icon (`Quad::icon`): trilinear filtering alone mixes in the next smaller, blurrier level.
+const ICON_SHARPEN: f32 = 0.4;
 /// Widget pictures (album art, the image frame): square layers with a full mip chain.
 pub const PICTURE_SIZE: u32 = 256;
 pub const PICTURE_MIPS: u32 = 9;
@@ -29,7 +33,7 @@ pub struct Quad {
     pub stops: [f32; 4],
     pub fill: [Rgba; 3],
     pub edge: [Rgba; 3],
-    /// Texture kind (0 none, 1 icon layer, 2 media, 3 picture layer), layer, inset px, unused.
+    /// Texture kind (0 none, 1 icon layer, 2 media, 3 picture layer), layer, inset px, mask.
     pub tex: [f32; 4],
     pub uv: [f32; 4],
     /// Clip rect `[left, top, right, bottom]` px in the target (scrolling lists).
@@ -98,6 +102,11 @@ impl Quad {
     }
     /// The icon in array `layer`, drawn over the fill.
     pub fn icon(mut self, layer: u32) -> Quad {
+        self.tex = [1.0 + ICON_SHARPEN, layer as f32, 0.0, 0.0];
+        self
+    }
+    /// The same at its own pixel size (a mip level drawn 1:1): no bias, it would mix in a scaled level.
+    pub fn native_icon(mut self, layer: u32) -> Quad {
         self.tex = [1.0, layer as f32, 0.0, 0.0];
         self
     }
@@ -176,7 +185,7 @@ fn tex2d(device: &wgpu::Device, w: u32, h: u32, layers: u32, mips: u32, label: &
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
         texture_binding_view_dimension: None,
     })
@@ -310,11 +319,7 @@ impl UiPipeline {
             if pixels.len() != (edge * edge * 4) as usize || layer >= ICON_LAYERS {
                 return;
             }
-            if self.icons.width() == 1 {
-                self.icons = tex2d(device, ICON_SIZE, ICON_SIZE, ICON_LAYERS, ICON_MIPS, "dock icons");
-                self.icons_view = array_view(&self.icons);
-                self.rebind(device);
-            }
+            self.grow_icons(device, queue, layer);
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo { texture: &self.icons, mip_level: level as u32, origin: wgpu::Origin3d { x: 0, y: 0, z: layer }, aspect: wgpu::TextureAspect::All },
                 pixels,
@@ -322,6 +327,27 @@ impl UiPipeline {
                 wgpu::Extent3d { width: edge, height: edge, depth_or_array_layers: 1 },
             );
         }
+    }
+
+    /// Room for `layer` in the icon array; the icons already there are copied over.
+    fn grow_icons(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, layer: u32) {
+        let have = if self.icons.width() == 1 { 0 } else { self.icons.depth_or_array_layers() };
+        if layer < have {
+            return;
+        }
+        let grown = tex2d(device, ICON_SIZE, ICON_SIZE, (layer + 1).next_power_of_two().clamp(ICON_LAYERS_MIN, ICON_LAYERS), ICON_MIPS, "dock icons");
+        if have > 0 {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            for mip_level in 0..ICON_MIPS {
+                let edge = ICON_SIZE >> mip_level;
+                let at = |texture| wgpu::TexelCopyTextureInfo { texture, mip_level, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All };
+                encoder.copy_texture_to_texture(at(&self.icons), at(&grown), wgpu::Extent3d { width: edge, height: edge, depth_or_array_layers: have });
+            }
+            queue.submit([encoder.finish()]);
+        }
+        self.icons_view = array_view(&grown);
+        self.icons = grown;
+        self.rebind(device);
     }
 
     /// One picture layer: `mips[k]` = premultiplied RGBA8 rows of `PICTURE_SIZE >> k` px.
@@ -471,6 +497,8 @@ mod tests {
         ui.set_icon(&device, &queue, 0, &[vec![255; 4]]);
         assert_eq!(ui.icons, placeholder);
 
+        ui.set_icon(&device, &queue, 0, &icons);
+        assert_eq!(ui.icons.depth_or_array_layers(), ICON_LAYERS_MIN);
         ui.set_icon(&device, &queue, ICON_LAYERS - 1, &icons);
         let icon_array = ui.icons.clone();
         assert_eq!(icon_array.depth_or_array_layers(), ICON_LAYERS);

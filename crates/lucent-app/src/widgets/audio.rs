@@ -296,6 +296,16 @@ impl Brightness {
 }
 
 impl DockWidget for Brightness {
+    /// The smallest tile holds its name and "100%" whole at every bar size.
+    fn width(&mut self, cx: &Cx, m: &mut dyn Measure, span: Span, size: &Size) -> f32 {
+        let fixed = span_width(size, span);
+        if span != Span::One {
+            return fixed;
+        }
+        let name = text_w(m, cx.t("brightness.short"), size.small, 400);
+        fixed.max(name.max(text_w(m, &format::percent(cx.lang, 100.0), size.font + 4.0, 600)) + 48.0)
+    }
+
     fn tile(&mut self, ui: &mut Ui, r: [f32; 4], span: Span) {
         let cx = ui.cx;
         let list = self.displays(cx);

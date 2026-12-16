@@ -529,10 +529,21 @@ impl<'a> Ui<'a> {
         }
     }
 
-    pub fn native_png_icon(&mut self, key: &str, r: [f32; 4]) -> bool {
+    /// A tray icon: a picture the app drew (`data:`) keeps its own pixels, one read from a program fills `r`.
+    pub fn tray_icon(&mut self, key: &str, r: [f32; 4]) -> bool {
+        if key.is_empty() {
+            return false;
+        }
+        if !key.starts_with("data:") {
+            self.app_icon(key, r);
+            return true;
+        }
         let Some(edge) = crate::ui::icons::png_max_edge(key) else { return false };
-        let rect = crate::ui::icons::native_icon_rect(r, edge, self.p.s);
-        self.app_icon(key, rect);
+        let r = crate::ui::icons::native_icon_rect(r, edge, self.p.s);
+        self.icons.push(key.to_string());
+        if let Some(layer) = self.cx.icons.peek(key) {
+            self.quad(Quad::new(r[0], r[1], r[2], r[3], [0.0; 4]).native_icon(layer));
+        }
         true
     }
 

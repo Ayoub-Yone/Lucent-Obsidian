@@ -182,6 +182,8 @@ pub struct PrayerConfig {
     pub native_toasts: bool,
     /// Official JAKIM zone (« SGR01 »): with method 17, the timetable comes from JAKIM's e-Solat instead of Aladhan.
     pub jakim_zone: String,
+    /// Asr by the Hanafi school (a shadow twice the object's length), later than the others'. For a city's times only.
+    pub asr_hanafi: bool,
 }
 impl Default for PrayerConfig {
     fn default() -> Self {
@@ -198,6 +200,7 @@ impl Default for PrayerConfig {
             chime: true,
             native_toasts: true,
             jakim_zone: String::new(),
+            asr_hanafi: false,
         }
     }
 }

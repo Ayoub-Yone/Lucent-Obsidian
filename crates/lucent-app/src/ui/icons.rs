@@ -1,6 +1,6 @@
 //! App icons and the Start button picture, decoded to premultiplied RGBA8 for `lucent_render`.
 //!
-//! Icons: lucent-core's PNG (HICON / shell image, its own disk + LRU caches) -> fitted into a 64 px square ->
+//! Icons: lucent-core's PNG (HICON / shell image, its own disk + LRU caches) -> fitted into a 128 px square ->
 //! premultiplied -> a 2x2 box-filtered mip chain, one layer of the renderer's icon array. Layers are handed out
 //! least-recently-used once all 64 are taken.
 
@@ -384,7 +384,8 @@ mod tests {
         let hi_dpi = native_icon_rect([0.0, 0.0, 22.0, 22.0], native, 1.5);
         assert_eq!(hi_dpi.map(|v| v * 1.5), [9.0, 9.0, 16.0, 16.0]);
         assert_eq!(native_icon_rect([0.0, 0.0, 22.0, 22.0], 32, 1.0), [0.0, 0.0, 22.0, 22.0]);
-        assert_eq!(native_icon_rect([0.0, 0.0, 40.0, 40.0], 256, 2.0), [4.0, 4.0, 32.0, 32.0]);
+        assert_eq!(native_icon_rect([0.0, 0.0, 40.0, 40.0], 256, 2.0), [0.0, 0.0, 40.0, 40.0]);
+        assert_eq!(native_icon_rect([0.0, 0.0, 80.0, 80.0], 256, 2.0), [8.0, 8.0, 64.0, 64.0]);
     }
 
     #[test]
@@ -413,24 +414,24 @@ mod tests {
 
     #[test]
     fn icons_become_a_premultiplied_mip_chain() {
-        // Half-transparent red, 32x16: fitted to 64x32 in the middle of the square.
+        // Half-transparent red, 32x16: fitted to 128x64 in the middle of the square.
         let mips = icon_mips(&png(32, 16, [255, 0, 0, 128])).expect("decoded");
         assert_eq!(mips.len(), ICON_MIPS as usize);
         for (k, m) in mips.iter().enumerate() {
             let edge = (ICON_SIZE >> k).max(1) as usize;
             assert_eq!(m.len(), edge * edge * 4);
         }
-        let at = |x: usize, y: usize| &mips[0][(y * 64 + x) * 4..(y * 64 + x) * 4 + 4];
-        assert_eq!(at(32, 32), [128, 0, 0, 128], "premultiplied");
-        assert_eq!(at(32, 4), [0, 0, 0, 0], "letterboxed");
+        let at = |x: usize, y: usize| &mips[0][(y * 128 + x) * 4..(y * 128 + x) * 4 + 4];
+        assert_eq!(at(64, 64), [128, 0, 0, 128], "premultiplied");
+        assert_eq!(at(64, 8), [0, 0, 0, 0], "letterboxed");
         // The 1 px level averages the whole square: half of it is covered.
-        assert_eq!(mips[6], [64, 0, 0, 64]);
+        assert_eq!(mips[7], [64, 0, 0, 64]);
         assert!(icon_mips(b"not an image").is_none());
     }
 
     #[test]
     fn small_16px_icons_keep_exact_pixels_in_their_native_mip_without_ringing() {
-        // 16x16 checkerboard of sharp opaque pixels (like a 16x16 tray icon with digits): mip 2 (16x16) must hold the
+        // 16x16 checkerboard of sharp opaque pixels (like a 16x16 tray icon with digits): mip 3 (16x16) must hold the
         // exact 1:1 pixels rather than an upscaled-then-box-filtered blur.
         let mut img = RgbaImage::new(16, 16);
         for y in 0..16 {
@@ -442,7 +443,7 @@ mod tests {
         let mut bytes = Vec::new();
         img.write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap();
         let mips = icon_mips(&bytes).expect("decoded");
-        assert_eq!(mips[2], img.into_raw(), "mip 16 keeps exact 1:1 pixels of a 16x16 tray icon");
+        assert_eq!(mips[3], img.into_raw(), "mip 16 keeps exact 1:1 pixels of a 16x16 tray icon");
     }
 
     #[test]

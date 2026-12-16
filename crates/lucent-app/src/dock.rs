@@ -1450,7 +1450,7 @@ impl Dock {
             self.pending = Some(list);
             return Vec::new();
         }
-        self.apps = drag::order_by(list, |a| a.id.as_str(), &self.settings.app_order, self.settings.apps_max as usize);
+        self.apps = drag::order_apps(list, &self.settings.app_order, self.settings.apps_max as usize);
         // The user's own pictures replace the app icons (`media:` keys, loaded like the others).
         for a in &mut self.apps {
             if let Some(name) = self.settings.app_icons.get(&a.id) {
@@ -2333,7 +2333,7 @@ impl Dock {
             }
             // A faint rounded tick so the corner reads as a button, not empty glass.
             let (w, h) = (2.0, r[3] * 0.4);
-            p.quad(Quad::new(r[0] + (r[2] - w) / 2.0, r[1] + (r[3] - h) / 2.0, w, h, t.track).radius(1.0));
+            p.quad(Quad::new(r[0] + (r[2] - w) / 2.0, r[1] + (r[3] - h) / 2.0, w, h, t.faint).radius(1.0));
         }
     }
 
@@ -2814,6 +2814,10 @@ impl Dock {
     /// The resize handle under `p`: the trailing side (Â±`EDGE` px) of the Start button, an Image widget (free width)
     /// or any sized widget (1x1 / 2x1 / 3x1).
     fn edge_at(&self, p: (f32, f32)) -> Option<Resize> {
+        // The show-desktop button is thinner than the handles around it: they leave it its clicks.
+        if self.layout.get(Node::Desktop).is_some_and(|n| inside(self.rect_of(&Key::Desktop, n.w), p)) {
+            return None;
+        }
         let near = |r: [f32; 4]| {
             let edge = if self.rtl() { r[0] } else { r[0] + r[2] };
             (p.0 - edge).abs() <= EDGE && p.1 >= r[1] && p.1 <= r[1] + r[3]
@@ -3153,7 +3157,7 @@ impl Dock {
         self.preserve_tray_slots(&mut order);
         self.settings.app_order = order.clone();
         let apps = std::mem::take(&mut self.apps);
-        self.apps = drag::order_by(apps, |a| a.id.as_str(), &order, 0);
+        self.apps = drag::order_apps(apps, &order, 0);
         if let Some(list) = self.pending.take() {
             self.set_apps(list);
         }

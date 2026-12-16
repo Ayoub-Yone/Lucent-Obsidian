@@ -356,6 +356,20 @@ pub fn process_image_path(pid: u32) -> Option<String> {
     }
 }
 
+/// When the process started (100 ns steps).
+fn process_started(pid: u32) -> Option<u64> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::GetProcessTimes;
+    let [mut start, mut exit, mut kernel, mut user] = [FILETIME::default(); 4];
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let read = GetProcessTimes(process, &mut start, &mut exit, &mut kernel, &mut user);
+        let _ = CloseHandle(process);
+        read.ok()?;
+    }
+    Some((start.dwHighDateTime as u64) << 32 | start.dwLowDateTime as u64)
+}
+
 pub fn window_pid(hwnd: HWND) -> u32 {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
@@ -807,7 +821,13 @@ pub fn list_apps() -> Vec<AppEntry> {
             None => groups.push((key, vec![i])),
         }
     }
-    stable_order(&mut LAUNCH_ORDER.lock(), &mut groups);
+    let mut order = LAUNCH_ORDER.lock();
+    // Several at once: Lucent just started. The order they were launched in, not the one they were last used in.
+    if groups.iter().filter(|(k, _)| !order.contains(k)).count() > 1 {
+        groups.sort_by_cached_key(|(_, windows)| windows.iter().filter_map(|&i| process_started(window_pid(raw[i].hwnd))).min().unwrap_or(u64::MAX));
+    }
+    stable_order(&mut order, &mut groups);
+    drop(order);
     for (key, indices) in groups {
         let first = &raw[indices[0]];
         let windows: Vec<AppWindow> = indices.iter().map(|&i| to_window(&raw[i])).collect();
@@ -861,7 +881,8 @@ fn pin_claims(pin_exe: Option<&str>, pin_aumid: Option<&str>, w: &RawWindow) -> 
 /// A pin's executable claims a window's: the same file, or the same file name somewhere under the pin's folder
 /// (Squirrel apps such as Discord: the shortcut runs `Discord\Discord.exe`, the window is `Discord\app-1.0.x\Discord.exe`).
 /// The pin may also be an older version of the window's, or the `Update.exe --processStart` their older shortcuts run:
-/// taken for another app, the window got a second icon next to the pin (#182).
+/// taken for another app, the window got a second icon next to the pin (#182). A Store app's folder is named after its
+/// version too: the same file name in another version of the package is the same app.
 pub fn exe_matches(pin: &str, win: &str) -> bool {
     if pin.eq_ignore_ascii_case(win) {
         return true;
@@ -869,7 +890,8 @@ pub fn exe_matches(pin: &str, win: &str) -> bool {
     let (p, w) = (pin.to_ascii_lowercase().replace('/', "\\"), win.to_ascii_lowercase().replace('/', "\\"));
     let (Some((pd, pf)), Some((wd, wf))) = (p.rsplit_once('\\'), w.rsplit_once('\\')) else { return false };
     let root = version_root(pd).unwrap_or(pd);
-    (pf == wf && w.starts_with(&format!("{root}\\"))) || (pf == "update.exe" && version_root(wd) == Some(root))
+    let same_package = || package_family(&p).is_some_and(|family| package_family(&w) == Some(family));
+    (pf == wf && (w.starts_with(&format!("{root}\\")) || same_package())) || (pf == "update.exe" && version_root(wd) == Some(root))
 }
 
 /// The executable a pin stands for. File Explorer's taskbar shortcut points at a shell folder, not an exe.
@@ -909,6 +931,10 @@ mod claim_tests {
         assert!(exe_matches(r"C:\U\AppData\Local\Discord\Update.exe", current));
         assert!(!exe_matches(r"C:\U\AppData\Local\Slack\Update.exe", current));
         assert!(!exe_matches(r"C:\Tools\Update.exe", r"C:\Tools\Other\Discord.exe"));
+        // A Store app after an update.
+        let store = |folder: &str| format!(r"C:\Program Files\WindowsApps\{folder}\app\chat.exe");
+        assert!(exe_matches(&store("Chat_18.5.1.0_x64__abc"), &store("Chat_19.2.1.0_x64__abc")));
+        assert!(!exe_matches(&store("Chat_18.5.1.0_x64__abc"), &store("Other_18.5.1.0_x64__abc")));
     }
 
     #[test]
@@ -1011,8 +1037,11 @@ fn icon_dimensions(icon: HICON) -> Option<(i32, i32)> {
     }
 }
 
+/// Edge asked of the shell for app icons (px): a 36 px dock icon, magnified, on a 200 % screen still has every pixel.
+pub const ICON_PX: i32 = 128;
+
 fn hicon_to_png(icon: HICON) -> Option<Vec<u8>> {
-    let size = icon_dimensions(icon).map_or(32, |(width, _)| width.clamp(32, 64));
+    let size = icon_dimensions(icon).map_or(32, |(width, _)| width.clamp(32, ICON_PX));
     draw_icon_png(icon, size, size)
 }
 
@@ -1113,9 +1142,9 @@ unsafe fn pidl_icon(pidl: *const ITEMIDLIST) -> Option<HICON> {
 /// icon location if it has one, else the icon of the item it points to (an exe, File Explorer, a
 /// packaged app's AppsFolder entry). Asking the shell for the `.lnk` itself is what adds the arrow.
 /// Must run on the STA thread.
-fn shortcut_target_icon(path: &str) -> Option<HICON> {
+fn shortcut_target_png(path: &str) -> Option<Vec<u8>> {
     use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
-    use windows::Win32::UI::Shell::SHDefExtractIconW;
+    use windows::Win32::UI::Shell::{SHCreateItemFromIDList, SHDefExtractIconW};
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
         let persist: IPersistFile = windows::core::Interface::cast(&link).ok()?;
@@ -1129,8 +1158,8 @@ fn shortcut_target_icon(path: &str) -> Option<HICON> {
             let n = ExpandEnvironmentStringsW(PCWSTR(raw.as_ptr()), Some(&mut expanded));
             let file = if n > 0 && (n as usize) <= expanded.len() { expanded } else { raw };
             let mut icon = HICON::default();
-            if SHDefExtractIconW(PCWSTR(file.as_ptr()), index, 0, Some(&mut icon), None, 64).is_ok() && !icon.is_invalid() {
-                return Some(icon);
+            if SHDefExtractIconW(PCWSTR(file.as_ptr()), index, 0, Some(&mut icon), None, ICON_PX as u32).is_ok() && !icon.is_invalid() {
+                return owned_icon_png(icon);
             }
         }
 
@@ -1138,10 +1167,19 @@ fn shortcut_target_icon(path: &str) -> Option<HICON> {
         if pidl.is_null() {
             return None;
         }
-        let icon = pidl_icon(pidl);
+        let png = SHCreateItemFromIDList(pidl).ok().and_then(|item| image_png(&item)).or_else(|| pidl_icon(pidl).and_then(owned_icon_png));
         ILFree(Some(pidl as *const ITEMIDLIST));
-        icon
+        png
     }
+}
+
+/// The PNG of an icon that is ours to destroy.
+fn owned_icon_png(icon: HICON) -> Option<Vec<u8>> {
+    let png = hicon_to_png(icon);
+    unsafe {
+        let _ = DestroyIcon(icon);
+    }
+    png
 }
 
 fn is_shortcut(path: &str) -> bool {
@@ -1159,17 +1197,24 @@ fn window_icon(hwnd: HWND) -> Option<HICON> {
     }
 }
 
-/// 64x64 PNG of a shell item (`shell:AppsFolder\<AUMID>`, an `.exe`) via IShellItemImageFactory:
-/// packaged apps' real tile artwork instead of SHGetFileInfo's 32 px icon. Must run on the STA thread.
+/// PNG of a shell item (`shell:AppsFolder\<AUMID>`, a program, a folder, a `.url`): see `image_png`.
+/// Must run on the STA thread.
 fn shell_image_png(parsing_name: &str) -> Option<Vec<u8>> {
+    use windows::Win32::System::Com::IBindCtx;
+    use windows::Win32::UI::Shell::SHCreateItemFromParsingName;
+    let wname = wide(parsing_name);
+    image_png(&unsafe { SHCreateItemFromParsingName(PCWSTR(wname.as_ptr()), None::<&IBindCtx>) }.ok()?)
+}
+
+/// The item's icon at `ICON_PX`, via IShellItemImageFactory: the large frame of a program, the tile artwork of a
+/// packaged app. SHGetFileInfo stops at 32 px, which looked blurred on the bar.
+fn image_png(item: &windows::Win32::UI::Shell::IShellItem) -> Option<Vec<u8>> {
     use windows::Win32::Foundation::SIZE;
     use windows::Win32::Graphics::Gdi::GetDIBits;
-    use windows::Win32::System::Com::IBindCtx;
-    use windows::Win32::UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_ICONONLY};
-    let wname = wide(parsing_name);
+    use windows::Win32::UI::Shell::{IShellItemImageFactory, SIIGBF_ICONONLY};
     unsafe {
-        let factory: IShellItemImageFactory = SHCreateItemFromParsingName(PCWSTR(wname.as_ptr()), None::<&IBindCtx>).ok()?;
-        let bmp = factory.GetImage(SIZE { cx: 64, cy: 64 }, SIIGBF_ICONONLY).ok()?;
+        let factory: IShellItemImageFactory = windows::core::Interface::cast(item).ok()?;
+        let bmp = factory.GetImage(SIZE { cx: ICON_PX, cy: ICON_PX }, SIIGBF_ICONONLY).ok()?;
         let mut bm = BITMAP::default();
         let got = GetObjectW(bmp.into(), std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _));
         let (w, h) = (bm.bmWidth, bm.bmHeight.abs());
@@ -1213,8 +1258,9 @@ fn shell_image_png(parsing_name: &str) -> Option<Vec<u8>> {
     }
 }
 
-/// `%APPDATA%\lucent\icon_cache\<fnv64(key + mtime)>.png`: launcher icons survive restarts. A file
-/// key includes its modification time, so a reinstalled app's new icon is picked up.
+/// `%APPDATA%\lucent\icon_cache_128\<fnv64(key + mtime)>.png`: launcher icons survive restarts. A file
+/// key includes its modification time, so a reinstalled app's new icon is picked up. The folder is named after the
+/// icons' size: the 32 and 64 px ones of earlier versions stay out of it.
 fn disk_icon_path(key: &str) -> Option<PathBuf> {
     let mtime = std::fs::metadata(key)
         .and_then(|m| m.modified())
@@ -1226,47 +1272,104 @@ fn disk_icon_path(key: &str) -> Option<PathBuf> {
     for byte in key.to_ascii_lowercase().bytes().chain(mtime.to_le_bytes()) {
         hash = (hash ^ byte as u64).wrapping_mul(0x0100_0000_01b3);
     }
-    let dir = crate::storage::db::data_dir().join("icon_cache");
+    let data = crate::storage::db::data_dir();
+    static OLD: std::sync::Once = std::sync::Once::new();
+    OLD.call_once(|| {
+        let _ = std::fs::remove_dir_all(data.join("icon_cache"));
+    });
+    let dir = data.join(format!("icon_cache_{ICON_PX}"));
     std::fs::create_dir_all(&dir).ok()?;
     Some(dir.join(format!("{hash:016x}.png")))
 }
 
-/// Data URL for an icon key (file path, or `hwnd:<n>`), served from the bounded LRU cache.
-pub fn icon_data_url(key: &str) -> Option<String> {
-    if let Some(hit) = ICON_CACHE.lock().get(key) {
+/// PNG data URL of a window's own icon, at the size the window gave (tray apps without a better picture).
+pub fn window_icon_data_url(hwnd: HWND) -> Option<String> {
+    let key = format!("hwnd:{}", hwnd.0 as isize);
+    if let Some(hit) = ICON_CACHE.lock().get(&key) {
         return Some(hit);
     }
-    let url = icon_png(key).map(|bytes| format!("data:image/png;base64,{}", STANDARD.encode(bytes)))?;
-    ICON_CACHE.lock().insert(key.to_string(), url.clone());
+    let url = format!("data:image/png;base64,{}", STANDARD.encode(window_icon(hwnd).and_then(native_icon_png)?));
+    ICON_CACHE.lock().insert(key, url.clone());
     Some(url)
 }
 
-/// Tray fallbacks use the bitmap Windows supplied and a separate cache from the app launcher.
-pub fn tray_icon_data_url(key: &str) -> Option<String> {
-    let cache_key = format!("tray:{key}");
-    if let Some(hit) = ICON_CACHE.lock().get(&cache_key) {
-        return Some(hit);
+/// Icon key of a picture stored in a program's resources: `res:<resource name>|<module path>`.
+const RESOURCE_PREFIX: &str = "res:";
+
+/// Tray apps hand Windows a 16 px icon; most of them load it from their own program, which also holds the same picture
+/// in larger sizes. The key of that picture, when it has more pixels than `icon`.
+pub fn resource_icon_key(icon: HICON) -> Option<String> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetIconInfoExW, ICONINFOEXW};
+    static EDGES: Lazy<Mutex<LruCache<i32>>> = Lazy::new(|| Mutex::new(LruCache::new(ICON_CACHE_CAPACITY)));
+    let mut info = ICONINFOEXW { cbSize: std::mem::size_of::<ICONINFOEXW>() as u32, ..Default::default() };
+    unsafe {
+        if !GetIconInfoExW(icon, &mut info).as_bool() {
+            return None;
+        }
+        for bitmap in [info.hbmColor, info.hbmMask].into_iter().filter(|b| !b.is_invalid()) {
+            let _ = DeleteObject(bitmap.into());
+        }
     }
-    let png = if let Some(raw) = key.strip_prefix("hwnd:") {
-        let raw: isize = raw.parse().ok()?;
-        window_icon(HWND(raw as *mut _)).and_then(native_icon_png)
-    } else {
-        let path = key.to_owned();
-        with_com(move || {
-            let icon = file_icon(&path)?;
-            let png = native_icon_png(icon);
-            let _ = unsafe { DestroyIcon(icon) };
-            png
-        }).flatten()
-    }?;
-    let url = format!("data:image/png;base64,{}", STANDARD.encode(png));
-    ICON_CACHE.lock().insert(cache_key, url.clone());
-    Some(url)
+    let module = from_wide(&info.szModName);
+    let name = if info.wResID != 0 { format!("#{}", info.wResID) } else { from_wide(&info.szResName) };
+    // A local file only: opening one from a share would reach out to another PC.
+    if name.is_empty() || module.get(1..3) != Some(":\\") {
+        return None;
+    }
+    let key = format!("{RESOURCE_PREFIX}{name}|{module}");
+    let known = EDGES.lock().get(&key);
+    let edge = known.unwrap_or_else(|| {
+        // Really loaded, so the key never names a picture that cannot be shown. A PNG holds its width at byte 16.
+        let png = resource_icon_png(&key);
+        let edge = png.and_then(|p| Some(i32::from_be_bytes(p.get(16..20)?.try_into().ok()?))).unwrap_or(0);
+        EDGES.lock().insert(key.clone(), edge);
+        edge
+    });
+    (edge > icon_dimensions(icon)?.0).then_some(key)
 }
 
-/// PNG bytes of an icon key (file path, or `hwnd:<n>`): the disk cache, else a fresh extraction (then cached on disk).
+/// PNG of the largest size a `res:` key's icon holds. The module is opened as data, its code never runs.
+fn resource_icon_png(key: &str) -> Option<Vec<u8>> {
+    use windows::Win32::Foundation::{FreeLibrary, HMODULE};
+    use windows::Win32::System::LibraryLoader::{
+        FindResourceW, LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_AS_IMAGE_RESOURCE, LoadLibraryExW, LoadResource, LockResource, SizeofResource,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{CreateIconFromResourceEx, LR_DEFAULTCOLOR, RT_GROUP_ICON, RT_ICON};
+    unsafe fn bytes<'a>(module: HMODULE, name: PCWSTR, kind: PCWSTR) -> Option<&'a [u8]> {
+        unsafe {
+            let found = FindResourceW(Some(module), name, kind);
+            if found.is_invalid() {
+                return None;
+            }
+            let data = LockResource(LoadResource(Some(module), found).ok()?) as *const u8;
+            (!data.is_null()).then(|| std::slice::from_raw_parts(data, SizeofResource(Some(module), found) as usize))
+        }
+    }
+    let (name, path) = key.strip_prefix(RESOURCE_PREFIX)?.split_once('|')?;
+    let (name, path) = (wide(name), wide(path));
+    unsafe {
+        let module = LoadLibraryExW(PCWSTR(path.as_ptr()), None, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE).ok()?;
+        // GRPICONDIR: a 6-byte header, then 14 bytes per size: its width first (0 = 256), its colours at 6, its id at 12.
+        // Not `LoadImageW`, which refuses the 256 px size of some programs (Discord).
+        let png = bytes(module, PCWSTR(name.as_ptr()), RT_GROUP_ICON)
+            .and_then(|group| group.get(6..)?.chunks_exact(14).max_by_key(|e| (if e[0] == 0 { 256 } else { e[0] as u16 }, e[6])))
+            .and_then(|e| bytes(module, PCWSTR(u16::from_le_bytes([e[12], e[13]]) as usize as *const u16), RT_ICON))
+            .and_then(|frame| CreateIconFromResourceEx(frame, true, 0x0003_0000, 0, 0, LR_DEFAULTCOLOR).ok())
+            .and_then(|icon| {
+                let png = native_icon_png(icon);
+                let _ = DestroyIcon(icon);
+                png
+            });
+        let _ = FreeLibrary(module);
+        png
+    }
+}
+
+/// PNG bytes of an icon key (file path, `hwnd:<n>` or `res:…`): the disk cache, else a fresh extraction (then cached on disk).
 pub fn icon_png(key: &str) -> Option<Vec<u8>> {
-    if let Some(raw) = key.strip_prefix("hwnd:") {
+    if key.starts_with(RESOURCE_PREFIX) {
+        resource_icon_png(key)
+    } else if let Some(raw) = key.strip_prefix("hwnd:") {
         raw.parse::<i64>().ok().and_then(|h| {
             // Window icons are owned by the window; never destroy them.
             window_icon(HWND(h as isize as *mut core::ffi::c_void)).and_then(hicon_to_png)
@@ -1276,26 +1379,8 @@ pub fn icon_png(key: &str) -> Option<Vec<u8>> {
     } else {
         let path = key.to_string();
         let png = with_com(move || {
-            let packaged = path.starts_with(APPS_FOLDER_PREFIX);
-            if packaged || path.to_ascii_lowercase().ends_with(".exe") {
-                if let Some(png) = shell_image_png(&path) {
-                    return Some(png);
-                }
-            }
-            let icon = if packaged {
-                shell_item_icon(&path)
-            } else if is_shortcut(&path) {
-                shortcut_target_icon(&path).or_else(|| file_icon(&path))
-            } else {
-                file_icon(&path)
-            };
-            icon.and_then(|icon| {
-                let png = hicon_to_png(icon);
-                unsafe {
-                    let _ = DestroyIcon(icon);
-                }
-                png
-            })
+            let large = if is_shortcut(&path) { shortcut_target_png(&path) } else { shell_image_png(&path) };
+            large.or_else(|| if path.starts_with(APPS_FOLDER_PREFIX) { shell_item_icon(&path) } else { file_icon(&path) }.and_then(owned_icon_png))
         })
         .flatten();
         if let (Some(bytes), Some(file)) = (&png, disk_icon_path(key)) {

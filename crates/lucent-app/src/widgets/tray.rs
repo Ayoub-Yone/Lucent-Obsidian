@@ -154,7 +154,7 @@ pub(crate) fn picture<'a>(data: &'a super::data::Data, icon: &'a Value) -> Optio
 
 fn draw_icon(ui: &mut Ui, icon: &Value, r: [f32; 4]) {
     let png = picture(ui.cx.data, icon);
-    if !png.is_some_and(|png| ui.native_png_icon(png, r)) {
+    if !png.is_some_and(|png| ui.tray_icon(png, r)) {
         let muted = ui.t().muted;
         ui.glyph(glyph::LAYERS, r[2] * 0.68, r[0] + r[2] / 2.0, r[1] + r[3] / 2.0, muted);
     }

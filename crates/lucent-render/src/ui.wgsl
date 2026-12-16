@@ -149,7 +149,8 @@ fn fs_ui(v: VsOut) -> @location(0) vec4f {
     let inset = v.tex.z;
     let q = (v.local - inset) / max(size - 2.0 * inset, vec2f(1.0));
     let tuv = mix(v.uv.xy, v.uv.zw, q);
-    let icon = textureSample(t_icons, s_ui, tuv, i32(v.tex.y + 0.5));
+    // tex.x = 1 + sharpening (`ICON_SHARPEN`) for an icon.
+    let icon = textureSampleBias(t_icons, s_ui, tuv, i32(v.tex.y + 0.5), clamp(1.0 - v.tex.x, -0.5, 0.0));
     let media = textureSample(t_media, s_ui, tuv);
     // tex.x = 3 + mip bias: a blurred picture (the mini player's backdrop).
     let picture = textureSampleBias(t_pictures, s_ui, tuv, i32(v.tex.y + 0.5), max(v.tex.x - 3.0, 0.0));

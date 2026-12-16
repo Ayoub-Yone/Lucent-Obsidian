@@ -442,8 +442,9 @@ fn start_icon_thread(proxy: EventLoopProxy<UserEvent>) -> Sender<String> {
             } else if let Some(theme) = key.strip_prefix("lucent:") {
                 widgets::brand::capsule_png(theme).and_then(ui::icons::icon_mips)
             } else if let Some(path) = key.strip_prefix("file:") {
-                // An image or .ico read as is (Gaming Hub: Steam and Riot ship their game icons as files).
-                std::fs::read(path).ok().and_then(|b| ui::icons::icon_mips(&b))
+                // An image or .ico read as is (Gaming Hub: Steam and Riot ship their game icons as files), else the picture
+                // Windows shows for that file: some .ico files are not ones the decoder reads.
+                std::fs::read(path).ok().and_then(|b| ui::icons::icon_mips(&b)).or_else(|| ui::icons::icon_mips(&apps_enum::icon_png(path)?))
             } else if let Some(name) = key.strip_prefix("media:") {
                 ui::icons::picture_bytes(name).and_then(|b| ui::icons::icon_mips(&b))
             } else if key.starts_with("settings:") {
@@ -584,7 +585,8 @@ fn run(cmd: Command, icon: Option<[i32; 4]>, wake: Sender<()>) {
             Command::LaunchDirect(target) => apps_enum::launch_direct(target),
             Command::NewWindow(target) => apps_enum::launch_new_window(target),
             Command::RunAsAdmin(target) => apps_enum::launch_elevated(target),
-            Command::Activate(hwnd) => genie::activate_window(*hwnd, icon.filter(|_| !motion::reduced())),
+            // Its own switch decides (no icon when off), as for the title-bar button: not Windows' « Animation effects ».
+            Command::Activate(hwnd) => genie::activate_window(*hwnd, icon),
             Command::Focus(hwnd) => window_previews::focus(*hwnd),
             Command::Close(hwnds) => hwnds.iter().map(|&h| apps_enum::close_window(h)).collect(),
             Command::Kill(hwnds) => kill_windows(hwnds),
@@ -1411,7 +1413,7 @@ fn insert_pins(mut pins: Vec<apps_enum::Pin>, incoming: Vec<apps_enum::Pin>, sav
 
 impl App {
     fn pin_dropped(&mut self, slot: usize, incoming: Vec<apps_enum::Pin>) -> Result<(), String> {
-        let visible = ui::drag::order_by(self.apps.clone(), |a| &a.id, &self.settings.app_order, 0);
+        let visible = ui::drag::order_apps(self.apps.clone(), &self.settings.app_order, 0);
         let Some((pins, order)) = insert_pins(apps_enum::pins(), incoming, &self.settings.app_order, &visible, slot) else {
             return Ok(());
         };
@@ -2025,7 +2027,7 @@ impl App {
     /// A minimized window comes back out of its dock icon, like a click on it.
     fn switch_to(&self, hwnd: Option<i64>) {
         let Some(hwnd) = hwnd else { return };
-        let icon = self.bars.first().filter(|_| self.settings.macos_window_animation && !motion::reduced()).and_then(|b| b.icon_of(hwnd));
+        let icon = self.bars.first().filter(|_| self.settings.macos_window_animation).and_then(|b| b.icon_of(hwnd));
         switcher::switch_to(hwnd, icon);
     }
 
@@ -5275,7 +5277,8 @@ fn main() {
         apps: Vec::new(),
         flashing_apps: HashSet::new(),
         attention,
-        icon_cache: lru::LruCache::new(std::num::NonZeroUsize::new(256).unwrap()),
+        // 87 KB each; one that left is read again from the disk cache.
+        icon_cache: lru::LruCache::new(std::num::NonZeroUsize::new(96).unwrap()),
         picture_cache: lru::LruCache::new(std::num::NonZeroUsize::new(lucent_render::PICTURE_LAYERS as usize).unwrap()),
         anims: HashMap::new(),
         pictures,
