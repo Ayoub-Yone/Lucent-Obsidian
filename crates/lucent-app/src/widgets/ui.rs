@@ -431,6 +431,24 @@ impl<'a> Ui<'a> {
             && self.input.press_at.is_some_and(|(x, y, pb)| pb == b && inside(r, (x, y)))
     }
 
+    /// Give an icon-only control a localized name without changing subsequent controls.
+    pub fn named_click(&self, r: [f32; 4], name: &str) -> bool {
+        let old = self.a11y_name.replace(name.to_owned());
+        let clicked = self.clicked(r);
+        self.a11y_name.replace(old);
+        clicked
+    }
+
+    /// Register a custom slider with the same focus and accessibility semantics as Ui::slider.
+    pub fn named_slider(&self, r: [f32; 4], name: &str, fraction: f32) -> bool {
+        if !self.enabled { return false; }
+        let old = self.a11y_name.replace(name.to_owned());
+        self.a11y_kind.set(Kind::Slider(fraction));
+        let focused = self.kb_stop(r);
+        self.a11y_name.replace(old);
+        focused
+    }
+
     pub fn clicked(&self, r: [f32; 4]) -> bool {
         self.clicked_with(r, Button::Left)
     }

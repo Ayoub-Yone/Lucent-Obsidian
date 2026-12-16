@@ -1,6 +1,6 @@
 //! LiveIsland: the media widget pulled off the dock, a mini player of its own in Liner's layout: album art, the title
-//! (scrolling when it does not fit) and artist, then previous / play-pause / next in plain white on a card tinted by
-//! the cover. Always on top, anywhere on any monitor: dragged by its art and text with Windows' own move loop; where it
+//! (scrolling when it does not fit) and artist, then previous / play-pause / next in a shared transport strip on a card tinted by
+//! the cover. Always on top, anywhere on any monitor: dragged by its art and text; where it
 //! lands is kept in `kv.island_pos`. A right-click puts it back on the dock (main.rs).
 //!
 //! « Afficher les paroles » on: the card grows a line under the player with the current line of the track's synced
@@ -23,7 +23,7 @@ use crate::ui::paint::Align;
 use crate::widgets::Act;
 use crate::widgets::act::lyrics_key;
 use crate::widgets::data::{Data, flag, num, text};
-use crate::widgets::ui::{Ui, glyph};
+use crate::widgets::ui::Ui;
 use crate::ui::theme::with_alpha;
 use lucent_core::i18n::Lang;
 use lucent_core::win32::media_smtc::MediaCommand;
@@ -34,13 +34,9 @@ const W: f32 = 280.0;
 const BIG: (f32, f32) = (340.0, 150.0);
 const H: f32 = 48.0;
 const RADIUS: f32 = 18.0;
-/// Art inset 10 px, so its corners stay concentric with the card (18 - 10 = 8).
+/// Keep the artwork concentric with the card.
 const INSET: f32 = 6.0;
 const ART: f32 = H - 2.0 * INSET;
-/// One transport button, CSS px.
-const BTN: f32 = 24.0;
-/// Controls block width from the end edge: three buttons, two gaps, the end margin.
-const CONTROLS: f32 = 3.0 * BTN + 2.0 * 2.0 + 8.0;
 /// Redraw rate while a long lyrics line slides.
 const FPS: f32 = 240.0;
 /// Redraw rate while the karaoke fill runs: ~100 px/s of type, so 1.6 px a frame.
@@ -50,7 +46,7 @@ const LYRIC_H: f32 = 28.0;
 /// The large player's lyrics band: the sung line and the next one.
 const LYRIC_BIG: f32 = 58.0;
 /// The skip slide (s), and how long a new track may lack its artist or cover before it shows anyway (s).
-const SWAP_S: f32 = 0.45;
+const SWAP_S: f32 = 0.36;
 const SWAP_WAIT: f32 = 2.5;
 pub const KV_POS: &str = "island_pos";
 /// Its live-glass capture slot (`glass:frame` target).
@@ -255,6 +251,7 @@ impl Island {
                     // A click that did not move the card: small player <-> large one.
                     if !self.moved {
                         self.big = !self.big;
+                        if self.big { self.vol.begin_expand(); }
                         self.panel.redraw();
                     }
                 }
@@ -311,18 +308,22 @@ impl Island {
         // The live state (status, position, abilities) with the track on screen.
         let mut m = self.media().clone();
         if let (Some(o), Some(s)) = (m.as_object_mut(), self.shown.as_object()) {
+            // The previous title can stay visible while the next session loads its metadata.
+            if o.get("title") != s.get("title") || o.get("artist") != s.get("artist") {
+                o.insert("canSeek".into(), Value::Bool(false));
+            }
             for k in ["title", "artist", "album", "thumbnail", "durationMs"] {
                 if let Some(v) = s.get(k) {
                     o.insert(k.into(), v.clone());
                 }
             }
         }
-        let swap = self.swap_at.map_or(1.0, |t| (t.elapsed().as_secs_f32() / SWAP_S).min(1.0));
+        let swap = if crate::motion::reduced() { 1.0 } else { self.swap_at.map_or(1.0, |t| (t.elapsed().as_secs_f32() / SWAP_S).min(1.0)) };
         if swap >= 1.0 {
             self.leaving = None;
             self.swap_at = None;
         }
-        let swap_e = 1.0 - (1.0 - swap).powi(3);
+        let swap_e = swap * swap * (3.0 - 2.0 * swap);
         let leaving = self.leaving.clone();
         let dir = self.dir;
         let mut skipped: Option<f32> = None;
@@ -363,7 +364,7 @@ impl Island {
             self.line_at = Some(Instant::now());
         }
         // 0 -> 1 over 320 ms, eased out (cubic).
-        let slide = self.line_at.map_or(1.0, |t| (t.elapsed().as_secs_f32() / 0.32).min(1.0));
+        let slide = if crate::motion::reduced() { 1.0 } else { self.line_at.map_or(1.0, |t| (t.elapsed().as_secs_f32() / 0.32).min(1.0)) };
         let slide_e = 1.0 - (1.0 - slide).powi(3);
         let prev = self.line_prev.clone();
         let playing = self.playing();
@@ -391,10 +392,7 @@ impl Island {
                     let c = |c: [f32; 3]| [c[0] * 0.55 + 0.06, c[1] * 0.55 + 0.06, c[2] * 0.55 + 0.06, 1.0];
                     ui.quad(Quad::new(r[0], r[1], r[2], r[3], [0.0; 4]).radius(RADIUS).ramp(1.0, [0.0, 0.5, 1.0], [c(p[0]), c(p[1]), c(p[2])]));
                 }
-                if !live && !cover.is_empty() && ui.picture_blurred(&cover_key(&cover), &cover, r, RADIUS, 4.0) {
-                    ui.quad(Quad::new(r[0], r[1], r[2], r[3], [0.0, 0.0, 0.0, 0.42]).radius(RADIUS));
-                    ui.quad(Quad::new(r[0], r[1], r[2], r[3], [0.0; 4]).radius(RADIUS).ramp(0.0, [0.0, 0.45, 1.0], [[1.0, 1.0, 1.0, 0.16], [1.0, 1.0, 1.0, 0.03], [1.0, 1.0, 1.0, 0.0]]));
-                }
+                vol.wash(ui, r, RADIUS, &cover_key(&cover), &cover, if live { 0.28 } else { 1.0 });
                 vol.backdrop(ui, r, RADIUS);
                 let player = [r[0], r[1], r[2], BIG.1];
                 crate::widgets::DockWidget::expanded(vol, ui, player);
@@ -425,7 +423,7 @@ impl Island {
                     });
                 }
                 // The art and title row moves the card; a click there makes it small again.
-                grip = [r[0], r[1], r[2], 84.0];
+                grip = [r[0], r[1], r[2], 78.0];
             });
             self.data = data;
             self.grip = grip;
@@ -450,8 +448,8 @@ impl Island {
         let mut out = self.panel.draw(style, &data, |ui, r| {
             vol.wheel(ui, r, &m);
             let cx = ui.cx;
-            let white = [1.0; 4];
-            let muted = [1.0, 1.0, 1.0, 0.62];
+            let white = if live { cx.theme.text } else { [1.0; 4] };
+            let muted = if live { cx.theme.muted } else { [1.0, 1.0, 1.0, 0.78] };
             let rtl = ui.rtl();
             if has_lyrics {
                 // Liner's black band: it runs under the opaque player, whose rounded bottom corners sit on it.
@@ -469,11 +467,7 @@ impl Island {
             // Liner's backdrop: the cover itself, cropped to the player, heavily blurred and darkened (the matte fill above stays while it loads).
             let cover = text(&m, "thumbnail");
             let top = [r[0], r[1], r[2], if has_lyrics { H } else { r[3] }];
-            if !live && !cover.is_empty() && ui.picture_blurred(&cover_key(cover), cover, top, RADIUS, 4.0) {
-                ui.quad(Quad::new(top[0], top[1], top[2], top[3], [0.0, 0.0, 0.0, 0.42]).radius(RADIUS));
-                // Glass sheen: light from the top, fading out by the middle.
-                ui.quad(Quad::new(top[0], top[1], top[2], top[3], [0.0; 4]).radius(RADIUS).ramp(0.0, [0.0, 0.45, 1.0], [[1.0, 1.0, 1.0, 0.16], [1.0, 1.0, 1.0, 0.03], [1.0, 1.0, 1.0, 0.0]]));
-            }
+            vol.wash(ui, top, RADIUS, &cover_key(cover), cover, if live { 0.28 } else { 1.0 });
             // Live glass under a dark cover: black edges.
             let edge = if live { pal.as_ref().map_or(0.0, crate::dock::music_edge) } else { 0.0 };
             if edge > 0.01 {
@@ -482,18 +476,25 @@ impl Island {
             // Right after a wheel notch: the volume on the background, under the content.
             vol.backdrop(ui, [r[0], r[1], r[2], if has_lyrics { H } else { r[3] }], RADIUS);
             let cy = r[1] + H / 2.0;
+            let side = ART * vol.art_scale(ui, &m, false);
+            let inset = (H - side) * 0.5;
             let tx = INSET + ART + 12.0;
-            let tw = r[2] - tx - CONTROLS - 8.0;
+            let controls = crate::widgets::media::compact_width(top, &m);
+            let tw = r[2] - tx - controls - 6.0;
             // Art, title and artist of one track, `dx` px aside (the skip slide), faded by `a`.
             let track = |ui: &mut Ui, t: &Value, dx: f32, a: f32| {
                 let rr = [r[0] + dx, r[1], r[2], r[3]];
-                let art = [ui.at(rr, INSET, ART), r[1] + INSET, ART, ART];
+                let art = [ui.at(rr, inset, side), r[1] + inset, side, side];
                 let thumb = text(t, "thumbnail");
                 ui.quad(Quad::new(art[0], art[1], art[2], art[3], with_alpha(cx.theme.card_hover, a)).radius(RADIUS - INSET));
-                if thumb.is_empty() || !ui.picture(&cover_key(thumb), thumb, art, true, RADIUS - INSET) {
+                let alpha = ui.alpha;
+                ui.alpha *= a;
+                let loaded = !thumb.is_empty() && ui.picture(&cover_key(thumb), thumb, art, true, RADIUS - INSET);
+                ui.alpha = alpha;
+                if !loaded {
                     ui.music_note(art, with_alpha(cx.theme.text, a));
                 }
-                // Title and artist first: the controls' panel then covers the end of a long title (Liner).
+                ui.quad(Quad::new(art[0], art[1], side, side, [0.0; 4]).radius(RADIUS - INSET).border(1.0, [1.0, 1.0, 1.0, 0.17 * a]));
                 let (title, artist) = (text(t, "title"), text(t, "artist"));
                 // No artist (browsers often send none): the title sits in the middle.
                 let ty = if artist.is_empty() { cy } else { cy - 7.0 };
@@ -502,7 +503,7 @@ impl Island {
                 ui.label(artist, 11.0, 400, x0, tw, cy + 9.0, Align::Start, with_alpha(muted, a));
             };
             // Clipped short of the controls: the leaving track slides out under them, the new one in.
-            let band = [r[0], r[1], r[2] - CONTROLS - 4.0, H];
+            let band = [ui.at(r, 0.0, r[2] - controls - 4.0), r[1], r[2] - controls - 4.0, H];
             let flip = if rtl { -1.0 } else { 1.0 };
             ui.clipped(band, |ui| {
                 if let Some(old) = &leaving {
@@ -515,29 +516,12 @@ impl Island {
             if swap < 1.0 {
                 ui.moving = true;
             }
-            // Transport, plain white.
-            let mut x = r[2] - CONTROLS;
-            for (cmd, g, can) in [
-                (MediaCommand::Previous, glyph::PREV, flag(&m, "canPrevious")),
-                (MediaCommand::TogglePlayPause, if playing { glyph::PAUSE } else { glyph::PLAY }, true),
-                (MediaCommand::Next, glyph::NEXT, flag(&m, "canNext")),
-            ] {
-                let b = [ui.at(r, x, BTN), cy - BTN / 2.0, BTN, BTN];
-                let size = if cmd == MediaCommand::TogglePlayPause { 16.0 } else { 13.0 };
-                if ui.icon_button(b, g, size, if can { ui.media_ink(white) } else { muted }, None) && can {
-                    match cmd {
-                        MediaCommand::Next => skipped = Some(1.0),
-                        MediaCommand::Previous => skipped = Some(-1.0),
-                        _ => {}
-                    }
-                    ui.act(Act::Media(cmd));
-                }
-                x += BTN + 2.0;
-            }
-            // Corner: open the app that plays, ending where the Next button starts (#159).
-            crate::widgets::media::open_source(ui, [ui.at(r, r[2] - 17.0, 15.0), r[1] + 1.0, 15.0, 11.0], &m, muted);
-            // The grip: art and text.
-            let gw = r[2] - CONTROLS;
+            skipped = match vol.compact_controls(ui, top, &m, true, white, &cover_key(cover)) {
+                Some(MediaCommand::Next) => Some(1.0),
+                Some(MediaCommand::Previous) => Some(-1.0),
+                _ => None,
+            };
+            let gw = r[2] - controls;
             grip = [ui.at(r, 0.0, gw), r[1], gw, r[3]];
             if has_lyrics {
                 // The current line under the player, Liner's way: white, bold, one line (the instrumental gaps: ♪).
@@ -552,7 +536,7 @@ impl Island {
                 let x = if rtl { lx + lw - full + off } else { lx - off };
                 // The lyrics band: the old line slides down and fades out, the new one comes down from the top.
                 let band = [lx, r[1] + H, lw, LYRIC_H];
-                let ink = if line_text.is_empty() { muted } else { white };
+                let ink = [1.0, 1.0, 1.0, if line_text.is_empty() { 0.62 } else { 1.0 }];
                 scrolling = playing && full > lw;
                 ui.clipped(band, |ui| {
                     if slide < 1.0 && !prev.is_empty() {
