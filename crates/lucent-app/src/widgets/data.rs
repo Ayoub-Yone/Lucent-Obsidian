@@ -27,6 +27,7 @@ impl Data {
                 self.telemetry.push_back(v);
                 true
             }
+            _ if topic.starts_with("tray:icon:") && v.is_null() => self.values.remove(topic).is_some(),
             "provider:update" => {
                 let Some(id) = v.get("id").and_then(Value::as_str).map(str::to_string) else { return false };
                 self.put(format!("provider:{id}"), v)
