@@ -23,7 +23,7 @@ struct QuadIn {
     @location(6) edge0: vec4f, // border colour at each stop
     @location(7) edge1: vec4f,
     @location(8) edge2: vec4f,
-    @location(9) tex: vec4f,   // kind (0 none, 1 icon layer, 2 media, 3 picture layer), layer, inset px, unused
+    @location(9) tex: vec4f,   // kind (-2 liquid glass, 0 none, 1 icon layer, 2 media, 3 picture layer), layer, inset px, unused
     @location(10) uv: vec4f,   // texture u0 v0 u1 v1 across the (inset) rect
     @location(11) clip: vec4f, // left, top, right, bottom (px in the target)
 }
@@ -89,8 +89,116 @@ fn ramp(t: f32, s: vec4f, c0: vec4f, c1: vec4f, c2: vec4f) -> vec4f {
     return select(mix(c1, c2, b), mix(c0, c1, a), t < s.z);
 }
 
+// Refractive Liquid Glass lens (normalized to a 28-unit height):
+// - uv = (presence, press_signed, vel_signed, flash)
+// - edge0 = backdrop picture UV slice; edge1 = (light_x, light_y, touch_x, touch_y)
+// - stops = (ripple, cover_alpha, blur_bias, 0)
+// Negative press compresses the gel inward with a tight contact shadow and localized touch-point illumination;
+// release rebounds elastically while an internal caustic wave sweeps outward into the prism bevel rim.
+fn liquid_lens(v: VsOut) -> vec4f {
+    let presence = clamp(v.uv.x, 0.0, 1.15);
+    let press = clamp(v.uv.y, -1.05, 0.55);
+    let vel = clamp(v.uv.z, -1.0, 1.0);
+    let flash = clamp(v.uv.w, 0.0, 1.0);
+    let ripple = clamp(v.stops.x, 0.0, 1.0);
+    let px = 28.0 / max(v.rect.w, 1.0);
+
+    // Asymmetric velocity lag: trailing body trails subtly behind the moving centre like a liquid droplet.
+    let p = (v.local - v.rect.zw * 0.5) * px + vec2f(1.5 * vel, 0.0);
+    let half_w = v.rect.z * 0.5 * px;
+
+    let emerge = 0.80 + 0.20 * min(presence, 1.06);
+    let compress = max(-press, 0.0);
+    let rebound = max(press, 0.0);
+    let speed = abs(vel);
+
+    // Volume-conserving press compression + elastic rebound + asymmetric teardrop taper on glide.
+    let dir = select(-1.0, 1.0, vel >= 0.0);
+    let trail = clamp(-p.x * dir / 18.0, 0.0, 1.0) * speed;
+    let radius = 14.0 * emerge - 1.45 * compress + 1.55 * rebound - (1.45 + 0.75 * trail) * speed;
+    let segment = max(half_w - 14.0, 0.0) * emerge + 0.85 * compress + 0.85 * rebound + 4.2 * speed;
+
+    let axis = p - vec2f(clamp(p.x, -segment, segment), 0.0);
+    let axis_len = length(axis);
+    let depth = radius - axis_len;
+    let alpha = smoothstep(0.0, 0.72, presence);
+    let mask = clamp(0.5 + depth / px, 0.0, 1.0) * alpha;
+
+    let normal = axis / max(axis_len, 0.001);
+    let bevel = 1.0 - smoothstep(0.0, 3.0, depth);
+    // Magnifying dome + curved bevel fold; refraction deepens gently during compression & glide.
+    let refract_k = 0.72 + 0.26 * compress + 0.22 * rebound + 0.16 * speed;
+    let bend = (3.2 * smoothstep(0.0, 10.0, axis_len) - (10.8 + 2.2 * compress + 1.8 * rebound) * bevel) * refract_k;
+
+    // Subtle RGB chromatic prism dispersion along the 3-unit bevel (matches glass.wgsl prism rim).
+    let disp = (0.65 + 0.75 * flash + 0.45 * speed) * bevel / px;
+    let base_local = v.local + normal * (bend / px);
+    let inv_size = 1.0 / max(v.rect.zw, vec2f(1.0));
+    let uv_span = v.edge0.zw - v.edge0.xy;
+    let uv_g = clamp(v.edge0.xy + uv_span * (base_local * inv_size), vec2f(0.002), vec2f(0.998));
+    let uv_r = clamp(v.edge0.xy + uv_span * ((base_local + normal * disp) * inv_size), vec2f(0.002), vec2f(0.998));
+    let uv_b = clamp(v.edge0.xy + uv_span * ((base_local - normal * disp) * inv_size), vec2f(0.002), vec2f(0.998));
+    // With no cover, keep the glass transparent and avoid sampling the picture atlas.
+    var pic = vec3f(0.0);
+    if v.tex.w > 0.5 {
+        let bias = max(v.stops.z - 1.1, 0.4);
+        let layer = i32(v.tex.y + 0.5);
+        pic = vec3f(textureSampleBias(t_pictures, s_ui, uv_r, layer, bias).r,
+                    textureSampleBias(t_pictures, s_ui, uv_g, layer, bias).g,
+                    textureSampleBias(t_pictures, s_ui, uv_b, layer, bias).b);
+    }
+
+    // Z-coupled physical contact shadow: tightens & darkens when pressed into surface, lifts softly on rebound/glide.
+    let z_height = max(0.0, 0.45 - 0.38 * compress + 0.70 * rebound + 0.30 * speed);
+    let sy = axis.y - (0.35 + 2.4 * z_height);
+    let sdist = max(length(vec2f(axis.x, sy)) - radius, 0.0) / (0.95 + 2.1 * z_height);
+    let rim_shadow = (0.13 + 0.09 * compress + 0.06 * rebound) * alpha * (1.0 - smoothstep(0.0, 1.3 * px, abs(depth)));
+    let shadow = (0.09 + 0.08 * compress + 0.06 * rebound) * alpha * (1.0 - smoothstep(0.0, 2.3, sdist)) + rim_shadow;
+    let under = vec4f(0.0, 0.0, 0.0, clamp(shadow, 0.0, 0.48));
+
+    // Touch-point internal illumination + expanding caustic wave that catches the bevel rim as it arrives.
+    let touch = v.edge1.zw;
+    let touch_pos = vec2f(touch.x * (segment + radius * 0.55), touch.y * (radius * 0.65));
+    let td = length(p - touch_pos);
+    let touch_glow = flash * exp(-(td * td) / 150.0) * 0.30;
+    let wave_r = ripple * (radius + segment + 5.0);
+    let wave_env = (1.0 - ripple) * (1.0 - ripple);
+    let d_wave = (td - wave_r) / 3.4;
+    let caustic_ring = exp(-(d_wave * d_wave)) * wave_env * (0.14 + 0.44 * bevel);
+    let to_touch = max(0.0, dot(normal, touch)) * flash * 0.22;
+
+    let ldir = normalize(v.edge1.xy + vec2f(1e-5, 0.0));
+    let light = dot(normal, ldir);
+    let rim = 1.0 - smoothstep(0.0, 0.68 + px * 0.54, depth);
+    let intensity = 0.78 + 0.22 * flash + 0.20 * rebound + 0.14 * speed;
+    let shine = (
+        0.022
+        + (1.0 - smoothstep(0.0, 2.6, depth)) * (0.085 + 0.20 * light * light)
+        + rim * (0.28 + 0.38 * light * light + to_touch)
+    ) * intensity + touch_glow + caustic_ring;
+    let s = clamp(shine, 0.0, 0.94);
+
+    // Unified premultiplied compositing: refracted cover (at cover_alpha) -> scrim/tint -> specular + touch bloom.
+    let has_pic = v.tex.w > 0.5;
+    let cover_a = select(0.0, clamp(v.stops.y, 0.0, 1.0), has_pic);
+    let refr = clamp(pic * (1.02 - 0.17 * bevel), vec3f(0.0), vec3f(1.0));
+    let scrim_a = v.fill0.a * select(0.55 + 0.35 * compress + 0.25 * rebound, 1.0, has_pic);
+    let base_rgb = v.fill0.rgb * scrim_a + refr * cover_a * (1.0 - scrim_a);
+    let base_a = scrim_a + cover_a * (1.0 - scrim_a);
+    let out_rgb = vec3f(s) + base_rgb * (1.0 - s);
+    let out_a = clamp(s + base_a * (1.0 - s), 0.0, 1.0);
+    let glass = vec4f(min(out_rgb, vec3f(out_a)), out_a);
+    return mix(under, glass, mask);
+}
+
 @fragment
 fn fs_ui(v: VsOut) -> @location(0) vec4f {
+    let at = v.local + v.rect.xy;
+    let clip = step(v.clip.x, at.x) * step(at.x, v.clip.z) * step(v.clip.y, at.y) * step(at.y, v.clip.w);
+    let opacity = v.shape.w * clip;
+    if v.tex.x < -1.5 {
+        return liquid_lens(v) * opacity;
+    }
     let size = v.rect.zw;
     let half = size * 0.5;
     let r = min(v.shape.x, min(half.x, half.y));
@@ -170,7 +278,5 @@ fn fs_ui(v: VsOut) -> @location(0) vec4f {
         col = vec4f(edge.rgb * band, band) + col * (1.0 - band);
     }
     // Clip rect (scrolling lists): pixel centres outside it are dropped.
-    let at = v.local + v.rect.xy;
-    let clip = step(v.clip.x, at.x) * step(at.x, v.clip.z) * step(v.clip.y, at.y) * step(at.y, v.clip.w);
-    return col * (cover * v.shape.w * clip);
+    return col * (cover * opacity);
 }
