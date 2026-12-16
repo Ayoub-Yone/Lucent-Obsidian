@@ -2094,9 +2094,10 @@ impl Dock {
             fades: self.fades(1),
             widgets: self.widget_scroll_ids.clone(),
         });
-        let mut wf = widgets::Frame { painter: &mut p, acts: Vec::new(), moving: false, wake: None };
+        let mut wf = widgets::Frame { painter: &mut p, lyric: None, acts: Vec::new(), moving: false, wake: None };
         // Flyouts paint over opaque dark `menu` surfaces, so the bar's own ink stays on the bar only.
         self.widgets.paint(&mut wf, &parts, base_theme, m, &tiles, self.window, dt);
+        let lyric = wf.lyric;
         let (mut acts, wmoving, wwake) = (wf.acts, wf.moving, wf.wake);
         // A widget asked for the glass menu (a hidden icon's right click, Start's power button): opened at the cursor.
         if let Some(req) = acts.iter().position(|a| matches!(a, Act::TrayMenu(..) | Act::PowerMenu)).map(|i| acts.remove(i)) {
@@ -2121,6 +2122,12 @@ impl Dock {
         // Tooltips, previews and context menus sit on `menu` cards: `base_theme`, without the bar's own ink.
         let (mut quads, mut texts) = (std::mem::take(&mut p.quads), std::mem::take(&mut p.texts));
         let bar_theme = std::mem::replace(&mut self.theme, base_theme.clone());
+        if let Some((center, line)) = lyric
+            && calm && !self.tray_dragging() && self.menu.is_none() && self.preview.is_none()
+            && self.widgets.flyout.is_none() && self.label < 0.003
+        {
+            self.paint_lyric(&mut p, m, center, &line);
+        }
         if !self.tray_dragging() { self.paint_label(&mut p, m, &slots); }
         self.paint_preview(&mut p, m);
         self.paint_menu(&mut p, m);
@@ -2356,6 +2363,23 @@ impl Dock {
         let size = (side * 0.42).max(10.0);
         let tw = m.measure(&label, TextStyle { size: size * p.s, weight: 700, icons: false })[0] / p.s;
         p.text(m, &label, size, 700, false, cx - tw / 2.0, cy, false, [1.0, 1.0, 1.0, a]);
+    }
+
+    // A non-interactive caption in the existing tooltip space. No extra window or hit area.
+    fn paint_lyric(&self, p: &mut Painter, m: &mut dyn Measure, center: f32, line: &str) {
+        let font = self.size.font.clamp(12.0, 18.0);
+        let style = TextStyle { size: font * p.s, weight: 600, icons: false };
+        let [tw, th] = m.measure(line, style);
+        let w = (tw / p.s + 24.0).min(540.0).min(self.window.0 - 8.0);
+        let h = th / p.s + 10.0;
+        if w <= 24.0 { return; }
+        let x = (center - w / 2.0).clamp(4.0, (self.window.0 - w - 4.0).max(4.0));
+        let pill = self.pill();
+        let y = if self.top() { pill[1] + pill[3] + LABEL_GAP } else { pill[1] - LABEL_GAP - h };
+        if y < 0.0 || y + h > self.window.1 { return; }
+        let t = &self.theme;
+        p.quad(Quad::new(x, y, w, h, t.menu).radius(h / 2.0).border(1.0, t.border));
+        p.label(m, line, font, 600, x + 12.0, w - 24.0, y + h / 2.0, crate::ui::paint::Align::Center, t.text);
     }
 
     fn paint_label(&self, p: &mut Painter, m: &mut dyn Measure, slots: &[(usize, f32, f32)]) {
@@ -3751,6 +3775,47 @@ mod tests {
         d.pointer_move(p);
         d.pointer_down(b, p, None);
         d.pointer_up(b, p, &mut Fixed, 1.0)
+    }
+
+    #[test]
+    fn outside_lyrics_use_one_line_on_the_free_side_and_never_show_a_stale_track() {
+        assert_eq!(Settings::parse(r#"{"showLyrics":true}"#).0.lyrics_placement, "dock");
+        for (edge, lang) in [("bottom", Lang::En), ("top", Lang::Ar)] {
+            let mut d = dock(lang);
+            d.apply_settings(Settings { position: edge.into(), show_lyrics: true, lyrics_placement: "outside".into(), ..d.settings.clone() }, lang);
+            d.set_layout(vec![Item { instance: "song".into(), widget: "media".into(), span: Span::Two }]);
+            d.widgets.data.apply("media:state", serde_json::json!({
+                "available":true, "artist":"Artist", "title":"Title", "status":"Playing",
+                "durationMs":10000, "positionMs":1500
+            }));
+            let key = widgets::act::lyrics_key("Artist", "Title");
+            d.widgets.data.apply("lyrics", serde_json::json!({"key":key, "lines":[[1000,"Current"],[3000,"Next"]]}));
+            for _ in 0..5 { d.frame(1.0, &mut Fixed, 1.0); }
+            let frame = d.frame(1.0, &mut Fixed, 1.0);
+            let lines: Vec<_> = frame.texts.iter().filter(|t| t.text == "Current").collect();
+            assert_eq!(lines.len(), 1);
+            let y = lines[0].y;
+            assert!(y > 0.0 && y < d.window.1);
+            assert!(if edge == "top" { y > frame.pill[1] + frame.pill[3] } else { y < frame.pill[1] });
+            assert!(frame.texts.iter().any(|t| t.text == "Artist"));
+            d.open_menu(None, (450.0, 60.0), &mut Fixed, 1.0);
+            assert!(!d.frame(1.0, &mut Fixed, 1.0).texts.iter().any(|t| t.text == "Current"));
+            d.menu = None;
+            d.settings.lyrics_placement = "dock".into();
+            let inline = d.frame(1.0, &mut Fixed, 1.0);
+            assert!(inline.texts.iter().any(|t| t.text == "Current" && t.y >= inline.pill[1] && t.y < inline.pill[1] + inline.pill[3]));
+            d.settings.lyrics_placement = "outside".into();
+            d.widgets.data.apply("media:state", serde_json::json!({
+                "available":true, "artist":"Artist", "title":"Title", "status":"Paused",
+                "durationMs":10000, "positionMs":3500
+            }));
+            assert!(d.frame(1.0, &mut Fixed, 1.0).texts.iter().any(|t| t.text == "Next"));
+            d.settings.show_lyrics = false;
+            assert!(!d.frame(1.0, &mut Fixed, 1.0).texts.iter().any(|t| t.text == "Next"));
+            d.settings.show_lyrics = true;
+            d.widgets.data.apply("lyrics", serde_json::json!({"key":"old", "lines":[[0,"Old"]]}));
+            assert!(!d.frame(1.0, &mut Fixed, 1.0).texts.iter().any(|t| t.text == "Old"));
+        }
     }
 
     #[test]

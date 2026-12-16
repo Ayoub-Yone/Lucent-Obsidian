@@ -341,6 +341,8 @@ pub struct Settings {
     /// « Afficher les paroles »: the floating player shows the current line of the synced lyrics (LRCLIB). Off by
     /// default: it sends the playing track to lrclib.net.
     pub show_lyrics: bool,
+    /// Where the dock media tile shows its line. Floating players keep their own layout.
+    pub lyrics_placement: String,
     /// « Effet de bulle »: the capsule swells under the cursor (shader droplet + icon room).
     pub glass_bulge: bool,
     /// App icons grow and make room under the cursor (macOS magnification). Off: they stay put, the bubble remains.
@@ -505,6 +507,7 @@ impl Default for Settings {
             music_ambiance: false,
             ambiance_cover: true,
             show_lyrics: false,
+            lyrics_placement: "dock".into(),
             glass_bulge: true,
             icon_magnify: true,
             dim_minimized: true,
@@ -690,6 +693,9 @@ impl Settings {
         }
         if !matches!(settings.auto_hide_style.as_str(), "fade" | "scale") {
             settings.auto_hide_style = "slide".into();
+        }
+        if settings.lyrics_placement != "outside" {
+            settings.lyrics_placement = "dock".into();
         }
         if !matches!(settings.position.as_str(), "top" | "left" | "right") {
             settings.position = "bottom".into();
