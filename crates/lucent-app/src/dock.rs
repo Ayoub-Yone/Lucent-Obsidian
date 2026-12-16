@@ -3085,7 +3085,7 @@ impl Dock {
                     (!a.windows.is_empty()).then(|| Command::Kill(a.windows.iter().map(|w| w.hwnd).collect()))
                 }
                 // Middle click on a widget: it melts out of the bar, like « Retirer ».
-                Key::Widget(k) if self.key_at(p) == Some(Key::Widget(k)) && !self.settings.lock_widgets => self.remove_widget(k),
+                Key::Widget(k) if self.key_at(p) == Some(Key::Widget(k)) && !self.widgets.takes_right_click(k, p) && !self.settings.lock_widgets => self.remove_widget(k),
                 _ => None,
             },
         }
