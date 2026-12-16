@@ -1279,6 +1279,7 @@ fn build() -> Table {
     b.row(K("settings.lockWidgets"), Some("settings.lockWidgetsHint"), toggle!(lock_widgets));
     b.row(K("settings.lockBarSize"), Some("settings.lockBarSizeHint"), toggle!(lock_bar_size));
     b.row(K("settings.dynamicNotch"), Some("settings.dynamicNotchHint"), toggle!(dynamic_notch));
+    b.row(Label::Bi("Encoche en verre dans les jeux", "Glass notch over games"), None, toggle!(notch_game_glass)).show = |s| s.dynamic_notch && matches!(s.theme.as_str(), "liquid-glass" | "matte-glass");
     b.row(K("settings.appsScope"), Some("settings.appsScopeHint"), seg(&["all", "monitor"], |s| s.apps_scope.clone(), |s, v| s.apps_scope = v.into(), |l, v| dk(l, &format!("settings.appsScope.{v}"), v)));
     b.row(
         K("settings.appsMax"),
@@ -2298,6 +2299,9 @@ impl State {
         }
         if matches!(row.label, Label::Key("sysmenu.bulge" | "settings.iconMagnify")) && crate::motion::reduced() {
             return Some((lucent_core::i18n::bi(lang, "En pause : les effets d'animation de Windows sont désactivés", "Paused: Windows' animation effects are off").to_string(), true));
+        }
+        if matches!(row.label, Label::Bi(_, "Glass notch over games")) {
+            return Some((lucent_core::i18n::bi(lang, "Réduit un peu les images par seconde, et NVIDIA ne peut plus enregistrer le jeu", "Lowers the frame rate a little, and NVIDIA can no longer record the game").to_string(), false));
         }
         row.hint.map(|h| (tr(lang, h).to_string(), false))
     }

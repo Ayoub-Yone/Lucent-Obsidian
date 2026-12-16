@@ -606,15 +606,6 @@ fn notch_may_cover(game: bool, exclusive: bool, since: &mut Option<std::time::In
     now.duration_since(*since.get_or_insert(now)) >= NOTCH_SETTLE
 }
 
-/// Over a game the notch only shows: clicks go through to the game. A right-click there (how one walks in League)
-/// used to take its widgets off one by one, until the notch was gone and its setting off.
-fn notch_lets_clicks_through(on: bool) {
-    let notch = HWND(NOTCH.load(std::sync::atomic::Ordering::Relaxed) as *mut core::ffi::c_void);
-    if !notch.is_invalid() {
-        set_click_through(notch, on);
-    }
-}
-
 /// Puts the notch over the game in front, once: a window moved again and again over a game costs it frames.
 fn lift_notch(screen: RECT) {
     use windows::Win32::UI::WindowsAndMessaging::{GW_HWNDPREV, GetForegroundWindow, GetWindow, IsWindowVisible, SWP_ASYNCWINDOWPOS, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE};
@@ -662,8 +653,6 @@ pub fn start_float_keeper() {
                 }
                 let over = notch_may_cover(game.is_some_and(|g| g.1), exclusive, &mut since, std::time::Instant::now());
                 NOTCH_OVER.store(over, std::sync::atomic::Ordering::Relaxed);
-                // Before it goes up, and off again as soon as the game leaves the front.
-                notch_lets_clicks_through(over);
                 match game {
                     // Every tick: a card or toast shown since then steps behind too (it is still topmost).
                     Some((m, _)) => {

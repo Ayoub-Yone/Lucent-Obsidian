@@ -183,6 +183,8 @@ pub struct Pinned {
     pub desk: bool,
     /// Notch: under the cursor, and how far it grew toward that (0..1), last step time.
     hover: bool,
+    /// Over a game a click opens it (`notch_opens`), until the cursor leaves.
+    clicked: bool,
     grow: f32,
     step_at: Instant,
     /// The notch's resting card, CSS px (without the tuck).
@@ -304,7 +306,7 @@ impl Pinned {
         }
         let pages = saved.pages.iter().filter_map(|it| Some((it.clone(), widgets::make(&it.widget)?))).collect();
         let pc_battery = lucent_core::win32::power::has_battery();
-        let mut p = Pinned { panel, item: saved.item.clone(), widget, press: None, save_at: None, wake: None, cover: None, big: false, notch: false, desk: saved.desk, hover: false, grow: 0.0, step_at: Instant::now(), rest: (0.0, 0.0), pages, pc_battery, locked: saved.locked, tab: 0, shelf: widgets::make("shelf").expect("the shelf widget exists"), slots: Vec::new(), tile: (0.0, 0.0), slot_ws: Vec::new(), slot_h: SLOT_H, drag_page: None, keys_page: None, typing: false, keys: [0.0; 4], lyrics_asked: String::new(), sings: false, lyric_on: String::new(), lyric_prev: String::new(), lyric_at: None };
+        let mut p = Pinned { panel, item: saved.item.clone(), widget, press: None, save_at: None, wake: None, cover: None, big: false, notch: false, desk: saved.desk, hover: false, clicked: false, grow: 0.0, step_at: Instant::now(), rest: (0.0, 0.0), pages, pc_battery, locked: saved.locked, tab: 0, shelf: widgets::make("shelf").expect("the shelf widget exists"), slots: Vec::new(), tile: (0.0, 0.0), slot_ws: Vec::new(), slot_h: SLOT_H, drag_page: None, keys_page: None, typing: false, keys: [0.0; 4], lyrics_asked: String::new(), sings: false, lyric_on: String::new(), lyric_prev: String::new(), lyric_at: None };
         if saved.desk {
             p.save_at = Some(Instant::now() + Duration::from_millis(80));
         }
@@ -329,12 +331,17 @@ impl Pinned {
         Saved { item: self.item.clone(), pos: self.panel.pos, notch: self.notch, desk: self.desk, pages: self.pages.iter().map(|p| p.0.clone()).collect(), locked: self.locked }
     }
 
-    /// The notch went over a game, where the mouse no longer reaches it: it closes if the cursor had opened it.
+    /// The notch went over a game or left it: it closes if the cursor had opened it.
     pub fn close_notch(&mut self) {
         self.hover = false;
+        self.clicked = false;
         self.press = None;
         self.drag_page = None;
         self.panel.redraw();
+    }
+
+    fn over_game(&self) -> bool {
+        self.notch && crate::overlay::notch_over_game()
     }
 
     /// Every widget it holds: the page on screen first.
@@ -503,6 +510,10 @@ impl Pinned {
                 return Out::Moved;
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } => {
+                // A right-click is how one walks in League: it took the notch's widgets off one by one.
+                if self.over_game() {
+                    return Out::None;
+                }
                 // The open notch: the page under the cursor is the one that leaves.
                 if self.notch && self.tab == 0 {
                     let c = self.panel.input.cursor;
@@ -517,6 +528,7 @@ impl Pinned {
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
                 self.press = (*state == ElementState::Pressed).then_some(self.panel.input.cursor);
                 if let Some(c) = self.press {
+                    self.clicked |= !crate::widgets::ui::inside(self.keys, c);
                     let in_page = |s: &[f32; 4]| crate::widgets::ui::inside(*s, c);
                     self.keys_page = if self.desk { Some(0) } else { self.slots.iter().position(in_page).filter(|_| self.notch) };
                 }
@@ -548,7 +560,7 @@ impl Pinned {
                         self.panel.input.down = false;
                         self.panel.input.press_at = None;
                         self.panel.input.press = None;
-                    } else if self.panel.input.active.is_none() && (c.0 - at.0).hypot(c.1 - at.1) > MOVE_PX && !(self.notch && self.locked) {
+                    } else if self.panel.input.active.is_none() && (c.0 - at.0).hypot(c.1 - at.1) > MOVE_PX && !(self.notch && self.locked) && !self.over_game() {
                         // Carried away: a normal card while it moves (let go in the zone, it hangs again).
                         if self.notch {
                             self.unnotch_for_drag();
@@ -564,7 +576,7 @@ impl Pinned {
                 self.panel.redraw();
                 return Out::None;
             }
-            WindowEvent::CursorLeft { .. } => self.hover = false,
+            WindowEvent::CursorLeft { .. } => (self.hover, self.clicked) = (false, false),
             WindowEvent::Focused(false) => {
                 self.keys_page = None;
                 self.panel.input.keys.clear();
@@ -658,7 +670,7 @@ impl Pinned {
         let dt = now.duration_since(self.step_at).as_secs_f32().min(0.05);
         self.step_at = now;
         let on_keys = self.grow == 0.0 && crate::widgets::ui::inside(self.keys, self.panel.input.cursor);
-        let target = if self.drag_page.is_some() || self.typing || (self.hover && !self.locked && !on_keys) { 1.0 } else { 0.0 };
+        let target = if self.drag_page.is_some() || self.typing || (notch_opens(self.hover, self.clicked, self.over_game()) && !self.locked && !on_keys) { 1.0 } else { 0.0 };
         let opening = self.grow == 0.0 && target == 1.0;
         self.grow = if crate::motion::reduced() { target } else { self.grow + (target - self.grow) * (1.0 - (-dt * 18.0).exp()) };
         if (self.grow - target).abs() < 0.01 {
@@ -965,9 +977,22 @@ fn desk_flyout(widget: &mut dyn DockWidget, ui: &mut widgets::ui::Ui, r: [f32; 4
     (w + 2.0 * DESK_PAD, (h + 2.0 * DESK_PAD).max(64.0).round())
 }
 
+/// The cursor opens the notch; over a game it takes a click, as the top edge is where one pushes the camera up.
+fn notch_opens(hover: bool, clicked: bool, over_game: bool) -> bool {
+    hover && (clicked || !over_game)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn over_a_game_the_notch_opens_on_a_click_only() {
+        assert!(notch_opens(true, false, false));
+        assert!(!notch_opens(true, false, true), "the cursor pushing the camera up");
+        assert!(notch_opens(true, true, true));
+        assert!(!notch_opens(false, true, true), "the cursor left");
+    }
     use crate::widgets::Span;
 
     struct Fixed;

@@ -1583,7 +1583,7 @@ impl App {
         lucent_core::win32::dock::set_gaming(on);
         lucent_core::win32::working_set::set_quiet(on);
         self.sync_demand();
-        // The notch drops its live glass for the game, or gets it back.
+        // The notch drops its live glass for the game (`notch_game_glass` keeps it), or gets it back.
         for p in self.pinned.iter().filter(|p| p.notch) {
             p.panel.redraw();
         }
@@ -2595,7 +2595,7 @@ impl App {
                 }
                 if self.notch_over != overlay::notch_over_game() {
                     self.notch_over = !self.notch_over;
-                    for p in self.pinned.iter_mut().filter(|p| p.notch && self.notch_over) {
+                    for p in self.pinned.iter_mut().filter(|p| p.notch) {
                         p.close_notch();
                     }
                     self.sync_demand();
@@ -3053,8 +3053,9 @@ impl App {
         pin.cover = if notch { None } else { bar.dock.backdrop_thumb() };
         pin.panel.ambient = bar.dock.ambient;
         // The music widget stays opaque off the bar, no glass behind it (the notch is the bar's glass).
-        // Over a game, no capture of the screen behind it: that would cost the game frames.
-        let live = live && (notch || pin.item.widget != "media") && self.gaming.is_none();
+        // Over a game, no capture of the screen behind it unless asked for: it costs the game frames.
+        let in_game = notch && self.notch_over && self.settings.notch_game_glass;
+        let live = live && (notch || pin.item.widget != "media") && (self.gaming.is_none() || in_game);
         pin.panel.set_live(live.then(|| format!("pinned-{}", pin.item.instance)));
         let style = panel::Style { settings: &self.settings, theme: &theme, size: &bar.dock.size, lang: self.lang };
         let frame = self.pinned[k].draw(&style, &bar.dock.widgets.data);

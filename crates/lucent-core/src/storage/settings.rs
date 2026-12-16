@@ -316,6 +316,8 @@ pub struct Settings {
     pub sound_wave: bool,
     /// « Encoche dynamique »: a black notch at the top centre of the main screen (a widget dropped there joins it).
     pub dynamic_notch: bool,
+    /// Live glass on the notch over a borderless game too (off: it costs frames, and NVIDIA's recorder stops).
+    pub notch_game_glass: bool,
     /// « Mode Legacy »: the original Lucent look (Segoe UI, clear liquid glass at its first settings, bulge, medium bar).
     pub legacy_mode: bool,
     /// The look Legacy mode replaced, JSON (font, theme, size, glass), put back when it is turned off.
@@ -499,6 +501,7 @@ impl Default for Settings {
             accent_controls: false,
             sound_wave: true,
             dynamic_notch: false,
+            notch_game_glass: false,
             legacy_mode: false,
             legacy_backup: String::new(),
             app_icons: std::collections::BTreeMap::new(),
