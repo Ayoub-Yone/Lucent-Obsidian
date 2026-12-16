@@ -985,6 +985,8 @@ export const fa: Dictionary = {
   "recipes.error.version": "این دستور به Lucent جدیدتری نیاز دارد.",
   "recipes.error.size": "این فایل برای یک دستور خیلی بزرگ است.",
   "recipes.error.empty": "این دستور هیچ ابزارک یا تنظیمی که Lucent بشناسد ندارد.",
+  "recipes.saveCurrent": "ذخیرهٔ داک فعلی",
+  "recipes.nameField": "نام دستور",
   "recipes.minimal-dock.name": "داک مینیمال",
   "recipes.minimal-dock.desc": "فقط برنامه‌ها، شیشه وسط‌چین، ساعت در انتها",
   "recipes.power-dev.name": "نوار توسعه‌دهنده حرفه‌ای",

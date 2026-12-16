@@ -985,6 +985,8 @@ export const ru: Dictionary = {
   "recipes.error.version": "Для этого рецепта нужна более новая версия Lucent.",
   "recipes.error.size": "Файл слишком большой для рецепта.",
   "recipes.error.empty": "В рецепте нет ни виджета, ни настройки, известных Lucent.",
+  "recipes.saveCurrent": "Сохранить текущий док",
+  "recipes.nameField": "Название рецепта",
   "recipes.minimal-dock.name": "Минималистичный док",
   "recipes.minimal-dock.desc": "Только приложения, стекло по центру, часы в конце",
   "recipes.power-dev.name": "Панель разработчика",

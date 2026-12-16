@@ -985,6 +985,8 @@ export const pl: Dictionary = {
   "recipes.error.version": "Ten przepis wymaga nowszej wersji Lucent.",
   "recipes.error.size": "Ten plik jest za duży jak na przepis.",
   "recipes.error.empty": "Ten przepis nie zawiera żadnego znanego widżetu ani ustawienia Lucent.",
+  "recipes.saveCurrent": "Zapisz bieżący pasek",
+  "recipes.nameField": "Nazwa przepisu",
   "recipes.minimal-dock.name": "Minimalistyczny pasek",
   "recipes.minimal-dock.desc": "Tylko aplikacje, wyśrodkowane szkło, zegar na końcu",
   "recipes.power-dev.name": "Pasek deweloperski",

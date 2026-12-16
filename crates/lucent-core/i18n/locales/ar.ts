@@ -985,6 +985,8 @@ export const ar: Dictionary = {
   "recipes.error.version": "تتطلب هذه الوصفة إصدارًا أحدث من Lucent.",
   "recipes.error.size": "هذا الملف كبير جدًا على أن يكون وصفة.",
   "recipes.error.empty": "لا تحتوي هذه الوصفة على أداة أو إعداد يعرفه Lucent.",
+  "recipes.saveCurrent": "حفظ الشريط الحالي",
+  "recipes.nameField": "اسم الوصفة",
   "recipes.minimal-dock.name": "شريط بسيط",
   "recipes.minimal-dock.desc": "التطبيقات فقط، زجاج في المنتصف، الساعة في النهاية",
   "recipes.power-dev.name": "شريط المطورين المحترفين",

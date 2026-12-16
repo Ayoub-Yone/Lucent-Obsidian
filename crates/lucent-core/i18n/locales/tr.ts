@@ -985,6 +985,8 @@ export const tr: Dictionary = {
   "recipes.error.version": "Bu tarif daha yeni bir Lucent gerektiriyor.",
   "recipes.error.size": "Bu dosya bir tarif için çok büyük.",
   "recipes.error.empty": "Bu tarifte Lucent'ın tanıdığı bir widget veya ayar yok.",
+  "recipes.saveCurrent": "Mevcut dock’u kaydet",
+  "recipes.nameField": "Tarif adı",
   "recipes.minimal-dock.name": "Minimalist Dock",
   "recipes.minimal-dock.desc": "Yalnızca uygulamalar, ortalanmış cam, sonda saat",
   "recipes.power-dev.name": "Geliştirici Çubuğu",

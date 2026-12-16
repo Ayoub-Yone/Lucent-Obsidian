@@ -985,6 +985,8 @@ export const zh: Dictionary = {
   "recipes.error.version": "此配方需要更新版本的 Lucent。",
   "recipes.error.size": "此文件太大，不能作为配方。",
   "recipes.error.empty": "此配方中没有 Lucent 能识别的小组件或设置。",
+  "recipes.saveCurrent": "保存当前程序坞",
+  "recipes.nameField": "配方名称",
   "recipes.minimal-dock.name": "极简程序坞",
   "recipes.minimal-dock.desc": "只有应用，玻璃居中，时钟在末尾",
   "recipes.power-dev.name": "开发者工具条",
