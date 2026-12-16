@@ -150,11 +150,10 @@ static LIVE: Lazy<Mutex<Vec<Live>>> = Lazy::new(|| Mutex::new(Vec::new()));
 static APP: std::sync::OnceLock<HostRef> = std::sync::OnceLock::new();
 static HOST: AtomicIsize = AtomicIsize::new(0);
 
-/// `tray:icon:<lower-case exe path>` and `tray:icon:<stable id>`: the app changed its icon (a PNG data URL), or took it away (null).
-fn announce_change(id: &str, exe: &str, png: Option<&str>) {
+/// One notification per icon. The executable alone cannot identify sibling icons.
+fn announce_change(id: &str, png: Option<String>) {
     if let Some(app) = APP.get() {
-        app.emit(&format!("tray:icon:{exe}"), serde_json::json!(png));
-        app.emit(&format!("tray:icon:{id}"), serde_json::json!(png));
+        app.emit(&format!("tray:icon:{id}"), png.map_or(serde_json::Value::Null, serde_json::Value::String));
     }
 }
 
@@ -165,7 +164,7 @@ fn record(n: &Notify) {
             live.iter().position(|l| l.is(n)).map(|i| live.remove(i))
         };
         if let Some(l) = removed {
-            announce_change(&l.id, &l.exe, None);
+            announce_change(&l.id, None);
         }
         return;
     }
@@ -238,7 +237,7 @@ fn record(n: &Notify) {
         }
     };
     if let Some((id, exe, png, repainted)) = event {
-        announce_change(&id, &exe, Some(&super::tray_icons::sharpest(png, &exe, repainted)));
+        announce_change(&id, Some(super::tray_icons::sharpest(png, &exe, repainted)));
     }
 }
 
@@ -579,15 +578,15 @@ fn tick() {
                 raise(host, real);
             }
             // Apps that died without removing their icon.
-            let gone: Vec<(String, String)> = {
+            let gone: Vec<String> = {
                 let mut live = LIVE.lock();
                 let dead = |l: &Live| !unsafe { IsWindow(Some(HWND(l.hwnd as *mut c_void))) }.as_bool();
-                let gone = live.iter().filter(|l| dead(l)).map(|l| (l.id.clone(), l.exe.clone())).collect();
+                let gone = live.iter().filter(|l| dead(l)).map(|l| l.id.clone()).collect();
                 live.retain(|l| !dead(l));
                 gone
             };
-            for (id, exe) in gone {
-                announce_change(&id, &exe, None);
+            for id in gone {
+                announce_change(&id, None);
             }
         }
         None if alive => {

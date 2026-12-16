@@ -105,9 +105,14 @@ fn tray_pin_tracks_live_icon_reorders_and_unpins_without_becoming_a_launcher() {
     let mut list = d.apps.clone();
     let data = &mut d.widgets.data;
     let active = data.get("tray").clone();
-    data.apply("tray:icon:c:\\chat.exe", serde_json::json!("new-picture"));
-    assert!(tray_pins::affects_strip("tray:icon:c:\\chat.exe", &d.settings.app_order, data));
-    assert!(!tray_pins::affects_strip("tray:icon:c:\\other.exe", &d.settings.app_order, data));
+    assert!(!tray_pins::affects_strip("tray:icon:notify-7", &["tray-item:chat|stale".into()], data));
+    data.apply("tray:icon:notify-7", serde_json::json!("new-picture"));
+    assert!(tray_pins::affects_strip("tray:icon:notify-7", &d.settings.app_order, data));
+    assert!(!tray_pins::affects_strip("tray:icon:notify-8", &d.settings.app_order, data));
+    assert!(widgets::tray::picture(data, &active[2]).is_none());
+    assert!(data.apply("tray:icon:notify-7", serde_json::Value::Null));
+    assert!(widgets::tray::picture(data, &active[1]).is_none());
+    data.apply("tray:icon:notify-7", serde_json::json!("new-picture"));
     tray_pins::sync(&mut list, &d.settings.app_order, data);
     assert_eq!(list.len(), 4);
     data.apply("tray", serde_json::json!([]));

@@ -3,7 +3,7 @@
 //! Hidden icons: a chevron tile; its card is a grid of compact tiles of the notification-area apps (lucent-core
 //! `tray_icons`, never the Windows tray itself). Click = Open, right click = Lucent's own Open / Settings / Quit menu,
 //! hover = the app's name. Icons kept on the bar (`tray_pinned`) sit before the chevron and answer like on Windows'
-//! taskbar: click, double click, the app's own right-click menu. An icon is what the app shows now (`tray:icon:<exe>`). Plugged USB drives are listed under the grid. Icons are PNG data URLs, decoded into the
+//! taskbar: click, double click, the app's own right-click menu. An icon is what the app shows now (`tray:icon:<id>`). Plugged USB drives are listed under the grid. Icons are PNG data URLs, decoded into the
 //! dock's icon layers like app icons.
 
 use lucent_core::win32::tray_icons::Action;
@@ -147,9 +147,9 @@ fn kept<'a>(cx: &Cx<'a>) -> Vec<&'a Value> {
 
 /// What the app shows now, else the picture of the last listing.
 pub(crate) fn picture<'a>(data: &'a super::data::Data, icon: &'a Value) -> Option<&'a str> {
-    // This very icon (an app can have several), else the app's latest one, else the picture of the last listing.
+    // Never use a sibling icon as the fallback for an app with multiple live icons.
     let live = |key: &str| data.get(&format!("tray:icon:{key}")).as_str();
-    live(text(icon, "id")).or_else(|| live(&text(icon, "exe").to_lowercase())).or_else(|| icon.get("iconPng").and_then(Value::as_str))
+    live(text(icon, "id")).or_else(|| icon.get("iconPng").and_then(Value::as_str))
 }
 
 fn draw_icon(ui: &mut Ui, icon: &Value, r: [f32; 4]) {

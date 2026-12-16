@@ -20,7 +20,12 @@ fn find<'a>(data: &'a Data, id: &str) -> Option<&'a Value> {
 /// The icon a pin (`<app>|<tray id>`) stands for now.
 fn pinned<'a>(data: &'a Data, pin: &str) -> Option<&'a Value> {
     let (app, id) = pin.split_once('|')?;
-    find(data, id).or_else(|| tray::icons(data).find(|icon| tray::pin_name(icon) == app))
+    find(data, id).or_else(|| {
+        // Only restore by app name when a changed id has one possible replacement.
+        let mut matches = tray::icons(data).filter(|icon| tray::pin_name(icon) == app);
+        let icon = matches.next()?;
+        matches.next().is_none().then_some(icon)
+    })
 }
 
 /// An animated tray icon should not refresh every app on the dock unless that icon is pinned.
@@ -28,9 +33,9 @@ pub(crate) fn affects_strip(topic: &str, order: &[String], data: &Data) -> bool 
     if topic == "tray" {
         return enabled(order);
     }
-    let Some(exe) = topic.strip_prefix("tray:icon:") else { return false };
+    let Some(id) = topic.strip_prefix("tray:icon:") else { return false };
     order.iter().filter_map(|key| key.strip_prefix(PREFIX)).any(|pin| {
-        pinned(data, pin).is_some_and(|icon| text(icon, "exe").eq_ignore_ascii_case(exe) || text(icon, "id") == exe)
+        pinned(data, pin).is_some_and(|icon| text(icon, "id") == id)
     })
 }
 
