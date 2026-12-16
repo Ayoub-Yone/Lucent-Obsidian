@@ -33,7 +33,7 @@ pub struct Quad {
     pub stops: [f32; 4],
     pub fill: [Rgba; 3],
     pub edge: [Rgba; 3],
-    /// Texture kind (0 none, 1 icon layer, 2 media, 3 picture layer), layer, inset px, mask.
+    /// Texture kind (-1 switch, 0 none, 1 icon layer, 2 media, 3 picture layer), layer, inset px, mask.
     pub tex: [f32; 4],
     pub uv: [f32; 4],
     /// Clip rect `[left, top, right, bottom]` px in the target (scrolling lists).
@@ -100,6 +100,16 @@ impl Quad {
         self.fill[2] = shade;
         self
     }
+    /// Switch geometry is normalized to the track height, independent of DPI.
+    pub fn liquid_switch(mut self, thumb: Rgba, position: f32, lift: f32, hover: f32, stretch: f32) -> Quad {
+        self.tex[0] = -1.0;
+        self.fill[1] = thumb;
+        self.uv = [position, lift, hover, stretch];
+        // The vertex shader grows each edge by twice the softness. At peak
+        // lift the lower shadow reaches 18.33 + 3.6 + 10.4 - 14 units past the track.
+        self.soft(self.rect[3] * 0.35)
+    }
+
     /// The icon in array `layer`, drawn over the fill.
     pub fn icon(mut self, layer: u32) -> Quad {
         self.tex = [1.0 + ICON_SHARPEN, layer as f32, 0.0, 0.0];

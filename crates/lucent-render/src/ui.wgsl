@@ -23,7 +23,7 @@ struct QuadIn {
     @location(6) edge0: vec4f, // border colour at each stop
     @location(7) edge1: vec4f,
     @location(8) edge2: vec4f,
-    @location(9) tex: vec4f,   // kind (0 none, 1 icon layer, 2 media, 3 picture layer), layer, inset px, unused
+    @location(9) tex: vec4f,   // kind (-1 switch, 0 none, 1 icon layer, 2 media, 3 picture layer), layer, inset px, unused
     @location(10) uv: vec4f,   // texture u0 v0 u1 v1 across the (inset) rect
     @location(11) clip: vec4f, // left, top, right, bottom (px in the target)
 }
@@ -89,8 +89,75 @@ fn ramp(t: f32, s: vec4f, c0: vec4f, c1: vec4f, c2: vec4f) -> vec4f {
     return select(mix(c1, c2, b), mix(c0, c1, a), t < s.z);
 }
 
+// Signed distance to a horizontal capsule, in units of a 28-high track.
+fn capsule(p: vec2f, segment: f32, radius: f32) -> f32 {
+    return length(vec2f(max(abs(p.x) - segment, 0.0), p.y)) - radius;
+}
+
+fn smooth_min(a: f32, b: f32, k: f32) -> f32 {
+    let h = max(k - abs(a - b), 0.0);
+    return min(a, b) - h * h / (4.0 * k);
+}
+
+// One thumb changes from opaque to refractive. Evaluate the track at displaced
+// coordinates so the background still shows through, including on live glass.
+fn liquid_switch(v: VsOut) -> vec4f {
+    // Keep the ends round on each track size. Thumb centres stay
+    // at the same fractions of the width as the pointer's drag anchors.
+    let px = 28.0 / v.rect.w;
+    let width = v.rect.z * px;
+    let track_segment = 0.5 * width - 14.0;
+    let offset = width * (11.0 / 63.0);
+    let p = (v.local - v.rect.zw * 0.5) * px;
+    let travel = v.uv.x * 2.0 - 1.0;
+    let lift = v.uv.y;
+    let glass = smoothstep(0.03, 0.97, lift);
+    let hover = v.uv.z * (1.0 - glass);
+    let stretch = v.uv.w * glass;
+    let radius = 12.0 + 6.0 * lift - 1.6 * stretch + 0.28 * hover;
+    let segment = track_segment - offset + 3.0 * lift + 3.4 * stretch + 0.32 * hover;
+    let u = p - vec2f(travel * offset, 0.0);
+    let axis = u - vec2f(clamp(u.x, -segment, segment), 0.0);
+    let depth = radius - length(axis);
+    let mask = clamp(0.5 + depth / px, 0.0, 1.0);
+    let cover = clamp(0.5 - capsule(p, track_segment, 14.0) / px, 0.0, 1.0) * v.fill0.a;
+    let track = v.fill0.rgb;
+    let sy = u.y - 0.9 - glass * 2.7;
+    let dist = max(length(vec2f(axis.x, sy)) - radius, 0.0) / (1.3 + glass * 2.7);
+    // Keep the lifted glass rim legible over pale backgrounds at any DPI.
+    let rim_shadow = 0.19 * glass * (1.0 - smoothstep(0.0, 1.4 * px, abs(depth)));
+    let shadow = (0.12 + 0.04 * glass) * (1.0 - smoothstep(0.0, 2.6, dist)) + rim_shadow;
+    let under = vec4f(track * cover * (1.0 - shadow), cover + shadow * (1.0 - cover));
+    var thumb = v.fill1;
+    if glass > 0.0 && mask > 0.0 {
+        // A rounded bevel reverses the displacement right at the rim.
+        let normal = axis / max(length(axis), 0.001);
+        let bevel = 1.0 - smoothstep(0.0, 2.95, depth);
+        let inward = smoothstep(6.0, 15.0, -u.x * travel);
+        let bend = (3.14 * smoothstep(0.0, 10.0, length(axis)) - (10.8 - 3.1 * inward) * bevel) * glass;
+        let sd = capsule(p + normal * bend, track_segment, 14.0);
+        let fold = smooth_min(smooth_min(sd, depth - 1.05, 1.8), 13.7 + u.x * travel, 6.3);
+        let edge = mix(sd, fold, glass * smoothstep(0.35, 0.9, abs(travel)));
+        let line = 1.0 - smoothstep(-0.75 * px, 0.75 * px, edge);
+        let diffuse = v.fill0.a * line * (1.0 - bevel * (0.12 + 0.32 * smoothstep(0.0, 1.0, normal.x * travel)));
+        let light = dot(normal, vec2f(-0.48, -0.86));
+        let rim = 1.0 - smoothstep(0.0, 0.68 + px * 0.54, depth);
+        let shine = 0.055 + (1.0 - smoothstep(0.0, 2.6, depth)) * (0.09 + 0.18 * light * light)
+                    + rim * (0.25 + 0.35 * light * light);
+        let refracted = vec4f(track * diffuse, diffuse + (1.0 - diffuse) * 0.09);
+        thumb = mix(thumb, mix(refracted, vec4f(1.0), min(shine, 1.0)), glass);
+    }
+    return mix(under, thumb, mask);
+}
+
 @fragment
 fn fs_ui(v: VsOut) -> @location(0) vec4f {
+    let at = v.local + v.rect.xy;
+    let clip = step(v.clip.x, at.x) * step(at.x, v.clip.z) * step(v.clip.y, at.y) * step(at.y, v.clip.w);
+    let opacity = v.shape.w * clip;
+    if v.tex.x < 0.0 {
+        return liquid_switch(v) * opacity;
+    }
     let size = v.rect.zw;
     let half = size * 0.5;
     let r = min(v.shape.x, min(half.x, half.y));
@@ -169,8 +236,5 @@ fn fs_ui(v: VsOut) -> @location(0) vec4f {
         let band = clamp((d + bw) / px + 0.5, 0.0, 1.0) * edge.a;
         col = vec4f(edge.rgb * band, band) + col * (1.0 - band);
     }
-    // Clip rect (scrolling lists): pixel centres outside it are dropped.
-    let at = v.local + v.rect.xy;
-    let clip = step(v.clip.x, at.x) * step(at.x, v.clip.z) * step(v.clip.y, at.y) * step(at.y, v.clip.w);
-    return col * (cover * v.shape.w * clip);
+    return col * (cover * opacity);
 }

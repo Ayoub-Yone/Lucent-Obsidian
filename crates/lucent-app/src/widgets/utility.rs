@@ -659,11 +659,11 @@ impl DockWidget for DeskMenu {
         y += 24.0;
         for id in crate::pinned::DESK {
             let row = [r[0], y, r[2], 34.0];
-            let hit = ui.row(row);
+            ui.row_hover(row);
             let w = r[2] - 10.0 - 34.0 - 16.0;
             ui.label(crate::picker::widget_name(cx.lang, id), 13.0, 500, ui.at(row, 10.0, w), w, y + 17.0, Align::Start, text_c);
-            let flip = ui.toggle(ui.at(row, r[2] - 10.0 - 34.0, 34.0), y + 17.0, on(id));
-            if hit || flip {
+            let flip = ui.toggle(id, ui.at(row, r[2] - 10.0 - 34.0, 34.0), y + 17.0, on(id));
+            if flip || ui.pointer_clicked(row, crate::dock::Button::Left) {
                 ui.act(Act::DeskWidget((*id).to_string()));
             }
             y += 36.0;

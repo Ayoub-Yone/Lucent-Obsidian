@@ -495,7 +495,7 @@ fn battery_flyout(ui: &mut Ui, r: [f32; 4]) -> f32 {
     y += 30.0;
     let on = lucent_core::win32::power::battery_saver();
     ui.label(lucent_core::i18n::ui(cx.lang, "battery.saver"), cx.size.font, 600, ui.at(r, 0.0, r[2] - 44.0), r[2] - 44.0, y, Align::Start, text_c);
-    if ui.toggle(ui.at(r, r[2] - 34.0, 34.0), y, on) {
+    if ui.toggle("battery.saver", ui.at(r, r[2] - 34.0, 34.0), y, on) {
         ui.act(Act::BatterySaver(!on));
     }
     y += 18.0;
@@ -828,7 +828,7 @@ impl DockWidget for Toggles {
                 }
             }
             // The last shown switch stays: an empty tile would fall back to the defaults.
-            if ui.toggle(ui.at(r, r[2] - 34.0, 34.0), cy, shown) && !(shown && on.len() == 1) {
+            if ui.toggle(id, ui.at(r, r[2] - 34.0, 34.0), cy, shown) && !(shown && on.len() == 1) {
                 let mut v = on.clone();
                 if shown { v.retain(|x| *x != id) } else { v.push(id) }
                 next = Some(v);
@@ -846,10 +846,11 @@ impl DockWidget for Toggles {
         let text_c = cx.theme.text;
         let i = if self.panel == Radio::Wifi { 0 } else { 1 };
         let on = self.state(cx, i);
-        let title = cx.t(if i == 0 { "toggle.wifi" } else { "toggle.bluetooth" });
+        let key = if i == 0 { "toggle.wifi" } else { "toggle.bluetooth" };
+        let title = cx.t(key);
         ui.label(title, 13.0, 600, ui.at(r, 0.0, r[2] - 44.0), r[2] - 44.0, r[1] + 10.0, Align::Start, text_c);
         if let Some(v) = on {
-            if ui.toggle(ui.at(r, r[2] - 34.0, 34.0), r[1] + 10.0, v) {
+            if ui.toggle(key, ui.at(r, r[2] - 34.0, 34.0), r[1] + 10.0, v) {
                 self.flip(ui, i);
             }
         }
@@ -952,7 +953,7 @@ impl DockWidget for Wifi {
         let on = self.on(cx);
         ui.label(cx.t("toggle.wifi"), 13.0, 600, ui.at(r, 0.0, r[2] - 44.0), r[2] - 44.0, r[1] + 10.0, Align::Start, cx.theme.text);
         if let Some(v) = on {
-            if ui.toggle(ui.at(r, r[2] - 34.0, 34.0), r[1] + 10.0, v) {
+            if ui.toggle("toggle.wifi", ui.at(r, r[2] - 34.0, 34.0), r[1] + 10.0, v) {
                 self.held = Some((!v, Instant::now()));
                 ui.act(Act::Radio("wifi", !v));
             }

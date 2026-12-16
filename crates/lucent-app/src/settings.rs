@@ -28,7 +28,7 @@ use crate::ui::theme::{self, with_alpha};
 use crate::widgets::data::{list, num, text};
 use crate::widgets::format;
 use crate::widgets::caret::Caret;
-use crate::widgets::ui::{KeyIn, Ui, glyph, inside};
+use crate::widgets::ui::{KeyIn, SWITCH_H, SWITCH_W, Ui, glyph, inside};
 use crate::widgets::{Act, Data, Item, Need};
 
 const W: f32 = 1000.0;
@@ -2307,8 +2307,8 @@ impl State {
     fn natural(&mut self, ui: &mut Ui, row: &Row, s: &Settings, c: &Ctx) -> (f32, f32) {
         let lang = c.lang;
         match row.ctl {
-            Ctl::Toggle(..) => (46.0, 26.0),
-            Ctl::Rule(..) => (46.0 + 10.0 + pill_w(ui, tr(lang, "common.test"), false), PILL_H),
+            Ctl::Toggle(..) => (SWITCH_W, SWITCH_H),
+            Ctl::Rule(..) => (SWITCH_W + 10.0 + pill_w(ui, tr(lang, "common.test"), false), PILL_H),
             // The accent hue keeps its rainbow track beside its label; every other slider takes its own line.
             Ctl::Slider { get, .. } if get as usize == (accent_hue as GetF) as usize => (250.0, 20.0),
             Ctl::Slider { .. } => (f32::MAX, 20.0),
@@ -2422,7 +2422,7 @@ impl State {
         ui.label(title, 20.0, 600, ui.at(pane, 0.0, title_w), title_w, hy, Align::Start, t.text);
         ui.label(pin_label, 12.5, 500, ui.at(pane, pin_off, label_w), label_w, hy, Align::Start, t.muted);
         self.hot.push([ui.at(pane, pin_off, pin_w), hy - 16.0, pin_w, 32.0]);
-        if ui.toggle(ui.at(pane, pin_off + label_w + 8.0, 34.0), hy, s.settings_always_on_top) {
+        if ui.toggle("settings.alwaysOnTop", ui.at(pane, pin_off + label_w + 8.0, 34.0), hy, s.settings_always_on_top) {
             s.settings_always_on_top = !s.settings_always_on_top;
             p.changed = true;
         }
@@ -2566,14 +2566,16 @@ impl State {
         match row.ctl {
             Ctl::Toggle(get, set) => {
                 let on = get(s);
-                if ui.toggle_large_id(i as u64 + 1, r[0], cy, on) {
+                ui.control_name(row_title(lang, i));
+                if ui.toggle_large(i, r[0], cy, on) {
                     set(s, !on);
                     p.changed = true;
                 }
             }
             Ctl::Rule(rule, get, set) => {
                 let on = get(s);
-                if ui.toggle_large_id(i as u64 + 1, ui.at(r, r[2] - 46.0, 46.0), cy, on) {
+                ui.control_name(row_title(lang, i));
+                if ui.toggle_large(i, ui.at(r, r[2] - SWITCH_W, SWITCH_W), cy, on) {
                     set(s, !on);
                     p.changed = true;
                 }
@@ -2948,10 +2950,9 @@ impl State {
                     let y = r[1] + FIELD_H + 10.0 + (n / 2) as f32 * 42.0;
                     let cell = [ui.at(r, (n % 2) as f32 * (col + 16.0), col), y, col, 42.0];
                     let on = !s.disabled_modules.iter().any(|m| m == d.id);
-                    let lw = col - 58.0;
+                    let lw = col - SWITCH_W - 12.0;
                     ui.label(picker::name(lang, d), 12.5, 500, ui.at(cell, 0.0, lw), lw, y + 21.0, Align::Start, if on { t.text } else { t.muted });
-                    let mod_id = d.id.bytes().fold(0x9e37_79b9_7f4a_7c15u64, |h, b| h.wrapping_mul(0x1000_0000_01b3) ^ b as u64);
-                    if ui.toggle_large_id(mod_id, ui.at(cell, col - 46.0, 46.0), y + 21.0, on) {
+                    if ui.toggle_large(("module", d.id), ui.at(cell, col - SWITCH_W, SWITCH_W), y + 21.0, on) {
                         if on {
                             s.disabled_modules.push(d.id.into());
                         } else {

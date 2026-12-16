@@ -29,6 +29,11 @@ impl Painter {
         Painter { s, quads: Vec::new(), texts: Vec::new(), window: [0.0, 0.0, window.0 * s, window.1 * s], clip: None }
     }
 
+    /// The active scroll or flyout clip, in the same CSS coordinates as pointer events.
+    pub fn clip_rect(&self) -> Option<[f32; 4]> {
+        self.clip
+    }
+
     /// The clip in physical `[left, top, right, bottom]`.
     fn clip_px(&self) -> [f32; 4] {
         match self.clip {

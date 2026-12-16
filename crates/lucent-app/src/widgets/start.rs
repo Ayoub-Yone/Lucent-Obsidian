@@ -1527,7 +1527,7 @@ impl StartMenu {
             let mut hit = false;
             match opt {
                 Opt::Link(_) => ui.glyph(if cx.rtl { glyph::CHEVRON_LEFT } else { glyph::CHEVRON_RIGHT }, 11.0, end + 26.0, cy, cx.theme.muted),
-                _ => hit = ui.glass_toggle(end, cy, on),
+                _ => hit = ui.glass_toggle(key, end, cy, on),
             }
             if let Opt::Radio(i) = opt {
                 let m = [ui.at(b, w - 48.0 - 28.0, 24.0), cy - crate::widgets::ls(12.0), 24.0, 24.0];
@@ -1536,7 +1536,11 @@ impl StartMenu {
                     continue;
                 }
             }
-            if hit || ui.clicked(b) {
+            let row_click = match opt {
+                Opt::Link(_) => ui.clicked(b),
+                _ => ui.pointer_clicked(b, Button::Left),
+            };
+            if hit || row_click {
                 match opt {
                     Opt::Radio(i) => {
                         if let Some(v) = self.radio(cx, i) {
