@@ -2496,7 +2496,7 @@ impl Dock {
             }
             let lx = menu::LABEL_X - menu::ROW_INSET;
             let (x, align) = if rtl { (r[0] + 10.0, crate::ui::paint::Align::End) } else { (r[0] + lx, crate::ui::paint::Align::Start) };
-            p.label(m, title.label, MENU_FONT + 1.0, 600, x, r[2] - lx - 10.0, cy, align, t.text);
+            p.label(m, &title.label, MENU_FONT + 1.0, 600, x, r[2] - lx - 10.0, cy, align, t.text);
         }
         for s in &menu.seps {
             p.quad(Quad::new(s[0], s[1], s[2], s[3], t.track));
@@ -2539,9 +2539,9 @@ impl Dock {
             }
             let lx = menu::LABEL_X - menu::ROW_INSET;
             if rtl {
-                p.text(m, e.label, MENU_FONT, 400, false, r[0] + r[2] - lx, cy, true, color);
+                p.text(m, &e.label, MENU_FONT, 400, false, r[0] + r[2] - lx, cy, true, color);
             } else {
-                p.text(m, e.label, MENU_FONT, 400, false, r[0] + lx, cy, false, color);
+                p.text(m, &e.label, MENU_FONT, 400, false, r[0] + lx, cy, false, color);
             }
         }
     }
@@ -3019,11 +3019,10 @@ impl Dock {
                         Target::App(id) => self.apps.iter().find(|a| &a.id == id).map(|a| a.name.clone()).unwrap_or_default(),
                         _ => String::new(),
                     };
-                    // shortcut: the confirm label is leaked (a few bytes per confirmation); give Entry an owned label if menus grow dynamic text.
-                    let label: &'static str = Box::leak(lucent_core::i18n::ui_fill(self.lang, "apps.uninstallConfirm", &[("name", &name)]).into_boxed_str());
+                    let label = lucent_core::i18n::ui_fill(self.lang, "apps.uninstallConfirm", &[("name", &name)]);
                     if let Some(m) = self.menu.as_mut() {
                         m.entries[row].action = menu::Action::UninstallConfirm;
-                        m.entries[row].label = label;
+                        m.entries[row].label = label.into();
                     }
                     return None;
                 }
@@ -3032,14 +3031,14 @@ impl Dock {
                     let label = Self::confirm_label(self.lang, action);
                     if let Some(m) = self.menu.as_mut() {
                         m.entries[row].action = if action == Action::Restart { Action::RestartConfirm } else { Action::ShutdownConfirm };
-                        m.entries[row].label = label;
+                        m.entries[row].label = label.into();
                     }
                     return None;
                 }
                 if action == Action::Tools {
                     let entries = menu::tool_entries(self.lang);
                     let style = TextStyle { size: MENU_FONT * s, weight: 400, icons: false };
-                    let label_w = entries.iter().map(|e| m.measure(e.label, style)[0] / s).fold(0.0, f32::max);
+                    let label_w = entries.iter().map(|e| m.measure(&e.label, style)[0] / s).fold(0.0, f32::max);
                     let at = menu.anchor();
                     self.menu = Some(Menu::placed(target, entries, label_w, at, self.window, self.rtl(), self.top(), None));
                     return None;
@@ -3218,7 +3217,7 @@ impl Dock {
     /// The glass menu for a widget's own popup (`Act::TrayMenu`, `Act::PowerMenu`), at the cursor, over its flyout.
     fn open_popup(&mut self, req: Act, m: &mut dyn Measure, s: f32) {
         let ui = |key: &'static str| i18n::ui(self.lang, key);
-        let e = |action: Action, label: &'static str, sep: bool| menu::Entry { action, label, icon: ' ', enabled: true, separator_before: sep };
+        let e = |action: Action, label: &'static str, sep: bool| menu::Entry { action, label: label.into(), icon: ' ', enabled: true, separator_before: sep };
         let (target, entries, extra) = match req {
             Act::TrayMenu(id, pin, pinned, has_menu) => {
                 let pinned = pinned || self.tray_on_strip(&id);
@@ -3244,7 +3243,7 @@ impl Dock {
         };
         self.close_preview();
         let style = TextStyle { size: MENU_FONT * s, weight: 400, icons: false };
-        let label_w = entries.iter().map(|e| e.label).chain(extra).map(|l| m.measure(l, style)[0] / s).fold(0.0, f32::max);
+        let label_w = entries.iter().map(|e| e.label.as_ref()).chain(extra).map(|l| m.measure(l, style)[0] / s).fold(0.0, f32::max);
         self.menu = Some(Menu::placed(target, entries, label_w, self.cursor, self.window, self.rtl(), self.top(), None));
     }
 
@@ -3252,7 +3251,7 @@ impl Dock {
     fn confirm_label(lang: Lang, action: Action) -> &'static str {
         let full = i18n::ui(lang, if action == Action::Restart { "sysmenu.confirmRestart" } else { "sysmenu.confirmShutdown" });
         match full.find(['?', '？', '؟']) {
-            Some(i) => menu::intern(full[..i + full[i..].chars().next().map_or(1, char::len_utf8)].to_string()),
+            Some(i) => &full[..i + full[i..].chars().next().map_or(1, char::len_utf8)],
             None => full,
         }
     }
@@ -3271,9 +3270,9 @@ impl Dock {
                 let mut e = menu::app_entries_with(self.lang, app.windows.len(), app.launch_path.is_some(), Self::shell_target(app).is_some_and(|t| widgets::has_location(&t)), app.pinned_path.is_some(), in_start);
                 let at = e.iter().position(|x| x.action == menu::Action::Uninstall).unwrap_or(e.len());
                 let custom = self.settings.app_icons.contains_key(&app.id);
-                let mut icons = vec![menu::Entry { action: menu::Action::AppIcon, label: lucent_core::i18n::bi(self.lang, "Changer l'icône…", "Change icon…"), icon: '\u{EB9F}', enabled: true, separator_before: true }];
+                let mut icons = vec![menu::Entry { action: menu::Action::AppIcon, label: lucent_core::i18n::bi(self.lang, "Changer l'icône…", "Change icon…").into(), icon: '\u{EB9F}', enabled: true, separator_before: true }];
                 if custom {
-                    icons.push(menu::Entry { action: menu::Action::AppIconReset, label: lucent_core::i18n::bi(self.lang, "Icône d'origine", "Original icon"), icon: '\u{E7A7}', enabled: true, separator_before: false });
+                    icons.push(menu::Entry { action: menu::Action::AppIconReset, label: lucent_core::i18n::bi(self.lang, "Icône d'origine", "Original icon").into(), icon: '\u{E7A7}', enabled: true, separator_before: false });
                 }
                 e.splice(at..at, icons);
                 (Target::App(app.id.clone()), e)
@@ -3281,7 +3280,7 @@ impl Dock {
             (None, Some(Key::Widget(k))) => {
                 let name = self.widgets.items.get(*k).map_or("", |it| crate::picker::widget_name(self.lang, &it.widget));
                 let frame = self.widgets.items.get(*k).filter(|it| it.widget == "media-frame").map(|it| widgets::frame_file(&self.widgets.data, &it.instance).is_some());
-                (Target::Widget(*k), menu::widget_entries(self.lang, menu::intern(i18n::ui_fill(self.lang, "menu.removeWidget", &[("name", name)])), frame, self.settings.lock_widgets, self.widgets.items.get(*k).is_some_and(|it| widgets::has_options(&it.widget))))
+                (Target::Widget(*k), menu::widget_entries(self.lang, i18n::ui_fill(self.lang, "menu.removeWidget", &[("name", name)]), frame, self.settings.lock_widgets, self.widgets.items.get(*k).is_some_and(|it| widgets::has_options(&it.widget))))
             }
             (None, Some(Key::Start)) => {
                 let mut e = menu::start_entries(self.lang, self.settings.start_button_image_path.is_some() || self.settings.start_button_windows_logo);
@@ -3299,8 +3298,8 @@ impl Dock {
             }
         }
         let style = TextStyle { size: MENU_FONT * s, weight: 400, icons: false };
-        let label_w = entries.iter().map(|e| m.measure(e.label, style)[0] / s).fold(0.0, f32::max);
-        let title = app.map(|a| menu::Title { label: menu::intern(a.name.clone()), icon_key: a.icon_key.clone() });
+        let label_w = entries.iter().map(|e| m.measure(&e.label, style)[0] / s).fold(0.0, f32::max);
+        let title = app.map(|a| menu::Title { label: a.name.clone(), icon_key: a.icon_key.clone() });
         self.menu = Some(Menu::placed(target, entries, label_w, at, self.window, self.rtl(), self.top(), title));
     }
 
@@ -3313,7 +3312,7 @@ impl Dock {
     /// properties), drawn in Lucent's style, plus the close row and the pin.
     fn open_shell_menu(&mut self, id: &str, at: (f32, f32), m: &mut dyn Measure, s: f32) {
         let Some(app) = self.apps.iter().find(|a| a.id == id) else { return };
-        let title = menu::Title { label: menu::intern(app.name.clone()), icon_key: app.icon_key.clone() };
+        let title = menu::Title { label: app.name.clone(), icon_key: app.icon_key.clone() };
         let target = Target::App(app.id.clone());
         let has_target = app.launch_path.is_some() || app.exe_path.is_some();
         // The rows that work on a file need one: a web app's Start entry is `shell:AppsFolder\<AUMID>`.
@@ -3321,8 +3320,8 @@ impl Dock {
         let entries = menu::shell_entries(self.lang, app.windows.len(), has_target, on_disk, app.pinned_path.is_some());
         let style = TextStyle { size: MENU_FONT * s, weight: 400, icons: false };
         // The header may be wider than any row: the panel sizes itself to the wider of the two.
-        let head_w = m.measure(title.label, TextStyle { size: MENU_FONT * s + 4.0, weight: 600, icons: false })[0] / s + menu::LABEL_X;
-        let label_w = entries.iter().map(|e| m.measure(e.label, style)[0] / s).fold(head_w, f32::max);
+        let head_w = m.measure(&title.label, TextStyle { size: MENU_FONT * s + 4.0, weight: 600, icons: false })[0] / s + menu::LABEL_X;
+        let label_w = entries.iter().map(|e| m.measure(&e.label, style)[0] / s).fold(head_w, f32::max);
         self.close_preview();
         self.menu = Some(Menu::placed(target, entries, label_w, at, self.window, self.rtl(), self.top(), Some(title)));
     }
@@ -3352,14 +3351,14 @@ impl Dock {
         }
         if self.top() {
             entries[0].separator_before = true;
-            entries.splice(0..0, menu.entries.iter().copied());
+            entries.splice(0..0, menu.entries.iter().cloned());
         } else {
             let first = entries.len();
-            entries.extend(menu.entries.iter().copied());
+            entries.extend(menu.entries.iter().cloned());
             entries[first].separator_before = true;
         }
         let style = TextStyle { size: MENU_FONT * s, weight: 400, icons: false };
-        let label_w = entries.iter().map(|e| m.measure(e.label, style)[0] / s).fold(0.0, f32::max);
+        let label_w = entries.iter().map(|e| m.measure(&e.label, style)[0] / s).fold(0.0, f32::max);
         let (target, at, title) = (menu.target.clone(), menu.anchor(), menu.title.clone());
         self.jump = items;
         self.menu = Some(Menu::placed(target, entries, label_w, at, self.window, self.rtl(), self.top(), title));
@@ -3841,7 +3840,7 @@ mod tests {
             [Action::Open, Action::Reveal, Action::RunAsAdmin, Action::CopyPath, Action::Properties, Action::Close, Action::Unpin],
             "the shell's rows, in the shell's order, plus the pin"
         );
-        assert_eq!(menu.title.as_ref().map(|t| t.label), Some("B"), "the app's own name heads it");
+        assert_eq!(menu.title.as_ref().map(|t| t.label.as_str()), Some("B"), "the app's own name heads it");
         // « File location » runs the shell's reveal on what Open launches.
         let row = menu.rows[1];
         let at = (row[0] + row[2] / 2.0, row[1] + row[3] / 2.0);
@@ -4199,7 +4198,8 @@ mod tests {
         d.frame(0.016, &mut Fixed, 1.0);
         d.set_window(1920.0, d.window_height());
         let menu = d.menu.clone().unwrap();
-        let labels: Vec<&str> = menu.entries.iter().map(|e| e.label).collect();
+        let labels: Vec<&str> = menu.entries.iter().map(|e| e.label.as_ref()).collect();
+        assert!(matches!(menu.entries[1].label, std::borrow::Cow::Owned(_)));
         assert_eq!(labels[..10], ["Most visited", "Page 0", "Page 1", "Page 2", "Page 3", "Page 4", "Recent files", "notes.txt", "New window", "Private"]);
         assert_eq!(menu.entries.len(), before.entries.len() + 10);
         assert!(menu.rect[1] >= 8.0, "the whole list fits");

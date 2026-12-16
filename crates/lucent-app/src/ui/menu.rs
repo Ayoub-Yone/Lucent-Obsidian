@@ -87,25 +87,23 @@ pub fn jump_entries(lang: Lang, groups: &[Group], room: usize) -> (Vec<Entry>, V
     let mut left = room - tasks.len();
     let (mut entries, mut items) = (Vec::new(), Vec::new());
     let row = |e: &mut Vec<Entry>, items: &mut Vec<Item>, item: &Item, sep: bool| {
-        // Page titles can be very long. shortcut: labels are never freed (a few KB a day of browsing), give Entry an
-        // owned label if that ever shows.
         let short: String = item.title.chars().filter(|c| !c.is_control()).take(44).collect();
         let label = if short.chars().count() == 44 { format!("{}…", short.trim_end()) } else { short };
-        e.push(entry(Action::Jump(items.len()), intern(label), ' ', true, sep));
+        e.push(entry(Action::Jump(items.len()), label, ' ', true, sep));
         items.push(item.clone());
     };
     for g in groups {
         let name = match &g.kind {
             Kind::Tasks => continue,
             Kind::Recent => i18n::ui(lang, "apps.recentFiles"),
-            Kind::Named(n) => intern(n.clone()),
+            Kind::Named(n) => n.as_str(),
         };
         let n = g.items.len().min(LIST).min(left.saturating_sub(1));
         if n == 0 {
             continue;
         }
         left -= n + 1;
-        entries.push(entry(Action::JumpHead, name, ' ', false, !entries.is_empty()));
+        entries.push(entry(Action::JumpHead, name.to_owned(), ' ', false, !entries.is_empty()));
         g.items[..n].iter().for_each(|i| row(&mut entries, &mut items, i, false));
     }
     let listed = !entries.is_empty();
@@ -140,10 +138,10 @@ pub fn position_entries(lang: Lang, position: &str) -> Vec<Entry> {
     rows.iter().enumerate().map(|(i, &(a, edge, key))| entry(a, i18n::ui(lang, key), if edge == position { '\u{E73E}' } else { ' ' }, true, i == 0)).collect()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
     pub action: Action,
-    pub label: &'static str,
+    pub label: std::borrow::Cow<'static, str>,
     /// Segoe Fluent Icons / MDL2 Assets code point.
     pub icon: char,
     pub enabled: bool,
@@ -221,8 +219,8 @@ impl Action {
     }
 }
 
-fn entry(action: Action, label: &'static str, icon: char, enabled: bool, separator_before: bool) -> Entry {
-    Entry { action, label, icon, enabled, separator_before }
+fn entry(action: Action, label: impl Into<std::borrow::Cow<'static, str>>, icon: char, enabled: bool, separator_before: bool) -> Entry {
+    Entry { action, label: label.into(), icon, enabled, separator_before }
 }
 
 /// On an app icon: Open (New window once it runs), Close window(s), then the pin choices (dock, Start menu, both).
@@ -297,7 +295,7 @@ pub fn shell_entries(lang: Lang, windows: usize, has_target: bool, on_disk: bool
 
 /// On a widget (Lucent's « Retirer Cadre image » menu): remove it, then the bar's own entries.
 /// `frame`: an Image widget (Some), with a picture file it can float (true).
-pub fn widget_entries(lang: Lang, name: &'static str, frame: Option<bool>, locked: bool, options: bool) -> Vec<Entry> {
+pub fn widget_entries(lang: Lang, name: impl Into<std::borrow::Cow<'static, str>>, frame: Option<bool>, locked: bool, options: bool) -> Vec<Entry> {
     let mut e = Vec::new();
     if options {
         e.push(entry(Action::WidgetOptions, i18n::ui(lang, "menu.widgetOptions"), '\u{E713}', true, false));
@@ -377,7 +375,7 @@ pub struct Menu {
 /// The header row: an app icon, its name, and a rule under it. Nothing to click.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Title {
-    pub label: &'static str,
+    pub label: String,
     pub icon_key: String,
 }
 
@@ -446,17 +444,7 @@ impl Menu {
     }
 }
 
-/// A label built at run time (« Retirer Météo »), kept for the life of the process: one copy per distinct text.
-pub fn intern(text: String) -> &'static str {
-    static SEEN: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(s) = seen.iter().find(|s| **s == text) {
-        return s;
-    }
-    let s: &'static str = Box::leak(text.into_boxed_str());
-    seen.push(s);
-    s
-}
+
 
 pub fn inside(r: [f32; 4], p: (f32, f32)) -> bool {
     p.0 >= r[0] && p.0 < r[0] + r[2] && p.1 >= r[1] && p.1 < r[1] + r[3]
@@ -507,7 +495,7 @@ mod tests {
     #[test]
     fn an_app_menu_carries_its_header() {
         let plain = Menu::new(Target::Dock, dock_entries(Lang::En), 150.0, (100.0, 400.0), (1920.0, 600.0), false);
-        let title = Title { label: "Hermes Agent", icon_key: "hermes".into() };
+        let title = Title { label: "Hermes Agent".into(), icon_key: "hermes".into() };
         let titled = Menu::placed(Target::Dock, dock_entries(Lang::En), 150.0, (100.0, 400.0), (1920.0, 600.0), false, false, Some(title));
         assert_eq!(titled.rect[3], plain.rect[3] + TITLE_H + SEP_H, "the header and its rule");
         assert_eq!(titled.rect[1], plain.rect[1] - TITLE_H - SEP_H, "it grows upward from the cursor");
@@ -538,6 +526,13 @@ mod tests {
 #[cfg(test)]
 mod position_tests {
     use super::*;
+    #[test]
+    fn runtime_labels_are_owned_by_the_menu_and_static_labels_stay_borrowed() {
+        let entries = widget_entries(Lang::En, format!("Remove {}", 42), None, false, false);
+        assert!(entries.iter().any(|e| matches!(&e.label, std::borrow::Cow::Owned(s) if s == "Remove 42")));
+        assert!(dock_entries(Lang::En).iter().all(|e| matches!(e.label, std::borrow::Cow::Borrowed(_))));
+    }
+
     #[test]
     fn the_current_edge_is_checked() {
         let e = position_entries(Lang::En, "left");
