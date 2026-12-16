@@ -196,6 +196,8 @@ mod tests {
 
     fn app(n: usize) -> AppEntry {
         AppEntry {
+            is_folder: false,
+            children: Vec::new(),
             id: "code".into(),
             name: "Code".into(),
             exe_path: None,

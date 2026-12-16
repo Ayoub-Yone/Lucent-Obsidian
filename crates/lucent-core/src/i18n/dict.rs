@@ -96,6 +96,15 @@ type Dict = HashMap<&'static str, &'static str>;
 /// Strings only the native dock has (no WebView page shows them yet): `(key, English, French)`. A webview dictionary
 /// that has the key wins; the other languages are in `i18n/native.txt`.
 pub const NATIVE: &[(&str, &str, &str)] = &[
+    ("groups.createAppGroup", "Create app group", "Créer un groupe d’applications"),
+    ("groups.rename", "Rename group", "Renommer le groupe"),
+    ("groups.ungroup", "Ungroup", "Dissocier le groupe"),
+    ("groups.remove", "Remove from group", "Retirer du groupe"),
+    ("groups.create", "Create group", "Créer un groupe"),
+    ("groups.add", "Add to group", "Ajouter au groupe"),
+    ("groups.selectSecond", "Select a second app · Esc to cancel", "Choisissez une deuxième application · Échap pour annuler"),
+    ("groups.name", "App group", "Groupe d’applications"),
+    ("groups.float", "Open as floating window", "Ouvrir en fenêtre flottante"),
     ("menu.pinStart", "Pin to Start menu", "Épingler au menu Démarrer"),
     ("settings.hideMaximized", "Also hide over maximized windows", "Masquer aussi devant les fenêtres agrandies"),
     ("menu.runAsAdmin", "Run as administrator", "Exécuter en tant qu'administrateur"),

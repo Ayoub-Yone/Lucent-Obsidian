@@ -172,6 +172,16 @@ pub struct Input {
 }
 
 impl Input {
+    /// A native drag loop may consume the release. Clear only the pointer gesture,
+    /// leaving scroll offsets and the rest of the UI intact.
+    pub fn cancel_press(&mut self) {
+        self.down = false;
+        self.press_at = None;
+        self.press = None;
+        self.release = None;
+        self.active = None;
+    }
+
     pub fn pointer_down(&mut self, b: Button, p: (f32, f32)) {
         self.cursor = p;
         self.press = Some((p.0, p.1, b));
@@ -354,6 +364,10 @@ impl<'a> Ui<'a> {
     /// What this frame showed, for the screen reader.
     pub fn take_a11y(&self) -> Vec<A11y> {
         self.a11y.take()
+    }
+
+    pub fn name_control(&self, name: &str) {
+        *self.a11y_name.borrow_mut() = name.to_string();
     }
 
     /// A text the reader announces; it also names the controls drawn after it.

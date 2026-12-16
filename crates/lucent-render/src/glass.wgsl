@@ -97,6 +97,8 @@ struct CompU {
     geo: vec4f,   // pill half extents (device px), pill centre minus the clipped viewport's centre (GL px)
     blob: vec4f,  // metaball centre from the pill centre (GL px), radius, smooth-union width; r = 0: none
     fx: vec4f,    // opacity, hollow (1 = hairline only, « Transparent »), drop half-width, music wave phase
+    group: vec4f,
+    group_flags: vec4f,
 }
 
 @group(0) @binding(0) var t_blur: texture_2d<f32>;  // frosted desktop
@@ -209,8 +211,58 @@ fn smin(a: f32, b: f32, k: f32) -> f32 {
 }
 
 // The capsule, plus the widget drop while one is added or removed.
+// Intersection of two half-planes, with a circular fillet at the outside corner.
+fn roundCorner(a: f32, b: f32, radius: f32) -> f32 {
+    let q = vec2f(a, b) + radius;
+    return length(max(q, vec2f(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+}
+
+// Each end has its own clearance. If the panel overhangs a short dock the
+// shoulder turns the other way. Flush ends become a single straight side.
+fn groupShoulder(edge: vec2f, y: f32, depth: vec2f, radii: vec2f) -> f32 {
+    let overhang = edge.x > edge.y;
+    let room = abs(edge.x - edge.y);
+    let outer = min(select(radii.x, radii.y, overhang), 0.42 * room);
+    let free = depth - radii;
+    let bend = min(min(42.0 * u_dpr(), room - outer), select(free.y, free.x, overhang));
+    let ledge = roundCorner(min(edge.x, edge.y), select(y, -y, overhang), outer);
+    return smin(ledge, max(edge.x, edge.y), bend);
+}
+
+// Work along the bar and towards the screen interior. Only evaluate the
+// outside contour: a union of two touching rounded boxes would leave a
+// second refractive rim across the icon row at their shared edge.
+fn sdAppGroup(p: vec2f, hp: vec2f, dock: f32) -> f32 {
+    let dir = select(vec2f(0.0, u_edgeDir()), vec2f(-u_edgeDir(), 0.0), cu.group_flags.y > 0.5);
+    let tangent = abs(dir.yx);
+    let x = vec2f(dot(p, tangent), dot(p - cu.group.xy, tangent));
+    let widths = vec2f(dot(hp, tangent), dot(cu.group.zw, tangent));
+    let span = abs(x.y) - widths.y;
+    // Let the droplet and the waves carry on beyond the shoulders.
+    let weight = smoothstep(44.0 * u_dpr(), 108.0 * u_dpr(), span);
+    if (weight >= 1.0) {
+        return dock;
+    }
+    let base = dot(hp, abs(dir));
+    let y = dot(p, dir) - base;
+    let height = max(0.0, dot(cu.group.xy, dir) + dot(cu.group.zw, abs(dir)) - base);
+    let depth = vec2f(2.0 * base, height);
+    let radii = min(vec2f(u_radius()), min(widths, depth * 0.5));
+    let left = groupShoulder(-x - widths, y, depth, radii);
+    let right = groupShoulder(x - widths, y, depth, radii);
+    let top = roundCorner(max(left, right), y - height, radii.y);
+    let outline = roundCorner(top, -y - depth.x, radii.x);
+    // Let an existing crest settle into the rising panel and emerge again
+    // on close. A wave must never cut into the new area behind the icons.
+    let opened = smoothstep(0.0, 42.0 * u_dpr(), height);
+    return mix(mix(min(dock, outline), outline, opened), dock, weight);
+}
+
 fn sdShape(p: vec2f, hp: vec2f, r: f32) -> f32 {
-    let d = sdPill(p, hp, r);
+    var d = sdPill(p, hp, r);
+    if (cu.group_flags.x > 0.5) {
+        d = sdAppGroup(p, hp, d);
+    }
     if (cu.blob.z <= 0.0) {
         return d;
     }
@@ -238,7 +290,9 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
     n = normalize(n + vec2f(1e-6));
 
     let dxc = p.x - cursorX();
-    let prox = u_hoverActive() * exp(-0.5 * dxc * dxc / (sigma() * sigma()));
+    // Keep the dock's moving lens local to its row even below an open group.
+    let hover = u_hoverActive() * select(1.0, 1.0 - smoothstep(0.0, 12.0 * dpr, abs(p.y) - hp.y), cu.group_flags.x > 0.5);
+    let prox = hover * exp(-0.5 * dxc * dxc / (sigma() * sigma()));
     let puv = (p + hp) / pill_size;
 
     // Curved meniscus: glass height rises from 0 at the rim to 1 on the flat, 26px in.
@@ -306,7 +360,7 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
     // Specular glint gliding along the warped rim with the cursor.
     let centreSide = select(smoothstep(0.0, 0.95, -n.y), top, u_edgeDir() > 0.0);
     let band = smoothstep(-5.0 * dpr, -0.5 * dpr, d) * (1.0 - smoothstep(-0.5 * dpr, 0.6 * dpr, d));
-    let glint = u_hoverActive() * exp(-dxc * dxc / (1.44 * sigma() * sigma())) * band;
+    let glint = hover * exp(-dxc * dxc / (1.44 * sigma() * sigma())) * band;
     let glintCol = mix(vec3f(1.0), amb, 0.55 * u_ambientMix());
     col = mix(col, glintCol, glint * u_rim() * (0.38 * centreSide + 0.10));
 
