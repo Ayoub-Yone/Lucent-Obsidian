@@ -701,6 +701,12 @@ impl Widgets {
             }
             ui.id_base = i as u64 * 1_000_003;
             ui.open = open == Some(i);
+            if !self.side && cx.settings.lyrics_placement == "outside" && clipped.is_none_or(|c| {
+                let center = r[0] + r[2] / 2.0;
+                center >= c.rect[0] && center <= c.rect[0] + c.rect[2]
+            }) {
+                ui.dock_lyric = Some(&mut out.lyric);
+            }
             self.inst[i].tile(&mut ui, r, span_on(self.items[i].span, self.side));
             out.moving |= ui.moving;
             self.want_icons.append(&mut ui.icons);
@@ -894,6 +900,7 @@ impl Widgets {
 pub struct Frame<'p> {
     pub painter: &'p mut crate::ui::paint::Painter,
     pub acts: Vec<Act>,
+    pub lyric: Option<(f32, String)>,
     pub moving: bool,
     pub wake: Option<f32>,
 }

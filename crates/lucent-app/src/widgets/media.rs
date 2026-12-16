@@ -413,7 +413,7 @@ impl DockWidget for Media {
         ui.label(text(m, "title"), font, 600, ui.at(r, x, w), w, title_cy, Align::Start, ink);
         // A wide tile shows the sung line in place of the artist (same LRCLIB lines as the floating player).
         let mut line = None;
-        if full && cx.settings.show_lyrics {
+        if (full || ui.dock_lyric.is_some()) && cx.settings.show_lyrics {
             let key = lyrics_key(text(m, "artist"), text(m, "title"));
             if key != self.asked {
                 self.asked = key.clone();
@@ -434,14 +434,20 @@ impl DockWidget for Media {
                     let t = i.map_or(0.0, |i| lucent_core::providers::lyrics::sung(&lines, i, pos));
                     let p = i.map_or(0.0, |i| lucent_core::providers::lyrics::progress(&lines, i, pos));
                     let sung_line = i.map(|i| lines[i].1.clone()).filter(|t| !t.is_empty());
-                    if sung_line.is_some() && t < 1.0 && text(m, "status") == "Playing" {
-                        ui.wake_in(1.0 / 60.0);
+                    if let Some(slot) = &mut ui.dock_lyric {
+                        if let Some(l) = sung_line.filter(|s| !s.trim().is_empty()) {
+                            slot.get_or_insert((r[0] + r[2] / 2.0, l));
+                        }
+                    } else {
+                        if sung_line.is_some() && t < 1.0 && text(m, "status") == "Playing" {
+                            ui.wake_in(1.0 / 60.0);
+                        }
+                        // The ♪ of an instrumental gap is not sung: drawn whole.
+                        line = Some(match sung_line {
+                            Some(l) => (l, t, p),
+                            None => ("♪".into(), 1.0, 1.0),
+                        });
                     }
-                    // The ♪ of an instrumental gap is not sung: drawn whole.
-                    line = Some(match sung_line {
-                        Some(l) => (l, t, p),
-                        None => ("♪".into(), 1.0, 1.0),
-                    });
                 }
             }
         }

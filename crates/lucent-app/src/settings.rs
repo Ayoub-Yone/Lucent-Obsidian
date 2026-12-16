@@ -1244,6 +1244,14 @@ fn build() -> Table {
     b.row(K("settings.ambianceCover"), Some("settings.ambianceCoverHint"), toggle!(ambiance_cover));
     b.row(K("settings.perMonitorMedia"), Some("settings.perMonitorMediaHint"), toggle!(per_monitor_media));
     b.row(K("settings.showLyrics"), Some("settings.showLyricsHint"), toggle!(show_lyrics));
+    b.row(
+        K("settings.lyricsPlacement"),
+        None,
+        seg(&["dock", "outside"], |s| s.lyrics_placement.clone(), |s, v| s.lyrics_placement = v.into(), |l, v| {
+            tr(l, if v == "dock" { "settings.lyricsInDock" } else { "settings.lyricsOutside" }).into()
+        }),
+    )
+    .show = |s| s.show_lyrics;
     b.row(K("settings.accentControls"), None, toggle!(accent_controls));
     b.row(K("settings.volumeStep"), None, Ctl::Slider { get: |s| s.volume_step, set: |s, v| s.volume_step = v, min: 1.0, max: 20.0, step: 1.0, fmt: |_, v| format!("{} %", v.round()) });
 
