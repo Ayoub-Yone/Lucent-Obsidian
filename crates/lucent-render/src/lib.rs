@@ -38,6 +38,8 @@ pub struct Hover {
     pub wave: f32,
     /// Where those bulges are, radians (advances with the music).
     pub phase: f32,
+    /// Center relative to the dock, half size, and whether the dock is vertical.
+    pub group: Option<([f32; 2], [f32; 2], bool)>,
 }
 
 /// Everything the composite pass needs besides the hover.
@@ -71,7 +73,7 @@ pub struct Look {
     /// Extra half-width of the drop (CSS px): 0 = round, else a capsule as wide as the pulled widget.
     pub blob_ext: f32,
     /// Extra room above and below the capsule in `viewport` (CSS px), for the drop.
-    pub reach: f32,
+    pub reach: [f32; 2],
 }
 
 /// Where the glass goes this frame.
@@ -111,6 +113,8 @@ struct CompU {
     geo: [f32; 4],
     blob: [f32; 4],
     fx: [f32; 4],
+    group: [f32; 4],
+    group_flags: [f32; 4],
 }
 
 struct Target {
@@ -690,14 +694,16 @@ impl GlassRenderer {
             p2: [(hover.x + look.pad) * dpr, hover.y, hover.vel, hover.radius * dpr],
             p3: [look.edge_dir, look.ambient_mix, look.tint_fill, hover.wave],
             geo: [
-                vw0 / 2.0 - look.pad * dpr,
-                vh0 / 2.0 - (look.pad + look.reach) * dpr,
+                vw0 / 2.0 - (look.pad + look.reach[0]) * dpr,
+                vh0 / 2.0 - (look.pad + look.reach[1]) * dpr,
                 (vx0 + vw0 / 2.0) - (vx + w / 2.0),
                 (vy + h / 2.0) - (vy0 + vh0 / 2.0),
             ],
             // y down (CSS) -> y up (GL).
             blob: [look.blob[0] * dpr, -look.blob[1] * dpr, look.blob[2] * dpr, look.blob[3] * dpr],
             fx: [look.opacity.clamp(0.0, 1.0), if look.hollow { 1.0 } else { 0.0 }, look.blob_ext * dpr, hover.phase],
+            group: hover.group.map_or([0.0; 4], |(center, half, _)| [center[0] * dpr, -center[1] * dpr, half[0] * dpr, half[1] * dpr]),
+            group_flags: [f32::from(hover.group.is_some()), f32::from(hover.group.is_some_and(|(_, _, side)| side)), 0.0, 0.0],
         };
         self.queue.write_buffer(&self.comp_uniforms, 0, bytemuck::bytes_of(&u));
         self.ui.prepare(&self.device, &self.queue, [tw, th], quads);

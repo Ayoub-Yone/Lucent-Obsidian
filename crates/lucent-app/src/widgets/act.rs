@@ -142,6 +142,8 @@ pub enum Act {
     ShelfRename(String, String),
     ShelfDelete(String),
     ShelfDrag(String, u32),
+    /// Drag a file directly from an open directory, without putting it on the shelf.
+    FolderDrag(String, u32),
     /// Fetch a polled topic now.
     Poke(Need),
     /// « Focus » (Lucent's own do-not-disturb), saved to the settings.
@@ -721,6 +723,14 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
         Act::ShelfDelete(p) => {
             let host = host.clone();
             slow("recycle", move || shelf_answer(&host, shelf::recycle(host.db(), &p).map(|l| value(&l)), None))
+        }
+        Act::FolderDrag(path, ui) => {
+            let host = host.clone();
+            slow("folder-drag", move || {
+                let result = lucent_core::win32::file_drag::copy_out(&path, None, ui);
+                host.emit("shelf:dragged", Value::Null);
+                report("folder-drag", result.map(|_| ()));
+            })
         }
         Act::ShelfDrag(p, ui) => {
             let host = host.clone();

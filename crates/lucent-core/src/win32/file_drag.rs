@@ -247,16 +247,57 @@ mod tests {
     use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_0, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT, SendInput, SetCapture};
     use windows::Win32::UI::Shell::SHCreateDataObject;
     use windows::Win32::UI::WindowsAndMessaging::*;
-    use windows::core::w;
+    use windows::core::{Interface, w};
 
     static DROPPED: std::sync::Mutex<Vec<Dropped>> = std::sync::Mutex::new(Vec::new());
     static PRESSED: AtomicBool = AtomicBool::new(false);
+
+    /// Exercise Explorer's real data object and our drop target without moving the pointer.
+    fn shell_drag_pin(file: &str) -> crate::win32::apps_enum::Pin {
+        unsafe {
+            let data = data_object(file, None).unwrap();
+            let target: IDropTarget = Target { hwnd: 0, ok: Default::default(), pinnable: Default::default() }.into();
+            let mut effect = DROPEFFECT_COPY;
+            target.DragEnter(&data, Default::default(), POINTL::default(), &mut effect).unwrap();
+            assert!(target.cast_object_ref::<Target>().unwrap().pinnable.get());
+            target.DragOver(Default::default(), POINTL::default(), &mut effect).unwrap();
+            assert_eq!(effect, DROPEFFECT_COPY);
+            let Some(Dropped::Files(paths)) = read(&data) else { panic!("no file in the drop") };
+            target.Drop(&data, Default::default(), POINTL::default(), &mut effect).unwrap();
+            crate::win32::apps_enum::dropped_pin(paths[0].clone()).unwrap()
+        }
+    }
+
+    #[test]
+    fn explorer_drag_distinguishes_a_directory_from_a_shortcut_to_it() {
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
+        use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+        std::thread::spawn(|| unsafe {
+            OleInitialize(None).unwrap();
+            let dir = std::env::temp_dir().join(format!("lucent-shell-folder-{}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            let shortcut = dir.join("Open folder.lnk");
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+            link.SetPath(&HSTRING::from(dir.as_os_str())).unwrap();
+            link.cast::<IPersistFile>().unwrap().Save(&HSTRING::from(shortcut.as_os_str()), true).unwrap();
+            drop(link);
+            for (path, folder) in [(&dir, true), (&shortcut, false)] {
+                let file = path.to_str().unwrap();
+                let pin = shell_drag_pin(file);
+                // Explorer can expand the runner's 8.3 temp path. A .lnk must still point to the shortcut itself.
+                assert_eq!(std::fs::canonicalize(&pin.target).unwrap(), std::fs::canonicalize(path).unwrap());
+                assert_eq!(pin.folder, folder);
+            }
+            OleUninitialize();
+            std::fs::remove_file(shortcut).unwrap();
+            std::fs::remove_dir(dir).unwrap();
+        }).join().unwrap();
+    }
 
     #[test]
     fn explorer_pin_reads_a_shell_drag_without_moving_the_file() {
         use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
         use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
-        use windows::core::Interface;
         // A real .lnk and shell data object, without taking over the desktop or moving the pointer.
         std::thread::spawn(|| unsafe {
             OleInitialize(None).unwrap();
@@ -269,19 +310,8 @@ mod tests {
             link.SetPath(&HSTRING::from(exe.as_os_str())).unwrap();
             link.cast::<IPersistFile>().unwrap().Save(&HSTRING::from(file), true).unwrap();
             drop(link);
-            let data = data_object(file, None).unwrap();
-            let target: IDropTarget = Target { hwnd: 0, ok: Default::default(), pinnable: Default::default() }.into();
-            let mut effect = DROPEFFECT_COPY;
-            target.DragEnter(&data, Default::default(), POINTL::default(), &mut effect).unwrap();
-            assert!(target.cast_object_ref::<Target>().unwrap().pinnable.get());
-            target.DragOver(Default::default(), POINTL::default(), &mut effect).unwrap();
-            assert_eq!(effect, DROPEFFECT_COPY);
-            let Some(Dropped::Files(paths)) = read(&data) else { panic!("no file in the drop") };
-            target.Drop(&data, Default::default(), POINTL::default(), &mut effect).unwrap();
-            drop(target);
-            drop(data);
+            let pin = shell_drag_pin(file);
             OleUninitialize();
-            let pin = crate::win32::apps_enum::dropped_pin(paths[0].clone()).unwrap();
             // The shell may hand back the 8.3 form of the temp folder (RUNNER~1 on CI): compare the files, not the strings.
             let same = |p: &str| std::fs::canonicalize(p).unwrap() == std::fs::canonicalize(file).unwrap();
             assert!(same(&pin.target) && same(&pin.icon_key), "{} / {}", pin.target, pin.icon_key);

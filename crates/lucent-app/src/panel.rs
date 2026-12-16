@@ -488,7 +488,7 @@ impl Panel {
             hollow: false,
             blob: [0.0; 4],
             blob_ext: 0.0,
-            reach: 0.0,
+            reach: [0.0; 2],
         }
     }
 }
