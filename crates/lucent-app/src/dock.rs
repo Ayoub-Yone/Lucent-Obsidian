@@ -31,6 +31,7 @@ use crate::ui::menu::{self, Action, Menu, Target};
 use crate::ui::preview::{self, Preview};
 use crate::ui::theme::{self, Body, Size, Theme, with_alpha};
 pub(crate) mod tray_pins;
+mod volume;
 use crate::preview_actions::{self, Action as PreviewAction};
 use crate::ui::drag;
 
@@ -421,6 +422,8 @@ pub struct Dock {
     /// The wheel over an app icon: last volume sent (pid, %, when) and the last notch (fast spins).
     app_vol: Option<(u32, f64, std::time::Instant, String)>,
     app_vol_wheel: Option<std::time::Instant>,
+    /// « Volume on a glass drop »: the drop that is out.
+    volume: Option<volume::VolumeDrop>,
     pill_w: f32,
     layout: DockLayout,
     /// Animated item centres, relative to the pill centre.
@@ -637,6 +640,7 @@ impl Dock {
             cursor: (-1.0e4, -1.0e4),
             app_vol: None,
             app_vol_wheel: None,
+            volume: None,
             pill_w: 0.0,
             search_w: 0.0,
             layout: DockLayout { width: 0.0, items: Vec::new() },
@@ -941,6 +945,9 @@ impl Dock {
         };
         let v = (current + crate::widgets::audio::wheel_step(lines, &mut self.app_vol_wheel, self.settings.app_volume_step as f64) as f64).clamp(0.0, 100.0);
         self.app_vol = Some((pid, v, std::time::Instant::now(), id.to_string()));
+        if self.settings.glass_volume() {
+            self.show_volume(volume::Of::App(id.to_string()), v, false, Instant::now());
+        }
         self.widgets.push_act(crate::widgets::Act::AppVolume(pid, v.round() as u32));
         true
     }
@@ -1141,9 +1148,9 @@ impl Dock {
         }
     }
 
-    /// Something is animating that the scene must keep drawing (a widget drop).
+    /// Something is animating that the scene must keep drawing (a widget drop, the volume's).
     pub fn dropping(&self) -> bool {
-        self.melt.is_some() || self.pull.is_some() || self.lure.is_some()
+        self.melt.is_some() || self.pull.is_some() || self.lure.is_some() || self.volume.is_some()
     }
 
     /// The app icon's resting rect (no magnification, no slide), CSS px in the window: the genie's target.
@@ -2036,6 +2043,11 @@ impl Dock {
             moving |= approach(&mut self.preview_alpha, 1.0, 1.0 - (-dt * PREVIEW_RATE).exp(), 0.003);
         }
 
+        let (volume_moves, volume_wake) = self.step_volume(dt, Instant::now(), crate::motion::reduced());
+        moving |= volume_moves;
+        if let Some(t) = volume_wake {
+            wake = Some(wake.map_or(t, |o: f32| o.min(t)));
+        }
         // The volume shown in the label goes back to the name on its own.
         if let Some((_, _, at, _)) = &self.app_vol {
             let left = VOL_SHOWN - at.elapsed().as_secs_f32();
@@ -2165,6 +2177,15 @@ impl Dock {
         if let Some(w) = wwake {
             wake = Some(wake.map_or(w, |o: f32| o.min(w)));
         }
+        // The wheel over the music tile: its app's volume, on the drop over the tile.
+        if self.settings.glass_volume()
+            && let Some(v) = acts.iter().find_map(|a| if let Act::AppVolume(_, v) = a { Some(*v) } else { None })
+            && let Some(Key::Widget(k)) = self.key_at(self.cursor)
+            && let Some(tile) = self.widgets.items.get(k).filter(|it| it.widget == "media").map(|it| it.instance.clone())
+        {
+            self.show_volume(volume::Of::Tile(tile), v as f64, false, Instant::now());
+            moving = true;
+        }
         self.reserve_popup_space();
         self.widgets.end_frame();
         self.paint_sbars(&mut p);
@@ -2175,10 +2196,12 @@ impl Dock {
         // From here on, a layer of its own: these cards hide the texts of an open flyout under them.
         // Tooltips, previews and context menus sit on `menu` cards: `base_theme`, without the bar's own ink.
         let (mut quads, mut texts) = (std::mem::take(&mut p.quads), std::mem::take(&mut p.texts));
+        // The drop is the bar's own glass: the volume on it takes the bar's ink.
+        self.paint_volume(&mut p, m);
         let bar_theme = std::mem::replace(&mut self.theme, base_theme.clone());
         if let Some((center, line)) = lyric
             && calm && !self.tray_dragging() && self.menu.is_none() && self.preview.is_none()
-            && self.widgets.flyout.is_none() && self.label < 0.003
+            && self.widgets.flyout.is_none() && self.label < 0.003 && self.volume.is_none()
         {
             self.paint_lyric(&mut p, m, center, &line);
         }
@@ -2402,6 +2425,9 @@ impl Dock {
 
     /// Right after a wheel notch on an app icon: its volume on the icon, a dark disc with the number.
     fn paint_icon_volume(&self, p: &mut Painter, m: &mut dyn Measure, slots: &[(usize, f32, f32)]) {
+        if self.settings.glass_volume() {
+            return; // on the drop (`paint_volume`)
+        }
         let Some((_, v, at, id)) = &self.app_vol else { return };
         let left = VOL_SHOWN - at.elapsed().as_secs_f32();
         if left <= 0.0 {
@@ -2443,6 +2469,9 @@ impl Dock {
             return;
         }
         let Some(id) = &self.label_app else { return };
+        if self.volume_over(id) {
+            return;
+        }
         let Some(si) = slots.iter().position(|&(i, _, _)| self.apps.get(i).is_some_and(|a| &a.id == id)) else { return };
         let (i, _, w) = slots[si];
         let app = &self.apps[i];
@@ -2466,6 +2495,9 @@ impl Dock {
 
     fn paint_preview(&self, p: &mut Painter, m: &mut dyn Measure) {
         let Some(pv) = &self.preview else { return };
+        if self.volume_over(&pv.app) {
+            return;
+        }
         let t = &self.theme;
         let a = self.preview_alpha;
         let rtl = self.rtl();
@@ -3485,7 +3517,7 @@ impl Dock {
         if let Some(d) = self.melt {
             return d.shape(self.size.height, self.top());
         }
-        self.pull_blob().or_else(|| self.lure_blob()).map_or([0.0; 4], |(b, _)| b)
+        self.pull_blob().or_else(|| self.lure_blob()).or_else(|| self.volume_blob()).map_or([0.0; 4], |(b, _)| b)
     }
 
     /// The widget a floating card carried over this bar would land in front of (its instance); None = at the end.
@@ -3527,7 +3559,7 @@ impl Dock {
             let w = d.key.and_then(|k| self.widgets.widths.get(k)).copied().unwrap_or(0.0);
             return (w * 0.5 - d.size * 0.5).max(0.0) + d.size * 0.5 * d.squash();
         }
-        self.pull_blob().or_else(|| self.lure_blob()).map_or(0.0, |(_, e)| e)
+        self.pull_blob().or_else(|| self.lure_blob()).or_else(|| self.volume_blob()).map_or(0.0, |(_, e)| e)
     }
 
     /// While a widget is dragged off the bar: a drop under the pointer, joined to the capsule by a neck that thins as it
@@ -3789,6 +3821,7 @@ mod tests {
     use super::*;
     use lucent_core::win32::apps_enum::AppWindow;
     mod tray_drag;
+    mod volume_drop;
 
     struct Fixed;
     impl Measure for Fixed {
