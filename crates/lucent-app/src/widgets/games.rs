@@ -128,7 +128,7 @@ impl DockWidget for Hub {
         y += 8.0;
         let on = cx.settings.game_mode;
         ui.label(lucent_core::i18n::bi(cx.lang, "Mode jeu", "Game mode"), 12.5, 600, ui.at(r, 4.0, r[2] - 50.0), r[2] - 50.0, y + 10.0, Align::Start, text_c);
-        if ui.toggle(ui.at(r, r[2] - 38.0, 34.0), y + 10.0, on) {
+        if ui.toggle("game", ui.at(r, r[2] - 38.0, 34.0), y + 10.0, on) {
             ui.act(Act::Tweak(Tweak::Flag("game", !on)));
         }
         y += 24.0;

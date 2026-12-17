@@ -344,19 +344,20 @@ fn wrapped(ui: &mut Ui, text: &str, size: f32, w: f32, max: usize) -> Vec<String
 /// A row at `y`, `w` wide, with a label, its hint wrapped like SetupWizard's (up to 3 lines: a one-line cut lost
 /// « Un coup de souris vers le bas… ») and a switch at the reading end: its height and the new value when flipped.
 #[allow(clippy::too_many_arguments)]
-fn switch_row(ui: &mut Ui, x: f32, y: f32, w: f32, label: &str, hint: &str, on: bool) -> (f32, Option<bool>) {
+fn switch_row(ui: &mut Ui, x: f32, y: f32, w: f32, lang: Lang, label: &'static str, hint: &'static str, on: bool) -> (f32, Option<bool>) {
     let t = ui.t().clone();
     let lw = w - 32.0 - 50.0;
-    let lines = wrapped(ui, hint, 11.5, lw, 3);
+    let lines = wrapped(ui, tr(lang, hint), 11.5, lw, 3);
     let h = 44.0 + 15.0 * lines.len().max(1) as f32;
     let r = [x, y, w, h];
     choice(ui, r, false);
     let tx = ui.at(r, 16.0, lw);
-    ui.label(label, 13.5, 600, tx, lw, y + 20.0, Align::Start, t.text);
+    ui.label(tr(lang, label), 13.5, 600, tx, lw, y + 20.0, Align::Start, t.text);
     for (k, line) in lines.iter().enumerate() {
         ui.label(line, 11.5, 400, tx, lw, y + 40.0 + 15.0 * k as f32, Align::Start, t.muted);
     }
-    (h, ui.toggle(ui.at(r, w - 16.0 - 34.0, 34.0), y + h / 2.0, on).then_some(!on))
+    ui.control_name(tr(lang, label).into());
+    (h, ui.toggle(label, ui.at(r, w - 16.0 - 34.0, 34.0), y + h / 2.0, on).then_some(!on))
 }
 
 fn dock(ui: &mut Ui, r: [f32; 4], s: &mut Settings, lang: Lang) {
@@ -395,11 +396,11 @@ fn dock(ui: &mut Ui, r: [f32; 4], s: &mut Settings, lang: Lang) {
         ui.label_ltr(&format!("{} px", theme::size(id).height), 11.0, 400, b[0], w, y + 72.0, Align::Center, t.muted);
     }
     let y = y + 84.0 + 14.0;
-    let (h, flip) = switch_row(ui, r[0], y, r[2], tr(lang, "setup.fullscreen.label"), tr(lang, "setup.fullscreen.hint"), s.hide_on_fullscreen);
+    let (h, flip) = switch_row(ui, r[0], y, r[2], lang, "setup.fullscreen.label", "setup.fullscreen.hint", s.hide_on_fullscreen);
     if let Some(v) = flip {
         s.hide_on_fullscreen = v;
     }
-    if let (_, Some(v)) = switch_row(ui, r[0], y + h + 10.0, r[2], tr(lang, "settings.winKeyMenu"), tr(lang, "settings.winKeyMenuHint"), s.win_key_menu) {
+    if let (_, Some(v)) = switch_row(ui, r[0], y + h + 10.0, r[2], lang, "settings.winKeyMenu", "settings.winKeyMenuHint", s.win_key_menu) {
         s.win_key_menu = v;
         s.win_key_search &= !v;
     }
@@ -408,7 +409,7 @@ fn dock(ui: &mut Ui, r: [f32; 4], s: &mut Settings, lang: Lang) {
 fn motion(ui: &mut Ui, r: [f32; 4], s: &mut Settings, lang: Lang) {
     let t = ui.t().clone();
     let on = s.macos_window_animation && s.window_animation_style != "none";
-    let (h, flip) = switch_row(ui, r[0], r[1], r[2], tr(lang, "setup.motion.toggle"), tr(lang, "setup.motion.hint"), on);
+    let (h, flip) = switch_row(ui, r[0], r[1], r[2], lang, "setup.motion.toggle", "setup.motion.hint", on);
     if let Some(v) = flip {
         s.macos_window_animation = v;
         if v && s.window_animation_style == "none" {
