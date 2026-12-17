@@ -703,6 +703,24 @@ fn per_core(instances: Vec<(String, f64)>) -> Vec<f64> {
     cores.into_iter().map(|c| c.1).collect()
 }
 
+/// The graphics cards Windows lists now, by LUID: a card that comes back (driver update or reset) has a new one.
+/// Microsoft's own adapters (software renderer, basic display) are left out.
+pub fn graphics_cards() -> Vec<(i32, u32)> {
+    let mut cards = Vec::new();
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return cards };
+        let mut i = 0;
+        while let Ok(adapter) = factory.EnumAdapters1(i) {
+            i += 1;
+            let Ok(desc) = adapter.GetDesc1() else { continue };
+            if desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) == 0 && desc.VendorId != 0x1414 {
+                cards.push((desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart));
+            }
+        }
+    }
+    cards
+}
+
 /// Adapter with the most dedicated memory: (name, bytes). Software adapters skipped.
 pub fn gpu_adapter() -> Option<(String, f64)> {
     unsafe {
