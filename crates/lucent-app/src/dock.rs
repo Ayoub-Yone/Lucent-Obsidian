@@ -1428,6 +1428,13 @@ impl Dock {
         }).map(|(k, _)| k).filter(|k| *k != Key::Separator && *k != Key::Empty)
     }
 
+    /// Outside the app strip, the droplet takes the width of what is under `p` (a widget, Start), as it does over an app
+    /// icon: a wide widget gets a wide bulge. None over the bar's background: the default size.
+    fn bulge_radius(&self, p: (f32, f32)) -> Option<f32> {
+        let key = self.key_at(p)?;
+        self.layout.items.iter().find(|it| self.key(it.node) == key).map(|it| it.w * 0.6)
+    }
+
     /// Returns whether an attention change needs a redraw. The app list and drag order stay intact.
     pub fn set_attention_apps(&mut self, apps: HashSet<String>) -> bool {
         if self.attention_apps == apps {
@@ -1971,7 +1978,8 @@ impl Dock {
         self.over_strip = st.radius.is_some();
         // The droplet swells toward the screen centre: a top dock's cursor is mirrored.
         let cy = if self.top() { pill[3] - cy } else { cy };
-        moving |= self.droplet.step(dt, (cx, cy), over && !self.side(), self.size.height, st.radius);
+        let radius = st.radius.or_else(|| self.bulge_radius(self.cursor));
+        moving |= self.droplet.step(dt, (cx, cy), over && !self.side(), self.size.height, radius);
 
         // Window preview card: after `DELAY` on an app icon with windows, at once when moving from one card's icon to
         // another; closed once the pointer leaves the icon, the bridge and the card.
@@ -3827,6 +3835,27 @@ mod tests {
         d.pointer_move(p);
         d.pointer_down(b, p, None);
         d.pointer_up(b, p, &mut Fixed, 1.0)
+    }
+
+    #[test]
+    fn the_bulge_is_as_wide_as_the_widget_under_the_cursor() {
+        let mut d = dock(Lang::En);
+        d.set_layout(vec![Item { instance: "clock".into(), widget: "clock".into(), span: Span::One }, Item { instance: "song".into(), widget: "media".into(), span: Span::Two }]);
+        d.widgets.data.apply("media:state", serde_json::json!({ "available":true, "artist":"Artist", "title":"Title", "status":"Paused", "durationMs":10000 }));
+        for _ in 0..5 { d.frame(1.0, &mut Fixed, 1.0); }
+        let mut seen = Vec::new();
+        for k in 0..2 {
+            let w = d.widgets.widths[k];
+            let r = d.rect_of(&Key::Widget(k), w);
+            d.pointer_move((r[0] + r[2] / 2.0, r[1] + r[3] / 2.0));
+            for _ in 0..120 { d.frame(1.0 / 60.0, &mut Fixed, 1.0); }
+            assert!((d.droplet.hover().radius - w * 0.6).abs() < 0.5, "widget {k}: {} for {w}", d.droplet.hover().radius);
+            seen.push(w);
+        }
+        assert!(seen[1] > seen[0] * 1.5, "two different widths: {seen:?}");
+        // The bar's own background keeps the default size.
+        let pill = d.pill();
+        assert_eq!(d.bulge_radius((pill[0] + 1.0, pill[1] - 50.0)), None);
     }
 
     #[test]
