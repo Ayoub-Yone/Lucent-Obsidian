@@ -9,6 +9,8 @@
 //! Desktop widgets (`desk`, the « Widgets du bureau » menu): a large card showing the widget's flyout view (the photo
 //! frame: its picture), kept at the bottom of the window stack, so it shows on the desktop and under every app.
 
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use lucent_core::i18n::Lang;
@@ -167,6 +169,51 @@ fn slot_at(slots: &[[f32; 4]], x: f32) -> Option<usize> {
     slots.iter().enumerate().min_by(|a, b| (a.1[0] + a.1[2] / 2.0 - x).abs().total_cmp(&(b.1[0] + b.1[2] / 2.0 - x).abs())).map(|(i, _)| i)
 }
 
+/// Side of the locked notch's padlock button, CSS px.
+const PADLOCK: f32 = 24.0;
+
+/// Where the cursor is, for a locked notch.
+const AWAY: u8 = 0;
+const ON_NOTCH: u8 = 1;
+const ON_PADLOCK: u8 = 2;
+
+/// A window the mouse goes through hears nothing of it: a thread watches the cursor while the notch is locked, and
+/// takes the clicks back over the padlock only. It ends with the last `Arc` (unlocked, or the notch gone).
+struct Padlock {
+    /// The closed notch and its padlock, physical px from the window's corner.
+    rects: parking_lot::Mutex<[[f32; 4]; 2]>,
+    over: AtomicU8,
+}
+
+impl Padlock {
+    fn watch(panel: &Panel) -> Arc<Padlock> {
+        let lock = Arc::new(Padlock { rects: parking_lot::Mutex::new([[0.0; 4]; 2]), over: AtomicU8::new(AWAY) });
+        let (weak, window, hwnd): (Weak<Padlock>, _, _) = (Arc::downgrade(&lock), Arc::downgrade(&panel.window), panel.hwnd.0 as isize);
+        let _ = std::thread::Builder::new().name("lucent-padlock".into()).spawn(move || {
+            let hwnd = windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void);
+            while let Some(lock) = weak.upgrade() {
+                let mut r = RECT::default();
+                let shown = crate::overlay::is_visible(hwnd) && unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut r) }.is_ok();
+                let at = crate::overlay::cursor().filter(|_| shown).map(|p| ((p.0 - r.left) as f32, (p.1 - r.top) as f32));
+                let over = at.map_or(AWAY, |p| zone(&lock.rects.lock(), p));
+                if lock.over.swap(over, Ordering::Relaxed) != over {
+                    crate::overlay::set_click_through(hwnd, over != ON_PADLOCK);
+                    let Some(w) = window.upgrade() else { return };
+                    w.request_redraw();
+                }
+                drop(lock);
+                std::thread::sleep(Duration::from_millis(if over == AWAY { 40 } else { 8 }));
+            }
+        });
+        lock
+    }
+}
+
+fn zone(rects: &[[f32; 4]; 2], p: (f32, f32)) -> u8 {
+    let on = |r| crate::widgets::ui::inside(r, p);
+    if on(rects[1]) { ON_PADLOCK } else if on(rects[0]) { ON_NOTCH } else { AWAY }
+}
+
 pub struct Pinned {
     pub panel: Panel,
     pub item: Item,
@@ -193,8 +240,9 @@ pub struct Pinned {
     pages: Vec<(Item, Box<dyn DockWidget>)>,
     /// This PC has a battery (else the notch shows the first Bluetooth device's charge).
     pc_battery: bool,
-    /// The notch's lock (`Settings::notch_locked`): it stays closed and the mouse goes through it.
+    /// The notch's lock (`Settings::notch_locked`): it stays closed and the mouse goes through it, but for the padlock.
     pub locked: bool,
+    padlock: Option<Arc<Padlock>>,
     /// The open notch's tab: 0 the pages, 1 the file shelf.
     tab: usize,
     shelf: Box<dyn DockWidget>,
@@ -306,7 +354,7 @@ impl Pinned {
         }
         let pages = saved.pages.iter().filter_map(|it| Some((it.clone(), widgets::make(&it.widget)?))).collect();
         let pc_battery = lucent_core::win32::power::has_battery();
-        let mut p = Pinned { panel, item: saved.item.clone(), widget, press: None, save_at: None, wake: None, cover: None, big: false, notch: false, desk: saved.desk, hover: false, clicked: false, grow: 0.0, step_at: Instant::now(), rest: (0.0, 0.0), pages, pc_battery, locked: saved.locked, tab: 0, shelf: widgets::make("shelf").expect("the shelf widget exists"), slots: Vec::new(), tile: (0.0, 0.0), slot_ws: Vec::new(), slot_h: SLOT_H, drag_page: None, keys_page: None, typing: false, keys: [0.0; 4], lyrics_asked: String::new(), sings: false, lyric_on: String::new(), lyric_prev: String::new(), lyric_at: None };
+        let mut p = Pinned { panel, item: saved.item.clone(), widget, press: None, save_at: None, wake: None, cover: None, big: false, notch: false, desk: saved.desk, hover: false, clicked: false, grow: 0.0, step_at: Instant::now(), rest: (0.0, 0.0), pages, pc_battery, locked: saved.locked, padlock: None, tab: 0, shelf: widgets::make("shelf").expect("the shelf widget exists"), slots: Vec::new(), tile: (0.0, 0.0), slot_ws: Vec::new(), slot_h: SLOT_H, drag_page: None, keys_page: None, typing: false, keys: [0.0; 4], lyrics_asked: String::new(), sings: false, lyric_on: String::new(), lyric_prev: String::new(), lyric_at: None };
         if saved.desk {
             p.save_at = Some(Instant::now() + Duration::from_millis(80));
         }
@@ -340,10 +388,11 @@ impl Pinned {
         self.panel.redraw();
     }
 
-    /// The notch's lock. Locked, its window gets no mouse at all: only Settings opens it again.
+    /// The notch's lock. Locked, its window gets the mouse over its padlock only.
     pub fn set_locked(&mut self, on: bool) {
         self.locked = on;
         self.save_at = Some(Instant::now());
+        self.padlock = None;
         crate::overlay::set_click_through(self.panel.hwnd, self.notch && on);
         // No event will tell that the cursor left or let go.
         self.panel.input = Default::default();
@@ -432,6 +481,7 @@ impl Pinned {
 
     /// Back to a normal card `c` CSS px, under where the notch showed.
     fn release_notch(&mut self, c: (f32, f32)) {
+        self.padlock = None;
         crate::overlay::set_click_through(self.panel.hwnd, false);
         let s = self.panel.scale;
         let x = self.panel.card_rect()[0] - crate::dock::PAD;
@@ -515,6 +565,13 @@ impl Pinned {
     }
 
     pub fn event(&mut self, event: &WindowEvent) -> Out {
+        // Locked, a left click on the padlock is all there is: no page taken off, no notch carried away.
+        if self.notch && self.locked && matches!(event, WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } | WindowEvent::CursorMoved { .. } | WindowEvent::CursorLeft { .. }) {
+            if !matches!(event, WindowEvent::MouseInput { button: MouseButton::Right, .. } | WindowEvent::MouseWheel { .. }) && self.panel.window_event(event, None) {
+                self.panel.redraw();
+            }
+            return Out::None;
+        }
         match event {
             WindowEvent::Moved(p) => {
                 self.panel.moved((p.x, p.y));
@@ -678,7 +735,15 @@ impl Pinned {
         use crate::widgets::data::{list, text};
         use crate::widgets::ui::glyph;
         // Again at each frame: winit rewrites the styles from its own flags. Nothing is written when it is already so.
-        crate::overlay::set_click_through(self.panel.hwnd, self.locked);
+        if self.locked && self.padlock.is_none() {
+            self.padlock = Some(Padlock::watch(&self.panel));
+        }
+        let over = self.padlock.as_ref().map_or(AWAY, |l| l.over.load(Ordering::Relaxed));
+        crate::overlay::set_click_through(self.panel.hwnd, self.locked && over != ON_PADLOCK);
+        if self.locked && over != ON_PADLOCK {
+            // No event tells that the cursor left the padlock, or let go beside it.
+            self.panel.input = Default::default();
+        }
         // Eases toward its hover size (~180 ms), snaps with reduced motion.
         let now = Instant::now();
         let dt = now.duration_since(self.step_at).as_secs_f32().min(0.05);
@@ -732,7 +797,15 @@ impl Pinned {
         let prev_line = (slide < 1.0).then(|| self.lyric_prev.clone()).filter(|l| !l.is_empty());
         self.layout_notch(style.size);
         let charge = self.charge(data);
-        let (g, tab) = (self.grow, self.tab);
+        let (g, locked, tab) = (self.grow, self.locked, self.tab);
+        if let Some(l) = &self.padlock {
+            let (r, s) = (self.panel.card_rect(), self.panel.scale as f32);
+            let (top, h) = (r[1] + TUCK, r[3] - TUCK);
+            let lock = [r[0] + (r[2] - PADLOCK) / 2.0, top + (h - PADLOCK) / 2.0, PADLOCK, PADLOCK];
+            // Still closing: nothing to click yet.
+            let lock = if g == 0.0 { lock } else { [0.0; 4] };
+            *l.rects.lock() = [[r[0], top, r[2], h], lock].map(|r| r.map(|v| v * s));
+        }
         let playing = text(m, "status") == "Playing";
         let thumb = text(m, "thumbnail").to_string();
         let unread = list(data.get("notifications"), "notes").len();
@@ -794,7 +867,9 @@ impl Pinned {
                 }
                 let mut end = r[2] - 8.0;
                 let lyric_end = end - if charge.is_some() { BATT_W } else { 0.0 } - if unread > 0 { 34.0 } else { 0.0 } - 8.0;
-                if let Some((l, t, p, next)) = &line {
+                // The padlock takes the sung line's place under the cursor.
+                let padlock = locked && (over != AWAY || line.is_none());
+                if let Some((l, t, p, next)) = line.as_ref().filter(|_| !padlock) {
                     // The sung line, lit as it is sung; too long, it slides across its time (the media tile's way).
                     let x = if playing { 100.0 } else { 84.0 };
                     let w = (lyric_end - x).max(20.0);
@@ -828,6 +903,9 @@ impl Pinned {
                             ui.wake_in(((*n).max(30) as f32) / 1000.0);
                         }
                     }
+                }
+                if padlock && ui.icon_button([r[0] + (r[2] - PADLOCK) / 2.0, cy - PADLOCK / 2.0, PADLOCK, PADLOCK], glyph::LOCK, 11.0, if over == AWAY { muted } else { white }, None) {
+                    lock_hit = true;
                 }
                 if charge.is_some() {
                     end -= BATT_W;
@@ -935,7 +1013,7 @@ impl Pinned {
             frame.acts.push(a);
         }
         if lock_hit {
-            self.set_locked(true);
+            self.set_locked(!self.locked);
         }
         if settings {
             frame.acts.push(crate::widgets::Act::LucentSettings);
@@ -992,6 +1070,16 @@ fn notch_opens(hover: bool, clicked: bool, over_game: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_locked_notch_takes_the_mouse_on_its_padlock_only() {
+        let rects = [[100.0, 0.0, 230.0, 32.0], [203.0, 4.0, 24.0, 24.0]];
+        assert_eq!(zone(&rects, (215.0, 16.0)), ON_PADLOCK);
+        assert_eq!(zone(&rects, (120.0, 16.0)), ON_NOTCH, "the track buttons");
+        assert_eq!(zone(&rects, (215.0, 1.0)), ON_NOTCH, "above the padlock");
+        assert_eq!(zone(&rects, (90.0, 16.0)), AWAY);
+        assert_eq!(zone(&[[0.0; 4]; 2], (0.0, 0.0)), AWAY, "not laid out yet");
+    }
 
     #[test]
     fn over_a_game_the_notch_opens_on_a_click_only() {

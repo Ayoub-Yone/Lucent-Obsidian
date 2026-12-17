@@ -3108,9 +3108,13 @@ impl App {
         }
         if notch && self.pinned[k].locked != self.settings.notch_locked {
             let mut s = self.settings.clone();
-            s.notch_locked = true;
+            s.notch_locked = self.pinned[k].locked;
+            let locked = s.notch_locked;
             self.apply_settings(event_loop, s, true);
-            let (title, sub) = (i18n::bi(self.lang, "Encoche verrouillée, les clics passent au travers", "Notch locked, clicks go through it"), i18n::bi(self.lang, "Pour la déverrouiller : Paramètres, Widgets", "To unlock it: Settings, Widgets"));
+            if !locked {
+                return;
+            }
+            let (title, sub) = (i18n::bi(self.lang, "Encoche verrouillée, les clics passent au travers", "Notch locked, clicks go through it"), i18n::bi(self.lang, "Pour la déverrouiller : le cadenas au milieu de l'encoche", "To unlock it: the padlock in the middle of the notch"));
             self.toast(event_loop, toast::Toast::new("notch-locked", "success", title, Some(sub.to_string())));
         }
     }
