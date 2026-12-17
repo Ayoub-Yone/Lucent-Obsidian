@@ -276,9 +276,9 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
     let bend = pw(rimF, 1.85);
 
     // Rays through the tilted rim bend inward, so the rim shows the desktop further inside.
-    var uv = puv - n * bend * max(u_refract(), 14.0 * dpr * dropW) * (1.0 + 0.35 * prox + 1.6 * dropW) / pill_size;
+    var uv = puv - n * bend * max(u_refract(), 14.0 * dpr * dropW) * (1.0 + 0.35 * prox + 0.5 * dropW) / pill_size;
     let dropC = (cu.blob.xy + hp) / pill_size;
-    uv = dropC + (uv - dropC) * (1.0 - 0.22 * dropW * h);
+    uv = dropC + (uv - dropC) * (1.0 - 0.07 * dropW * h);
 
     // Liquid lens under the cursor: radial magnification toward the droplet centre.
     let lensCenter = vec2f((u_hoverX() - cu.pad.x) / pill_size.x, 0.5);
@@ -288,7 +288,7 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
 
     // Prism rim: R and B pulled apart along the normal, outermost 3px bevel only, none under the droplet.
     let bevel2 = smoothstep(-mix(3.0, 12.0, dropW) * dpr, 0.0, d);
-    let disp = n * mix(0.0018 * (1.0 - prox), 0.009, dropW) * bevel2 * vec2f(1.0, pill_size.x / pill_size.y);
+    let disp = n * mix(0.0018 * (1.0 - prox), 0.0035, dropW) * bevel2 * vec2f(1.0, pill_size.x / pill_size.y);
     let centreSharp = 0.55 * (1.0 - smoothstep(0.4, 0.8, u_lum()));
     let sharpMix = u_clarity() * mix(centreSharp, 1.0, pw(rimF, 0.8));
     var col: vec3f;
