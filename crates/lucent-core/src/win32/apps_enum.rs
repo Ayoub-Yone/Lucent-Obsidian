@@ -788,7 +788,7 @@ pub fn list_apps() -> Vec<AppEntry> {
         let pin_aumid = pin.target.strip_prefix(APPS_FOLDER_PREFIX);
         let mut windows = Vec::new();
         for (i, w) in raw.iter().enumerate() {
-            if !used[i] && pin_claims(pin_exe(&pin).as_deref(), pin_aumid, w) {
+            if !used[i] && (pin_claims(pin_exe(&pin).as_deref(), pin_aumid, w) || pin_named_like(&pin, w)) {
                 used[i] = true;
                 windows.push(to_window(w));
             }
@@ -876,6 +876,17 @@ fn pin_claims(pin_exe: Option<&str>, pin_aumid: Option<&str>, w: &RawWindow) -> 
         Some(id) => aumid_is(Some(id)),
         None => pin_exe.is_some_and(|e| exe_matches(e, &w.exe)) || aumid_is(w.aumid.as_deref()),
     }
+}
+
+/// A shortcut whose program could not be read (the taskbar's `Claude.lnk` points at a package, not at a file) takes the
+/// windows of the program that has its name: else the open app got a second icon next to its pin.
+fn pin_named_like(pin: &Pin, w: &RawWindow) -> bool {
+    if w.app_id.is_some() || !pin.target.to_ascii_lowercase().ends_with(".lnk") || pin_exe(pin).is_some() {
+        return false;
+    }
+    let file = w.exe.rsplit(['\\', '/']).next().unwrap_or("");
+    let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+    !stem.is_empty() && stem.eq_ignore_ascii_case(pin.name.trim())
 }
 
 /// A pin's executable claims a window's: the same file, or the same file name somewhere under the pin's folder
@@ -2164,7 +2175,7 @@ mod tests {
 
 #[cfg(test)]
 mod aumid_tests {
-    use super::{RawWindow, own_app_id, pin_claims};
+    use super::{RawWindow, own_app_id, Pin, pin_claims, pin_named_like};
     use windows::Win32::Foundation::HWND;
 
     #[test]
@@ -2196,6 +2207,15 @@ mod aumid_tests {
         assert!(!pin_claims(None, Some(tiktok_id), &window(edge, None, None)));
         let calc = window(r"C:\Program Files\WindowsApps\Calc\CalculatorApp.exe", Some(calc_id), None);
         assert!(pin_claims(None, Some(calc_id), &calc), "a Store pin takes its app's windows");
+
+        // A shortcut Lucent could not resolve: by its name, and only then.
+        let claude = window(r"C:\Program Files\WindowsApps\Claude\app\claude.exe", None, None);
+        let pin = |target: &str, name: &str, exe: Option<&str>| Pin { target: target.into(), name: name.into(), icon_key: String::new(), exe: exe.map(Into::into) };
+        assert!(pin_named_like(&pin(r"C:\Pins\Claude.lnk", "Claude", None), &claude));
+        assert!(!pin_named_like(&pin(r"C:\Pins\Claude.lnk", "Claude", Some(edge)), &claude), "its own program decides");
+        assert!(!pin_named_like(&pin(r"C:\Pins\Notes.lnk", "Notes", None), &claude));
+        assert!(!pin_named_like(&pin(r"C:\Projects\Claude", "Claude", None), &claude), "a folder");
+        assert!(!pin_named_like(&pin(r"C:\Pins\msedge.lnk", "msedge", None), &tiktok), "a web app keeps its own icon");
     }
 
     /// Hand check: open a browser and an installed web app first. `cargo test --lib live_window_aumids -- --ignored --nocapture`
