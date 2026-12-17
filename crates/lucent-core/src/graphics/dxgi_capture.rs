@@ -79,6 +79,14 @@ static EXCLUDED_AT: Lazy<Mutex<Instant>> = Lazy::new(|| Mutex::new(Instant::now(
 const EXCLUDE_SETTLE: Duration = Duration::from_millis(150);
 /// Dock hidden behind a fullscreen app: nothing to composite, so nothing to capture.
 static PAUSED: AtomicBool = AtomicBool::new(false);
+/// « Show the bar in screenshots »: on (a new number each time it is turned on or off), and until when a screenshot is
+/// being taken. Meanwhile every window of Lucent's is capturable and its glass keeps its last live picture.
+static SHOTS: AtomicU64 = AtomicU64::new(0);
+static SHOT_UNTIL: Lazy<Mutex<Option<Instant>>> = Lazy::new(|| Mutex::new(None));
+/// After a screenshot key: time for the Snipping Tool to come up, which then holds it itself.
+const SHOT_KEY: Duration = Duration::from_secs(4);
+/// After the Snipping Tool left the front.
+const SHOT_TOOL: Duration = Duration::from_millis(1500);
 static FORCE_FULL: AtomicBool = AtomicBool::new(true);
 static SEQ: AtomicU64 = AtomicU64::new(0);
 static CAPTURE_RECT: Lazy<Mutex<Option<RECT>>> = Lazy::new(|| Mutex::new(None));
@@ -161,6 +169,9 @@ fn wake() {
 /// What to capture: the dock region (liquid-glass theme, known rect, visible dock) and the
 /// Settings window region (while it is open).
 fn targets() -> (Option<RECT>, Option<RECT>) {
+    if shot_active() {
+        return (None, None);
+    }
     let frozen = SNAPSHOT.load(Ordering::SeqCst) && SNAP_DONE.load(Ordering::SeqCst);
     let dock = if !ENABLED.load(Ordering::SeqCst) || PAUSED.load(Ordering::SeqCst) || frozen { None } else { *CAPTURE_RECT.lock() };
     let panel = if PANEL_DONE.load(Ordering::SeqCst) { None } else { *PANEL_RECT.lock() };
@@ -247,9 +258,10 @@ fn apply_affinity() {
     if raw == 0 {
         return;
     }
-    let frozen = SNAPSHOT.load(Ordering::SeqCst) && SNAP_DONE.load(Ordering::SeqCst);
+    let shot = shot_active();
+    let frozen = shot || (SNAPSHOT.load(Ordering::SeqCst) && SNAP_DONE.load(Ordering::SeqCst));
     // The Start menu's still is being taken behind the dock: it stays excluded until then.
-    let menu_still = raw == PANEL_HWND.load(Ordering::SeqCst) && !PANEL_DONE.load(Ordering::SeqCst) && PANEL_RECT.lock().is_some();
+    let menu_still = !shot && raw == PANEL_HWND.load(Ordering::SeqCst) && !PANEL_DONE.load(Ordering::SeqCst) && PANEL_RECT.lock().is_some();
     let wanted = if menu_still { WDA_EXCLUDEFROMCAPTURE } else { wanted_affinity(ENABLED.load(Ordering::SeqCst), PAUSED.load(Ordering::SeqCst), frozen) };
     if set_affinity(raw, wanted) && wanted == WDA_EXCLUDEFROMCAPTURE {
         *EXCLUDED_AT.lock() = Instant::now();
@@ -260,6 +272,94 @@ fn apply_affinity() {
 /// (Extra docks re-assert their own on every pass of their capture thread.)
 pub fn verify_affinity() {
     apply_affinity();
+}
+
+fn shot_active() -> bool {
+    SHOT_UNTIL.lock().is_some()
+}
+
+/// « Show the bar in screenshots » on / off. On: a thread watches for the Snipping Tool and ends each hold.
+pub fn set_screenshots(on: bool) {
+    static ON: AtomicBool = AtomicBool::new(false);
+    let on = on && live_supported();
+    if ON.swap(on, Ordering::SeqCst) == on {
+        return;
+    }
+    let turn = SHOTS.fetch_add(1, Ordering::SeqCst) + 1;
+    if on {
+        let _ = std::thread::Builder::new().name("lucent-screenshots".into()).spawn(move || watch_screenshots(turn));
+    } else {
+        end_shot();
+    }
+}
+
+/// A screenshot key went down.
+pub fn screenshot_key() {
+    hold_shot(SHOT_KEY);
+}
+
+/// Lucent's windows show in captures for `time` from now, their glass on the last picture: live, it would show the bar
+/// itself. With « Visible dans les captures » they already do.
+fn hold_shot(time: Duration) {
+    if SNAPSHOT.load(Ordering::SeqCst) {
+        return;
+    }
+    let until = Instant::now() + time;
+    let held = {
+        let mut shot = SHOT_UNTIL.lock();
+        let held = shot.is_some();
+        *shot = Some(shot.map_or(until, |u| u.max(until)));
+        held
+    };
+    if held {
+        return;
+    }
+    apply_affinity();
+    let panel = PANEL_HWND.load(Ordering::SeqCst);
+    if panel != 0 && panel != DOCK_HWND.load(Ordering::SeqCst) {
+        set_affinity(panel, WDA_NONE);
+    }
+    for slot in EXTRAS.lock().values() {
+        set_affinity(slot.hwnd, WDA_NONE);
+    }
+    wake();
+}
+
+/// Excluded again, and live glass from a fresh picture (the extra docks and the cards do it in their own loop).
+fn end_shot() {
+    if SHOT_UNTIL.lock().take().is_none() {
+        return;
+    }
+    FORCE_FULL.store(true, Ordering::SeqCst);
+    apply_affinity();
+    rearm_panel();
+    wake();
+}
+
+fn watch_screenshots(turn: u64) {
+    use crate::win32::apps_enum::{process_image_path, window_pid};
+    let (mut front, mut tool) = (0isize, false);
+    while SHOTS.load(Ordering::SeqCst) == turn {
+        let window = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        if window.0 as isize != front {
+            front = window.0 as isize;
+            tool = is_snipping_tool(&process_image_path(window_pid(window)).unwrap_or_default());
+        }
+        if tool {
+            hold_shot(SHOT_TOOL);
+        }
+        let over = SHOT_UNTIL.lock().is_some_and(|until| Instant::now() >= until);
+        if over {
+            end_shot();
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+/// The Snipping Tool, or the older Windows 10 one behind Win+Shift+S.
+fn is_snipping_tool(exe: &str) -> bool {
+    let exe = exe.to_ascii_lowercase();
+    ["\\snippingtool.exe", "\\screenclippinghost.exe"].iter().any(|name| exe.ends_with(name))
 }
 
 /// Set `wanted` on `raw` if it differs; true when it changed.
@@ -380,6 +480,13 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
             capture = None;
             slot.force.store(true, Ordering::SeqCst);
         }
+        // A screenshot is being taken: shown in it, on the last picture.
+        if active && !snap && shot_active() {
+            capture = None;
+            set_affinity(slot.hwnd, WDA_NONE);
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        }
         if let Some(read) = snapped {
             if slot.force.load(Ordering::SeqCst) {
                 let rect = slot.rect.lock();
@@ -462,6 +569,9 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
                 continue;
             }
         };
+        if shot_active() {
+            continue; // the bar itself may be in this one
+        }
         if let Some(texture) = &frame.texture {
             let watch = cap.dock_read.map_or(local, |read| union(&read, &local));
             if force || frame.changed(&watch) || (frame.presented() && cap.read_at.elapsed() >= STALE_READ) {
@@ -1297,6 +1407,9 @@ pub fn start(sink: Sink) {
                         continue;
                     }
                 };
+                if shot_active() {
+                    continue; // the bar itself may be in this one
+                }
 
                 if let (Some(texture), Some((local, pill))) = (frame.texture.as_ref(), dock_region) {
                     // After a republish the frame still holds the older region: a change in either refreshes it.
@@ -1384,6 +1497,19 @@ mod tests {
         // Snapshot taken, or another theme.
         assert_eq!(wanted_affinity(true, false, true), WDA_NONE);
         assert_eq!(wanted_affinity(false, false, false), WDA_NONE);
+    }
+
+    #[test]
+    fn a_screenshot_freezes_the_glass_until_it_ends() {
+        hold_shot(Duration::from_secs(60));
+        assert!(shot_active() && targets() == (None, None), "nothing is captured with the bar in the picture");
+        // A shorter hold never cuts a longer one.
+        hold_shot(Duration::ZERO);
+        assert!(SHOT_UNTIL.lock().is_some_and(|until| until > Instant::now() + Duration::from_secs(30)));
+        end_shot();
+        assert!(!shot_active() && FORCE_FULL.load(Ordering::SeqCst));
+        assert!(is_snipping_tool(r"C:\Program Files\WindowsApps\Microsoft.ScreenSketch\SnippingTool\SnippingTool.exe"));
+        assert!(!is_snipping_tool("") && !is_snipping_tool(r"C:\Tools\notsnippingtool.exe"));
     }
 
     #[test]
