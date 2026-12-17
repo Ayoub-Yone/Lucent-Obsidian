@@ -24,8 +24,8 @@ const TASK: &str = "Lucent Obsidian Keys";
 const EXE: &str = "lucent-obsidian-keys.exe";
 /// The copy in Program Files outlives updates of the app: raise this when the helper's arguments, keys or events change,
 /// and an older copy is left alone (`outdated`: the normal helper takes over, and a toast offers the update).
-/// 2: Win + a digit.
-const PROTOCOL: i64 = 2;
+/// 2: Win + a digit. 3: Win + a digit while the Win key is Windows' own.
+const PROTOCOL: i64 = 3;
 /// Beside the copy: its `PROTOCOL` (copies older than 2 have no such file).
 const PROTOCOL_FILE: &str = "protocol.txt";
 const READY_WAIT_MS: u32 = 4000;

@@ -108,8 +108,8 @@ impl Media {
     }
 
     /// The seek bar along `r`: a click seeks there (never mirrored). `controls`: buttons a short tile draws over the
-    /// bar's hit area; a press on them is theirs alone.
-    fn seek_bar(&mut self, ui: &mut Ui, r: [f32; 4], controls: [f32; 4], m: &Value) {
+    /// bar's hit area; a press on them is theirs alone. Returns the position it shows: the pointer's while it scrubs.
+    fn seek_bar(&mut self, ui: &mut Ui, r: [f32; 4], controls: [f32; 4], m: &Value) -> i64 {
         let dur = num(m, "durationMs").unwrap_or(0.0) as i64;
         let pos = self.position(m);
         let hit = [r[0], r[1] - 5.0, r[2], r[3] + 8.0];
@@ -132,6 +132,7 @@ impl Media {
         let frac = scrub.unwrap_or(if dur > 0 { pos as f32 / dur as f32 } else { 0.0 });
         let accent = ui.t().accent;
         ui.progress_ltr(r, frac, accent);
+        scrub.map_or(pos, |f| (f as f64 * dur as f64) as i64)
     }
 
     /// Wheel over the tile: the source app's own mixer volume, with a short « Spotify 45% » badge.
@@ -293,8 +294,7 @@ impl DockWidget for Media {
         let seek = [r[0] + pad, sy, r[2] - 2.0 * pad, 4.0];
         let dur = num(m, "durationMs").unwrap_or(0.0);
         if dur > 0.0 {
-            self.seek_bar(ui, seek, [0.0; 4], m);
-            let pos = self.position(m);
+            let pos = self.seek_bar(ui, seek, [0.0; 4], m);
             ui.label_ltr(&format::clock(pos as f64 / 1000.0), 10.5, 500, seek[0], seek[2], sy + 14.0, Align::Start, muted);
             ui.label_ltr(&format::clock(dur / 1000.0), 10.5, 500, seek[0], seek[2], sy + 14.0, Align::End, muted);
         }
@@ -531,8 +531,7 @@ impl DockWidget for Media {
         ui.label(&second, small, 400, r[0], r[2], y + 8.0, Align::Start, muted_c);
         y += 26.0;
         if flag(m, "canSeek") && num(m, "durationMs").unwrap_or(0.0) > 0.0 {
-            self.seek_bar(ui, [r[0], y, r[2], 4.0], [0.0; 4], m);
-            let pos = self.position(m);
+            let pos = self.seek_bar(ui, [r[0], y, r[2], 4.0], [0.0; 4], m);
             let dur = num(m, "durationMs").unwrap_or(0.0) as i64;
             y += 14.0;
             ui.label_ltr(&format::clock(pos as f64 / 1000.0), small, 500, r[0], r[2], y, Align::Start, muted_c);
@@ -842,6 +841,22 @@ mod tests {
         assert_eq!(source_name("Vlc.exe"), "Vlc");
         assert!(same_app(&exe_key("com.hkamori.liner"), &exe_key("Liner.exe")));
         assert!(same_app("spotify", "spotify") && !same_app("spotify", "") && !same_app("com.a.b", "a"));
+    }
+
+    #[test]
+    fn the_clock_follows_the_thumb_while_it_is_dragged() {
+        use crate::widgets::ui::{Input, pointer::with_ui};
+        let m = json!({ "status": "Paused", "positionMs": 12_000, "positionAt": 0, "durationMs": 200_000 });
+        let (mut media, mut input) = (Media::default(), Input::default());
+        let mut shown = |input: &mut Input| with_ui(input, lucent_core::i18n::Lang::En, |ui| media.seek_bar(ui, [0.0, 50.0, 200.0, 4.0], [0.0; 4], &m));
+        assert_eq!(shown(&mut input), 12_000);
+        input.pointer_down(crate::dock::Button::Left, (20.0, 52.0));
+        assert!((shown(&mut input) - 20_000).abs() < 50);
+        input.cursor = (130.0, 52.0);
+        assert!((shown(&mut input) - 130_000).abs() < 50, "held: the target, not the player's position");
+        input.pointer_up(crate::dock::Button::Left, (130.0, 52.0));
+        assert!((shown(&mut input) - 130_000).abs() < 50);
+        assert!((shown(&mut input) - 130_000).abs() < 50, "and it stays there until the player answers");
     }
 
     #[test]

@@ -3875,7 +3875,8 @@ impl App {
     /// Where toasts stack: on the main dock's capsule, away from its screen edge.
     fn toast_anchor(&self) -> Option<toast::Anchor> {
         let bar = self.bars.first()?;
-        let p = bar.to_screen(bar.dock.pill());
+        // At rest: following a bar that slides in redraws both windows each frame, which halves its frame rate (#207).
+        let p = bar.to_screen(bar.dock.target_pill());
         let mid = (bar.monitor_rect.top + bar.monitor_rect.bottom) as f32 / 2.0;
         let up = p[1] + p[3] / 2.0 > mid;
         Some(toast::Anchor { center_x: (p[0] + p[2] / 2.0) as i32, edge_y: if up { p[1] } else { p[1] + p[3] } as i32, up, scale: bar.scale })
@@ -3900,7 +3901,7 @@ impl App {
         let scale = bar.scale;
         let center_x = work.right - ((toast::W * 0.5 + 16.0) as f64 * scale).round() as i32;
         let mut edge_y = work.bottom;
-        let pill = bar.to_screen(bar.dock.pill());
+        let pill = bar.to_screen(bar.dock.target_pill());
         if pill[0] + pill[2] > center_x as f32 - toast::W * scale as f32 / 2.0
             && pill[1] + pill[3] > work.bottom as f32 - 120.0 * scale as f32 {
             edge_y = edge_y.min(pill[1] as i32);

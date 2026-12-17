@@ -59,8 +59,8 @@ use windows::Win32::UI::Shell::{ExtractIconExW, KF_FLAG_DEFAULT, SHGetKnownFolde
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, EnumWindows, FindWindowW, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongW,
-    GetWindowRect, GetWindowTextLengthW, IsIconic, IsWindowVisible, PostMessageW, SW_RESTORE, SW_SHOW, ShowWindow, WM_APP, WM_CLOSE,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_USER, WS_CAPTION, WS_EX_TOOLWINDOW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindowVisible, PostMessageW, SW_RESTORE, SW_SHOW, ShowWindow, WM_APP, WM_CLOSE,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_USER, WS_CAPTION, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, GUID, PCWSTR, PWSTR, w};
 
@@ -837,7 +837,8 @@ fn windows_of(pids: &HashSet<u32>) -> Vec<ProcWindow> {
                 let _ = GetWindowRect(hwnd, &mut r);
                 ctx.out.push(ProcWindow {
                     hwnd,
-                    visible: IsWindowVisible(hwnd).as_bool(),
+                    // One its app keeps cloaked is on no screen.
+                    visible: IsWindowVisible(hwnd).as_bool() && !apps_enum::cloaked_by_app(hwnd),
                     iconic: IsIconic(hwnd).as_bool(),
                     main_like: !owned && ex & WS_EX_TOOLWINDOW.0 == 0 && GetWindowTextLengthW(hwnd) > 0,
                     area: i64::from(r.right - r.left) * i64::from(r.bottom - r.top),
@@ -865,12 +866,13 @@ fn bring_to_front(w: &ProcWindow) {
     apps_enum::focus(w.hwnd);
 }
 
-/// The largest main-like window, visible ones only or hidden ones only.
+/// The largest main-like window, visible ones only or hidden ones only. A « visible » one of a few pixels is a helper
+/// (message sinks, overlays), never what the click asked for.
 fn main_window(windows: &[ProcWindow], visible: bool) -> Option<ProcWindow> {
     windows
         .iter()
         .filter(|w| w.main_like && w.visible == visible)
-        .filter(|w| visible || w.area >= 200 * 120)
+        .filter(|w| w.iconic || w.area >= 200 * 120)
         // A hidden window must look like a real frame (not a 0x0 message sink).
         .filter(|w| visible || unsafe { GetWindowLongW(w.hwnd, GWL_STYLE) as u32 } & WS_CAPTION.0 != 0)
         .max_by_key(|w| (!w.iconic, w.area))
@@ -895,10 +897,13 @@ pub enum TrayHost {
     Walk,
     /// H.NotifyIcon (WinUI / WPF apps such as WhatsApp): `WM_USER`, version 4 (lParam = mouse message, wParam = x, y).
     HNotify,
+    /// WPF-UI (CompactGUI and other WPF apps): `WM_USER + 1024`, lParam = mouse message. It adds its icon once and never
+    /// again, so `tray_host` cannot learn it.
+    WpfUi,
 }
 
 /// The host a hidden, untitled top-level window stands for, from its class name.
-pub fn tray_host(class: &str) -> Option<TrayHost> {
+pub fn tray_host(class: &str, title: &str) -> Option<TrayHost> {
     // `.0.` = class style 0, the bare NativeWindow NotifyIcon uses; forms and controls register CS_DBLCLKS (`.8.`, `.b.`).
     if class.starts_with("WindowsForms10.Window.0.app.") {
         Some(TrayHost::WinForms)
@@ -913,18 +918,23 @@ pub fn tray_host(class: &str) -> Option<TrayHost> {
         Some(TrayHost::Walk)
     } else if class.starts_with("H.NotifyIcon_") {
         Some(TrayHost::HNotify)
+    // Its class is WPF's generic one: the window is known by its title.
+    } else if class.starts_with("HwndWrapper[") && title.starts_with("wpfui_th_") {
+        Some(TrayHost::WpfUi)
     } else {
         None
     }
 }
 
-/// Messages (msg, wParam, lParam) of one left click on that host's icon, cursor at `x`, `y`.
-pub fn tray_click_messages(host: TrayHost, x: i32, y: i32) -> Vec<(u32, usize, isize)> {
+/// Messages (msg, wParam, lParam) of one left click on that host's icon, cursor at `x`, `y`. `second`: the half that makes
+/// it a double click (empty where the framework has none).
+pub fn tray_click_messages(host: TrayHost, second: bool, x: i32, y: i32) -> Vec<(u32, usize, isize)> {
     const NIN_SELECT: u32 = WM_USER;
-    let (down, up) = (WM_LBUTTONDOWN as isize, WM_LBUTTONUP as isize);
+    let (down, up) = (if second { WM_LBUTTONDBLCLK } else { WM_LBUTTONDOWN } as isize, WM_LBUTTONUP as isize);
     let xy = ((y as u16 as usize) << 16) | x as u16 as usize;
     match host {
-        TrayHost::WinForms => vec![(WM_USER + 1024, 0, down), (WM_USER + 1024, 0, up)],
+        TrayHost::Qt | TrayHost::Electron | TrayHost::Walk if second => Vec::new(),
+        TrayHost::WinForms | TrayHost::WpfUi => vec![(WM_USER + 1024, 0, down), (WM_USER + 1024, 0, up)],
         TrayHost::Wpf => vec![(WM_USER, 0, down), (WM_USER, 0, up)],
         // Version 4 reports a left click as NIN_SELECT only (Qt ignores the raw button messages there).
         TrayHost::Qt => vec![(WM_APP + 101, xy, NIN_SELECT as isize)],
@@ -941,14 +951,14 @@ pub fn tray_click_messages(host: TrayHost, x: i32, y: i32) -> Vec<(u32, usize, i
 fn host_rank(host: TrayHost) -> u8 {
     match host {
         TrayHost::WinForms => 0,
-        TrayHost::Wpf | TrayHost::Qt | TrayHost::Electron | TrayHost::Walk | TrayHost::HNotify => 1,
+        TrayHost::Wpf | TrayHost::Qt | TrayHost::Electron | TrayHost::Walk | TrayHost::HNotify | TrayHost::WpfUi => 1,
     }
 }
 
 /// Post a left click to the app's tray icon host, as the shell would: `AllowSetForegroundWindow` first so the app may
 /// raise its window, `PostMessageW` only (a hung app never blocks Lucent). False when no known host exists or Windows
 /// refused the post (an elevated app: UIPI), and when nothing of the app showed within `CLICK_ANSWER` (wrong host
-/// guessed, or an app that opens on double-click only): the caller then tries its next way.
+/// guessed): the caller then tries its next way. An app that opens on a double click only gets its second half first.
 fn post_tray_click(pids: &HashSet<u32>, exe_lower: &str) -> bool {
     struct Ctx<'a> {
         pids: &'a HashSet<u32>,
@@ -961,7 +971,10 @@ fn post_tray_click(pids: &HashSet<u32>, exe_lower: &str) -> bool {
             let mut buf = [0u16; 128];
             let len = unsafe { GetClassNameW(hwnd, &mut buf) }.max(0) as usize;
             // NotifyIcon's window has no title; other untitled-class WinForms windows (timers…) carry one.
-            let host = tray_host(&from_wide(&buf[..len])).filter(|h| *h != TrayHost::WinForms || unsafe { GetWindowTextLengthW(hwnd) } == 0);
+            let class = from_wide(&buf[..len]);
+            let len = unsafe { GetWindowTextW(hwnd, &mut buf) }.max(0) as usize;
+            let title = from_wide(&buf[..len]);
+            let host = tray_host(&class, &title).filter(|h| *h != TrayHost::WinForms || title.is_empty());
             if let Some(host) = host.filter(|h| ctx.found.is_none_or(|(_, _, f)| host_rank(*h) > host_rank(f))) {
                 ctx.found = Some((hwnd, pid, host));
             }
@@ -973,16 +986,16 @@ fn post_tray_click(pids: &HashSet<u32>, exe_lower: &str) -> bool {
         let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
     }
     let Some((hwnd, pid, host)) = ctx.found else { return false };
-    answered(pids, exe_lower, || {
+    let post = |second: bool| {
         let mut cursor = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut cursor);
             let _ = AllowSetForegroundWindow(pid);
         }
-        tray_click_messages(host, cursor.x, cursor.y)
-            .into_iter()
-            .all(|(msg, w, l)| unsafe { PostMessageW(Some(hwnd), msg, WPARAM(w), LPARAM(l)) }.is_ok())
-    })
+        let messages = tray_click_messages(host, second, cursor.x, cursor.y);
+        !messages.is_empty() && messages.into_iter().all(|(msg, w, l)| unsafe { PostMessageW(Some(hwnd), msg, WPARAM(w), LPARAM(l)) }.is_ok())
+    };
+    answered(pids, exe_lower, || post(false)) || answered(pids, exe_lower, || post(true))
 }
 
 /// Run `post` (a posted click) and wait for the app to react: a window (panel, menu) of it appears, or its tray icon
@@ -1025,15 +1038,25 @@ fn open_target(t: &Target) -> Result<Outcome, String> {
         bring_to_front(&w);
         return Ok(Outcome::Focused);
     }
+    let lower = t.exe.to_ascii_lowercase();
+    let clickable = tray_host::clickable(&lower);
     let candidates = t.candidates.clone();
-    if on_uia_thread(move || silent_invoke(&candidates)).unwrap_or(false) {
+    let mut invoked = false;
+    // Windows says « invoked » whether or not the app does anything: one that wants a double click stays shut.
+    if answered(&t.pids, &lower, || {
+        invoked = on_uia_thread(move || silent_invoke(&candidates)).unwrap_or(false);
+        invoked
+    }) {
+        return Ok(Outcome::Invoked);
+    }
+    // Unknown to the host: its answer may be an icon we cannot see change (UniKey), so no second click.
+    if invoked && !clickable {
         return Ok(Outcome::Invoked);
     }
     // The click the user meant: the app's own tray handler opens whatever it opens (G-Helper's panel).
     // Never both ways: two clicks would switch UniKey there and back.
-    let lower = t.exe.to_ascii_lowercase();
-    let clicked = if tray_host::clickable(&lower) {
-        answered(&t.pids, &lower, || tray_host::click(&lower, Click::Left))
+    let clicked = if clickable {
+        !invoked && answered(&t.pids, &lower, || tray_host::click(&lower, Click::Left))
     } else {
         post_tray_click(&t.pids, &lower)
     };
@@ -1043,9 +1066,11 @@ fn open_target(t: &Target) -> Result<Outcome, String> {
     // Many apps open their window on a double click only (Windows Security, CompactGUI, NVIDIA app, Focusrite: #92).
     // The single click was the first half: the second makes it a double click, before any relaunch (which shows
     // « already running » in single-instance apps).
-    if tray_host::clickable(&lower) && answered(&t.pids, &lower, || tray_host::click(&lower, Click::Double)) {
+    if clickable && answered(&t.pids, &lower, || tray_host::click(&lower, Click::Double)) {
         return Ok(Outcome::Invoked);
     }
+    // What a report needs to say why (#92): never reached when the click worked.
+    super::exit_log(&format!("tray: {} did not answer a click (known to the host: {clickable}, invoked: {invoked})", lower.rsplit('\\').next().unwrap_or_default()));
     // Packaged apps (WindowsApps) cannot be started from their image path, nor can the program of a service.
     let packaged = lower.contains("\\windowsapps\\");
     let service = !t.pids.is_empty() && t.pids.iter().all(|p| apps_enum::process_image_path(*p).is_none());
@@ -1228,24 +1253,31 @@ mod tests {
 
     #[test]
     fn tray_clicks_match_each_framework_callback() {
-        assert_eq!(tray_host("WindowsForms10.Window.0.app.0.141b42a_r6_ad1"), Some(TrayHost::WinForms));
-        assert_eq!(tray_host("WindowsForms10.Window.8.app.0.141b42a_r6_ad1"), None, "a form, not the NotifyIcon window");
-        assert_eq!(tray_host("WPFTaskbarIcon_6f2d0c1e-0000-0000-0000-000000000000"), Some(TrayHost::Wpf));
-        assert_eq!(tray_host("QTrayIconMessageWindowClass"), Some(TrayHost::Qt));
-        assert_eq!(tray_host("Qt6112TrayIconMessageWindowClass"), Some(TrayHost::Qt), "Qt 6 names carry the version");
-        assert_eq!(tray_host("WalkNotifyIconSink"), Some(TrayHost::Walk));
-        assert_eq!(tray_host("H.NotifyIcon_63257895-59e9-4611-b803-a41ce832b4c0"), Some(TrayHost::HNotify));
-        assert_eq!(tray_host("Electron_NotifyIconHostWindow"), Some(TrayHost::Electron));
+        assert_eq!(tray_host("WindowsForms10.Window.0.app.0.141b42a_r6_ad1", ""), Some(TrayHost::WinForms));
+        assert_eq!(tray_host("WindowsForms10.Window.8.app.0.141b42a_r6_ad1", ""), None, "a form, not the NotifyIcon window");
+        assert_eq!(tray_host("WPFTaskbarIcon_6f2d0c1e-0000-0000-0000-000000000000", ""), Some(TrayHost::Wpf));
+        assert_eq!(tray_host("QTrayIconMessageWindowClass", ""), Some(TrayHost::Qt));
+        assert_eq!(tray_host("Qt6112TrayIconMessageWindowClass", ""), Some(TrayHost::Qt), "Qt 6 names carry the version");
+        assert_eq!(tray_host("WalkNotifyIconSink", ""), Some(TrayHost::Walk));
+        assert_eq!(tray_host("H.NotifyIcon_63257895-59e9-4611-b803-a41ce832b4c0", ""), Some(TrayHost::HNotify));
+        assert_eq!(tray_host("Electron_NotifyIconHostWindow", ""), Some(TrayHost::Electron));
         assert!(host_rank(TrayHost::Electron) > host_rank(TrayHost::WinForms));
-        assert_eq!(tray_host("Chrome_WidgetWin_1"), None);
+        assert_eq!(tray_host("Chrome_WidgetWin_1", ""), None);
+        // WPF-UI (CompactGUI, #92): WPF's generic class, told by the title.
+        let wpf = "HwndWrapper[CompactGUI;;6f2d0c1e-0000-0000-0000-000000000000]";
+        assert_eq!(tray_host(wpf, "wpfui_th_1234_1"), Some(TrayHost::WpfUi));
+        assert_eq!(tray_host(wpf, "CompactGUI"), None);
+        assert_eq!(tray_click_messages(TrayHost::WpfUi, false, 10, 20), vec![(0x800, 0, 0x201), (0x800, 0, 0x202)]);
+        assert_eq!(tray_click_messages(TrayHost::WinForms, true, 10, 20), vec![(0x800, 0, 0x203), (0x800, 0, 0x202)]);
+        assert!(tray_click_messages(TrayHost::Qt, true, 10, 20).is_empty());
         // WinForms: legacy callback, button down then up (MouseClick fires on the up).
-        assert_eq!(tray_click_messages(TrayHost::WinForms, 10, 20), vec![(0x800, 0, 0x201), (0x800, 0, 0x202)]);
-        assert_eq!(tray_click_messages(TrayHost::Wpf, 10, 20), vec![(0x400, 0, 0x201), (0x400, 0, 0x202)]);
+        assert_eq!(tray_click_messages(TrayHost::WinForms, false, 10, 20), vec![(0x800, 0, 0x201), (0x800, 0, 0x202)]);
+        assert_eq!(tray_click_messages(TrayHost::Wpf, false, 10, 20), vec![(0x400, 0, 0x201), (0x400, 0, 0x202)]);
         // Version 4: NIN_SELECT with icon id 0 in the high word, the cursor in wParam (negative x on a left screen).
-        assert_eq!(tray_click_messages(TrayHost::Qt, -5, 20), vec![(0x8065, (20 << 16) | 0xFFFB, 0x400)]);
-        assert_eq!(tray_click_messages(TrayHost::Electron, 10, 20), vec![(0x8001, 3, 0x201)]);
-        assert_eq!(tray_click_messages(TrayHost::Walk, 10, 20), vec![(0x403, (20 << 16) | 10, 0x400)]);
-        assert_eq!(tray_click_messages(TrayHost::HNotify, 10, 20), vec![(0x400, (20 << 16) | 10, 0x201), (0x400, (20 << 16) | 10, 0x202)]);
+        assert_eq!(tray_click_messages(TrayHost::Qt, false, -5, 20), vec![(0x8065, (20 << 16) | 0xFFFB, 0x400)]);
+        assert_eq!(tray_click_messages(TrayHost::Electron, false, 10, 20), vec![(0x8001, 3, 0x201)]);
+        assert_eq!(tray_click_messages(TrayHost::Walk, false, 10, 20), vec![(0x403, (20 << 16) | 10, 0x400)]);
+        assert_eq!(tray_click_messages(TrayHost::HNotify, false, 10, 20), vec![(0x400, (20 << 16) | 10, 0x201), (0x400, (20 << 16) | 10, 0x202)]);
     }
 
     #[test]

@@ -69,12 +69,17 @@ pub struct WinKey {
 
 impl WinKey {
     /// Win + digit while the Windows taskbar, whose apps these keys open, is hidden. None: not such a key.
-    fn number(self, vk: u32, pressed: bool) -> Option<(WinKey, Verdict)> {
-        if self.down == 0 || self.chord {
+    /// `shared`: the Win key is Windows' own (no Lucent menu), only the digit is taken.
+    fn number(self, vk: u32, pressed: bool, shared: bool) -> Option<(WinKey, Verdict)> {
+        if self.down == 0 || (self.chord && !shared) {
             return None;
         }
         if vk == self.digit && vk != 0 {
             return Some((WinKey { digit: if pressed { vk } else { 0 }, ..self }, Verdict::Swallow));
+        }
+        if shared && pressed && !(0x30..=0x39).contains(&vk) && vk != self.down {
+            // Another shortcut. Win+L hides the release of the Win key: forget it now, or digits typed after unlocking count.
+            return Some((WinKey::default(), Verdict::Pass));
         }
         (pressed && (0x30..=0x39).contains(&vk)).then(|| (WinKey { digit: vk, used: true, ..self }, Verdict::Number(if vk == 0x30 { 10 } else { vk - 0x30 })))
     }
@@ -312,9 +317,9 @@ pub fn alt_ack() {
 /// no dock). Idempotent, and restarted when the dock window or the keys changed; the helper is killed by the thread that
 /// started it, and exits on its own when Lucent does.
 pub fn set_enabled(dock: Option<HWND>, win: bool, numbers: bool, alt_tab: bool, admin: bool) {
-    let keys = if win { KEYS_WIN } else { 0 } | if alt_tab { KEYS_ALT } else { 0 };
+    let keys = if win { KEYS_WIN } else { 0 } | if alt_tab { KEYS_ALT } else { 0 } | if numbers { KEYS_NUMBERS } else { 0 };
     let dock = dock.filter(|_| keys != 0);
-    let keys = keys | if admin { KEYS_ADMIN } else { 0 } | if win && numbers { KEYS_NUMBERS } else { 0 };
+    let keys = keys | if admin { KEYS_ADMIN } else { 0 };
     if let Some(d) = dock {
         if DOCK.load(Ordering::SeqCst) != d.0 as isize || KEYS.load(Ordering::SeqCst) != keys {
             start_or_stop(None);
@@ -568,7 +573,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
             return LRESULT(1);
         }
     }
-    if code == HC_ACTION as i32 && keys & KEYS_WIN != 0 {
+    if code == HC_ACTION as i32 && keys & (KEYS_WIN | KEYS_NUMBERS) != 0 {
         let info = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
         let pressed = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
         let is_win = info.vkCode == VK_LWIN || info.vkCode == VK_RWIN;
@@ -580,10 +585,12 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
         };
         // Only a fresh Win press asks whether the hook may take over (the checks open a process handle).
         let fresh = info.flags.0 & LLKHF_INJECTED.0 == 0 && is_win && pressed && state.down == 0;
-        let take_over = fresh && can_take_over();
+        let shared = keys & KEYS_WIN == 0;
+        let take_over = fresh && !shared && can_take_over();
         // Win+Shift+1 and the like stay Windows' own.
-        let numbers = keys & KEYS_NUMBERS != 0 && state.down != 0 && info.flags.0 & LLKHF_INJECTED.0 == 0 && ![0x10, VK_CONTROL, 0x12].into_iter().any(held);
-        let number = if numbers { state.number(info.vkCode, pressed) } else { None };
+        let numbers = keys & KEYS_NUMBERS != 0 && state.down != 0 && info.flags.0 & LLKHF_INJECTED.0 == 0 && ![0x10, VK_CONTROL, 0x12].into_iter().any(held)
+            && (!shared || held(state.down as u16));
+        let number = if numbers { state.number(info.vkCode, pressed, shared) } else { None };
         let (next, verdict) = number.unwrap_or_else(|| state.event(info.vkCode, pressed, info.flags.0, take_over));
         WIN_DOWN.store(next.down, Ordering::SeqCst);
         WIN_CHORD.store(next.chord, Ordering::SeqCst);
@@ -610,6 +617,10 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
                 replayed(held(state.down as u16));
             }
             Verdict::Number(n) => {
+                // Windows has this Win press but not the digit: a key it does not know keeps Start shut on release.
+                if shared {
+                    send(&[(VK_MASK, 0, false, false), (VK_MASK, 0, true, false)]);
+                }
                 let post = move || {
                     let _ = unsafe { PostThreadMessageW(TARGET_THREAD.load(Ordering::SeqCst), WM_NUMBER, WPARAM(n as usize), LPARAM(0)) };
                 };
@@ -926,7 +937,7 @@ mod tests {
     fn win_and_a_digit_opens_that_app_and_no_menu() {
         let mut s = WinKey::default();
         let mut feed = |vk: u32, down: bool| {
-            let (next, v) = s.number(vk, down).unwrap_or_else(|| s.key(vk, down, true));
+            let (next, v) = s.number(vk, down, false).unwrap_or_else(|| s.key(vk, down, true));
             s = next;
             v
         };
@@ -937,6 +948,22 @@ mod tests {
         // The next lone press is a tap again; Win+1 then E is still a shortcut; a digit alone is typed.
         let got = [(VK_LWIN, true), (VK_LWIN, false), (VK_LWIN, true), (one, true), (one, false), (E, true), (VK_LWIN, false), (one, true)].map(|(vk, down)| feed(vk, down));
         assert_eq!(got, [Swallow, Toggle, Swallow, Number(1), Swallow, ReplayWin, Pass, Pass]);
+    }
+
+    #[test]
+    fn win_and_a_digit_works_while_the_win_key_is_windows() {
+        let mut s = WinKey::default();
+        let one = 0x31;
+        let got = [(VK_LWIN, true), (one, true), (one, true), (one, false), (E, true), (E, false), (VK_LWIN, false), (one, true)].map(|(vk, down)| {
+            let (next, v) = s.number(vk, down, true).unwrap_or_else(|| s.key(vk, down, false));
+            s = next;
+            v
+        });
+        assert_eq!(got, [Pass, Number(1), Swallow, Swallow, Pass, Pass, Pass, Pass]);
+        // Win+L: the lock screen gets the release of the Win key. A digit typed after unlocking is a digit.
+        let (s, _) = WinKey::default().key(VK_LWIN, true, false);
+        let (s, v) = s.number(0x4C, true, true).unwrap();
+        assert_eq!((s, v, s.number(one, true, true)), (WinKey::default(), Pass, None));
     }
 
     /// Live (sends Win + F24, which does nothing): a Win press sent from inside the hook counts as held right after.

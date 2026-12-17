@@ -107,6 +107,12 @@ pub struct Anchor {
     pub scale: f64,
 }
 
+impl Anchor {
+    fn near(self, o: Anchor) -> bool {
+        (self.center_x - o.center_x).abs() <= 1 && (self.edge_y - o.edge_y).abs() <= 1 && (self.up, self.scale) == (o.up, o.scale)
+    }
+}
+
 /// One underdamped spring step (`cubic-bezier(0.2, 0.9, 0.3, 1.1)`'s small overshoot), sub-stepped for stability.
 fn spring(mut x: f32, mut v: f32, dt: f32) -> (f32, f32) {
     const K: f32 = 420.0;
@@ -234,9 +240,10 @@ impl Toasts {
         }
     }
 
-    /// The dock moved (monitor, edge, size): the stack follows.
+    /// The dock moved (monitor, edge, size): the stack follows. Not its width breathing under the cursor, which rounds a
+    /// pixel either way on every frame.
     pub fn set_anchor(&mut self, anchor: Anchor) {
-        if self.anchor != Some(anchor) && !self.live.is_empty() {
+        if !self.anchor.is_some_and(|a| a.near(anchor)) && !self.live.is_empty() {
             self.anchor = Some(anchor);
             self.relayout();
         }
@@ -403,6 +410,13 @@ mod tests {
         assert_eq!(up, vec![928, 840]);
         let down = stack(Anchor { center_x: 0, edge_y: 50, up: false, scale: 2.0 }, &[60.0, 80.0]);
         assert_eq!(down, vec![74, 210]);
+    }
+
+    #[test]
+    fn a_pixel_of_rounding_never_moves_the_stack() {
+        let a = Anchor { center_x: 960, edge_y: 1000, up: true, scale: 1.5 };
+        assert!(a.near(Anchor { center_x: 961, ..a }));
+        assert!(!a.near(Anchor { edge_y: 990, ..a }) && !a.near(Anchor { scale: 1.0, ..a }));
     }
 
     #[test]

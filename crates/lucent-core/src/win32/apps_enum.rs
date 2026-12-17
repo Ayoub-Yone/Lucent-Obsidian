@@ -400,6 +400,10 @@ fn cloak(hwnd: HWND) -> u32 {
 /// DWM_CLOAKED_APP: the app cloaked the window itself.
 const CLOAKED_APP: u32 = 0x1;
 
+pub fn cloaked_by_app(hwnd: HWND) -> bool {
+    cloak(hwnd) & CLOAKED_APP != 0
+}
+
 /// Hidden like Windows' taskbar hides it: cloaked by the shell (another virtual desktop) or through its owner. A window
 /// its own app cloaked stays listed, as on the taskbar: a browser window restored in the background, never opened yet.
 fn hidden_by_cloak(cloak: u32) -> bool {

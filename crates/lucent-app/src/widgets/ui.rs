@@ -183,6 +183,8 @@ pub struct Input {
     pub keys: Vec<KeyIn>,
     /// The control holding the pointer (slider drag), by id.
     pub active: Option<u64>,
+    /// The press held by `active` has moved: a drag, no longer a click.
+    pub dragged: bool,
     /// Scroll offsets by id, CSS px.
     pub scroll: HashMap<u64, f32>,
     /// Switch positions (0 off .. 1 on) and when they were last drawn, keyed by place.
@@ -199,6 +201,7 @@ impl Input {
     pub fn pointer_down(&mut self, b: Button, p: (f32, f32)) {
         self.cursor = p;
         self.press = Some((p.0, p.1, b));
+        self.dragged = false;
         // The mouse takes over: no focus ring.
         self.kb_focus = None;
         self.press_at = Some((p.0, p.1, b));
@@ -739,51 +742,33 @@ impl<'a> Ui<'a> {
         }
     }
 
-    /// Switch, 34 x 20 (`x` = its start). True on a click. Same look as `glass_toggle`.
+    /// Switch, 34 x 20 (`x` = its start). True when it flips: a click, or the thumb dragged past the middle.
     pub fn toggle(&mut self, x: f32, cy: f32, on: bool) -> bool {
-        self.lens_switch([x, cy - crate::widgets::ls(10.0), 34.0, 20.0], on, Self::SILVER_TRACK)
+        self.lens_switch([x, cy - crate::widgets::ls(10.0), 34.0, 20.0], on, None)
     }
 
-    /// Keyed by a stable `id`: a scrolled row never takes over another row's travel.
-    /// The Settings window's larger switch, 46 x 26 (`x` = its start): the 2.x gel (recessed track, emerald fill, white sphere thumb).
+    /// The Settings rows' larger one, 46 x 26. Keyed by a stable `id`: a scrolled row never takes over another row's travel.
     pub fn toggle_large_id(&mut self, id: u64, x: f32, cy: f32, on: bool) -> bool {
-        let r = [x, cy - crate::widgets::ls(13.0), 46.0, 26.0];
-        let p = self.switch_travel(r, on, Some(id));
-        let rad = r[3] / 2.0;
-        let mix = |a: f32, b: f32| a + (b - a) * p;
-        let gel = |k: f32| [mix(0.0, 0.2 * k), mix(0.0, 0.68 * k), mix(0.0, 0.42 * k), mix(0.3, 1.0)];
-        self.quad(Quad::new(r[0], r[1], r[2], r[3], [0.0; 4]).radius(rad).ramp(0.0, [0.0, 0.5, 1.0], [gel(0.82), gel(1.0), gel(1.12)]).border(1.0, [1.0, 1.0, 1.0, mix(0.14, 0.22)]));
-        // Inner shadow along the top edge: the track sits in the card.
-        self.quad(Quad::new(r[0] + 2.0, r[1] + 1.0, r[2] - 4.0, 6.0, [0.0, 0.0, 0.0, 0.25]).radius(3.0).soft(2.0));
-        let f = if self.rtl() { 1.0 - p } else { p };
-        let k = r[3] - 4.0;
-        let kx = r[0] + 2.0 + (r[2] - 4.0 - k) * f;
-        self.quad(Quad::new(kx, r[1] + 3.5, k, k, [0.0, 0.0, 0.0, 0.35]).radius(k / 2.0).soft(3.0));
-        self.quad(Quad::new(kx, r[1] + 2.0, k, k, [0.0; 4]).radius(k / 2.0).ramp(0.0, [0.0, 0.5, 1.0], [[1.0; 4], [0.96, 0.96, 0.97, 1.0], [0.86, 0.87, 0.89, 1.0]]));
-        self.a11y_kind.set(Kind::Switch(on));
-        self.clicked([r[0] - 4.0, r[1] - 4.0, r[2] + 8.0, r[3] + 8.0])
+        self.lens_switch([x, cy - crate::widgets::ls(13.0), 46.0, 26.0], on, Some(id))
     }
 
     /// The Start menu's switch, 36 x 20.
     pub fn glass_toggle(&mut self, x: f32, cy: f32, on: bool) -> bool {
-        let track = self.t().track;
-        let off = [lighten(track, 0.06), track, lighten(track, -0.05)];
-        self.lens_switch([x, cy - crate::widgets::ls(10.0), 36.0, 20.0], on, off)
+        self.lens_switch([x, cy - crate::widgets::ls(10.0), 36.0, 20.0], on, None)
     }
 
-    /// A switch's eased travel 0..1 (~0.2 s), keyed by `id`, else by its place.
-    fn switch_travel(&mut self, r: [f32; 4], on: bool, id: Option<u64>) -> f32 {
-        // Keyed by place: a scrolled switch gets a new key and simply starts at rest.
-        let key = self.id_base ^ id.unwrap_or_else(|| ((r[0].round() as i64 as u64) << 32) ^ (r[1].round() as i64 as u64)) ^ 0x5717_c400;
+    /// A switch's eased travel 0..1 (~0.2 s); `held`: where the pointer holds it.
+    fn switch_travel(&mut self, key: u64, on: bool, held: Option<f32>) -> f32 {
         let target = if on { 1.0 } else { 0.0 };
         let now = std::time::Instant::now();
         let mut p = match self.input.anim.get(&key) {
+            _ if held.is_some() => held.unwrap_or(target),
             Some(&(v, at)) if !crate::motion::reduced() => v + (target - v) * (1.0 - (-now.duration_since(at).as_secs_f32().min(0.1) * 14.0).exp()),
             _ => target,
         };
         if (p - target).abs() < 0.004 {
             p = target;
-        } else {
+        } else if held.is_none() {
             self.moving = true;
         }
         // Bounded: scrolling makes new keys; a cleared switch just starts at rest.
@@ -794,12 +779,27 @@ impl<'a> Ui<'a> {
         p
     }
 
-    const SILVER_TRACK: [Rgba; 3] = [[0.93, 0.94, 0.96, 0.96], [0.84, 0.85, 0.88, 0.95], [0.76, 0.77, 0.81, 0.95]];
-
     /// Every switch: a smoky glass pill and a clear glass lens, taller than the pill, that slides over it and lights
     /// a glowing core when on (accent underglow beneath). The lens eases across in ~0.2 s.
-    fn lens_switch(&mut self, r: [f32; 4], on: bool, off: [Rgba; 3]) -> bool {
-        let p = self.switch_travel(r, on, None);
+    /// Dragged, the thumb follows the pointer and the side it is let go on counts: back where it started changes nothing.
+    fn lens_switch(&mut self, r: [f32; 4], on: bool, id: Option<u64>) -> bool {
+        let track = self.t().track;
+        let off = [lighten(track, 0.06), track, lighten(track, -0.05)];
+        // Without an id it is keyed by place: a scrolled switch gets a new key and simply starts at rest.
+        let key = self.id_base ^ id.unwrap_or_else(|| ((r[0].round() as i64 as u64) << 32) ^ (r[1].round() as i64 as u64)) ^ 0x5717_c400;
+        let hit = [r[0] - 4.0, r[1] - r[3] * 0.25, r[2] + 8.0, r[3] * 1.5];
+        if self.enabled && self.input.press.is_some_and(|(x, y, b)| b == Button::Left && inside(hit, (x, y))) {
+            self.input.active = Some(key);
+        }
+        let mut held = None;
+        if let (true, Some((x, ..))) = (self.input.active == Some(key), self.input.press_at) {
+            let dx = if self.rtl() { x - self.input.cursor.0 } else { self.input.cursor.0 - x };
+            self.input.dragged |= dx.abs() > 3.0;
+            if self.input.dragged {
+                held = Some((if on { 1.0 } else { 0.0 } + dx / (r[2] - r[3])).clamp(0.0, 1.0));
+            }
+        }
+        let p = self.switch_travel(key, on, held);
         let mix = |a: [f32; 4], b: [f32; 4]| [a[0] + (b[0] - a[0]) * p, a[1] + (b[1] - a[1]) * p, a[2] + (b[2] - a[2]) * p, a[3] + (b[3] - a[3]) * p];
         let rad = r[3] / 2.0;
         // On = the accent colour (any hue picked in Settings), shaded from lit top to deep bottom.
@@ -848,7 +848,18 @@ impl<'a> Ui<'a> {
         self.quad(Quad::new(lx + lw * 0.22, ly + 2.5, lw * 0.56, 4.0, [1.0, 1.0, 1.0, 0.55]).radius(2.0).soft(1.5));
         self.quad(Quad::new(lx + lw * 0.3, ly + lh - 5.0, lw * 0.4, 2.5, [1.0, 1.0, 1.0, 0.3]).radius(1.25).soft(1.5));
         self.a11y_kind.set(Kind::Switch(on));
-        self.clicked([r[0] - 4.0, ly, r[2] + 8.0, lh])
+        // Asked every frame: it also counts the switch among the keyboard's stops.
+        let clicked = self.clicked(hit);
+        match held {
+            Some(h) if !self.input.down => {
+                // The tile or row under the switch must not take the end of a drag for a click.
+                self.input.release = None;
+                self.moving = true;
+                (h > 0.5) != on
+            }
+            Some(_) => false,
+            None => clicked,
+        }
     }
 
     /// Horizontal slider, `value` 0..1. While dragged (or clicked, or wheeled by `step`), returns the new value.
@@ -1115,5 +1126,67 @@ mod legacy_icons {
                 assert!(crate::ui::icons::lucide_mips(name).is_some(), "{name} does not rasterize");
             }
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod pointer {
+    use super::*;
+    use crate::i18n::Lang;
+
+    struct Fixed;
+    impl Measure for Fixed {
+        fn measure(&mut self, _: &str, _: lucent_render::TextStyle) -> [f32; 2] {
+            [49.0, 16.0]
+        }
+        fn has_icons(&self) -> bool {
+            true
+        }
+    }
+
+    pub(crate) fn with_ui<T>(input: &mut Input, lang: Lang, f: impl FnOnce(&mut Ui) -> T) -> T {
+        let parts = crate::widgets::CxParts {
+            settings: &Default::default(),
+            theme: &crate::ui::theme::theme("dark", ""),
+            size: &crate::ui::theme::size("medium"),
+            lang,
+            now: chrono::Local::now(),
+            card_radius: 14.0,
+            icons: &Default::default(),
+            pictures: &Default::default(),
+        };
+        let data = crate::widgets::Data::default();
+        let cx = parts.cx(&data, "media");
+        let mut p = Painter::new(1.0, (400.0, 400.0));
+        let out = f(&mut Ui::new(&mut p, &mut Fixed, input, &mut Vec::new(), &cx, 1.0));
+        input.end_frame();
+        out
+    }
+
+    /// Press at `path[0]`, go through the rest, let go: (the switch flipped, the tile around it was clicked).
+    fn drag(lang: Lang, on: bool, path: &[f32]) -> (bool, bool) {
+        let mut input = Input::default();
+        let frame = |input: &mut Input| with_ui(input, lang, |ui| (ui.toggle(100.0, 50.0, on), ui.clicked([0.0, 0.0, 300.0, 100.0])));
+        input.pointer_down(Button::Left, (path[0], 50.0));
+        assert!(!frame(&mut input).0);
+        for x in path {
+            input.cursor = (*x, 50.0);
+            assert!(!frame(&mut input).0, "nothing flips before the release");
+        }
+        input.pointer_up(Button::Left, (path[path.len() - 1], 50.0));
+        frame(&mut input)
+    }
+
+    #[test]
+    fn a_switch_flips_on_a_click_or_a_full_drag_and_a_drag_back_cancels() {
+        // Off, the thumb is at the start (x 100..120); a click flips, from either end.
+        assert!(drag(Lang::En, false, &[110.0]).0 && drag(Lang::En, true, &[110.0]).0);
+        assert_eq!(drag(Lang::En, false, &[110.0, 126.0]), (true, false));
+        assert_eq!(drag(Lang::En, false, &[110.0, 126.0, 110.0]), (false, false), "back to the start: off stays off");
+        assert_eq!(drag(Lang::En, true, &[124.0, 106.0]), (true, false));
+        assert_eq!(drag(Lang::En, true, &[124.0, 140.0]), (false, false), "on, pulled further on");
+        // Right to left, on is at the left end.
+        assert_eq!(drag(Lang::Ar, false, &[124.0, 106.0]), (true, false));
+        assert_eq!(drag(Lang::Ar, true, &[110.0, 106.0]), (false, false));
     }
 }
