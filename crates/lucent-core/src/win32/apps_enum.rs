@@ -1251,16 +1251,42 @@ fn image_png(item: &windows::Win32::UI::Shell::IShellItem) -> Option<Vec<u8>> {
             p[1] = g;
             p[2] = b;
         }
-        let img = image::RgbaImage::from_raw(w as u32, h as u32, px)?;
+        let img = unpadded(image::RgbaImage::from_raw(w as u32, h as u32, px)?);
         let mut png = Vec::new();
         img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
         Some(png)
     }
 }
 
-/// `%APPDATA%\lucent\icon_cache_128\<fnv64(key + mtime)>.png`: launcher icons survive restarts. A file
+/// A program that only ships a small icon comes back from the shell as that picture, as is, in the middle of a big empty
+/// square (with a thin frame around it): cut down to the picture. Anything that covers 15 % of its square is left alone.
+fn unpadded(img: image::RgbaImage) -> image::RgbaImage {
+    let (w, h) = img.dimensions();
+    if w != h || w < 64 {
+        return img;
+    }
+    let (margin, centre) = (w / 16, w as i32 / 2);
+    let bg = *img.get_pixel(margin, h / 2);
+    let (mut count, mut half) = (0u32, 0i32);
+    for (x, y, p) in img.enumerate_pixels() {
+        // The frame does not count.
+        let inside = (margin..w - margin).contains(&x) && (margin..h - margin).contains(&y);
+        if inside && (0..4).any(|k| p[k].abs_diff(bg[k]) > 40) {
+            count += 1;
+            let out = |v: u32| if v as i32 >= centre { v as i32 + 1 - centre } else { centre - v as i32 };
+            half = half.max(out(x)).max(out(y));
+        }
+    }
+    if half < 8 || count * 100 >= w * h * 15 {
+        return img;
+    }
+    let from = (centre - half) as u32;
+    image::imageops::crop_imm(&img, from, from, 2 * half as u32, 2 * half as u32).to_image()
+}
+
+/// `%APPDATA%\lucent\icon_cache_128_cut\<fnv64(key + mtime)>.png`: launcher icons survive restarts. A file
 /// key includes its modification time, so a reinstalled app's new icon is picked up. The folder is named after the
-/// icons' size: the 32 and 64 px ones of earlier versions stay out of it.
+/// icons' size and cut (`unpadded`): the ones of earlier versions stay out of it.
 fn disk_icon_path(key: &str) -> Option<PathBuf> {
     let mtime = std::fs::metadata(key)
         .and_then(|m| m.modified())
@@ -1275,9 +1301,11 @@ fn disk_icon_path(key: &str) -> Option<PathBuf> {
     let data = crate::storage::db::data_dir();
     static OLD: std::sync::Once = std::sync::Once::new();
     OLD.call_once(|| {
-        let _ = std::fs::remove_dir_all(data.join("icon_cache"));
+        for old in ["icon_cache", "icon_cache_128"] {
+            let _ = std::fs::remove_dir_all(data.join(old));
+        }
     });
-    let dir = data.join(format!("icon_cache_{ICON_PX}"));
+    let dir = data.join(format!("icon_cache_{ICON_PX}_cut"));
     std::fs::create_dir_all(&dir).ok()?;
     Some(dir.join(format!("{hash:016x}.png")))
 }
@@ -2026,6 +2054,18 @@ fn shell_exec(verb: &str, target: &str, args: Option<&str>, show: SHOW_WINDOW_CM
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_small_icon_in_a_big_framed_square_is_cut_out() {
+        let square = |from: u32, to: u32, frame: bool| image::RgbaImage::from_fn(128, 128, |x, y| {
+            let edge = x == 0 || y == 0 || x == 127 || y == 127;
+            if (from..to).contains(&x) && (from..to).contains(&y) || (frame && edge) { image::Rgba([200, 30, 30, 255]) } else { image::Rgba([0; 4]) }
+        });
+        assert_eq!(unpadded(square(40, 88, true)).dimensions(), (48, 48));
+        assert_eq!(unpadded(square(48, 80, false)).dimensions(), (32, 32));
+        assert_eq!(unpadded(square(16, 112, false)).dimensions(), (128, 128));
+        assert_eq!(unpadded(square(0, 0, false)).dimensions(), (128, 128));
+    }
 
     #[test]
     fn only_ordinary_shortcut_launches_use_the_default_shell_verb() {
