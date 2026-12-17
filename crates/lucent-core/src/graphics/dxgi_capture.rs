@@ -501,6 +501,23 @@ fn rearm_snapshot() {
     }
 }
 
+/// Snapshot mode: the Windows taskbar was just hidden, the still may have it behind the bar. Taken again once it is gone.
+pub fn retake_snapshot_soon() {
+    static PENDING: AtomicBool = AtomicBool::new(false);
+    if !SNAPSHOT.load(Ordering::SeqCst) || PENDING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("lucent-resnap".into()).spawn(|| {
+        std::thread::sleep(Duration::from_millis(700));
+        PENDING.store(false, Ordering::SeqCst);
+        rearm_snapshot();
+        wake();
+    });
+    if spawned.is_err() {
+        PENDING.store(false, Ordering::SeqCst);
+    }
+}
+
 /// « Visible dans les captures » on / off.
 pub fn set_snapshot(enabled: bool) {
     if SNAPSHOT.swap(enabled, Ordering::SeqCst) == enabled {
