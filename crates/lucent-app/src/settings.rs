@@ -1279,6 +1279,7 @@ fn build() -> Table {
     b.row(K("settings.lockWidgets"), Some("settings.lockWidgetsHint"), toggle!(lock_widgets));
     b.row(K("settings.lockBarSize"), Some("settings.lockBarSizeHint"), toggle!(lock_bar_size));
     b.row(K("settings.dynamicNotch"), Some("settings.dynamicNotchHint"), toggle!(dynamic_notch));
+    b.row(Label::Bi("Verrouiller l'encoche (les clics passent au travers)", "Lock the notch (clicks go through it)"), None, toggle!(notch_locked)).show = |s| s.dynamic_notch;
     b.row(Label::Bi("Encoche en verre dans les jeux", "Glass notch over games"), None, toggle!(notch_game_glass)).show = |s| s.dynamic_notch && matches!(s.theme.as_str(), "liquid-glass" | "matte-glass");
     b.row(K("settings.appsScope"), Some("settings.appsScopeHint"), seg(&["all", "monitor"], |s| s.apps_scope.clone(), |s, v| s.apps_scope = v.into(), |l, v| dk(l, &format!("settings.appsScope.{v}"), v)));
     b.row(

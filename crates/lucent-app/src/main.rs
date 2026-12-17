@@ -2949,7 +2949,13 @@ impl App {
         let exclude = self.panels_excluded();
         match pinned::Pinned::new(event_loop, &mut self.gpus, saved, &size, self.lang, exclude) {
             Ok(p) => self.pinned.push(p),
-            Err(e) => eprintln!("lucent-obsidian: pinned widget {}: {e}", saved.item.widget),
+            Err(e) => return eprintln!("lucent-obsidian: pinned widget {}: {e}", saved.item.widget),
+        }
+        // Locked before the lock was a setting (up to 3.0.20): the setting takes it over.
+        if saved.notch && saved.locked && !self.settings.notch_locked {
+            let mut s = self.settings.clone();
+            s.notch_locked = true;
+            self.apply_settings(event_loop, s, true);
         }
     }
 
@@ -3047,6 +3053,10 @@ impl App {
         // Floating widgets look like the bar: its music colours, and live liquid glass when the bar has it.
         // The notch too: the bar's colour (and its glass), not a fixed black.
         let notch = self.pinned[k].notch;
+        // A card just hung, or a notch made again.
+        if notch && self.pinned[k].locked != self.settings.notch_locked {
+            self.pinned[k].set_locked(self.settings.notch_locked);
+        }
         let theme = bar.dock.music_theme().unwrap_or_else(|| bar.dock.theme.clone());
         let live = matches!(bar.dock.theme.id.as_str(), "liquid-glass" | "matte-glass");
         let pin = &mut self.pinned[k];
@@ -3095,6 +3105,13 @@ impl App {
         p.wake = frame.wake.map(|w| Instant::now() + Duration::from_secs_f32(w));
         if settings {
             self.open_settings(event_loop, None);
+        }
+        if notch && self.pinned[k].locked != self.settings.notch_locked {
+            let mut s = self.settings.clone();
+            s.notch_locked = true;
+            self.apply_settings(event_loop, s, true);
+            let (title, sub) = (i18n::bi(self.lang, "Encoche verrouillée, les clics passent au travers", "Notch locked, clicks go through it"), i18n::bi(self.lang, "Pour la déverrouiller : Paramètres, Widgets", "To unlock it: Settings, Widgets"));
+            self.toast(event_loop, toast::Toast::new("notch-locked", "success", title, Some(sub.to_string())));
         }
     }
 
@@ -3480,6 +3497,11 @@ impl App {
         }
         if new.dynamic_notch != old.dynamic_notch {
             self.sync_notch(event_loop);
+        }
+        if new.notch_locked != old.notch_locked {
+            for p in self.pinned.iter_mut().filter(|p| p.notch && p.locked != new.notch_locked) {
+                p.set_locked(new.notch_locked);
+            }
         }
         // The diagnostics trail: whitelisted values, other keys by name only.
         lucent_core::diagnostics::settings_saved(&old, &new);

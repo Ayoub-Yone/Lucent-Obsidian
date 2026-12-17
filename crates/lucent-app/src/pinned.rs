@@ -193,8 +193,8 @@ pub struct Pinned {
     pages: Vec<(Item, Box<dyn DockWidget>)>,
     /// This PC has a battery (else the notch shows the first Bluetooth device's charge).
     pc_battery: bool,
-    /// The notch's lock: it stays closed under the cursor.
-    locked: bool,
+    /// The notch's lock (`Settings::notch_locked`): it stays closed and the mouse goes through it.
+    pub locked: bool,
     /// The open notch's tab: 0 the pages, 1 the file shelf.
     tab: usize,
     shelf: Box<dyn DockWidget>,
@@ -340,6 +340,17 @@ impl Pinned {
         self.panel.redraw();
     }
 
+    /// The notch's lock. Locked, its window gets no mouse at all: only Settings opens it again.
+    pub fn set_locked(&mut self, on: bool) {
+        self.locked = on;
+        self.save_at = Some(Instant::now());
+        crate::overlay::set_click_through(self.panel.hwnd, self.notch && on);
+        // No event will tell that the cursor left or let go.
+        self.panel.input = Default::default();
+        self.keys_page = None;
+        self.close_notch();
+    }
+
     fn over_game(&self) -> bool {
         self.notch && crate::overlay::notch_over_game()
     }
@@ -421,6 +432,7 @@ impl Pinned {
 
     /// Back to a normal card `c` CSS px, under where the notch showed.
     fn release_notch(&mut self, c: (f32, f32)) {
+        crate::overlay::set_click_through(self.panel.hwnd, false);
         let s = self.panel.scale;
         let x = self.panel.card_rect()[0] - crate::dock::PAD;
         let pos = (self.panel.pos.0 + (x as f64 * s).round() as i32, self.panel.pos.1 + (TUCK as f64 * s).round() as i32);
@@ -560,7 +572,7 @@ impl Pinned {
                         self.panel.input.down = false;
                         self.panel.input.press_at = None;
                         self.panel.input.press = None;
-                    } else if self.panel.input.active.is_none() && (c.0 - at.0).hypot(c.1 - at.1) > MOVE_PX && !(self.notch && self.locked) && !self.over_game() {
+                    } else if self.panel.input.active.is_none() && (c.0 - at.0).hypot(c.1 - at.1) > MOVE_PX && !self.over_game() {
                         // Carried away: a normal card while it moves (let go in the zone, it hangs again).
                         if self.notch {
                             self.unnotch_for_drag();
@@ -665,6 +677,8 @@ impl Pinned {
         use crate::ui::paint::Align;
         use crate::widgets::data::{list, text};
         use crate::widgets::ui::glyph;
+        // Again at each frame: winit rewrites the styles from its own flags. Nothing is written when it is already so.
+        crate::overlay::set_click_through(self.panel.hwnd, self.locked);
         // Eases toward its hover size (~180 ms), snaps with reduced motion.
         let now = Instant::now();
         let dt = now.duration_since(self.step_at).as_secs_f32().min(0.05);
@@ -718,7 +732,7 @@ impl Pinned {
         let prev_line = (slide < 1.0).then(|| self.lyric_prev.clone()).filter(|l| !l.is_empty());
         self.layout_notch(style.size);
         let charge = self.charge(data);
-        let (g, locked, hover, tab) = (self.grow, self.locked, self.hover, self.tab);
+        let (g, tab) = (self.grow, self.tab);
         let playing = text(m, "status") == "Playing";
         let thumb = text(m, "thumbnail").to_string();
         let unread = list(data.get("notifications"), "notes").len();
@@ -825,10 +839,6 @@ impl Pinned {
                     ui.glyph(glyph::BELL, 12.0, x + 8.0, cy, white);
                     ui.label_ltr(&unread.min(99).to_string(), 11.0, 600, x + 16.0, 18.0, cy, Align::Start, white);
                 }
-                // Locked, it stays closed: its lock, in the middle under the cursor, is the way to open it again.
-                if locked && hover && ui.icon_button([r[0] + r[2] / 2.0 - 12.0, cy - 12.0, 24.0, 24.0], glyph::LOCK, 11.0, white, None) {
-                    lock_hit = true;
-                }
             } else if g > 0.85 {
                 // Header: the two tabs, then battery, lock and Settings at the end.
                 let hy = r[1] + 8.0 + 12.0;
@@ -854,8 +864,7 @@ impl Pinned {
                     settings = true;
                 }
                 end -= 26.0;
-                let ink = if locked { white } else { muted };
-                if ui.icon_button([ui.at(r, end, 24.0), hy - 12.0, 24.0, 24.0], if locked { glyph::LOCK } else { glyph::UNLOCK }, 12.0, ink, None) {
+                if ui.icon_button([ui.at(r, end, 24.0), hy - 12.0, 24.0, 24.0], glyph::UNLOCK, 12.0, muted, None) {
                     lock_hit = true;
                 }
                 if charge.is_some() {
@@ -926,9 +935,7 @@ impl Pinned {
             frame.acts.push(a);
         }
         if lock_hit {
-            self.locked = !self.locked;
-            self.save_at = Some(Instant::now());
-            self.panel.redraw();
+            self.set_locked(true);
         }
         if settings {
             frame.acts.push(crate::widgets::Act::LucentSettings);
