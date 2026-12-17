@@ -270,6 +270,8 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ("notifications.allow", "Open Windows settings", "Ouvrir les paramètres Windows"),
     ("settings.taskbarRestore", "Show the Windows taskbar", "Afficher la barre des tâches Windows"),
     ("settings.iconMagnify", "Icons grow on hover", "Les icônes grossissent au survol"),
+    ("settings.iconMagnifyInPlace", "Icons stay in their place", "Les icônes restent à leur place"),
+    ("settings.iconMagnifyInPlaceHint", "They still grow under the cursor, without pushing their neighbors aside.", "Elles grossissent toujours sous le curseur, sans pousser leurs voisines."),
     ("settings.iconMagnifyHint", "Off: the icons stay in place under the cursor, the bubble effect still follows it.", "Désactivé : les icônes restent en place sous le curseur, l'effet de bulle le suit toujours."),
     ("settings.dimMinimized", "Dim minimized apps", "Atténuer les applications réduites"),
     ("settings.dimMinimizedHint", "An app whose windows are all minimized shows a fainter icon.", "Une application dont toutes les fenêtres sont réduites affiche une icône plus pâle."),
