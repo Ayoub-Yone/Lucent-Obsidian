@@ -6,7 +6,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, HWND_TOPMOST, LWA_ALPHA, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowDisplayAffinity,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
 /// Never in Alt+Tab or the taskbar, never activated by a click, click-through. Layered + LWA_ALPHA 255 is what
@@ -46,6 +46,13 @@ pub fn prepare(hwnd: HWND, exclude_from_capture: bool) {
         if exclude_from_capture {
             let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
         }
+    }
+}
+
+pub fn set_excluded(hwnd: HWND, exclude_from_capture: bool) {
+    let affinity = if exclude_from_capture { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
+    unsafe {
+        let _ = SetWindowDisplayAffinity(hwnd, affinity);
     }
 }
 
