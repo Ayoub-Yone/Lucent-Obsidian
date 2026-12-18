@@ -2988,7 +2988,14 @@ impl State {
         let t = ui.t().clone();
         match k {
             Custom::Modules => {
-                let f = [r[0], r[1], r[2], FIELD_H];
+                // « Turn all on » while some are off: a whole catalogue switched off by hand is a long way back.
+                let all_on = lucent_core::i18n::ui(lang, "modules.allOn");
+                let pill_w = if s.disabled_modules.is_empty() { 0.0 } else { ui.measure(all_on, 12.0, 600) + 16.0 + 10.0 };
+                if pill_w > 0.0 && ui.pill_button(ui.at(r, r[2] - pill_w + 10.0, pill_w - 10.0), r[1] + FIELD_H / 2.0, all_on, 12.0, false).1 {
+                    s.disabled_modules.clear();
+                    p.changed = true;
+                }
+                let f = [ui.at(r, 0.0, r[2] - pill_w), r[1], r[2] - pill_w, FIELD_H];
                 let focused = self.focus == Some(Focus::Modules);
                 ui.text_field(f, &self.modules, tr(lang, "modules.filter"), focused.then_some(&mut self.caret), 12.5);
                 if focused {

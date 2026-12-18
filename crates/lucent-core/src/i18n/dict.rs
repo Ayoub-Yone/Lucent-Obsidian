@@ -288,6 +288,7 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ("chat.message", "Message {ai}…", "Message à {ai}…"),
     ("chat.answering", "{ai} is answering…", "{ai} répond…"),
     ("chat.empty", "Ask anything. You can switch AI between messages: it sees the whole conversation.", "Posez votre question. Vous pouvez changer d'IA entre deux messages : elle voit toute la conversation."),
+    ("modules.allOn", "Turn all on", "Tout activer"),
     ("chat.none", "Sign in to Claude Code, Codex or Antigravity, or add a free Gemini or OpenRouter key in Settings › Accounts, then open this panel again.", "Connectez-vous à Claude Code, Codex ou Antigravity, ou ajoutez une clé Gemini ou OpenRouter gratuite dans Paramètres › Comptes, puis rouvrez ce panneau."),
     ("account.gemini.chatKey", "Free API key for AI Chat (aistudio.google.com)", "Clé API gratuite pour le Chat IA (aistudio.google.com)"),
     ("account.deepseek.openrouter", "Free OpenRouter key for AI Chat (openrouter.ai)", "Clé OpenRouter gratuite pour le Chat IA (openrouter.ai)"),
