@@ -244,6 +244,7 @@ pub fn apply(mode: TaskbarMode) {
             CURRENT_MODE.store(2, Ordering::SeqCst);
             change_state(ABS_AUTOHIDE | (original & ABS_ALWAYSONTOP), false);
             hide_all();
+            crate::graphics::dxgi_capture::retake_snapshot_soon();
         }
     }
 }
@@ -266,6 +267,7 @@ pub fn enforce_hidden() {
         unsafe {
             if IsWindowVisible(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_HIDE);
+                crate::graphics::dxgi_capture::retake_snapshot_soon();
             }
         }
     }
