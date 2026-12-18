@@ -373,6 +373,16 @@ pub fn ordered_date(order: &str, d: NaiveDate) -> Option<String> {
     })
 }
 
+/// A numeric date with its year taken out ("18/12/2026" -> "18/12", "2026-12-18" -> "12-18"); unchanged when the year
+/// is not written in full.
+pub fn without_year(date: &str, year: i32) -> String {
+    let y = year.to_string();
+    if !date.contains(&y) {
+        return date.to_string();
+    }
+    date.replacen(&y, "", 1).trim_matches(|c: char| !c.is_alphanumeric()).to_string()
+}
+
 /// `formatNumericDate`: the locale's short date ("05/12/2026", "12/5/2026").
 pub fn numeric_date(lang: Lang, d: NaiveDate) -> String {
     windows_date(lang, d, DATE_SHORTDATE)
@@ -447,6 +457,10 @@ mod tests {
         assert_eq!(super::ordered_date("mdy", d).as_deref(), Some("12/03/2026"));
         assert_eq!(super::ordered_date("ymd", d).as_deref(), Some("2026-12-03"));
         assert_eq!(super::ordered_date("auto", d), None);
+        assert_eq!(super::without_year("18/12/2026", 2026), "18/12");
+        assert_eq!(super::without_year("2026-12-18", 2026), "12-18");
+        assert_eq!(super::without_year("18.12.2026", 2026), "18.12");
+        assert_eq!(super::without_year("18/12/26", 2026), "18/12/26");
     }
 
     use super::*;

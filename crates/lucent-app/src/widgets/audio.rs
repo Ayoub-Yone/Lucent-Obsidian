@@ -101,6 +101,12 @@ impl DockWidget for Volume {
         let gc = if muted || !available || shown <= 0.0 { RED } else { cx.theme.text };
         let cy = r[1] + r[3] / 2.0;
         let label = if !available { "–".to_string() } else if muted { "0%".to_string() } else { format!("{}%", shown.round()) };
+        // A side bar's tile is too narrow for glyph and number in a row: one above the other.
+        if span == Span::One && cx.settings.side() {
+            ui.glyph(g, 15.0, r[0] + r[2] / 2.0, cy - crate::widgets::ls(6.0), gc);
+            ui.label_ltr(&label, cx.size.small, 600, r[0] + 2.0, r[2] - 4.0, cy + crate::widgets::ls(8.0), Align::Center, cx.theme.text);
+            return;
+        }
         if span == Span::One {
             ui.glyph(g, 17.0, ui.at(r, 7.0, 17.0) + 8.5, cy, gc);
             let w = r[2] - 32.0 - 7.0;

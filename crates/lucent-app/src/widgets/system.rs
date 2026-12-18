@@ -396,6 +396,12 @@ impl DockWidget for Metric {
             return;
         }
         let value = last.map_or_else(|| "–".to_string(), |s| self.kind.format(cx, s));
+        // A side bar's tile is too narrow for icon and value in a row: one above the other.
+        if span == Span::One && cx.settings.side() && self.kind != Kind::Network {
+            self.kind.icon(ui, last, r[0] + r[2] / 2.0, cy - crate::widgets::ls(6.0), icon_c);
+            ui.label_ltr(&value, small, 600, r[0] + 2.0, r[2] - 4.0, cy + crate::widgets::ls(8.0), Align::Center, text_c);
+            return;
+        }
         if span == Span::One {
             self.kind.icon(ui, last, ui.at(r, 8.0, 16.0) + 8.0, cy, icon_c);
             if self.kind == Kind::Network {
