@@ -462,6 +462,22 @@ pub fn ask_again(pids: &std::collections::HashSet<u32>) {
         return;
     }
     let due = due(&mut ASK_AT.lock(), pids, Instant::now());
+    send_created(due);
+}
+
+/// The app is being clicked and the host never heard its icon: ask it now, whatever the schedule (#92). A click comes
+/// long after the app started, so it is no longer in the middle of that.
+pub fn ask_now(pids: &std::collections::HashSet<u32>) {
+    if HOST.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    let next = Instant::now() + ASK_EVERY;
+    ASK_AT.lock().extend(pids.iter().map(|pid| (*pid, next)));
+    send_created(pids.iter().copied().collect());
+}
+
+/// `TaskbarCreated` to every top-level window of these processes.
+fn send_created(due: Vec<u32>) {
     if due.is_empty() {
         return;
     }

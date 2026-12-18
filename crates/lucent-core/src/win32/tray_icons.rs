@@ -410,7 +410,8 @@ fn read_notify_settings() -> Vec<Entry> {
     out
 }
 
-/// (pid, lower-cased image path) of every process. One that hides its path (a service's program in the user's session,
+/// (pid, lower-cased image path) of every process of this session: a service's (session 0) never shows a tray icon,
+/// and its old one in the registry made a dead icon in the list (Office Click-to-Run, #92). One that hides its path (a service's program in the user's session,
 /// such as NVIDIA's tray icon) is there under its bare file name: see `is_exe`.
 pub(crate) fn processes() -> Vec<(u32, String)> {
     let mut out = Vec::new();
@@ -418,12 +419,36 @@ pub(crate) fn processes() -> Vec<(u32, String)> {
         if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
             let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
             let mut ok = Process32FirstW(snap, &mut entry).is_ok();
+            let elsewhere = other_sessions();
             while ok {
+                if elsewhere.contains(&entry.th32ProcessID) {
+                    ok = Process32NextW(snap, &mut entry).is_ok();
+                    continue;
+                }
                 let path = apps_enum::process_image_path(entry.th32ProcessID).unwrap_or_else(|| from_wide(&entry.szExeFile));
                 out.push((entry.th32ProcessID, path.to_ascii_lowercase()));
                 ok = Process32NextW(snap, &mut entry).is_ok();
             }
             let _ = CloseHandle(snap);
+        }
+    }
+    out
+}
+
+/// The processes of other sessions (services: session 0). Windows lists every process's session without opening it:
+/// a service's process refuses to be opened (Office Click-to-Run). Empty when the list cannot be read.
+fn other_sessions() -> HashSet<u32> {
+    use windows::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTS_CURRENT_SERVER_HANDLE, WTS_PROCESS_INFOW, WTSEnumerateProcessesW, WTSFreeMemory};
+    let mut out = HashSet::new();
+    let mut own = 0u32;
+    unsafe {
+        if ProcessIdToSessionId(std::process::id(), &mut own).is_err() {
+            return out;
+        }
+        let (mut list, mut count) = (std::ptr::null_mut::<WTS_PROCESS_INFOW>(), 0u32);
+        if WTSEnumerateProcessesW(Some(WTS_CURRENT_SERVER_HANDLE), 0, 1, &mut list, &mut count).is_ok() && !list.is_null() {
+            out.extend(std::slice::from_raw_parts(list, count as usize).iter().filter(|p| p.SessionId != own).map(|p| p.ProcessId));
+            WTSFreeMemory(list as *mut core::ffi::c_void);
         }
     }
     out
@@ -1039,6 +1064,14 @@ fn open_target(t: &Target) -> Result<Outcome, String> {
         return Ok(Outcome::Focused);
     }
     let lower = t.exe.to_ascii_lowercase();
+    // Missed by the host (started before Lucent and not asked yet): asked now, its answer gives the real click.
+    if !tray_host::clickable(&lower) {
+        tray_host::ask_now(&t.pids);
+        let start = Instant::now();
+        while !tray_host::clickable(&lower) && start.elapsed() < Duration::from_millis(1500) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
     let clickable = tray_host::clickable(&lower);
     let candidates = t.candidates.clone();
     let mut invoked = false;
@@ -1246,6 +1279,13 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn the_own_session_is_never_left_out() {
+        let elsewhere = other_sessions();
+        assert!(!elsewhere.contains(&std::process::id()));
+        assert!(processes().iter().any(|(pid, _)| *pid == std::process::id()));
+    }
 
     #[test]
     fn live_icons_fill_in_what_the_registry_misses() {
