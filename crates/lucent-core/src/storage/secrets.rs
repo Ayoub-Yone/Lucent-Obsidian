@@ -19,6 +19,8 @@ pub const KNOWN_SECRETS: &[&str] = &[
     "xai_team_id",
     "deepseek_api_key",
     "glm_api_key",
+    "gemini_api_key",
+    "openrouter_api_key",
     "stripe_api_key",
     "polar_access_token",
     "dodo_api_key",

@@ -28,7 +28,7 @@ pub fn lucide_for(g: char) -> Option<&'static str> {
         (BATTERY, "battery-full"), (CHARGING, "battery-charging"), (DOC, "file"), (FOLDER, "folder"), (DRIVE, "hard-drive"),
         (USB, "usb"), (HISTORY, "history"), (FLAG, "flag"), (CHECK, "check"), (LIST, "list"), (LAYERS, "layers"),
         (PHOTO, "image"), (PULSE, "activity"), (INBOX, "inbox"), (OPEN, "external-link"), (TIMER, "timer"),
-        (LOCK, "lock"), (UNLOCK, "lock-open"),
+        (LOCK, "lock"), (UNLOCK, "lock-open"), (CHAT, "message-circle"),
     ];
     MAP.iter().find(|(c, _)| *c == g).map(|(_, n)| *n)
 }
@@ -100,6 +100,7 @@ pub mod glyph {
     pub const TIMER: char = '\u{E916}';
     pub const LOCK: char = '\u{E72E}';
     pub const UNLOCK: char = '\u{E785}';
+    pub const CHAT: char = '\u{E8BD}';
     pub const DOWNLOAD: char = '\u{E896}';
     pub const FIRE: char = '\u{ECAD}';
     pub const BELL: char = '\u{EA8F}';

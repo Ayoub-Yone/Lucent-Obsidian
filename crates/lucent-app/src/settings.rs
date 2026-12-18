@@ -792,10 +792,10 @@ type Account = (&'static str, &'static [(&'static str, &'static str)], Option<&'
 const AI_ACCOUNTS: [Account; 7] = [
     ("Claude", &[("claude_session_key", "account.claude.session"), ("claude_oauth_token", "account.claude.oauth")], Some("account.claude.note")),
     ("ChatGPT", &[("chatgpt_access_token", "account.chatgpt.token"), ("chatgpt_account_id", "account.chatgpt.account")], Some("account.chatgpt.note")),
-    ("Gemini", &[("gemini_oauth_token", "account.gemini.token"), ("gemini_project_id", "account.gemini.project")], None),
+    ("Gemini", &[("gemini_api_key", "account.gemini.chatKey"), ("gemini_oauth_token", "account.gemini.token"), ("gemini_project_id", "account.gemini.project")], None),
     ("Antigravity", &[], Some("account.antigravity.note")),
     ("Grok (xAI)", &[("xai_management_key", "account.grok.key"), ("xai_team_id", "account.grok.team")], None),
-    ("DeepSeek", &[("deepseek_api_key", "account.apiKey")], None),
+    ("DeepSeek", &[("openrouter_api_key", "account.deepseek.openrouter"), ("deepseek_api_key", "account.apiKey")], None),
     ("GLM (Z.ai)", &[("glm_api_key", "account.glm.key")], None),
 ];
 /// « Sign in with … » for the AI accounts whose official CLI can sign in (`accounts::AI_PROVIDERS`).

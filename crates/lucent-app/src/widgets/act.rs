@@ -89,6 +89,11 @@ pub enum Act {
     UpdateAdminKeys,
     /// Open an AI provider's official CLI sign-in and watch for its credentials (`accounts::start_login`).
     SignIn(&'static str),
+    /// AI chat: which AIs have their CLI installed (answered as `chat:ais`, a list of ids).
+    ChatAis,
+    /// AI chat: one reply (request id, AI id, the conversation as `(who, text)`), answered as `chat:reply`
+    /// `{ id, who, text }` or `{ id, who, error }`.
+    Chat(u64, &'static str, Vec<(String, String)>),
     ClearRam,
     Power(PowerAction),
     /// Windows' battery saver on / off.
@@ -778,6 +783,39 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
             Ok(watch) => drop(rt.spawn(watch)),
             Err(e) => report("sign in", Err(e)),
         },
+        Act::ChatAis => {
+            let host = host.clone();
+            slow("chat-ais", move || {
+                use lucent_core::{providers::chat, storage::secrets};
+                let ids: Vec<&str> = chat::CHAT_AIS.iter().copied().filter(|p| chat::available(p, |n| secrets::get(host.db(), n))).collect();
+                host.emit("chat:ais", serde_json::json!(ids));
+            });
+        }
+        Act::Chat(id, who, turns) if !lucent_core::providers::chat::keys(who).is_empty() => {
+            let host = host.clone();
+            rt.spawn(async move {
+                use lucent_core::{providers::chat, storage::secrets};
+                let turns: Vec<chat::Turn> = turns.into_iter().map(|(who, text)| chat::Turn { who, text }).collect();
+                let answer = match chat::reply_with_key(who, &turns, |n| secrets::get(host.db(), n)).await {
+                    Ok(text) => serde_json::json!({ "id": id, "who": who, "text": text }),
+                    Err(error) => serde_json::json!({ "id": id, "who": who, "error": error }),
+                };
+                host.emit("chat:reply", answer);
+            });
+        }
+        Act::Chat(id, who, turns) => {
+            let host = host.clone();
+            // Up to 4 minutes: its own thread, never the act queue.
+            slow("chat", move || {
+                use lucent_core::providers::chat;
+                let turns: Vec<chat::Turn> = turns.into_iter().map(|(who, text)| chat::Turn { who, text }).collect();
+                let answer = match chat::reply(who, &turns) {
+                    Ok(text) => serde_json::json!({ "id": id, "who": who, "text": text }),
+                    Err(error) => serde_json::json!({ "id": id, "who": who, "error": error }),
+                };
+                host.emit("chat:reply", answer);
+            });
+        }
         // Slow or blocking: shell, devices, radios, the whole process list.
         Act::Radio(kind, on) => slow("radio", move || report("radio", telemetry::set_radio(kind, on))),
         Act::Hotspot(on) => slow("hotspot", move || report("hotspot", telemetry::set_hotspot(on))),

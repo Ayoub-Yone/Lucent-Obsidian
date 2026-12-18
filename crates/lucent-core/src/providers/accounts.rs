@@ -355,28 +355,47 @@ const CLI_MAX_OUTPUT: usize = 1 << 20;
 
 /// Run a provider CLI with no console window, stdin closed and a time limit. `(exit 0, stdout)`.
 pub fn run_cli(exe: &Path, args: &[&str], timeout: Duration) -> Result<(bool, Vec<u8>), String> {
-    use std::io::Read;
+    run_cli_io(exe, args, None, None, timeout).map(|(ok, out, _)| (ok, out))
+}
+
+/// `run_cli` with text written to its stdin, a working folder, and its stderr kept too: `(exit 0, stdout, stderr)`.
+pub fn run_cli_io(exe: &Path, args: &[&str], input: Option<&str>, cwd: Option<&Path>, timeout: Duration) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
+    use std::io::{Read, Write};
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let name = exe.file_name().map_or_else(|| exe.display().to_string(), |n| n.to_string_lossy().into_owned());
-    let mut child = Command::new(exe)
-        .args(args)
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
         // agy: never self-update from a background poll.
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|e| format!("could not start {name}: {e}"))?;
-    let mut out = child.stdout.take().ok_or("no stdout pipe")?;
-    // Drained on its own thread so a chatty CLI never blocks on a full pipe.
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = (&mut out).take(CLI_MAX_OUTPUT as u64 + 1).read_to_end(&mut buf);
-        buf
-    });
+        .stderr(if input.is_some() || cwd.is_some() { Stdio::piped() } else { Stdio::null() })
+        .creation_flags(CREATE_NO_WINDOW);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("could not start {name}: {e}"))?;
+    if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
+        let text = text.to_string();
+        // Written on its own thread: a CLI that reads late never deadlocks us. Dropping it closes stdin.
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(text.as_bytes());
+        });
+    }
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        // Drained on its own thread so a chatty CLI never blocks on a full pipe.
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = (&mut p).take(CLI_MAX_OUTPUT as u64 + 1).read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let reader = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let errors = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
     let started = Instant::now();
     let status = loop {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
@@ -393,7 +412,7 @@ pub fn run_cli(exe: &Path, args: &[&str], timeout: Duration) -> Result<(bool, Ve
     if buf.len() > CLI_MAX_OUTPUT {
         return Err(format!("{name} printed more than 1 MiB"));
     }
-    Ok((status.success(), buf))
+    Ok((status.success(), buf, errors.join().unwrap_or_default()))
 }
 
 pub fn status(app: &HostRef, provider: &str) -> AccountStatus {
