@@ -353,6 +353,8 @@ pub struct Settings {
     pub glass_bulge: bool,
     /// App icons grow and make room under the cursor (macOS magnification). Off: they stay put, the bubble remains.
     pub icon_magnify: bool,
+    /// They grow without pushing their neighbours aside.
+    pub icon_magnify_in_place: bool,
     /// An app whose windows are all minimized has its dock icon faded to `minimized_opacity`.
     pub dim_minimized: bool,
     /// 0.2..=1.0, clamped on load.
@@ -519,6 +521,7 @@ impl Default for Settings {
             lyrics_placement: "dock".into(),
             glass_bulge: true,
             icon_magnify: true,
+            icon_magnify_in_place: false,
             dim_minimized: true,
             minimized_opacity: DEFAULT_MINIMIZED_OPACITY,
             capture_visible: false,

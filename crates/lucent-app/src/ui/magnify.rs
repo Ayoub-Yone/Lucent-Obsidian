@@ -24,6 +24,18 @@ pub fn magnify_scale(distance_in_slots: f32) -> f32 {
     MAG_PROFILE[i] + (MAG_PROFILE[i + 1] - MAG_PROFILE[i]) * k
 }
 
+/// « Icons stay in their place »: a smooth bell, like the macOS Dock. The hovered icon grows most, its neighbours a
+/// little, none shrinks: +32 %, ~+13 % one slot away, ~+1 % two slots away.
+pub fn bell_scale(distance_in_slots: f32) -> f32 {
+    const PEAK: f32 = 0.32;
+    const SIGMA: f32 = 0.75;
+    let x = distance_in_slots;
+    if !x.is_finite() {
+        return 1.0;
+    }
+    1.0 + PEAK * (-(x * x) / (2.0 * SIGMA * SIGMA)).exp()
+}
+
 /// Lay a strip out with the given scales: slots packed with their resting gaps, the strip point under `cursor_x`
 /// kept fixed, then clamped inside the resting bounds. Returns (final scales, shift of each slot).
 pub fn layout_strip(lefts: &[f32], widths: &[f32], scales_in: &[f32], cursor_x: f32) -> (Vec<f32>, Vec<f32>) {
@@ -114,8 +126,9 @@ pub struct Step {
 
 impl Magnifier {
     /// `slots`: resting `(left, width)` in screen order, pill-local px; `cursor_x`: pill-local; `inside`: over the
-    /// dock; `cap(center_x) -> max scale`. `k` = 1 − exp(−dt · SPRING).
-    pub fn step(&mut self, k: f32, slots: &[(f32, f32)], cursor_x: f32, inside: bool, cap: f32) -> Step {
+    /// dock; `cap(center_x) -> max scale`. `k` = 1 − exp(−dt · SPRING). `in_place`: each icon grows in its own slot,
+    /// nothing slides sideways.
+    pub fn step(&mut self, k: f32, slots: &[(f32, f32)], cursor_x: f32, inside: bool, cap: f32, in_place: bool) -> Step {
         let n = slots.len();
         // The icons' springs cross while the strip mirrors (a live switch to Arabic) or a dragged icon passes the
         // last one: no magnification until they are back in screen order (`clamp(left, right)` panicked).
@@ -137,16 +150,21 @@ impl Magnifier {
         }
         let cx = cursor_x.clamp(left, right);
         for (i, &(l, w)) in slots.iter().enumerate() {
-            let profile = magnify_scale((cx - (l + w / 2.0)) / slot.max(1.0));
+            let distance = (cx - (l + w / 2.0)) / slot.max(1.0);
+            let profile = if in_place { bell_scale(distance) } else { magnify_scale(distance) };
             let target = 1.0 + (profile.min(cap) - 1.0) * self.weight;
             self.scales[i] += (target - self.scales[i]) * k;
             if (target - self.scales[i]).abs() > 0.002 {
                 moving = true;
             }
         }
-        let lefts: Vec<f32> = slots.iter().map(|s| s.0).collect();
-        let widths: Vec<f32> = slots.iter().map(|s| s.1).collect();
-        let (scales, shifts) = layout_strip(&lefts, &widths, &self.scales, cx);
+        let (scales, shifts) = if in_place {
+            (self.scales.clone(), vec![0.0; n])
+        } else {
+            let lefts: Vec<f32> = slots.iter().map(|s| s.0).collect();
+            let widths: Vec<f32> = slots.iter().map(|s| s.1).collect();
+            layout_strip(&lefts, &widths, &self.scales, cx)
+        };
         let mut best: Option<usize> = None;
         let out = (0..n)
             .map(|i| {
@@ -213,8 +231,27 @@ mod tests {
         // Mid-mirror: the first slot's spring is already right of the last one.
         let slots = [(812.0, 42.0), (700.0, 42.0), (666.0, 42.0)];
         let mut m = Magnifier::default();
-        let s = m.step(0.3, &slots, 720.0, true, MAG_PEAK);
+        let s = m.step(0.3, &slots, 720.0, true, MAG_PEAK, false);
         assert!(s.slots.iter().all(|m| m.scale == 1.0 && m.shift == 0.0) && s.best.is_none() && s.radius.is_none());
+    }
+
+    #[test]
+    fn icons_growing_in_place_never_slide_nor_shrink() {
+        let slots = [(0.0, 42.0), (44.0, 42.0), (88.0, 42.0), (132.0, 42.0)];
+        let mut m = Magnifier::default();
+        let k = 1.0 - (-SPRING / 60.0f32).exp();
+        // The cursor sweeps the strip, then rests on the second icon.
+        for i in 0..400 {
+            let x = if i < 200 { i as f32 } else { 65.0 };
+            let s = m.step(k, &slots, x, true, MAG_PEAK, true);
+            assert!(s.slots.iter().all(|m| m.shift == 0.0 && m.scale >= 1.0 && m.scale <= MAG_PEAK), "{:?}", s.slots);
+        }
+        let s = m.step(k, &slots, 65.0, true, MAG_PEAK, true);
+        assert!(!s.moving && s.best == Some(1) && s.slots[1].scale > 1.3 && s.slots[1].lift < -3.0);
+        assert!(s.slots[0].scale > 1.05 && s.slots[0].scale < s.slots[1].scale);
+        assert_eq!(s.radius, Some(174.0f32 / 4.0 * 0.6), "the bulge is the same either way");
+        // A rigid capsule still caps them.
+        assert!((0..200).map(|_| m.step(k, &slots, 65.0, true, 1.1, true)).last().unwrap().slots.iter().all(|m| m.scale <= 1.101));
     }
 
     #[test]
@@ -222,16 +259,16 @@ mod tests {
         let slots = [(0.0, 42.0), (44.0, 42.0), (88.0, 42.0)];
         let mut m = Magnifier::default();
         let k = 1.0 - (-SPRING / 60.0f32).exp();
-        let mut step = m.step(k, &slots, 65.0, true, MAG_PEAK);
+        let mut step = m.step(k, &slots, 65.0, true, MAG_PEAK, false);
         for _ in 0..120 {
-            step = m.step(k, &slots, 65.0, true, MAG_PEAK);
+            step = m.step(k, &slots, 65.0, true, MAG_PEAK, false);
         }
         assert!(!step.moving && step.best == Some(1) && step.slots[1].scale > 1.3 && step.slots[1].lift < -3.0);
         // magnify.ts: slot = strip width / count (130 / 3 here), not the 44 px pitch.
         assert_eq!(step.radius, Some(130.0f32 / 3.0 * 0.6));
         let mut frames = 0;
         loop {
-            let s = m.step(k, &slots, 65.0, false, MAG_PEAK);
+            let s = m.step(k, &slots, 65.0, false, MAG_PEAK, false);
             if !s.moving && s.slots.iter().all(|m| (m.scale - 1.0).abs() < 0.002) {
                 break;
             }
