@@ -1070,7 +1070,14 @@ fn open_target(t: &Target) -> Result<Outcome, String> {
         return Ok(Outcome::Invoked);
     }
     // What a report needs to say why (#92): never reached when the click worked.
-    super::exit_log(&format!("tray: {} did not answer a click (known to the host: {clickable}, invoked: {invoked})", lower.rsplit('\\').next().unwrap_or_default()));
+    let file = lower.rsplit('\\').next().unwrap_or_default().to_string();
+    super::exit_log(&format!("tray: {file} did not answer a click (known to the host: {clickable}, invoked: {invoked})"));
+    // A notifier whose window is another program (Windows Security, NVIDIA app, Focusrite Control: #92): open that one.
+    if let Some(target) = companion(&file, &t.candidates, &super::app_search::all()) {
+        if apps_enum::shell_open(&target, None).is_ok() {
+            return Ok(Outcome::Launched);
+        }
+    }
     // Packaged apps (WindowsApps) cannot be started from their image path, nor can the program of a service.
     let packaged = lower.contains("\\windowsapps\\");
     let service = !t.pids.is_empty() && t.pids.iter().all(|p| apps_enum::process_image_path(*p).is_none());
@@ -1082,6 +1089,35 @@ fn open_target(t: &Target) -> Result<Outcome, String> {
         return Ok(Outcome::Shown);
     }
     Err("this app has no window to open".into())
+}
+
+/// Tray programs that only notify for another app, and that app (its Start menu name, or a URI).
+const COMPANIONS: &[(&str, &[&str])] = &[
+    ("securityhealthsystray.exe", &["windowsdefender:"]),
+    ("nvcontainer.exe", &["NVIDIA app"]),
+    ("nvdisplay.container.exe", &["NVIDIA Control Panel", "NVIDIA app"]),
+    ("focusrite notifier.exe", &["Focusrite Control 2", "Focusrite Control"]),
+];
+
+/// What to open for a tray icon whose program answered no click: its known companion, else the installed app whose
+/// name the icon starts with (« Windows Security notification icon » -> « Windows Security »). Pure.
+fn companion(exe_file: &str, candidates: &[String], apps: &[super::app_search::AppHit]) -> Option<String> {
+    use super::app_search::fold;
+    let by_name = |name: &str| apps.iter().find(|a| fold(&a.name) == fold(name)).map(|a| a.path.clone());
+    if let Some((_, names)) = COMPANIONS.iter().find(|(f, _)| *f == exe_file) {
+        if let Some(t) = names.iter().find_map(|n| if n.ends_with(':') { Some(n.to_string()) } else { by_name(n) }) {
+            return Some(t);
+        }
+    }
+    let own = |a: &super::app_search::AppHit| fold(&a.path).ends_with(&format!("\\{exe_file}"));
+    apps.iter()
+        .filter(|a| a.name.chars().count() >= 6 && !own(a))
+        .filter(|a| {
+            let n = fold(&a.name);
+            candidates.iter().map(|c| fold(c)).any(|c| c == n || c.strip_prefix(n.as_str()).is_some_and(|rest| rest.starts_with(' ')))
+        })
+        .max_by_key(|a| a.name.len())
+        .map(|a| a.path.clone())
 }
 
 fn is_alive(pid: u32) -> bool {
@@ -1195,6 +1231,20 @@ pub fn act(id: &str, action: Action) -> Result<Outcome, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_silent_notifier_opens_its_own_app() {
+        use super::super::app_search::AppHit;
+        let app = |name: &str, path: &str| AppHit { name: name.into(), path: path.into(), kind: super::super::app_search::AppKind::App, folder: None };
+        let apps = [app("NVIDIA app", r"C:\Menu\NVIDIA app.lnk"), app("Windows Security", "shell:AppsFolder\\Sec"), app("Focusrite Notifier", r"C:\Program Files\Focusrite\Focusrite Notifier.exe")];
+        let c = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(super::companion("securityhealthsystray.exe", &c(&["Windows Security notification icon"]), &apps).as_deref(), Some("windowsdefender:"));
+        assert_eq!(super::companion("nvcontainer.exe", &c(&["NVIDIA Container"]), &apps).as_deref(), Some(r"C:\Menu\NVIDIA app.lnk"));
+        // No known companion: by name, never the notifier itself, never a loose match.
+        assert_eq!(super::companion("other.exe", &c(&["Windows Security alerts"]), &apps).as_deref(), Some("shell:AppsFolder\\Sec"));
+        assert_eq!(super::companion("focusrite notifier.exe", &c(&["Focusrite Notifier"]), &apps), None);
+        assert_eq!(super::companion("x.exe", &c(&["NVIDIA application helper"]), &apps), None);
+    }
+
     use super::*;
 
     #[test]
