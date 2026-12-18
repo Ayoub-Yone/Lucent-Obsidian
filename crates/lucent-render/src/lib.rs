@@ -556,6 +556,12 @@ impl GlassRenderer {
         }
     }
 
+    /// Block (at most 50 ms) until the GPU has finished the last submitted frame, so a present lands before a
+    /// window move that depends on it.
+    pub fn finish(&self) {
+        let _ = self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(std::time::Duration::from_millis(50)) });
+    }
+
     /// A new backdrop: tightly packed BGRA rows (`width * height * 4`). The texture is reused while the size
     /// stays; a new size also drops the blur chain.
     pub fn upload(&mut self, width: u32, height: u32, bgra: &[u8]) {

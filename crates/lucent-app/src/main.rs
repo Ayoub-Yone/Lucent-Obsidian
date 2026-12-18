@@ -333,6 +333,11 @@ fn dock_client_rect(placed: RECT, size: PhysicalSize<u32>) -> RECT {
     RECT { right: placed.left + size.width as i32, bottom: placed.top + size.height as i32, ..placed }
 }
 
+/// The window must get taller (a bottom bar's top moves up): its new frame has to be presented before the move.
+fn grows_upward(now: RECT, next: RECT) -> bool {
+    next.bottom - next.top > now.bottom - now.top
+}
+
 fn pill_on_monitor([x, y, w, h]: [f32; 4], monitor: RECT) -> bool {
     let (cx, cy) = (x + w / 2.0, y + h / 2.0);
     w > 0.0 && h > 0.0 && (monitor.left as f32..monitor.right as f32).contains(&cx)
@@ -763,6 +768,16 @@ impl Bar {
 
     /// Place the window on `base` (the monitor's work area, or the whole monitor while the taskbar is hidden).
     fn layout(&mut self, base: RECT) {
+        let r = self.plan(base);
+        overlay::place(self.hwnd, r);
+        self.sync_client_size();
+        self.capture_rect = None;
+        self.sync_capture();
+        self.force();
+    }
+
+    /// `layout` without moving the window: room, placement and `window_rect` for `base`.
+    fn plan(&mut self, base: RECT) -> RECT {
         self.scale = self.monitor.scale_factor();
         self.base = base;
         // A flyout may grow the window up to the top of its area.
@@ -776,18 +791,17 @@ impl Bar {
         let r = self.dock.placement(base, self.scale);
         self.dock.set_placement(base, r, self.scale);
         self.window_rect = r;
-        overlay::place(self.hwnd, r);
-        self.sync_client_size();
-        self.capture_rect = None;
-        self.sync_capture();
-        self.force();
+        r
     }
 
     /// During fullscreen startup Windows may queue a temporary size before the
     /// final placement. Use the current client area for layout, input and rendering
     /// together, even when it has returned to the planned size.
     fn sync_client_size(&mut self) {
-        let size = self.window.inner_size();
+        self.sync_client(self.window.inner_size());
+    }
+
+    fn sync_client(&mut self, size: PhysicalSize<u32>) {
         let r = self.window_rect;
         let client = dock_client_rect(r, size);
         self.shared.set_window(client);
@@ -1038,14 +1052,26 @@ impl Bar {
         self.dock.glass_ink = if self.live() { self.ink } else { 0.0 };
         let frame = self.dock.frame(dt, self.renderer.text(), s);
         let r = self.dock.placement(self.base, self.scale);
-        // A newly opened card needs a taller surface. Preserve its actions
-        // and present the new layout without flashing a clipped first frame.
-        if r.bottom - r.top > self.window_rect.bottom - self.window_rect.top {
+        // A newly opened card (an app's right-click menu) needs a taller surface. Moving the window first showed the
+        // last compact frame at the new, higher top for a frame or two: a faded second bar above the dock. So the
+        // tall frame is presented first and the window moves once the GPU is done with it; a race now at worst
+        // leaves the old window showing the tall frame's empty top for one frame (no ghost).
+        if grows_upward(self.window_rect, r) {
             acts.extend(frame.acts);
             load_icons.extend(frame.load_icons);
             load_pictures.extend(frame.load_pictures);
-            self.layout(self.base);
+            let r = self.plan(self.base);
+            self.sync_client(PhysicalSize::new((r.right - r.left) as u32, (r.bottom - r.top) as u32));
+            self.capture_rect = None;
+            self.sync_capture();
+            self.dirty = true;
+            // `window_rect` is the tall rect now, so this draws the new layout without coming back here.
+            self.draw(index, watch, acts, load_icons, load_pictures);
+            self.renderer.finish();
+            overlay::place(self.hwnd, r);
+            self.sync_client_size();
             self.sync_hit(index, watch);
+            self.redraw();
             return false;
         }
         // Adaptive luminance, eased like the WebGL version (the first frame jumps straight to it).
@@ -5603,6 +5629,15 @@ mod tests {
             let [_, y, _, h] = dock.screen_target_pill();
             assert_eq!(pill_on_monitor([-1600.0, placed.top as f32 + y, 1280.0, h], left), visible);
         }
+    }
+
+    #[test]
+    fn only_a_taller_window_presents_before_it_moves() {
+        let compact = RECT { left: 0, top: 980, right: 1920, bottom: 1080 };
+        let menu = RECT { top: 700, ..compact };
+        assert!(grows_upward(compact, menu));
+        assert!(!grows_upward(menu, compact));
+        assert!(!grows_upward(compact, RECT { left: -1920, right: 0, ..compact }));
     }
 
     #[test]
