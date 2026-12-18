@@ -5311,6 +5311,8 @@ fn main() {
         eprintln!("lucent-obsidian: already running");
         return;
     };
+    // A start that never shows a bar must still leave a trace (#190: only the guardian's line was written).
+    lucent_core::win32::exit_log(concat!("lucent-obsidian: started ", env!("CARGO_PKG_VERSION")));
     // WinGloss / WinGlass -> Lucent: copies the old data folder when %APPDATA%\lucent does not exist yet (Tauri parity,
     // invariant 4b), before anything opens it.
     lucent_core::storage::db::migrate_legacy_data();
@@ -5482,7 +5484,10 @@ fn main() {
         ambiance: Default::default(),
         ambient_cover_due: None,
     };
-    let _ = event_loop.run_app(&mut app);
+    match event_loop.run_app(&mut app) {
+        Ok(()) => lucent_core::win32::exit_log("lucent-obsidian: run loop exit"),
+        Err(e) => lucent_core::win32::exit_log(&format!("lucent-obsidian: run loop failed: {e}")),
+    }
     // Every way out of the loop gives the taskbar back (TaskbarGuard's Drop; idempotent after `quit`).
     genie::set_title_bar_hook(false);
     drop(app.bars.drain(..));
