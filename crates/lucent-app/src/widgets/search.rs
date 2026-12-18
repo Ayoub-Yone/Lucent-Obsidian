@@ -213,6 +213,8 @@ pub(super) struct Search {
     history_asked: bool,
     history_raw: Option<String>,
     history: History,
+    /// Last frame the flyout was open: a search left for a minute starts empty again (#145).
+    seen: Option<std::time::Instant>,
 }
 
 /// Pinned in the Start menu's grid (`dock:pins` is that list; `path` is the target).
@@ -542,6 +544,17 @@ impl DockWidget for Search {
         let cy = r[1] + r[3] / 2.0;
         let compact = if cx.settings.auto_balance_search { r[2] < 64.0 } else { span == Span::One };
         self.compact = compact;
+        // A search left a minute ago (the flyout closed since) leaves the tile empty again (#145).
+        if !self.query.is_empty() {
+            match self.seen.map(|t| t.elapsed()) {
+                Some(e) if e >= std::time::Duration::from_secs(60) => {
+                    self.query.clear();
+                    self.caret = Caret::default();
+                }
+                Some(e) => ui.wake_in((60.0 - e.as_secs_f32()).max(0.5)),
+                None => {}
+            }
+        }
         if compact {
             ui.glyph(glyph::SEARCH, 15.0, r[0] + r[2] / 2.0, cy, muted);
             return;
@@ -598,6 +611,10 @@ impl DockWidget for Search {
     }
 
     fn opened(&mut self, acts: &mut Vec<Act>) {
+        if self.seen.is_some_and(|t| t.elapsed() >= std::time::Duration::from_secs(60)) {
+            self.query.clear();
+            self.caret = Caret::default();
+        }
         self.selected = 0;
         self.armed = None;
         self.picked = None;
@@ -609,6 +626,7 @@ impl DockWidget for Search {
 
     fn flyout(&mut self, ui: &mut Ui, r: [f32; 4]) -> f32 {
         let cx = ui.cx;
+        self.seen = Some(std::time::Instant::now());
         // Keys first: the rows below show their result this frame.
         for k in ui.keys() {
             let items = self.items(cx);
