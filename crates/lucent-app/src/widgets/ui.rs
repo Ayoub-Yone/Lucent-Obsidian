@@ -1008,9 +1008,35 @@ impl<'a> Ui<'a> {
             // Thin scroll thumb at the reading end.
             let th = (r[3] * r[3] / content_h).max(16.0);
             let ty = r[1] + (r[3] - th) * off / max;
-            let x = if self.rtl() { r[0] + 1.0 } else { r[0] + r[2] - 3.0 };
+            // The thumb can be dragged: pressed on it (a few px around), the list follows the pointer until release.
+            let grab_box = [if self.rtl() { r[0] } else { r[0] + r[2] - 10.0 }, ty - 4.0, 10.0, th + 8.0];
+            let grab_key = id ^ 0x7b_ad_6e;
+            let dragging = match self.input.press_at {
+                Some((px, py, Button::Left)) if self.enabled && self.input.down => match self.input.scroll.get(&grab_key) {
+                    Some(&g) => Some(g),
+                    None if inside(grab_box, (px, py)) => Some(*self.input.scroll.entry(grab_key).or_insert((py - ty).clamp(0.0, th))),
+                    None => None,
+                },
+                _ => None,
+            };
+            let ty = match dragging {
+                Some(grab) => {
+                    let to = ((self.input.cursor.1 - grab - r[1]) / (r[3] - th).max(1.0) * max).clamp(0.0, max);
+                    self.input.scroll.insert(id, to);
+                    self.input.anim.insert(key, (to, now));
+                    self.moving = true;
+                    r[1] + (r[3] - th) * to / max
+                }
+                None => {
+                    self.input.scroll.remove(&grab_key);
+                    ty
+                }
+            };
+            let wide = dragging.is_some() || (self.enabled && inside(grab_box, self.input.cursor));
+            let w = if wide { 4.0 } else { 2.0 };
+            let x = if self.rtl() { r[0] + 1.0 } else { r[0] + r[2] - 1.0 - w };
             let c = self.t().track;
-            self.quad(Quad::new(x, ty, 2.0, th, c).radius(1.0));
+            self.quad(Quad::new(x, ty, w, th, if wide { with_alpha(self.t().text, 0.45) } else { c }).radius(w / 2.0));
         }
         out
     }
@@ -1189,5 +1215,26 @@ pub(crate) mod pointer {
         // Right to left, on is at the left end.
         assert_eq!(drag(Lang::Ar, false, &[124.0, 106.0]), (true, false));
         assert_eq!(drag(Lang::Ar, true, &[110.0, 106.0]), (false, false));
+    }
+
+    #[test]
+    fn the_scroll_thumb_drags_the_list() {
+        // A 100 px pane over 400 px of content: the thumb is 25 px tall, at x 197..199, and 300 px of scroll.
+        let mut input = Input::default();
+        let frame = |input: &mut Input| with_ui(input, Lang::En, |ui| ui.scroll(1, [0.0, 0.0, 200.0, 100.0], 400.0, |_, off| off));
+        assert_eq!(frame(&mut input), 0.0);
+        input.pointer_down(Button::Left, (196.0, 10.0));
+        frame(&mut input);
+        // Down by half of the free track (75 px): half of the scroll.
+        input.cursor = (150.0, 10.0 + 37.5);
+        frame(&mut input);
+        assert_eq!(frame(&mut input), 150.0, "the pointer may leave the strip while held");
+        input.pointer_up(Button::Left, (150.0, 47.5));
+        frame(&mut input);
+        // A press away from the thumb does not scroll.
+        input.pointer_down(Button::Left, (196.0, 95.0));
+        input.cursor = (196.0, 10.0);
+        frame(&mut input);
+        assert_eq!(frame(&mut input), 150.0);
     }
 }
