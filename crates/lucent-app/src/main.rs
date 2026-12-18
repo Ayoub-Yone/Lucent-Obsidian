@@ -1101,7 +1101,7 @@ impl Bar {
         // A genie owns the graphics device while a window pours into (or out of) the bar. Its own redraws are held
         // back meanwhile: measured on the RTX 5070, the bar's 16-49 ms frames cost the genie eight of its
         // forty-five frames (33-67 ms gaps), and holding them put every frame back on 16.7 ms.
-        let genie = lucent_core::win32::genie::busy();
+        let genie = lucent_core::win32::genie::holds_dock();
         let changed = self.dirty || self.last_scene.as_ref() != Some(&scene);
         if changed && !genie {
             self.dirty = false;

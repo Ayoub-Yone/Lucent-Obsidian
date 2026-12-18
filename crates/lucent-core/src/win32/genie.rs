@@ -309,6 +309,11 @@ pub fn busy() -> bool {
     !BUSY.lock().is_empty()
 }
 
+/// The dock holds its own redraws. Only the Genie draws on the dock's graphics device; DWM moves the other styles.
+pub fn holds_dock() -> bool {
+    style() == Style::Genie && busy()
+}
+
 /// Minimize `hwnd` into `icon` (screen px). Returns at once; the animation runs on its own thread.
 pub fn minimize(hwnd: HWND, icon: RECT) {
     let style = style();
@@ -1314,6 +1319,19 @@ mod tests {
         assert_eq!(Style::parse("glide"), Style::Glide);
         assert_eq!(Style::parse("windows"), Style::Windows);
         assert_eq!(Style::parse("bogus"), Style::Genie);
+    }
+
+    #[test]
+    fn only_the_genie_holds_the_dock() {
+        let before = STYLE.load(Ordering::Relaxed);
+        BUSY.lock().insert(-1);
+        let held = [Style::Genie, Style::Pop, Style::Glide, Style::Windows, Style::Instant].map(|s| {
+            STYLE.store(s as u8, Ordering::Relaxed);
+            holds_dock()
+        });
+        STYLE.store(before, Ordering::Relaxed);
+        BUSY.lock().remove(&-1);
+        assert_eq!(held, [true, false, false, false, false]);
     }
 
     #[test]
