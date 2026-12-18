@@ -329,8 +329,8 @@ impl DockWidget for Tray {
             ui.label(cx.t(if tray.is_null() { "tray.loading" } else { "tray.none" }), cx.size.small, 400, r[0], r[2], (y + 10.0 * u).round(), Align::Center, muted_c);
             y += (24.0 * u).round();
         }
-        // The header: the hovered app's name, else the card's own title. Inside the card, so never cut off.
-        // Keep a constant font size and whole-pixel vertical centre across hover states so the title never jitters 1 px.
+        // The header: the hovered app's name, nothing otherwise (the icons say what the card is). Inside the card, so never cut off.
+        // Keep a constant font size and whole-pixel vertical centre across hover states so the name never jitters 1 px.
         let head = head_h(u);
         let pill_h = (((head - 8.0) / 2.0).round() * 2.0).max(16.0);
         let head_cy = (y + head / 2.0 - 2.0).round();
@@ -339,17 +339,12 @@ impl DockWidget for Tray {
             ui.hovered(b).then(|| text(icon, "name").to_string())
         });
         if !icons.is_empty() {
-            match hovered_name.filter(|n| !n.is_empty()) {
-                Some(name) => {
-                    let size = cx.size.small;
-                    let w = (ui.measure(&name, size, 600) + 24.0).min(r[2]);
-                    let x = (r[0] + (r[2] - w) / 2.0).round();
-                    ui.quad(Quad::new(x, head_cy - pill_h / 2.0, w, pill_h, with_alpha(text_c, 0.08)).radius(pill_h / 2.0).border(1.0, with_alpha(text_c, 0.10)));
-                    ui.label(&name, size, 600, x + 12.0, w - 24.0, head_cy, Align::Center, text_c);
-                }
-                None => {
-                    ui.label(cx.t("widget.hidden-tray.name"), cx.size.small, 500, r[0], r[2], head_cy, Align::Center, muted_c);
-                }
+            if let Some(name) = hovered_name.filter(|n| !n.is_empty()) {
+                let size = cx.size.small;
+                let w = (ui.measure(&name, size, 600) + 24.0).min(r[2]);
+                let x = (r[0] + (r[2] - w) / 2.0).round();
+                ui.quad(Quad::new(x, head_cy - pill_h / 2.0, w, pill_h, with_alpha(text_c, 0.08)).radius(pill_h / 2.0).border(1.0, with_alpha(text_c, 0.10)));
+                ui.label(&name, size, 600, x + 12.0, w - 24.0, head_cy, Align::Center, text_c);
             }
             y = (y + head).round();
         }
