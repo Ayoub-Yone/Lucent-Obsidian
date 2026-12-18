@@ -253,6 +253,12 @@ impl Toasts {
         self.live.iter_mut().for_each(Live::dismiss);
     }
 
+    pub fn set_excluded(&self, exclude: bool) {
+        for l in &self.live {
+            crate::overlay::set_excluded(l.panel.hwnd, exclude);
+        }
+    }
+
     /// Input for a toast's window.
     pub fn window_event(&mut self, id: WindowId, event: &WindowEvent) {
         let Some(l) = self.live.iter_mut().find(|l| l.panel.window.id() == id) else { return };

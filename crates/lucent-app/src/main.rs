@@ -230,8 +230,6 @@ const BARS_TRIES: u32 = 15;
 const RESTART_FLAG: &str = "--restart";
 /// How long a graphics card must be back before Lucent restarts on it (the driver setup may still be running).
 const CARD_SETTLES: Duration = Duration::from_secs(5);
-/// How long « Visible dans les captures » stays on.
-const CAPTURE_VISIBLE_FOR: Duration = Duration::from_secs(5 * 60);
 
 fn parse_args() -> Result<Options, String> {
     // Lucent replaces the taskbar: it hides it unless told not to (live checks, benchmarks).
@@ -1311,8 +1309,6 @@ struct App {
     /// The graphics cards present when Lucent started, and since when a new one is there (see `card_came_back`).
     cards: Vec<(i32, u32)>,
     card_since: Option<Instant>,
-    /// « Visible dans les captures » turns itself off then (`CAPTURE_VISIBLE_FOR` after it was turned on or Lucent started).
-    capture_off_at: Option<Instant>,
     /// The bar Settings › Appearance edits: 0 = all bars, n = the bar on screen n.
     settings_target: usize,
     /// The bar whose widget layout edits land on (0 = the shared layout, n = the bar on screen n's own).
@@ -1942,6 +1938,7 @@ impl App {
                 }
             }
             self.seed_bars(data);
+            self.sync_panels_excluded();
             if self.body == Body::Live {
                 if !self.capture_started {
                     self.capture_started = true;
@@ -2214,6 +2211,33 @@ impl App {
                 bar.upload_flat();
             }
             bar.redraw();
+        }
+        self.sync_panels_excluded();
+    }
+
+    fn sync_panels_excluded(&mut self) {
+        let exclude = self.panels_excluded();
+        if let Some(is) = &self.island {
+            if is.panel.live.is_none() {
+                overlay::set_excluded(is.panel.hwnd, exclude);
+            }
+        }
+        if let Some(p) = &self.picker {
+            overlay::set_excluded(p.panel.hwnd, exclude);
+        }
+        if let Some(w) = &self.wizard {
+            overlay::set_excluded(w.panel.hwnd, exclude);
+        }
+        if let Some(s) = &mut self.switcher {
+            s.excluded = exclude;
+            overlay::set_excluded(s.panel.hwnd, exclude);
+        }
+        self.toasts.set_excluded(exclude);
+        self.reset_toasts.set_excluded(exclude);
+        for p in &self.pinned {
+            if p.panel.live.is_none() {
+                overlay::set_excluded(p.panel.hwnd, exclude);
+            }
         }
     }
 
@@ -2545,12 +2569,6 @@ impl App {
                     } else if self.card_since.get_or_insert_with(Instant::now).elapsed() >= CARD_SETTLES {
                         self.restart("a graphics card is back, restarting on it");
                     }
-                }
-                // « Visible dans les captures » is for a screenshot or a recording: it goes back to live glass by itself.
-                if self.settings.capture_visible && Instant::now() >= *self.capture_off_at.get_or_insert_with(|| Instant::now() + CAPTURE_VISIBLE_FOR) {
-                    let mut s = self.settings.clone();
-                    s.capture_visible = false;
-                    self.apply_settings(event_loop, s, true);
                 }
                 // After sleep the windows and their surfaces may be gone while Lucent still runs: the bars are made again.
                 if self.rebuild_at.is_some_and(|t| Instant::now() >= t) {
@@ -3503,9 +3521,6 @@ impl App {
         let old = std::mem::replace(&mut self.settings, new.clone());
         if new.app_order != old.app_order {
             self.sync_tray_entries();
-        }
-        if new.capture_visible != old.capture_visible {
-            self.capture_off_at = new.capture_visible.then(|| Instant::now() + CAPTURE_VISIBLE_FOR);
         }
         if new.desktop_double_click_icons != old.desktop_double_click_icons {
             lucent_core::win32::desktop_icons::set_double_click_enabled(new.desktop_double_click_icons);
@@ -5372,7 +5387,6 @@ fn main() {
         restarting: false,
         cards: lucent_core::win32::telemetry::graphics_cards(),
         card_since: None,
-        capture_off_at: None,
         settings_target: 0,
         edit_bar: 0,
         picker_bar: 0,
