@@ -1285,30 +1285,44 @@ fn popups(pids: &HashSet<u32>) -> Vec<HWND> {
 }
 
 /// Move a popup that opened away from the click (a XAML menu host lands by the hidden taskbar corner) to just
-/// above the cursor; menus already at the click (`#32768`, Electron) and small popups are left alone.
-fn bring_menu(hwnd: HWND, at: POINT) {
+/// above the cursor; menus already at the click (`#32768`, Electron) and small popups are left alone. The host
+/// puts itself back on its own layout pass and grows as it opens, so the move is repeated for a moment until it
+/// stays.
+fn bring_menu(hwnd: HWND, at: POINT) -> bool {
     let mut r = RECT::default();
     if unsafe { GetWindowRect(hwnd, &mut r) }.is_err() {
-        return;
+        return false;
     }
     let (w, h) = (r.right - r.left, r.bottom - r.top);
-    if w < 100 || h < 60 {
-        return;
-    }
-    if at.x >= r.left - 48 && at.x <= r.right + 48 && at.y >= r.top - 48 && at.y <= r.bottom + 48 {
-        return;
-    }
     let mut class = [0u16; 32];
     let len = unsafe { GetClassNameW(hwnd, &mut class) }.max(0) as usize;
-    if String::from_utf16_lossy(&class[..len]) == "#32768" {
-        return;
+    let class = String::from_utf16_lossy(&class[..len]);
+    let near = at.x >= r.left - 48 && at.x <= r.right + 48 && at.y >= r.top - 48 && at.y <= r.bottom + 48;
+    if w < 100 || h < 60 || near || class == "#32768" {
+        return false;
     }
     let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-    let x = (at.x - w + 12).clamp(8, (sw - w - 8).max(8));
-    let y = (at.y - h - 8).clamp(8, (sh - h - 8).max(8));
-    unsafe {
-        let _ = SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    let start = Instant::now();
+    let mut moved = false;
+    while start.elapsed() < Duration::from_millis(450) {
+        if unsafe { !IsWindowVisible(hwnd).as_bool() } {
+            break;
+        }
+        let mut cur = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut cur) }.is_err() {
+            break;
+        }
+        let (cw, ch) = (cur.right - cur.left, cur.bottom - cur.top);
+        let x = (at.x - cw + 12).clamp(8, (sw - cw - 8).max(8));
+        let y = (at.y - ch - 8).clamp(8, (sh - ch - 8).max(8));
+        if cur.left != x || cur.top != y {
+            if unsafe { SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) }.is_ok() {
+                moved = true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(12));
     }
+    moved
 }
 
 /// Open / Settings / Quit for a tray app. lucent's own entry is refused (the dock opens its
