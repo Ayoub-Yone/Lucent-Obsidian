@@ -1234,6 +1234,7 @@ fn build() -> Table {
     b.row(K("sysmenu.clear"), Some("settings.clearHint"), toggle!(clear_mode));
     b.row(K("settings.barOutline"), None, toggle!(bar_outline));
     b.row(K("sysmenu.captureVisible"), Some("sysmenu.captureVisibleHint"), toggle!(capture_visible));
+    b.row(K("settings.screenshotDock"), Some("settings.screenshotDockHint"), toggle!(screenshot_dock)).show = |s| !s.capture_visible;
     b.sec(Native(Text::StartButton), None);
     b.row(Label::None, None, Ctl::Actions(&[(K("startbtn.change"), Cmd::StartImage), (K("startbtn.windows"), Cmd::UseWindowsLogo), (K("startbtn.reset"), Cmd::ResetStartImage)]));
     b.row(K("frame.fit"), None, seg(&["cover", "contain"], |s| s.start_button_fit.clone(), |s, v| s.start_button_fit = v.into(), |l, v| dk(l, &format!("frame.{v}"), v)));

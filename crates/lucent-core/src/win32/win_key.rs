@@ -213,6 +213,8 @@ const WM_ALT_ACK: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x35;
 const ALT_WAIT: std::time::Duration = std::time::Duration::from_millis(400);
 /// Helper -> the dock process: Win + a digit, the app's place on the bar (WPARAM).
 const WM_NUMBER: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x36;
+/// Helper -> the dock process: a screenshot key went down.
+const WM_SCREENSHOT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x38;
 /// What the helper hooks (`KEYS`).
 const KEYS_WIN: u32 = 1;
 const KEYS_ALT: u32 = 2;
@@ -220,6 +222,8 @@ const KEYS_ALT: u32 = 2;
 const KEYS_ADMIN: u32 = 4;
 /// Win + 1 to 0 open the bar's apps.
 const KEYS_NUMBERS: u32 = 8;
+/// Print Screen and Win+Shift+S: only told to the dock, Windows gets them as usual.
+const KEYS_SCREENSHOT: u32 = 32;
 /// Delays between a foreground change and the re-registrations: WebView2 installs its hook as it takes focus,
 /// sometimes a few hundred ms late.
 const REHOOK_DELAYS: [u64; 2] = [150, 600];
@@ -313,11 +317,11 @@ pub fn alt_ack() {
     }
 }
 
-/// Start the helper process for the lone Win key (`numbers`: and Win + digit) and / or Alt+Tab, or stop it (neither, or
-/// no dock). Idempotent, and restarted when the dock window or the keys changed; the helper is killed by the thread that
+/// Start the helper process for the lone Win key (`numbers`: and Win + digit), Alt+Tab and / or the screenshot keys, or
+/// stop it (none of them, or no dock). Idempotent, and restarted when the dock window or the keys changed; the helper is killed by the thread that
 /// started it, and exits on its own when Lucent does.
-pub fn set_enabled(dock: Option<HWND>, win: bool, numbers: bool, alt_tab: bool, admin: bool) {
-    let keys = if win { KEYS_WIN } else { 0 } | if alt_tab { KEYS_ALT } else { 0 } | if numbers { KEYS_NUMBERS } else { 0 };
+pub fn set_enabled(dock: Option<HWND>, win: bool, numbers: bool, alt_tab: bool, screenshots: bool, admin: bool) {
+    let keys = if win { KEYS_WIN } else { 0 } | if alt_tab { KEYS_ALT } else { 0 } | if numbers { KEYS_NUMBERS } else { 0 } | if screenshots { KEYS_SCREENSHOT } else { 0 };
     let dock = dock.filter(|_| keys != 0);
     let keys = keys | if admin { KEYS_ADMIN } else { 0 };
     if let Some(d) = dock {
@@ -377,6 +381,10 @@ fn start_or_stop(dock: Option<HWND>) {
                         if let Some(h) = NUMBER_HANDLER.get() {
                             h(msg.wParam.0);
                         }
+                        continue;
+                    }
+                    if msg.message == WM_SCREENSHOT {
+                        crate::graphics::dxgi_capture::screenshot_key();
                         continue;
                     }
                     if msg.message == WM_ALT {
@@ -565,6 +573,13 @@ fn alt_tab(vk: u32, pressed: bool, alt: bool) -> bool {
 unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     use windows::Win32::UI::WindowsAndMessaging::{CallNextHookEx, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_INJECTED, PostThreadMessageW, WM_KEYDOWN, WM_SYSKEYDOWN};
     let keys = KEYS.load(Ordering::SeqCst);
+    if code == HC_ACTION as i32 && keys & KEYS_SCREENSHOT != 0 && matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
+        let info = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
+        let win_shift_s = info.vkCode == 0x53 && held(0x10) && (held(VK_LWIN as u16) || held(VK_RWIN as u16));
+        if (info.vkCode == 0x2C || win_shift_s) && info.dwExtraInfo != OWN_INPUT {
+            let _ = unsafe { PostThreadMessageW(TARGET_THREAD.load(Ordering::SeqCst), WM_SCREENSHOT, WPARAM(0), LPARAM(0)) };
+        }
+    }
     if code == HC_ACTION as i32 && keys & KEYS_ALT != 0 && WIN_DOWN.load(Ordering::SeqCst) == 0 {
         let info = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
         let down = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);

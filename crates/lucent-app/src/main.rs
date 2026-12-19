@@ -2010,7 +2010,8 @@ impl App {
     fn sync_keys(&self) {
         // Win + digit opens the apps of the Windows taskbar, which is not there any more: the bar's instead.
         let numbers = self.taskbar.is_some() && TaskbarMode::parse(&self.settings.taskbar_mode) == TaskbarMode::CompletelyHidden;
-        win_key::set_enabled(self.bars.first().map(|b| b.hwnd), self.settings.win_key_menu, numbers, self.settings.alt_tab, self.settings.admin_keys);
+        win_key::set_enabled(self.bars.first().map(|b| b.hwnd), self.settings.win_key_menu, numbers, self.settings.alt_tab, self.settings.screenshot_dock, self.settings.admin_keys);
+        graphics::dxgi_capture::set_screenshots(self.settings.screenshot_dock);
     }
 
     /// Set up or remove the administrator key helper. Windows' prompt: off this thread; `admin:keys` carries the answer.
@@ -2316,7 +2317,7 @@ impl App {
         if self.settings_save.is_some() {
             self.save_settings();
         }
-        win_key::set_enabled(None, false, false, false, false);
+        win_key::set_enabled(None, false, false, false, false, false);
         self.switcher = None;
         self.island = None;
         self.pinned.clear();
@@ -3736,7 +3737,7 @@ impl App {
             }
             self.set_admin_keys(new.admin_keys, false);
         }
-        if (new.win_key_menu, new.alt_tab) != (old.win_key_menu, old.alt_tab) {
+        if (new.win_key_menu, new.alt_tab, new.screenshot_dock) != (old.win_key_menu, old.alt_tab, old.screenshot_dock) {
             self.sync_keys();
             if !new.alt_tab {
                 self.switcher = None;
@@ -4422,7 +4423,7 @@ impl ApplicationHandler<UserEvent> for App {
                 match failed {
                     None if on == self.settings.admin_keys => {
                         // The same keys, another helper: started again.
-                        win_key::set_enabled(None, false, false, false, false);
+                        win_key::set_enabled(None, false, false, false, false, false);
                         self.sync_keys();
                     }
                     Some(e) if on => {
