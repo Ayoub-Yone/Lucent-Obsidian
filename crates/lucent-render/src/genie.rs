@@ -227,9 +227,13 @@ impl GenieSurface {
             wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 self.surface.configure(&self.gpu.device, &self.config);
+                let _ = self.gpu.device.poll(wgpu::PollType::Poll);
                 return false;
             }
-            _ => return false,
+            _ => {
+                let _ = self.gpu.device.poll(wgpu::PollType::Poll);
+                return false;
+            }
         };
         let u = GenieU { size_alpha: [self.config.width as f32, self.config.height as f32, alpha.clamp(0.0, 1.0), 0.0], rows: *rows };
         self.gpu.queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&u));
@@ -258,9 +262,17 @@ impl GenieSurface {
         let presented = started.elapsed().as_secs_f32() * 1e3;
         if wait {
             let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        } else {
+            let _ = self.gpu.device.poll(wgpu::PollType::Poll);
         }
         perf(&format!("genie gpu acquire={submitted:.2}ms submit={:.2}ms present={:.2}ms wait={}", before_present - submitted, presented - before_present, wait));
         true
+    }
+}
+
+impl Drop for GenieSurface {
+    fn drop(&mut self) {
+        let _ = self.gpu.device.poll(wgpu::PollType::Poll);
     }
 }
 

@@ -1150,7 +1150,7 @@ fn build() -> Table {
     );
     b.row(K("settings.altTab"), Some("settings.altTabHint"), toggle!(alt_tab));
     b.row(K("settings.altTabHover"), None, toggle!(alt_tab_hover)).show = |s| s.alt_tab;
-    b.row(K("settings.adminKeys"), Some("settings.adminKeysHint"), toggle!(admin_keys)).show = |s| s.alt_tab || s.win_key_menu;
+    b.row(K("settings.adminKeys"), Some("settings.adminKeysHint"), toggle!(admin_keys)).show = |s| s.alt_tab || s.win_key_menu || s.win_key_search;
     b.row(K("settings.searchHotkey"), Some("settings.searchHotkeyHint"), toggle!(search_hotkey));
     b.row(K("settings.winKeyOpensSearch"), Some("settings.winKeyOpensSearchHint"), toggle!(win_key_opens_search));
 

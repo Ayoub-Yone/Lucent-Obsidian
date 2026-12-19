@@ -560,8 +560,8 @@ fn write_clipboard(content: &Content) -> Result<(), String> {
             let _ = set_data(format_id(w!("PNG")), png);
         }
     }
-    drop(guard);
     OWN_SEQ.store(unsafe { GetClipboardSequenceNumber() }, Ordering::SeqCst);
+    drop(guard);
     Ok(())
 }
 
@@ -585,21 +585,23 @@ pub fn copy_files(paths: &[String]) -> Result<(), String> {
     let guard = open_clipboard(owner)?;
     unsafe { EmptyClipboard() }.map_err(|e| e.to_string())?;
     set_data(CF_HDROP, &hdrop_bytes(paths))?;
-    drop(guard);
     OWN_SEQ.store(unsafe { GetClipboardSequenceNumber() }, Ordering::SeqCst);
+    drop(guard);
     Ok(())
 }
 
 /// A text of the shelf: its file, and the text itself for apps that paste text.
 pub fn copy_file_and_text(path: &str, text: &str) -> Result<(), String> {
+    const CF_HDROP: u32 = 15;
     const CF_UNICODETEXT: u32 = 13;
-    copy_files(&[path.to_string()])?;
     let owner = HWND(LISTENER.load(Ordering::SeqCst) as *mut core::ffi::c_void);
     let guard = open_clipboard(owner)?;
+    unsafe { EmptyClipboard() }.map_err(|e| e.to_string())?;
+    set_data(CF_HDROP, &hdrop_bytes(&[path.to_string()]))?;
     let bytes: Vec<u8> = text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
     set_data(CF_UNICODETEXT, &bytes)?;
-    drop(guard);
     OWN_SEQ.store(unsafe { GetClipboardSequenceNumber() }, Ordering::SeqCst);
+    drop(guard);
     Ok(())
 }
 
@@ -611,8 +613,8 @@ pub fn copy_text(text: &str) -> Result<(), String> {
     unsafe { EmptyClipboard() }.map_err(|e| e.to_string())?;
     let bytes: Vec<u8> = text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
     set_data(CF_UNICODETEXT, &bytes)?;
-    drop(guard);
     OWN_SEQ.store(unsafe { GetClipboardSequenceNumber() }, Ordering::SeqCst);
+    drop(guard);
     Ok(())
 }
 

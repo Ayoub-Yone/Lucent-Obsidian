@@ -456,7 +456,8 @@ async fn fetch_cli_json(ctx: &Ctx, p: &'static accounts::AiProvider, args: &'sta
     let Some(exe) = accounts::find_cli(p.id) else {
         return Ok(Outcome::Unconfigured(format!("Install the official {} CLI and sign in with it", p.name)));
     };
-    let (ok, out) = tokio::task::spawn_blocking(move || accounts::run_cli(&exe, args, Duration::from_secs(90)))
+    // Keep inner CLI timeout inside refresh_impl's 45 s timeout so slow CLIs are killed instead of leaked.
+    let (ok, out) = tokio::task::spawn_blocking(move || accounts::run_cli(&exe, args, Duration::from_secs(40)))
         .await
         .map_err(|e| e.to_string())??;
     let json: Option<Value> = serde_json::from_slice(&out).ok();
@@ -662,7 +663,7 @@ async fn fetch_datafast(ctx: &Ctx) -> R<Outcome> {
         let Some(ts) = row.get("timestamp").and_then(|t| t.as_str()) else { continue };
         let day = DateTime::parse_from_rfc3339(ts)
             .map(|d| d.date_naive())
-            .or_else(|_| NaiveDate::parse_from_str(&ts[..10.min(ts.len())], "%Y-%m-%d"));
+            .or_else(|_| NaiveDate::parse_from_str(ts.get(..10).unwrap_or(ts), "%Y-%m-%d"));
         if let Ok(day) = day {
             let age = (today - day).num_days();
             if (0..60).contains(&age) {
@@ -972,7 +973,10 @@ async fn fetch_api_counter(ctx: &Ctx) -> R<Outcome> {
     if url.is_empty() {
         return Ok(Outcome::Unconfigured("Set a JSON endpoint URL for the API counter".into()));
     }
-    if !url.starts_with("https://") && !url.starts_with("http://localhost") && !url.starts_with("http://127.0.0.1") {
+    let parsed = reqwest::Url::parse(&url).map_err(|_| "invalid API counter URL".to_string())?;
+    let host_ok = parsed.scheme() == "https"
+        || (parsed.scheme() == "http" && matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")));
+    if !host_ok {
         return Err("the API counter URL must be https:// (or localhost)".into());
     }
     let mut req = CLIENT.get(&url);

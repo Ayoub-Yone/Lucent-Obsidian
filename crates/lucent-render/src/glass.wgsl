@@ -173,25 +173,28 @@ fn wavePx(x: f32, hp: vec2f) -> f32 {
     }
     let dpr = u_dpr();
     let ph = cu.fx.w;
-    // Mirrored from the centre like an audio waveform: tallest in the middle, spiky crests falling off to the ends.
-    // Smooth |x| (rounded over ~40 px): a plain abs made a sharp kink, a spike, right in the middle.
+    // Smooth |x| (rounded over ~40 px): a plain abs made a sharp kink right in the middle.
     let ax = sqrt(x * x / (dpr * dpr) + 1600.0);
-    // Wide, soft crests (smooth sines, no cusps): a relaxed swell rather than a tight comb.
     let w1 = 0.5 + 0.5 * sin(ax / 30.0 - 2.3 * ph);
     let w2 = 0.5 + 0.5 * sin(ax / 62.0 + 1.1 * ph);
-    let spikes = 0.6 * w1 * w1 + 0.4 * w2;
-    let env = 0.25 + 0.75 * exp(-pow(abs(x) / (0.38 * hp.x), 2.0));
-    let ends = smoothstep(hp.x, hp.x - 1.5 * hp.y, abs(x));
+    let w3 = 0.5 + 0.5 * sin(ax / 19.0 - 3.7 * ph);
+    let spikes = 0.50 * w1 * w1 + 0.35 * w2 + 0.15 * w3 * w3;
+    let env = 0.25 + 0.75 * exp(-pow(abs(x) / max(0.52 * hp.x, 1.0), 2.0));
+    let endLo = max(hp.x - max(1.5 * hp.y, 1.0), 0.0);
+    let endHi = max(hp.x, endLo + 1e-4);
+    let ends = 1.0 - smoothstep(endLo, endHi, abs(x));
     // `amp` is the tallest crest (dock.rs `wave_height` keeps it inside the window).
     return dpr * amp * spikes * env * ends;
 }
 
 // The capsule deformed by the droplet and the music wave. hp = resting half extents.
 fn sdPill(p: vec2f, hp: vec2f, r: f32) -> f32 {
-    let b = dropletPx(p.x) + wavePx(p.x, hp);
+    let drop = dropletPx(p.x);
+    let wave = wavePx(p.x, hp);
     let riding = smoothstep(0.1, 0.9, -u_hoverY());
-    let bc = b * (1.0 - 0.25 * riding);
-    let be = b * 0.32 * riding;
+    // Hover-edge compression applies only to the cursor droplet so the music wave never shrinks or leaks off-screen.
+    let bc = drop * (1.0 - 0.25 * riding) + wave;
+    let be = drop * 0.32 * riding;
     let bTop = select(be, bc, u_edgeDir() > 0.0);
     let bBot = select(bc, be, u_edgeDir() > 0.0);
     let cx = cursorX();
@@ -275,8 +278,11 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
     let rimF = 1.0 - h;
     let bend = pw(rimF, 1.85);
 
+    let waveNorm = clamp(cu.p3.w / 32.0, 0.0, 1.0);
+    let waveSlope = clamp(abs(n.x) * (steep - 1.0) * 1.4, 0.0, 1.0) * waveNorm;
+
     // Rays through the tilted rim bend inward, so the rim shows the desktop further inside.
-    var uv = puv - n * bend * max(u_refract(), 14.0 * dpr * dropW) * (1.0 + 0.35 * prox + 0.5 * dropW) / pill_size;
+    var uv = puv - n * bend * max(u_refract(), 14.0 * dpr * dropW) * (1.0 + 0.35 * prox + 0.45 * waveSlope + 0.5 * dropW) / pill_size;
     let dropC = (cu.blob.xy + hp) / pill_size;
     uv = dropC + (uv - dropC) * (1.0 - 0.07 * dropW * h);
 
@@ -286,9 +292,9 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
     let lens = 0.12 * prox * (1.0 - 0.5 * clamp(length(toC * vec2f(pill_size.x / pill_size.y, 1.0)) * 0.5, 0.0, 1.0));
     uv = lensCenter + toC * (1.0 - lens);
 
-    // Prism rim: R and B pulled apart along the normal, outermost 3px bevel only, none under the droplet.
-    let bevel2 = smoothstep(-mix(3.0, 12.0, dropW) * dpr, 0.0, d);
-    let disp = n * mix(0.0018 * (1.0 - prox), 0.0035, dropW) * bevel2 * vec2f(1.0, pill_size.x / pill_size.y);
+    // Prism rim: R and B pulled apart along the normal, outermost 3px bevel (widened subtly on steep wave crests).
+    let bevel2 = smoothstep(-mix(3.0 + 2.5 * waveSlope, 12.0, dropW) * dpr, 0.0, d);
+    let disp = n * mix((0.0018 + 0.0032 * waveSlope) * (1.0 - prox), 0.0035, dropW) * bevel2 * vec2f(1.0, pill_size.x / pill_size.y);
     let centreSharp = 0.55 * (1.0 - smoothstep(0.4, 0.8, u_lum()));
     let sharpMix = u_clarity() * mix(centreSharp, 1.0, pw(rimF, 0.8));
     var col: vec3f;
@@ -326,16 +332,18 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
     col *= 1.0 - defLine * 0.2 * smoothstep(0.45, 0.95, u_lum()) * step(0.001, u_rim());
     // Layer 2: thick-glass top lip lit from above.
     col = mix(col, hl, pw(rimF, 1.3) * top * (1.0 - fresnel) * 0.34 * u_rim());
-    // Polished sheen over the upper glass.
-    col = mix(col, hl, smoothstep(0.05, 1.0, p.y / hp.y) * (1.0 - fresnel) * 0.11 * u_rim());
+    // Polished sheen over the deformed upper glass.
+    let topY = max(hp.y + select(0.0, 0.6 * wavePx(p.x, hp), u_edgeDir() > 0.0), 1.0);
+    col = mix(col, hl, smoothstep(0.05, 1.0, p.y / topY) * (1.0 - fresnel) * 0.11 * u_rim());
     // Caustic along the bottom inside edge.
     col = mix(col, hl, pw(rimF, 1.6) * bottom * (1.0 - fresnel) * 0.14 * u_rim());
-    // Specular glint gliding along the warped rim with the cursor.
+    // Specular glint gliding along the warped rim with the cursor and grazing music wave crests.
     let centreSide = select(smoothstep(0.0, 0.95, -n.y), top, u_edgeDir() > 0.0);
     let band = smoothstep(-5.0 * dpr, -0.5 * dpr, d) * (1.0 - smoothstep(-0.5 * dpr, 0.6 * dpr, d));
     let glint = u_hoverActive() * exp(-dxc * dxc / (1.44 * sigma() * sigma())) * band;
+    let waveGlint = waveSlope * band * (0.45 + 0.55 * centreSide);
     let glintCol = mix(vec3f(1.0), amb, 0.55 * u_ambientMix());
-    col = mix(col, glintCol, glint * u_rim() * (0.38 * centreSide + 0.10));
+    col = mix(col, glintCol, min(glint * (0.38 * centreSide + 0.10) + waveGlint * 0.24, 1.0) * u_rim());
 
     // Music tint over the whole glass.
     col = mix(col, cu.amb2.rgb, ambLayer(puv, 0.92, 0.34) * u_ambientMix());

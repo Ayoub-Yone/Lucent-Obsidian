@@ -96,6 +96,16 @@ impl Status {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaSessionInfo {
+    pub aumid: String,
+    pub title: String,
+    pub artist: String,
+    pub status: String,
+    pub active: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaState {
@@ -116,6 +126,12 @@ pub struct MediaState {
     pub position_ms: i64,
     pub position_at: i64,
     pub can_seek: bool,
+    /// Playback speed multiplier when not 1.0; omitted at normal speed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playback_rate: Option<f64>,
+    /// All active SMTC sessions for the multi-session switcher (empty when 0–1 sessions).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<MediaSessionInfo>,
 }
 
 struct Request {
@@ -125,6 +141,8 @@ struct Request {
 
 enum Msg {
     Command(Request),
+    Seek(i64, Sender<Result<(), String>>),
+    Select(Option<String>),
     Wake,
     Timeline,
 }
@@ -141,6 +159,12 @@ pub fn send(command: MediaCommand) -> Result<(), String> {
     let (tx, rx) = mpsc::channel();
     sender.send(Msg::Command(Request { command, reply: tx })).map_err(|e| e.to_string())?;
     rx.recv_timeout(Duration::from_secs(5)).map_err(|_| "media command timed out".to_string())?
+}
+
+/// Pin a specific media session by its SMTC AUMID (or `None` to return to automatic selection).
+pub fn select_session(aumid: Option<String>) -> Result<(), String> {
+    let sender = SENDER.get().ok_or("media service not running")?.lock().clone();
+    sender.send(Msg::Select(aumid)).map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -193,7 +217,7 @@ pub fn acknowledged(command: MediaCommand, before: &Observed, after: &Observed) 
         MediaCommand::TogglePlayPause => after.status != before.status,
         MediaCommand::Pause => after.status != Status::Playing,
         MediaCommand::Play => after.status == Status::Playing,
-        MediaCommand::Next | MediaCommand::Previous => after != before,
+        MediaCommand::Next | MediaCommand::Previous => after.track != before.track || after.status != before.status || after.position < before.position,
     }
 }
 
@@ -239,6 +263,150 @@ pub fn resolve_metadata(
     match held {
         Some((t, a, al)) => (t.to_string(), a.to_string(), al.to_string()),
         None => (String::new(), artist.to_string(), album.to_string()),
+    }
+}
+
+/// Raw SMTC timeline fields in milliseconds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RawTimeline {
+    pub duration_ms: i64,
+    pub position_ms: i64,
+    pub updated_ms: i64,
+}
+
+/// Anchors SMTC timeline snapshots across pause/resume, track changes, rate changes, and missing `LastUpdatedTime`.
+#[derive(Debug, Clone, Default)]
+pub struct TimelineTracker {
+    track_key: String,
+    status: Status,
+    rate: f64,
+    raw_dur_ms: i64,
+    raw_pos_ms: i64,
+    raw_updated_ms: i64,
+    anchor_pos_ms: i64,
+    anchor_at_ms: i64,
+    waiting_fresh: bool,
+    initialized: bool,
+}
+
+impl TimelineTracker {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Returns `(duration_ms, position_ms, position_at)` safe for live clock extrapolation.
+    pub fn resolve(&mut self, track_key: &str, status: Status, rate: f64, raw: Option<RawTimeline>, now_ms: i64) -> (i64, i64, i64) {
+        let Some(raw) = raw else {
+            self.reset();
+            return (0, 0, 0);
+        };
+        let rate = if rate.is_finite() && rate > 0.0 { rate } else { 1.0 };
+        let playing = status == Status::Playing;
+        let clamp_pos = |p: i64, dur: i64| if dur > 0 { p.clamp(0, dur) } else { p.max(0) };
+        let extrapolate = |pos: i64, at: i64, r: f64, dur: i64| -> i64 {
+            if at > 0 {
+                let elapsed = (((now_ms - at).max(0) as f64) * r).round() as i64;
+                clamp_pos(pos.saturating_add(elapsed), dur)
+            } else {
+                clamp_pos(pos, dur)
+            }
+        };
+
+        if raw.duration_ms <= 0 && raw.position_ms <= 0 && raw.updated_ms <= 0 {
+            self.initialized = true;
+            self.waiting_fresh = false;
+            self.track_key = track_key.to_string();
+            self.status = status;
+            self.rate = rate;
+            self.raw_dur_ms = 0;
+            self.raw_pos_ms = 0;
+            self.raw_updated_ms = 0;
+            self.anchor_pos_ms = 0;
+            self.anchor_at_ms = 0;
+            return (0, 0, 0);
+        }
+
+        let raw_dur = raw.duration_ms.max(0);
+        let raw_pos = clamp_pos(raw.position_ms, raw_dur);
+        let raw_upd = raw.updated_ms.max(0);
+        let fresh_anchor = |pos: i64, upd: i64| -> (i64, i64) {
+            if !playing {
+                (pos, 0)
+            } else if upd > 0 {
+                (pos, upd.min(now_ms))
+            } else {
+                (pos, now_ms)
+            }
+        };
+
+        if !self.initialized {
+            self.initialized = true;
+            self.waiting_fresh = false;
+            self.track_key = track_key.to_string();
+            self.status = status;
+            self.rate = rate;
+            self.raw_dur_ms = raw_dur;
+            self.raw_pos_ms = raw_pos;
+            self.raw_updated_ms = raw_upd;
+            let (ap, at) = fresh_anchor(raw_pos, raw_upd);
+            self.anchor_pos_ms = ap;
+            self.anchor_at_ms = at;
+            return (raw_dur, ap, at);
+        }
+
+        let track_changed = self.track_key != track_key;
+        let timeline_fresh = raw_upd != self.raw_updated_ms || raw_pos != self.raw_pos_ms || raw_dur != self.raw_dur_ms;
+
+        if track_changed {
+            self.track_key = track_key.to_string();
+            self.status = status;
+            self.rate = rate;
+            if timeline_fresh {
+                self.waiting_fresh = false;
+                self.raw_dur_ms = raw_dur;
+                self.raw_pos_ms = raw_pos;
+                self.raw_updated_ms = raw_upd;
+                let (ap, at) = fresh_anchor(raw_pos, raw_upd);
+                self.anchor_pos_ms = ap;
+                self.anchor_at_ms = at;
+                return (raw_dur, ap, at);
+            }
+            // MediaProperties arrived before TimelineProperties: start from 0 instead of leaking the previous track's clock.
+            self.waiting_fresh = true;
+            self.anchor_pos_ms = 0;
+            self.anchor_at_ms = if playing { now_ms } else { 0 };
+            return (0, self.anchor_pos_ms, self.anchor_at_ms);
+        }
+
+        if timeline_fresh {
+            self.waiting_fresh = false;
+            self.raw_dur_ms = raw_dur;
+            self.raw_pos_ms = raw_pos;
+            self.raw_updated_ms = raw_upd;
+            self.status = status;
+            self.rate = rate;
+            let (ap, at) = fresh_anchor(raw_pos, raw_upd);
+            self.anchor_pos_ms = ap;
+            self.anchor_at_ms = at;
+            return (raw_dur, ap, at);
+        }
+
+        let out_dur = if self.waiting_fresh { 0 } else { raw_dur };
+        let was_playing = self.status == Status::Playing;
+        if was_playing && !playing {
+            // Paused without a fresh Position report: freeze at the extrapolated position.
+            self.anchor_pos_ms = extrapolate(self.anchor_pos_ms, self.anchor_at_ms, self.rate, out_dur);
+            self.anchor_at_ms = 0;
+        } else if !was_playing && playing {
+            // Resumed without a fresh LastUpdatedTime: continue from the paused position.
+            self.anchor_at_ms = now_ms;
+        } else if playing && (rate - self.rate).abs() > 1e-4 && self.anchor_at_ms > 0 {
+            self.anchor_pos_ms = extrapolate(self.anchor_pos_ms, self.anchor_at_ms, self.rate, out_dur);
+            self.anchor_at_ms = now_ms;
+        }
+        self.status = status;
+        self.rate = rate;
+        (out_dur, self.anchor_pos_ms, self.anchor_at_ms)
     }
 }
 
@@ -330,9 +498,18 @@ pub fn sessions(manager: &GlobalSystemMediaTransportControlsSessionManager) -> V
     sessions
 }
 
-fn choose_session(manager: &GlobalSystemMediaTransportControlsSessionManager) -> Option<(GlobalSystemMediaTransportControlsSession, String)> {
+fn choose_session(
+    manager: &GlobalSystemMediaTransportControlsSessionManager,
+    pinned: Option<&str>,
+) -> Option<(GlobalSystemMediaTransportControlsSession, String)> {
     let current = manager.GetCurrentSession().ok().map(|s| session_aumid(&s));
     let mut sessions = sessions(manager);
+    if let Some(pin) = pinned {
+        if let Some(idx) = sessions.iter().position(|s| session_aumid(s).eq_ignore_ascii_case(pin)) {
+            let aumid = session_aumid(&sessions[idx]);
+            return Some((sessions.swap_remove(idx), aumid));
+        }
+    }
     let several = sessions.len() > 1;
     let candidates: Vec<Candidate> = sessions
         .iter()
@@ -347,6 +524,28 @@ fn choose_session(manager: &GlobalSystemMediaTransportControlsSessionManager) ->
     let index = pick_session(&candidates)?;
     let aumid = candidates[index].aumid.clone();
     Some((sessions.swap_remove(index), aumid))
+}
+
+fn list_sessions_info(manager: &GlobalSystemMediaTransportControlsSessionManager, active_aumid: &str) -> Vec<MediaSessionInfo> {
+    let all = sessions(manager);
+    if all.len() <= 1 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(all.len());
+    for s in all {
+        let aumid = session_aumid(&s);
+        if aumid.is_empty() || out.iter().any(|x: &MediaSessionInfo| x.aumid.eq_ignore_ascii_case(&aumid)) {
+            continue;
+        }
+        let (title, artist) = s
+            .TryGetMediaPropertiesAsync()
+            .and_then(|op| op.join())
+            .map(|p| (p.Title().map(|t| t.to_string()).unwrap_or_default(), p.Artist().map(|a| a.to_string()).unwrap_or_default()))
+            .unwrap_or_default();
+        let active = aumid.eq_ignore_ascii_case(active_aumid);
+        out.push(MediaSessionInfo { aumid, title, artist, status: session_status(&s).name().to_string(), active });
+    }
+    if out.len() <= 1 { Vec::new() } else { out }
 }
 
 fn read_thumbnail(session: &GlobalSystemMediaTransportControlsSession) -> Option<String> {
@@ -431,8 +630,10 @@ struct HeldMetadata {
 struct Poller {
     cover: Option<Cover>,
     held: Option<HeldMetadata>,
+    timeline: TimelineTracker,
     idle_polls: u32,
     windowed: Option<MediaState>,
+    pinned_aumid: Option<String>,
 }
 
 impl Poller {
@@ -484,22 +685,40 @@ impl Poller {
     }
 
     fn snapshot(&mut self, manager: &GlobalSystemMediaTransportControlsSessionManager) -> MediaState {
-        let Some((session, aumid)) = choose_session(manager) else {
+        let Some((session, aumid)) = choose_session(manager, self.pinned_aumid.as_deref()) else {
             self.cover = None;
+            self.pinned_aumid = None;
+            self.timeline.reset();
             return self.window_only_state();
         };
+        if self.pinned_aumid.as_deref().is_some_and(|p| !p.eq_ignore_ascii_case(&aumid)) {
+            // Pinned session closed: fall back to automatic selection.
+            self.pinned_aumid = None;
+        }
         self.idle_polls = 0;
         self.windowed = None;
 
-        let mut state = MediaState { available: true, is_liner: liner::is_liner_aumid(&aumid), source_app: aumid, ..Default::default() };
+        let sessions_info = list_sessions_info(manager, &aumid);
+        let mut state = MediaState { available: true, is_liner: liner::is_liner_aumid(&aumid), source_app: aumid, sessions: sessions_info, ..Default::default() };
         if let Ok(props) = session.TryGetMediaPropertiesAsync().and_then(|op| op.join()) {
             state.title = props.Title().map(|s| s.to_string()).unwrap_or_default();
             state.artist = props.Artist().map(|s| s.to_string()).unwrap_or_default();
             state.album = props.AlbumTitle().map(|s| s.to_string()).unwrap_or_default();
         }
+        let mut status = Status::Unknown;
+        let mut rate = 1.0f64;
         if let Ok(info) = session.GetPlaybackInfo() {
-            if let Ok(status) = info.PlaybackStatus() {
-                state.status = Status::from_winrt(status).name().to_string();
+            if let Ok(st) = info.PlaybackStatus() {
+                status = Status::from_winrt(st);
+                state.status = status.name().to_string();
+            }
+            if let Ok(r) = info.PlaybackRate().and_then(|r| r.Value()) {
+                if r.is_finite() && r > 0.0 {
+                    rate = (r * 1000.0).round() / 1000.0;
+                    if (rate - 1.0).abs() > 0.001 {
+                        state.playback_rate = Some(rate);
+                    }
+                }
             }
             if let Ok(controls) = info.Controls() {
                 state.can_next = controls.IsNextEnabled().unwrap_or(false);
@@ -507,15 +726,6 @@ impl Poller {
                 state.can_seek = controls.IsPlaybackPositionEnabled().unwrap_or(false);
             }
         }
-        if let Ok(timeline) = session.GetTimelineProperties() {
-            let start = timeline.StartTime().map(|t| t.Duration).unwrap_or(0);
-            let end = timeline.EndTime().map(|t| t.Duration).unwrap_or(0);
-            let position = timeline.Position().map(|t| t.Duration).unwrap_or(0);
-            state.duration_ms = ((end - start) / 10_000).max(0);
-            state.position_ms = ((position - start) / 10_000).clamp(0, state.duration_ms);
-            state.position_at = timeline.LastUpdatedTime().map(|t| unix_ms(t.UniversalTime)).unwrap_or(0);
-        }
-        state.can_seek &= state.duration_ms > 0;
 
         if state.is_liner {
             // Media keys reach Liner even when its session does not advertise the controls.
@@ -544,23 +754,49 @@ impl Poller {
             }
         }
 
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let raw_timeline = session.GetTimelineProperties().ok().map(|timeline| {
+            let start = timeline.StartTime().map(|t| t.Duration).unwrap_or(0);
+            let end = timeline.EndTime().map(|t| t.Duration).unwrap_or(0);
+            let position = timeline.Position().map(|t| t.Duration).unwrap_or(0);
+            RawTimeline {
+                duration_ms: ((end - start) / 10_000).max(0),
+                position_ms: ((position - start) / 10_000).max(0),
+                updated_ms: timeline.LastUpdatedTime().map(|t| unix_ms(t.UniversalTime)).unwrap_or(0),
+            }
+        });
+        let track_key = format!("{}|{}|{}", state.source_app, state.title, state.artist);
+        let (dur_ms, pos_ms, pos_at) = self.timeline.resolve(&track_key, status, rate, raw_timeline, now_ms);
+        state.duration_ms = dur_ms;
+        state.position_ms = pos_ms;
+        state.position_at = pos_at;
+        state.can_seek &= state.duration_ms > 0;
+
         state.thumbnail = self.cover_for(&session, &state);
         state
     }
 }
 
-/// WinRT `DateTime` (100 ns ticks since 1601) -> Unix milliseconds.
+const WINRT_UNIX_EPOCH: i64 = 116_444_736_000_000_000;
+
+/// WinRT `DateTime` (100 ns ticks since 1601) -> Unix milliseconds, or 0 when unset.
 fn unix_ms(universal_time: i64) -> i64 {
-    (universal_time - 116_444_736_000_000_000) / 10_000
+    if universal_time <= WINRT_UNIX_EPOCH {
+        return 0;
+    }
+    (universal_time - WINRT_UNIX_EPOCH) / 10_000
 }
 
-/// Seek bar click: move the presented session to `position_ms`.
+/// Seek bar click: move the presented session to `position_ms` on the `lucent-media` MTA worker.
 pub fn seek(position_ms: i64) -> Result<(), String> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
-    let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().and_then(|op| op.join()).map_err(|e| e.to_string())?;
-    let (session, _) = choose_session(&manager).ok_or("nothing is playing")?;
+    let sender = SENDER.get().ok_or("media service not running")?.lock().clone();
+    let (tx, rx) = mpsc::channel();
+    sender.send(Msg::Seek(position_ms, tx)).map_err(|e| e.to_string())?;
+    rx.recv_timeout(Duration::from_secs(5)).map_err(|_| "media seek timed out".to_string())?
+}
+
+fn execute_seek(manager: &GlobalSystemMediaTransportControlsSessionManager, pinned: Option<&str>, position_ms: i64) -> Result<(), String> {
+    let (session, _) = choose_session(manager, pinned).ok_or("nothing is playing")?;
     let start = session.GetTimelineProperties().and_then(|t| t.StartTime()).map(|t| t.Duration).unwrap_or(0);
     let accepted = session
         .TryChangePlaybackPositionAsync(start + position_ms.max(0) * 10_000)
@@ -582,8 +818,8 @@ pub fn try_transport(session: &GlobalSystemMediaTransportControlsSession, comman
     .unwrap_or(false)
 }
 
-fn execute(manager: &GlobalSystemMediaTransportControlsSessionManager, command: MediaCommand) -> Result<(), String> {
-    let Some((session, aumid)) = choose_session(manager) else {
+fn execute(manager: &GlobalSystemMediaTransportControlsSessionManager, pinned: Option<&str>, command: MediaCommand) -> Result<(), String> {
+    let Some((session, aumid)) = choose_session(manager, pinned) else {
         // No session: a running Liner still answers hardware media keys.
         if liner::windows().is_empty() {
             return Err("nothing is playing".into());
@@ -766,13 +1002,29 @@ fn run(app: Sink, rx: Receiver<Msg>, wake: WakeSink) {
             let mut handle = |msg: Msg| match msg {
                 Msg::Command(request) => {
                     let result = match &manager {
-                        Some(m) => execute(m, request.command),
+                        Some(m) => execute(m, poller.pinned_aumid.as_deref(), request.command),
                         None => Err("media service unavailable".into()),
                     };
                     if result.is_ok() {
                         quick_recheck = true;
                     }
                     let _ = request.reply.send(result);
+                }
+                Msg::Seek(ms, reply) => {
+                    let result = match &manager {
+                        Some(m) => execute_seek(m, poller.pinned_aumid.as_deref(), ms),
+                        None => Err("media service unavailable".into()),
+                    };
+                    if result.is_ok() {
+                        quick_recheck = true;
+                    }
+                    let _ = reply.send(result);
+                }
+                Msg::Select(aumid) => {
+                    poller.pinned_aumid = aumid.filter(|s| !s.trim().is_empty());
+                    poller.cover = None;
+                    controls_changed = true;
+                    quick_recheck = true;
                 }
                 Msg::Wake => controls_changed = true,
                 Msg::Timeline => {}
@@ -918,6 +1170,49 @@ mod tests {
     fn winrt_time_converts_to_unix_ms() {
         // 2026-01-01T00:00:00Z
         assert_eq!(unix_ms(134_116_992_000_000_000), 1_767_225_600_000);
+        assert_eq!(unix_ms(0), 0);
+        assert_eq!(unix_ms(WINRT_UNIX_EPOCH), 0);
+    }
+
+    #[test]
+    fn timeline_tracker_handles_pause_resume_without_fresh_update() {
+        let mut tt = TimelineTracker::default();
+        let raw = Some(RawTimeline { duration_ms: 180_000, position_ms: 30_000, updated_ms: 100_000 });
+        assert_eq!(tt.resolve("s|a|b", Status::Playing, 1.0, raw, 100_000), (180_000, 30_000, 100_000));
+        // Still playing 5 s later with unchanged SMTC snapshot: anchor stays identical (no event spam).
+        assert_eq!(tt.resolve("s|a|b", Status::Playing, 1.0, raw, 105_000), (180_000, 30_000, 100_000));
+        // Paused at t=105 s without a fresh Position report: freezes at 35 s.
+        assert_eq!(tt.resolve("s|a|b", Status::Paused, 1.0, raw, 105_000), (180_000, 35_000, 0));
+        // Resumed 20 s later at t=125 s with the same stale LastUpdatedTime: continues from 35 s, not 55 s.
+        assert_eq!(tt.resolve("s|a|b", Status::Playing, 1.0, raw, 125_000), (180_000, 35_000, 125_000));
+        // Player later sends an authoritative update: snaps to it.
+        let fresh = Some(RawTimeline { duration_ms: 180_000, position_ms: 36_200, updated_ms: 126_200 });
+        assert_eq!(tt.resolve("s|a|b", Status::Playing, 1.0, fresh, 126_210), (180_000, 36_200, 126_200));
+    }
+
+    #[test]
+    fn timeline_tracker_handles_stale_track_change_and_missing_updated_time() {
+        let mut tt = TimelineTracker::default();
+        let t1 = Some(RawTimeline { duration_ms: 240_000, position_ms: 235_000, updated_ms: 500_000 });
+        assert_eq!(tt.resolve("s|Track1|A", Status::Playing, 1.0, t1, 505_000), (240_000, 235_000, 500_000));
+        // Track2 metadata arrives before TimelineProperties updates: reset to 0 instead of leaking Track1's clock.
+        assert_eq!(tt.resolve("s|Track2|A", Status::Playing, 1.0, t1, 506_000), (0, 0, 506_000));
+        // Track2's real timeline arrives with LastUpdatedTime == 0: anchor at now_ms.
+        let t2 = Some(RawTimeline { duration_ms: 180_000, position_ms: 1_200, updated_ms: 0 });
+        assert_eq!(tt.resolve("s|Track2|A", Status::Playing, 1.0, t2, 507_000), (180_000, 1_200, 507_000));
+        // Still playing 2 s later: keeps the synthesized anchor.
+        assert_eq!(tt.resolve("s|Track2|A", Status::Playing, 1.0, t2, 509_000), (180_000, 1_200, 507_000));
+    }
+
+    #[test]
+    fn timeline_tracker_reanchors_on_playback_rate_change() {
+        let mut tt = TimelineTracker::default();
+        let raw = Some(RawTimeline { duration_ms: 120_000, position_ms: 10_000, updated_ms: 1_000 });
+        assert_eq!(tt.resolve("s|a|b", Status::Playing, 1.0, raw, 1_000), (120_000, 10_000, 1_000));
+        // After 4 s at 1.0x -> 14 s, switch to 1.5x.
+        assert_eq!(tt.resolve("s|a|b", Status::Playing, 1.5, raw, 5_000), (120_000, 14_000, 5_000));
+        // After 2 s at 1.5x -> pause freezes at 17 s.
+        assert_eq!(tt.resolve("s|a|b", Status::Paused, 1.5, raw, 7_000), (120_000, 17_000, 0));
     }
 
     #[test]
@@ -972,6 +1267,8 @@ mod tests {
         assert!(acknowledged(MediaCommand::Next, &playing, &obs(Status::Playing, "c|d", 10)));
         assert!(acknowledged(MediaCommand::Previous, &playing, &obs(Status::Playing, "a|b", 0)));
         assert!(!acknowledged(MediaCommand::Next, &playing, &playing));
+        // Forward progress alone is not a skip acknowledgement.
+        assert!(!acknowledged(MediaCommand::Next, &playing, &obs(Status::Playing, "a|b", 12)));
     }
 
     #[test]

@@ -120,17 +120,19 @@ impl Folder {
         self.save(ui, c);
     }
 
-    /// Installed apps for the add list: the search results for the query, else every indexed app (A–Z).
-    fn candidates(&self, cx: &Cx) -> Vec<App> {
+    /// Installed apps for the add list: `None` while loading, `Some(vec)` once results for the current query arrive.
+    fn candidates(&self, cx: &Cx) -> Option<Vec<App>> {
         let hit = |h: &Value| App { name: text(h, "name").into(), path: text(h, "path").into() };
         if self.query.trim().is_empty() {
-            return cx.data.get("apps:all").as_array().map_or(&[][..], Vec::as_slice).iter().map(hit).filter(|a| !a.path.is_empty()).collect();
+            let arr = cx.data.get("apps:all").as_array()?;
+            return Some(arr.iter().map(hit).filter(|a| !a.path.is_empty()).collect());
         }
         let r = cx.data.get("search");
         if text(r, "query") != self.query {
-            return Vec::new();
+            return None;
         }
-        r.get("hits").and_then(Value::as_array).map_or(&[][..], Vec::as_slice).iter().map(hit).filter(|a| !a.path.is_empty()).collect()
+        let arr = r.get("hits").and_then(Value::as_array)?;
+        Some(arr.iter().map(hit).filter(|a| !a.path.is_empty()).collect())
     }
 
     fn keys(&mut self, ui: &mut Ui) {
@@ -195,9 +197,12 @@ impl Folder {
         self.keys(ui);
         ui.text_field([r[0], y, r[2], 32.0], &self.query, s(cx.lang, "Rechercher une app", "Search apps"), Some(&mut self.caret), 12.5);
         let y = y + 40.0;
-        let apps = self.candidates(cx);
-        if apps.is_empty() {
+        let Some(apps) = self.candidates(cx) else {
             ui.label(cx.t("common.loading"), 12.0, 400, r[0], r[2], y + 30.0, Align::Center, cx.theme.muted);
+            return 40.0 + 60.0;
+        };
+        if apps.is_empty() {
+            ui.label(s(cx.lang, "Aucun résultat", "No matches"), 12.0, 400, r[0], r[2], y + 30.0, Align::Center, cx.theme.muted);
             return 40.0 + 60.0;
         }
         let content = apps.len() as f32 * ROW;

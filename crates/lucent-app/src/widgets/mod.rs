@@ -483,6 +483,8 @@ pub struct Widgets {
     /// The live glass behind the open card (set by main.rs), and that card as drawn last frame (rect, opacity).
     pub glass: ui::CardGlass,
     pub card: Option<([f32; 4], f32)>,
+    /// Max height the dock window can grow to on this monitor (CSS px).
+    pub max_window_h: Option<f32>,
 }
 
 /// The Start menu: the last instance of every dock, never on the strip; its anchor is the Start button.
@@ -493,7 +495,7 @@ impl Widgets {
         let (mut items, mut inst): (Vec<Item>, Vec<Box<dyn DockWidget>>) = items.into_iter().filter(|i| i.widget != "apps").filter_map(|i| make(&i.widget).map(|w| (i, w))).unzip();
         items.push(Item { instance: MENU.into(), widget: MENU.into(), span: Span::Auto });
         inst.push(start::make());
-        Widgets { tile_clip: None, widths: vec![0.0; items.len()], tiles: vec![[0.0; 4]; items.len()], items, inst, data: Data::default(), input: Input::default(), flyout: None, want_icons: Vec::new(), want_pictures: Vec::new(), side: false, glass: ui::CardGlass::default(), card: None, pending: Vec::new() }
+        Widgets { tile_clip: None, widths: vec![0.0; items.len()], tiles: vec![[0.0; 4]; items.len()], items, inst, data: Data::default(), input: Input::default(), flyout: None, want_icons: Vec::new(), want_pictures: Vec::new(), side: false, glass: ui::CardGlass::default(), card: None, max_window_h: None, pending: Vec::new() }
     }
 
     /// A new layout from the picker: instances that stay are kept (a running Pomodoro keeps running), the others
@@ -789,18 +791,31 @@ impl Widgets {
         } else {
             [anchor[0], anchor[1] - FLYOUT_GAP - 200.0]
         };
+        let max_h = match (cx.settings.side(), self.max_window_h) {
+            (false, Some(max_win_h)) => {
+                let avail = if below {
+                    max_win_h - (anchor[1] + anchor[3]) - FLYOUT_GAP - EDGE
+                } else {
+                    max_win_h - (window.1 - anchor[1]) - FLYOUT_GAP - EDGE
+                };
+                avail.clamp(120.0, FLYOUT_MAX_H)
+            }
+            _ => FLYOUT_MAX_H,
+        };
         let s = out.painter.s;
         let mut sub = crate::ui::paint::Painter::new(s, window);
+        // Defer window-edge clamping until after shifting from `origin` to `card`.
+        sub.window = [-1.0e6, -1.0e6, 1.0e6, 1.0e6];
         let input_ok = !closing && alpha > 0.5;
         let used = {
             let mut sink = Vec::new();
             let acts = if input_ok { &mut out.acts } else { &mut sink };
-            let content = [origin[0] + FLYOUT_PAD, origin[1] + FLYOUT_PAD, w - 2.0 * FLYOUT_PAD, FLYOUT_MAX_H - 2.0 * FLYOUT_PAD];
+            let content = [origin[0] + FLYOUT_PAD, origin[1] + FLYOUT_PAD, w - 2.0 * FLYOUT_PAD, max_h - 2.0 * FLYOUT_PAD];
             let inst = &mut self.inst[i];
             let input = &mut self.input;
             let want = &mut self.want_icons;
             let want_pics = &mut self.want_pictures;
-            let (h, moving, close, wake) = sub.clipped([origin[0], origin[1], w, FLYOUT_MAX_H], |p| {
+            let (h, moving, close, wake) = sub.clipped([origin[0], origin[1], w, max_h], |p| {
                 // While sliding, the new content fades in over the first 60 %.
                 let fade = slide.map_or(1.0, |(_, t)| (t / 0.6).min(1.0));
                 let mut ui = Ui::new(p, m, input, acts, &c, alpha * fade);
@@ -819,7 +834,7 @@ impl Widgets {
             }
             h
         };
-        let h = (used + 2.0 * FLYOUT_PAD).min(FLYOUT_MAX_H);
+        let h = (used + 2.0 * FLYOUT_PAD).min(max_h);
         let placed = place_flyout(anchor, w, h, window.0, below);
         let rise = (1.0 - alpha) * if below { -6.0 } else { 6.0 };
         // The card: its own place, or on its way there from the neighbour's card (ease-out cubic, size morphs too).
@@ -833,6 +848,7 @@ impl Widgets {
         // The content rides centred in the card, cut to it while the card is narrower.
         let cx0 = card[0] + (card[2] - w) / 2.0;
         let (dx, dy) = ((cx0 - origin[0]) * s, (card[1] - origin[1]) * s);
+        let win = [0.0, 0.0, window.0 * s, window.1 * s];
         let cut = [card[0] * s, card[1] * s, (card[0] + card[2]) * s, (card[1] + card[3]) * s];
         let clip = |r: &mut [f32; 4]| {
             if slide.is_some() {
@@ -841,6 +857,10 @@ impl Widgets {
                 r[2] = r[2].min(cut[2]);
                 r[3] = r[3].min(cut[3]);
             }
+            r[0] = r[0].max(win[0]);
+            r[1] = r[1].max(win[1]);
+            r[2] = r[2].min(win[2]);
+            r[3] = r[3].min(win[3]);
         };
         let shift = |r: &mut [f32; 4]| {
             r[0] += dx;
@@ -898,11 +918,20 @@ impl Widgets {
     }
 }
 
+/// One lyric line handed to the dock to draw outside the bar.
+#[derive(Clone, Debug)]
+pub struct DockLyric {
+    pub center: f32,
+    pub text: String,
+    pub progress: f32,
+    pub playing: bool,
+}
+
 /// What a frame of widgets writes into.
 pub struct Frame<'p> {
     pub painter: &'p mut crate::ui::paint::Painter,
     pub acts: Vec<Act>,
-    pub lyric: Option<(f32, String)>,
+    pub lyric: Option<DockLyric>,
     pub moving: bool,
     pub wake: Option<f32>,
 }

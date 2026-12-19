@@ -1029,7 +1029,7 @@ struct Target {
     candidates: Vec<String>,
 }
 
-fn open_target(t: &Target) -> Result<Outcome, String> {
+fn open_target(id: &str, t: &Target) -> Result<Outcome, String> {
     if t.pids.is_empty() {
         return Err("this app is no longer running".into());
     }
@@ -1039,7 +1039,11 @@ fn open_target(t: &Target) -> Result<Outcome, String> {
         return Ok(Outcome::Focused);
     }
     let lower = t.exe.to_ascii_lowercase();
-    let clickable = tray_host::clickable(&lower);
+    let click_id = tray_host::clickable_id(id);
+    let clickable = click_id || tray_host::clickable(&lower);
+    let send_click = |kind: Click| -> bool {
+        if click_id { tray_host::click_by_id(id, kind) } else { tray_host::click(&lower, kind) }
+    };
     let candidates = t.candidates.clone();
     let mut invoked = false;
     // Windows says « invoked » whether or not the app does anything: one that wants a double click stays shut.
@@ -1056,7 +1060,7 @@ fn open_target(t: &Target) -> Result<Outcome, String> {
     // The click the user meant: the app's own tray handler opens whatever it opens (G-Helper's panel).
     // Never both ways: two clicks would switch UniKey there and back.
     let clicked = if clickable {
-        !invoked && answered(&t.pids, &lower, || tray_host::click(&lower, Click::Left))
+        !invoked && answered(&t.pids, &lower, || send_click(Click::Left))
     } else {
         post_tray_click(&t.pids, &lower)
     };
@@ -1066,7 +1070,7 @@ fn open_target(t: &Target) -> Result<Outcome, String> {
     // Many apps open their window on a double click only (Windows Security, CompactGUI, NVIDIA app, Focusrite: #92).
     // The single click was the first half: the second makes it a double click, before any relaunch (which shows
     // « already running » in single-instance apps).
-    if clickable && answered(&t.pids, &lower, || tray_host::click(&lower, Click::Double)) {
+    if clickable && answered(&t.pids, &lower, || send_click(Click::Double)) {
         return Ok(Outcome::Invoked);
     }
     // What a report needs to say why (#92): never reached when the click worked.
@@ -1078,10 +1082,17 @@ fn open_target(t: &Target) -> Result<Outcome, String> {
             return Ok(Outcome::Launched);
         }
     }
-    // Packaged apps (WindowsApps) cannot be started from their image path, nor can the program of a service.
+    // Packaged apps (WindowsApps, e.g. Store Spotify) cannot be launched from their image path; activate by AUMID.
     let packaged = lower.contains("\\windowsapps\\");
+    if packaged {
+        if let Some(aumid) = t.pids.iter().find_map(|&p| apps_enum::process_aumid(p)) {
+            if apps_enum::launch(&format!("shell:AppsFolder\\{aumid}")).is_ok() {
+                return Ok(Outcome::Launched);
+            }
+        }
+    }
     let service = !t.pids.is_empty() && t.pids.iter().all(|p| apps_enum::process_image_path(*p).is_none());
-    if !packaged && !service && Path::new(&t.exe).is_file() && apps_enum::shell_open(&t.exe, None).is_ok() {
+    if !packaged && !service && Path::new(&t.exe).is_file() && apps_enum::launch_direct(&t.exe).is_ok() {
         return Ok(Outcome::Launched);
     }
     if let Some(w) = main_window(&windows, false) {
@@ -1206,8 +1217,8 @@ pub fn act(id: &str, action: Action) -> Result<Outcome, String> {
     let exe = target.exe.to_ascii_lowercase();
     let clickable = tray_host::clickable_id(id) || tray_host::clickable(&exe);
     match action {
-        Action::Open | Action::Settings => open_target(&target),
-        Action::Click if !clickable => open_target(&target),
+        Action::Open | Action::Settings => open_target(id, &target),
+        Action::Click if !clickable => open_target(id, &target),
         Action::Click | Action::DoubleClick | Action::Menu => {
             let click = match action {
                 Action::Click => Click::Left,
@@ -1501,7 +1512,7 @@ mod tests {
         let target = Target { exe, pids: pids.clone(), candidates: vec![title.clone()] };
 
         let before = shell_state();
-        assert_eq!(open_target(&target), Ok(Outcome::Focused));
+        assert_eq!(open_target("", &target), Ok(Outcome::Focused));
         let quit = quit_target(&target);
         let after = shell_state();
         assert_eq!(quit, Ok(Outcome::Closed));

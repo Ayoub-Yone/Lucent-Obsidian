@@ -90,12 +90,18 @@ impl DockWidget for Volume {
         if ui.card(r, available) {
             ui.toggle_flyout = true;
         }
+        if available && ui.clicked_with(r, crate::dock::Button::Middle) {
+            ui.act(Act::Mute(!muted));
+        }
         let lines = ui.wheel(r);
         if lines != 0.0 && available {
             let step = wheel_step(lines, &mut self.last_wheel, ui.cx.settings.volume_step);
-            let v = (shown + step as f64).clamp(0.0, 100.0);
-            self.pending = Some(Pending { value: v, at: Instant::now() });
-            ui.act(Act::Volume(v as u32));
+            // Scrolling down while muted stays muted (`audio::step` keeps mute on negative delta).
+            if !muted || step > 0 {
+                let v = (shown + step as f64).clamp(0.0, 100.0);
+                self.pending = Some(Pending { value: v, at: Instant::now() });
+            }
+            ui.act(Act::VolumeStep(step));
         }
         let g = speaker(shown, muted || !available);
         let gc = if muted || !available || shown <= 0.0 { RED } else { cx.theme.text };
@@ -178,6 +184,9 @@ impl DockWidget for Volume {
         ui.scroll(2, [r[0], list_top, r[2], view], apps.len() as f32 * row_h, |ui, off| {
             for (k, a) in apps.iter().enumerate() {
                 let ry = list_top + k as f32 * row_h - off;
+                if ry + row_h < list_top || ry > list_top + view {
+                    continue;
+                }
                 let pid = num(a, "pid").unwrap_or(0.0) as u32;
                 let app_muted = flag(a, "muted");
                 let mut p = self.apps.get(&pid).copied();
@@ -186,7 +195,7 @@ impl DockWidget for Volume {
                     Some(p) => self.apps.insert(pid, p),
                     None => self.apps.remove(&pid),
                 };
-                let shown = if app_muted { 0.0 } else { lvl };
+                let shown = if app_muted && p.is_none() { 0.0 } else { lvl };
                 let ix = ui.at(r, 4.0, 28.0);
                 let alpha = if flag(a, "active") { 1.0 } else { 0.65 };
                 if flag(a, "isSystem") {
@@ -239,6 +248,9 @@ fn devices(ui: &mut Ui, r: [f32; 4], y: f32, title: &str, rows: &[Value], n: u64
     ui.scroll(n, [r[0], top, r[2], view], rows.len() as f32 * ROW, |ui, off| {
         for (k, d) in rows.iter().enumerate() {
             let ry = top + k as f32 * ROW - off;
+            if ry + ROW < top || ry > top + view {
+                continue;
+            }
             let def = flag(d, "isDefault");
             if ui.row([r[0], ry, r[2], ROW]) && !def {
                 pick = Some(text(d, "id").to_string());

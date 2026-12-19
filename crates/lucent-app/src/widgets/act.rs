@@ -46,6 +46,7 @@ pub enum Act {
     AppMute(u32, bool),
     Media(MediaCommand),
     Seek(i64),
+    SelectMediaSession(Option<String>),
     Brightness(String, u32),
     /// Every display: a level, or (true) a step up or down.
     BrightnessAll(i32, bool),
@@ -606,6 +607,7 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
         },
         Act::Media(c) => report("media", media_smtc::send(c)),
         Act::Seek(ms) => report("seek", media_smtc::seek(ms)),
+        Act::SelectMediaSession(aumid) => report("media session", media_smtc::select_session(aumid)),
         Act::Brightness(id, p) => {
             report("brightness", brightness::set(&id, p).map(drop));
             poller.now(Need::Brightness);

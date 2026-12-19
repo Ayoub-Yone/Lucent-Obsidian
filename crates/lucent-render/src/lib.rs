@@ -381,7 +381,6 @@ impl Gpu {
             for limits in [reduced, adapter.limits()] {
                 match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("lucent"), required_limits: limits, memory_hints: wgpu::MemoryHints::MemoryUsage, ..Default::default() })) {
                     Ok((device, queue)) => {
-                        watch_errors(&device);
                         let ui = ui::Shared::new(&device, wgpu::TextureFormat::Bgra8Unorm);
                         let software = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
                         // Some old cards take every command and draw nothing: a bar with no icon on it, or no bar at all
@@ -405,6 +404,7 @@ impl Gpu {
         let Some((adapter, device, queue, ui)) = found.or(blank) else {
             return Err(if errors.is_empty() { "no DX12 adapter can draw on this screen".into() } else { format!("request_device: {}", errors.join("; ")) });
         };
+        watch_errors(&device);
         if !errors.is_empty() {
             eprintln!("lucent-obsidian: GPU fallback to {} after: {}", adapter.get_info().name, errors.join("; "));
         }
@@ -620,6 +620,8 @@ impl GlassRenderer {
             self.queue.submit(std::iter::empty());
             self.staged = 0;
         }
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        self.text.trim();
     }
 
     /// Fill icon layer `layer` (see `ui::UiPipeline::set_icon`).
@@ -805,9 +807,13 @@ impl GlassRenderer {
             wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 self.surface.configure(&self.device, &self.config);
+                let _ = self.device.poll(wgpu::PollType::Poll);
                 return false;
             }
-            _ => return false,
+            _ => {
+                let _ = self.device.poll(wgpu::PollType::Poll);
+                return false;
+            }
         };
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("glass") });

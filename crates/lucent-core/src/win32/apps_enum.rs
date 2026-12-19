@@ -451,7 +451,7 @@ fn resolve_uwp_pid(hwnd: HWND, host_pid: u32) -> Option<u32> {
 }
 
 /// Application User Model ID of a packaged process (None for classic desktop apps). Windows 8+.
-fn process_aumid(pid: u32) -> Option<String> {
+pub(crate) fn process_aumid(pid: u32) -> Option<String> {
     use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
     use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
     unsafe {
@@ -985,11 +985,17 @@ struct DibCanvas {
 
 impl DibCanvas {
     unsafe fn new(width: i32, height: i32) -> Option<DibCanvas> {
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        let len = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
         unsafe {
-            let len = (width * height * 4) as usize;
             let screen = GetDC(None);
             let dc = CreateCompatibleDC(Some(screen));
             ReleaseDC(None, screen);
+            if dc.is_invalid() {
+                return None;
+            }
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -1010,6 +1016,11 @@ impl DibCanvas {
                     return None;
                 }
             };
+            if bits.is_null() {
+                let _ = DeleteObject(bitmap.into());
+                let _ = DeleteDC(dc);
+                return None;
+            }
             let old = SelectObject(dc, bitmap.into());
             std::ptr::write_bytes(bits as *mut u8, 0, len);
             Some(DibCanvas { dc, bitmap, old, bits: bits as *mut u8, len })

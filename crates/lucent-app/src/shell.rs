@@ -219,6 +219,10 @@ impl TaskbarGuard {
     /// Arms the taskbar engine (repairs a previous crash's leftovers, records the original state) and the guardian,
     /// but changes nothing yet: `apply` runs once the dock is on screen. `None` when the Tauri Lucent runs.
     pub fn arm(mode: &str) -> Option<TaskbarGuard> {
+        let parsed = TaskbarMode::parse(mode);
+        if parsed == TaskbarMode::Native {
+            return None;
+        }
         if guardian::instance_running(TAURI_MUTEX) {
             eprintln!("lucent-obsidian: Lucent (Tauri) is running and owns the taskbar: --hide-taskbar ignored");
             return None;
@@ -230,7 +234,7 @@ impl TaskbarGuard {
         appbar::repair_from_persisted();
         guardian::spawn();
         HIDING.store(true, std::sync::atomic::Ordering::SeqCst);
-        Some(TaskbarGuard { mode: TaskbarMode::parse(mode), applied: false, screens_at: None, still_since: Instant::now(), put_back: 0, put_back_at: None })
+        Some(TaskbarGuard { mode: parsed, applied: false, screens_at: None, still_since: Instant::now(), put_back: 0, put_back_at: None })
     }
 
     /// The dock is up: hide / auto-hide the taskbar now (once).

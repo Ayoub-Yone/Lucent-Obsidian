@@ -37,20 +37,20 @@ const NULL_FG_GRACE: Duration = Duration::from_millis(1000);
 pub enum Event {
     /// Dock `index` is behind a fullscreen app on its monitor (true) or not any more.
     Fullscreen(usize, isize, bool),
-    AutoHide(usize, AutoHideEffect),
+    AutoHide(usize, isize, AutoHideEffect),
     /// Whatever keeps dock `index` open was left behind (`StaleHold`): close it.
-    ReleaseHolds(usize),
+    ReleaseHolds(usize, isize),
     /// Monitors were added, removed or moved, or a work area changed. True when a screen itself changed (not just its
     /// work area).
     Monitors(bool),
     /// Every 500 ms (taskbar re-hide).
     Tick,
     /// A maximized or fullscreen app window is in front on dock `index`'s screen (the adaptive bar stretches).
-    Maximized(usize, bool),
+    Maximized(usize, isize, bool),
     /// « Mode jeu »: a game is in front (every dock steps back, Lucent goes quiet) or not any more.
     Game(bool),
     /// A fullscreen app that is no game (a video) is in front on dock `index`'s screen: the dynamic notch steps back.
-    Video(usize, bool),
+    Video(usize, isize, bool),
 }
 
 /// What the watcher knows of one dock (screen physical px), kept current by the event loop.
@@ -440,7 +440,7 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             let video = fullscreen && fg.as_ref().is_some_and(|f| !f.game && !f.own_process);
             if video != st.video {
                 st.video = video;
-                if !send(Event::Video(i, video)) {
+                if !send(Event::Video(i, d.hwnd, video)) {
                     return;
                 }
             }
@@ -483,12 +483,14 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             // over a fullscreen game: aiming low brought the bar up mid-game (#73).
             // No edge reveal over games any more (2026-12-13: nobody used it, and it brought the bar up mid-game): only a
             // screen whose game is not in front (focus on another screen) gets its bar back at the edge.
-            if full && ((reveal && covered_elsewhere) || only_max) {
+            // Keep a peeked dock open while a Lucent flyout holds it or has focus.
+            let keep_peek = st.peek && (d.hold || fg.as_ref().is_some_and(|f| f.own_process));
+            if full && ((reveal && covered_elsewhere) || only_max || keep_peek) {
                 if let Some(c) = cursor {
                     let margin = (AUTO_HIDE_MARGIN * d.scale).round() as i32;
                     let at_edge = d.touches_reveal_edge(c, edge);
                     if st.peek {
-                        st.peek = at_edge || near_any(c, &d.rects, margin) || in_edge_gap(c, &d.rects, d.monitor, edge);
+                        st.peek = keep_peek || at_edge || near_any(c, &d.rects, margin) || in_edge_gap(c, &d.rects, d.monitor, edge);
                     } else {
                         let wait = if only_max { MAXIMIZED_DWELL } else { FULLSCREEN_DWELL };
                         st.peek = st.dwell.step_for(at_edge, buttons_down(), c, now, wait);
@@ -506,7 +508,7 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             }
             if maximized != st.maximized {
                 st.maximized = maximized;
-                if !send(Event::Maximized(i, maximized)) {
+                if !send(Event::Maximized(i, d.hwnd, maximized)) {
                     return;
                 }
             }
@@ -521,7 +523,7 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             // The rules say shown, yet its window is hidden (a theme switch, another program) and no change is left to
             // announce: the pointer at the edge brings it back.
             let lost = !full && !st.auto.is_hidden() && d.hwnd != 0 && cursor.is_some_and(|c| d.touches_reveal_edge(c, edge)) && !crate::overlay::is_visible(HWND(d.hwnd as *mut _));
-            if lost && !send(Event::AutoHide(i, AutoHideEffect::Reveal)) {
+            if lost && !send(Event::AutoHide(i, d.hwnd, AutoHideEffect::Reveal)) {
                 return;
             }
             // Edge hover never reveals over a fullscreen app (aim flicks).
@@ -529,13 +531,13 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             // A menu, card or drag left open with the pointer away, no button down and another app in front.
             let margin = (AUTO_HIDE_MARGIN * d.scale).round() as i32;
             let left_open = (hides || full) && d.hold && !genie && !buttons_down() && fg.as_ref().is_none_or(|f| !f.own_process) && cursor.is_some_and(|c| !near_any(c, &d.rects, margin));
-            if st.stale.step(left_open, now) && !send(Event::ReleaseHolds(i)) {
+            if st.stale.step(left_open, now) && !send(Event::ReleaseHolds(i, d.hwnd)) {
                 return;
             }
             if full || !hides {
                 if !hides && st.auto.is_hidden() {
                     st.auto = AutoHide::default();
-                    if !send(Event::AutoHide(i, AutoHideEffect::Reveal)) {
+                    if !send(Event::AutoHide(i, d.hwnd, AutoHideEffect::Reveal)) {
                         return;
                     }
                 }
@@ -548,7 +550,7 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
                 hold: d.hold || genie,
             };
             if let Some(effect) = st.auto.step(true, sample, now) {
-                if !send(Event::AutoHide(i, effect)) {
+                if !send(Event::AutoHide(i, d.hwnd, effect)) {
                     return;
                 }
             }

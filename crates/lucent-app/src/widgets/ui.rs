@@ -316,11 +316,12 @@ pub struct Ui<'a> {
     a11y_name: std::cell::RefCell<String>,
     a11y_kind: std::cell::Cell<Kind>,
     p: &'a mut Painter,
+    clip: Option<[f32; 4]>,
     pub m: &'a mut dyn Measure,
     pub input: &'a mut Input,
     pub acts: &'a mut Vec<Act>,
     /// Only dock tiles can place one line outside the bar.
-    pub dock_lyric: Option<&'a mut Option<(f32, String)>>,
+    pub dock_lyric: Option<&'a mut Option<super::DockLyric>>,
     pub cx: &'a Cx<'a>,
     /// Fade of everything drawn (flyout in / out).
     pub alpha: f32,
@@ -346,7 +347,7 @@ pub struct Ui<'a> {
 
 impl<'a> Ui<'a> {
     pub fn new(p: &'a mut Painter, m: &'a mut dyn Measure, input: &'a mut Input, acts: &'a mut Vec<Act>, cx: &'a Cx<'a>, alpha: f32) -> Ui<'a> {
-        Ui { kb_n: Default::default(), kb_last: std::cell::Cell::new([f32::NAN; 4]), kb_rect: Default::default(), a11y: Default::default(), a11y_name: Default::default(), a11y_kind: std::cell::Cell::new(Kind::Button), p, m, input, acts, dock_lyric: None, cx, alpha, enabled: true, id_base: 0, open: false, toggle_flyout: false, close_flyout: false, backdrop_cover: false, moving: false, wake: None, icons: Vec::new(), pictures: Vec::new() }
+        Ui { kb_n: Default::default(), kb_last: std::cell::Cell::new([f32::NAN; 4]), kb_rect: Default::default(), a11y: Default::default(), a11y_name: Default::default(), a11y_kind: std::cell::Cell::new(Kind::Button), p, clip: None, m, input, acts, dock_lyric: None, cx, alpha, enabled: true, id_base: 0, open: false, toggle_flyout: false, close_flyout: false, backdrop_cover: false, moving: false, wake: None, icons: Vec::new(), pictures: Vec::new() }
     }
 
     pub fn id(&self, n: u64) -> u64 {
@@ -376,8 +377,16 @@ impl<'a> Ui<'a> {
 
     // ------------------------------------------------------------------ input
 
+    fn clip_ok(&self, p: (f32, f32)) -> bool {
+        self.clip.is_none_or(|c| inside(c, p))
+    }
+
+    pub fn press_in(&self, r: [f32; 4], b: Button) -> bool {
+        self.enabled && self.input.press.is_some_and(|(x, y, pb)| pb == b && self.clip_ok((x, y)) && inside(r, (x, y)))
+    }
+
     pub fn hovered(&self, r: [f32; 4]) -> bool {
-        self.enabled && inside(r, self.input.cursor)
+        self.enabled && self.clip_ok(self.input.cursor) && inside(r, self.input.cursor)
     }
 
     /// Counts `r` as the next keyboard stop of the frame (a repeat of the same rect is the same stop): true when
@@ -433,8 +442,8 @@ impl<'a> Ui<'a> {
             return true;
         }
         self.enabled
-            && self.input.release.is_some_and(|(x, y, rb)| rb == b && inside(r, (x, y)))
-            && self.input.press_at.is_some_and(|(x, y, pb)| pb == b && inside(r, (x, y)))
+            && self.input.release.is_some_and(|(x, y, rb)| rb == b && self.clip_ok((x, y)) && inside(r, (x, y)))
+            && self.input.press_at.is_some_and(|(x, y, pb)| pb == b && self.clip_ok((x, y)) && inside(r, (x, y)))
     }
 
     pub fn clicked(&self, r: [f32; 4]) -> bool {
@@ -443,7 +452,11 @@ impl<'a> Ui<'a> {
 
     /// Held down on `r` right now.
     pub fn held(&self, r: [f32; 4]) -> bool {
-        self.enabled && self.input.down && self.input.press_at.is_some_and(|(x, y, b)| b == Button::Left && inside(r, (x, y))) && inside(r, self.input.cursor)
+        self.enabled
+            && self.input.down
+            && self.input.press_at.is_some_and(|(x, y, b)| b == Button::Left && self.clip_ok((x, y)) && inside(r, (x, y)))
+            && self.clip_ok(self.input.cursor)
+            && inside(r, self.input.cursor)
     }
 
     /// Wheel lines over `r` (taken: one control gets them).
@@ -582,13 +595,18 @@ impl<'a> Ui<'a> {
     /// A picture (`src`: a data URL or an image-frame file) in `r` with corner `radius`: `cover` crops it to fill
     /// the rect, else it is letterboxed inside. False until it is loaded (the caller draws a placeholder).
     pub fn picture(&mut self, key: &str, src: &str, r: [f32; 4], cover: bool, radius: f32) -> bool {
+        self.picture_alpha(key, src, r, cover, radius, 1.0)
+    }
+
+    /// Same as `picture`, with extra opacity `alpha` (0..1).
+    pub fn picture_alpha(&mut self, key: &str, src: &str, r: [f32; 4], cover: bool, radius: f32, alpha: f32) -> bool {
         let Some((layer, b)) = self.cx.pictures.peek(key) else {
             self.pictures.push((key.to_string(), src.to_string()));
             return false;
         };
         self.pictures.push((key.to_string(), String::new()));
         let (rect, uv) = fit_picture(r, b, cover);
-        self.quad(Quad::new(rect[0], rect[1], rect[2], rect[3], [0.0; 4]).radius(radius).picture(layer, uv));
+        self.quad(Quad::new(rect[0], rect[1], rect[2], rect[3], [0.0; 4]).radius(radius).picture(layer, uv).opacity(alpha.clamp(0.0, 1.0)));
         true
     }
 
@@ -675,7 +693,17 @@ impl<'a> Ui<'a> {
 
     pub fn clipped<T>(&mut self, r: [f32; 4], f: impl FnOnce(&mut Ui) -> T) -> T {
         let old = self.p.push_clip(r);
+        let prev = self.clip;
+        self.clip = Some(match prev {
+            Some(o) => {
+                let (l, t) = (r[0].max(o[0]), r[1].max(o[1]));
+                let (rr, b) = ((r[0] + r[2]).min(o[0] + o[2]), (r[1] + r[3]).min(o[1] + o[3]));
+                [l, t, (rr - l).max(0.0), (b - t).max(0.0)]
+            }
+            None => r,
+        });
         let out = f(self);
+        self.clip = prev;
         self.p.pop_clip(old);
         out
     }
@@ -789,7 +817,7 @@ impl<'a> Ui<'a> {
         // Without an id it is keyed by place: a scrolled switch gets a new key and simply starts at rest.
         let key = self.id_base ^ id.unwrap_or_else(|| ((r[0].round() as i64 as u64) << 32) ^ (r[1].round() as i64 as u64)) ^ 0x5717_c400;
         let hit = [r[0] - 4.0, r[1] - r[3] * 0.25, r[2] + 8.0, r[3] * 1.5];
-        if self.enabled && self.input.press.is_some_and(|(x, y, b)| b == Button::Left && inside(hit, (x, y))) {
+        if self.press_in(hit, Button::Left) {
             self.input.active = Some(key);
         }
         let mut held = None;
@@ -868,7 +896,7 @@ impl<'a> Ui<'a> {
     pub fn slider(&mut self, n: u64, r: [f32; 4], value: f32, color: Rgba, flip: bool, step: f32) -> Option<f32> {
         let id = self.id(n);
         let hit = [r[0] - 6.0, r[1] - 8.0, r[2] + 12.0, r[3] + 16.0];
-        if self.enabled && self.input.press.is_some_and(|(x, y, b)| b == Button::Left && inside(hit, (x, y))) {
+        if self.press_in(hit, Button::Left) {
             self.input.active = Some(id);
         }
         let mut out = None;
@@ -1090,9 +1118,9 @@ impl<'a> Ui<'a> {
         };
         let x_of = |ui: &mut Ui, l: f32, i: usize| if rtl_text { l + full - off(ui, i) } else { l + off(ui, i) };
         // Pointer: a press in the field places the caret, holding it down drags the selection's end.
-        let press = self.input.press.filter(|&(x, y, b)| self.enabled && b == Button::Left && inside(r, (x, y)));
+        let press = self.input.press.filter(|&(x, y, b)| self.enabled && b == Button::Left && self.clip_ok((x, y)) && inside(r, (x, y)));
         // A drag goes on past the field's ends.
-        let drag = press.is_none() && self.enabled && self.input.down && self.input.press_at.is_some_and(|(x, y, b)| b == Button::Left && inside(r, (x, y)));
+        let drag = press.is_none() && self.enabled && self.input.down && self.input.press_at.is_some_and(|(x, y, b)| b == Button::Left && self.clip_ok((x, y)) && inside(r, (x, y)));
         if let Some(px) = press.map(|p| p.0).or(drag.then_some(self.input.cursor.0)) {
             let l = left(self, caret.at);
             let target = if rtl_text { l + full - px } else { px - l };

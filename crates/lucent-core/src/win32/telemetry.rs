@@ -425,11 +425,26 @@ fn hotspot_state() -> Option<bool> {
     manager.TetheringOperationalState().ok().map(|s| s == TetheringOperationalState::On)
 }
 
-/// `kind`: "wifi" | "bluetooth". Must run on a thread with COM initialised (MTA).
-pub fn set_radio(kind: &str, on: bool) -> Result<(), String> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+struct ComMtaGuard(bool);
+
+impl ComMtaGuard {
+    fn enter() -> Self {
+        let ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+        Self(ok)
     }
+}
+
+impl Drop for ComMtaGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
+/// `kind`: "wifi" | "bluetooth".
+pub fn set_radio(kind: &str, on: bool) -> Result<(), String> {
+    let _com = ComMtaGuard::enter();
     let wanted = match kind {
         "wifi" => RadioKind::WiFi,
         "bluetooth" => RadioKind::Bluetooth,
@@ -455,9 +470,7 @@ pub fn set_radio(kind: &str, on: bool) -> Result<(), String> {
 }
 
 pub fn set_hotspot(on: bool) -> Result<(), String> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
+    let _com = ComMtaGuard::enter();
     let manager = tethering_manager().ok_or("no internet connection profile to share")?;
     let op = if on { manager.StartTetheringAsync() } else { manager.StopTetheringAsync() };
     let result = op.and_then(|o| o.join()).map_err(|e| e.to_string())?;
@@ -529,12 +542,14 @@ pub fn start(sink: Sink) {
             let gpu = gpu_adapter();
             let mut tick: u64 = 0;
             loop {
-                // Wildcard counters list the instances alive when added: rebuild now and then so
-                // GPU engines of apps started later are counted.
-                if tick % 60 == 0 {
+                // Sample before rebuilding every 60 ticks so the fresh query has a full interval before its first read.
+                if pdh.is_none() {
                     pdh = Pdh::open();
                 }
                 let (gpu_percent, vram_used, cores, temp) = pdh.as_ref().map(Pdh::sample).unwrap_or_default();
+                if tick > 0 && tick % 60 == 0 {
+                    pdh = Pdh::open();
+                }
                 *CORES.lock() = cores;
                 // No thermal zone: ask a running hardware monitor, every other sample (a WMI round trip).
                 if temp.is_none() && tick % 2 == 0 {

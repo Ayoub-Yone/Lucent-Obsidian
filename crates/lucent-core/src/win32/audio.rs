@@ -259,12 +259,25 @@ struct VolumeCallback;
 
 impl IAudioEndpointVolumeCallback_Impl for VolumeCallback_Impl {
     fn OnNotify(&self, data: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> windows::core::Result<()> {
-        // Runs on a Core Audio thread: only copy the numbers and publish.
+        // Runs on a Core Audio thread: update LATEST in place so concurrent device rebinds are not clobbered.
         if let Some(data) = unsafe { data.as_ref() } {
-            let mut state = latest();
-            state.volume = scalar_to_percent(data.fMasterVolume);
-            state.muted = data.bMuted.as_bool();
-            publish(state);
+            let volume = scalar_to_percent(data.fMasterVolume);
+            let muted = data.bMuted.as_bool();
+            let emit = {
+                let mut latest = LATEST.lock();
+                if latest.available && (latest.volume != volume || latest.muted != muted) {
+                    latest.volume = volume;
+                    latest.muted = muted;
+                    Some(latest.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(state) = emit {
+                if let Some(app) = APP.get() {
+                    app.emit("audio:state", serde_json::to_value(&state).unwrap_or_default());
+                }
+            }
         }
         Ok(())
     }
@@ -489,7 +502,14 @@ fn apply_session_command(bound: Option<&Bound>, command: Command) {
             let _ = reply.send(read_sessions(bound));
         }
         Command::SetAppVolume(pid, v, reply) => {
-            let result = for_app_group(bound, pid, |s| unsafe { s.SetMasterVolume(v as f32 / 100.0, &LUCENT_CONTEXT) });
+            let result = for_app_group(bound, pid, |s| unsafe {
+                s.SetMasterVolume(v as f32 / 100.0, &LUCENT_CONTEXT)?;
+                // Raising a muted app's volume unmutes it, matching SetVolume (#31).
+                if v > 0 && s.GetMute().map(|m| m.as_bool()).unwrap_or(false) {
+                    s.SetMute(false, &LUCENT_CONTEXT)?;
+                }
+                Ok(())
+            });
             let _ = reply.send(result.and_then(|_| read_sessions(bound)));
         }
         Command::SetAppMute(pid, m, reply) => {
