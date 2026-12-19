@@ -1,9 +1,9 @@
 //! Hidden icons (HiddenTrayButton.tsx) and USB Eject (UsbEjectWidget.tsx).
 //!
 //! Hidden icons: a chevron tile; its card is a grid of compact tiles of the notification-area apps (lucent-core
-//! `tray_icons`, never the Windows tray itself). Click = Open, right click = the app's own menu (in the app's own
-//! style, the same one Windows shows for a kept icon; an icon without one and Shift + right click get Lucent's own
-//! Open / Settings / Quit menu), hover = the app's name. Icons kept on the bar (`tray_pinned`) sit before the chevron
+//! `tray_icons`, never the Windows tray itself). Click = Open, right click = the app's own menu, in the app's own
+//! style (the same one Windows shows for a kept icon; Shift + right click gets Lucent's own Open / Settings / Quit
+//! menu), hover = the app's name. Icons kept on the bar (`tray_pinned`) sit before the chevron
 //! and answer like on Windows' taskbar: click, double click, the app's own right-click menu. An icon is what the app
 //! shows now (`tray:icon:<id>`). Plugged USB drives are listed under the grid. Icons are PNG data URLs, decoded into the
 //! dock's icon layers like app icons.
@@ -373,15 +373,15 @@ impl DockWidget for Tray {
                     ui.close_flyout = true;
                 }
             } else if ui.clicked_with(b, Button::Right) {
-                // The app's own menu, in the app's own style, the way Windows shows it for a kept icon. An icon
-                // without a menu and Shift + right click get Lucent's glass menu (Pin · Open · Settings · Quit).
-                let has_menu = flag(icon, "hasMenu");
-                if has_menu && !shift_down() {
-                    ui.act(Act::Tray(id, Action::Menu));
-                } else {
+                // The app's own menu, in the app's own style, the way Windows shows it for a kept icon: a plain right
+                // click never draws a Lucent menu (an app that has none leaves nothing behind, as on Windows' bar).
+                // Shift + right click stays Lucent's tray menu (Pin · Open · Settings · Quit).
+                if shift_down() {
                     let pin = pin_name(icon);
                     let on = cx.settings.tray_pinned.contains(&pin);
-                    ui.act(Act::TrayMenu(id, pin, on, has_menu));
+                    ui.act(Act::TrayMenu(id, pin, on, flag(icon, "hasMenu")));
+                } else {
+                    ui.act(Act::Tray(id, Action::Menu));
                 }
             } else if ui.clicked_with(b, Button::Middle) {
                 // Middle click: quit the app (its windows closed, leftovers ended), like the menu's « Quitter ».
