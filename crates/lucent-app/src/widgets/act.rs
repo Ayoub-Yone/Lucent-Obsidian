@@ -161,6 +161,8 @@ pub enum Act {
     Flag(&'static str, bool),
     /// Join a Wi-Fi network with its saved profile (or an open one).
     WifiConnect(String),
+    /// Leave the connected Wi-Fi network.
+    WifiDisconnect,
     /// Prayer bells (`prayer.alerts`) and the reminder lead time, saved to the settings.
     PrayerAlerts(Vec<String>),
     PrayerReminder(u32),
@@ -1039,6 +1041,13 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
                 (s.prayer.latitude, s.prayer.longitude) = (lat, lon);
             }
         }),
+        Act::WifiDisconnect => {
+            let poller = poller.clone();
+            slow("wifi", move || {
+                report("wifi", wifi::disconnect());
+                poller.now(Need::Wifi);
+            })
+        }
         Act::WifiConnect(ssid) => {
             let poller = poller.clone();
             slow("wifi", move || {
