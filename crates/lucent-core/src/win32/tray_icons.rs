@@ -59,7 +59,9 @@ use windows::Win32::UI::Shell::{ExtractIconExW, KF_FLAG_DEFAULT, SHGetKnownFolde
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, EnumWindows, FindWindowW, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongW,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindowVisible, PostMessageW, SW_RESTORE, SW_SHOW, ShowWindow, WM_APP, WM_CLOSE,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, SW_RESTORE, SW_SHOW,
+    SetWindowPos, ShowWindow,
+    GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, WM_APP, WM_CLOSE,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_USER, WS_CAPTION, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, GUID, PCWSTR, PWSTR, w};
@@ -1229,6 +1231,86 @@ fn target_by_id(id: &str) -> Result<Target, String> {
     Ok(Target { pids: pids_of(&lower).into_iter().collect(), candidates: candidates_for(&e.exe, &e.tooltip), exe: e.exe })
 }
 
+/// Right click the icon so the app shows its own menu. A Win32 menu (`#32768`) and an Electron one open at the
+/// cursor; a XAML host (Xbox PC Tray) asks Windows for its tray icon's rect and lands at the hidden taskbar's
+/// corner, far from the bar — such a popup is moved next to the click once it appears.
+fn menu_at_cursor(id: &str, t: &Target) -> Result<Outcome, String> {
+    let before: Vec<isize> = popups(&t.pids).iter().map(|h| h.0 as isize).collect();
+    let at = cursor_pos();
+    if !(tray_host::click_by_id(id, Click::Right) || tray_host::click(&t.exe.to_ascii_lowercase(), Click::Right)) {
+        return Err("this app does not answer clicks on its icon".into());
+    }
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(400) {
+        if let Some(hwnd) = popups(&t.pids).into_iter().find(|h| !before.contains(&(h.0 as isize))) {
+            bring_menu(hwnd, at);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(Outcome::Invoked)
+}
+
+fn cursor_pos() -> POINT {
+    let mut p = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut p);
+    }
+    p
+}
+
+/// Visible top-level windows of these processes that sit on screen (apps park helpers at -32000).
+fn popups(pids: &HashSet<u32>) -> Vec<HWND> {
+    struct Ctx<'a> {
+        pids: &'a HashSet<u32>,
+        out: Vec<HWND>,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lparam.0 as *mut Ctx) };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if ctx.pids.contains(&pid) && unsafe { IsWindowVisible(hwnd).as_bool() } {
+            let mut r = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut r) }.is_ok() && r.right - r.left >= 40 && r.bottom - r.top >= 32 && r.left > -1000 && r.top > -1000 {
+                ctx.out.push(hwnd);
+            }
+        }
+        BOOL(1)
+    }
+    let mut ctx = Ctx { pids, out: Vec::new() };
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    ctx.out
+}
+
+/// Move a popup that opened away from the click (a XAML menu host lands by the hidden taskbar corner) to just
+/// above the cursor; menus already at the click (`#32768`, Electron) and small popups are left alone.
+fn bring_menu(hwnd: HWND, at: POINT) {
+    let mut r = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut r) }.is_err() {
+        return;
+    }
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    if w < 100 || h < 60 {
+        return;
+    }
+    if at.x >= r.left - 48 && at.x <= r.right + 48 && at.y >= r.top - 48 && at.y <= r.bottom + 48 {
+        return;
+    }
+    let mut class = [0u16; 32];
+    let len = unsafe { GetClassNameW(hwnd, &mut class) }.max(0) as usize;
+    if String::from_utf16_lossy(&class[..len]) == "#32768" {
+        return;
+    }
+    let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    let x = (at.x - w + 12).clamp(8, (sw - w - 8).max(8));
+    let y = (at.y - h - 8).clamp(8, (sh - h - 8).max(8));
+    unsafe {
+        let _ = SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
 /// Open / Settings / Quit for a tray app. lucent's own entry is refused (the dock opens its
 /// Settings modal or runs the restore-and-quit path itself).
 pub fn act(id: &str, action: Action) -> Result<Outcome, String> {
@@ -1241,12 +1323,9 @@ pub fn act(id: &str, action: Action) -> Result<Outcome, String> {
     match action {
         Action::Open | Action::Settings => open_target(&target),
         Action::Click if !clickable => open_target(&target),
-        Action::Click | Action::DoubleClick | Action::Menu => {
-            let click = match action {
-                Action::Click => Click::Left,
-                Action::DoubleClick => Click::Double,
-                _ => Click::Right,
-            };
+        Action::Menu => menu_at_cursor(id, &target),
+        Action::Click | Action::DoubleClick => {
+            let click = if action == Action::Click { Click::Left } else { Click::Double };
             // Route to the exact `(hwnd, uid)` / GUID first when known, then fall back to exe lookup.
             if tray_host::click_by_id(id, click) || tray_host::click(&exe, click) {
                 Ok(Outcome::Invoked)
