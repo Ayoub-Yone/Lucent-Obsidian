@@ -220,7 +220,13 @@ impl Dock {
     pub(super) fn tray_menu(&mut self, key: &str, m: &mut dyn Measure, s: f32) -> bool {
         let Some(pin) = key.strip_prefix(PREFIX) else { return false };
         if let Some(icon) = pinned(&self.widgets.data, pin) {
-            self.open_popup(Act::TrayMenu(text(icon, "id").to_owned(), tray::pin_name(icon), true, flag(icon, "hasMenu")), m, s);
+            let has_menu = flag(icon, "hasMenu");
+            // Right click: the app's own menu, in its own style; Shift + right click: Lucent's tray menu.
+            if has_menu && !self.shift {
+                self.pending_acts.push(Act::Tray(text(icon, "id").to_owned(), TrayAction::Menu));
+                return true;
+            }
+            self.open_popup(Act::TrayMenu(text(icon, "id").to_owned(), tray::pin_name(icon), true, has_menu), m, s);
         }
         true
     }
