@@ -8,7 +8,7 @@ use lucent_render::{Quad, Rgba};
 
 use super::format;
 use super::ui::{RED, Ui, glyph, text_w};
-use super::{Act, Cx, DockWidget, Span};
+use super::{Act, Cx, DockWidget, Span, option_choice};
 use crate::ui::paint::Align;
 use crate::ui::theme::{ink_on, with_alpha};
 
@@ -92,6 +92,15 @@ struct Clock {
     selected: Option<chrono::NaiveDate>,
 }
 
+/// Whether the clock tile shows seconds: per-widget override ("on" / "off") wins, else the global setting.
+fn show_seconds(cx: &Cx) -> bool {
+    match cx.opt("seconds") {
+        Some("on") => true,
+        Some("off") => false,
+        _ => cx.settings.show_seconds,
+    }
+}
+
 impl Clock {
     fn readout(&self) -> Option<String> {
         match self.timer? {
@@ -118,9 +127,21 @@ impl DockWidget for Clock {
         }
         let cy = r[1] + r[3] / 2.0;
         let one = span == Span::One;
-        let big = if one { cx.size.font } else { cx.size.font + 4.0 };
+        let with_secs = show_seconds(cx);
+        let time = if with_secs {
+            format::time_with_seconds(cx.lang, &cx.settings.time_format, &cx.now)
+        } else {
+            format::time(cx.lang, &cx.settings.time_format, &cx.now)
+        };
+        let mut big = if one { cx.size.font } else { cx.size.font + 4.0 };
+        if one && with_secs {
+            let max_w = (r[2] - 8.0).max(1.0);
+            let w = text_w(ui.m, &time, big, 600);
+            if w > max_w {
+                big = (big * (max_w / w)).max(9.0);
+            }
+        }
         let small = cx.size.small;
-        let time = format::time(cx.lang, &cx.settings.time_format, &cx.now);
         let today = cx.now.date_naive();
         let date = format::ordered_date(&cx.settings.date_format, today).unwrap_or_else(|| if one { format::numeric_date(cx.lang, today) } else { format::medium_date(cx.lang, today) });
         // A side bar's tile fits no year.
@@ -290,9 +311,23 @@ impl DockWidget for Clock {
         y - r[1]
     }
 
+    fn options(&mut self, ui: &mut Ui, r: [f32; 4]) -> f32 {
+        let cx = ui.cx;
+        let now = cx.opt("seconds").unwrap_or("auto");
+        option_choice(
+            ui,
+            r,
+            r[1],
+            "seconds",
+            cx.t("wopt.seconds"),
+            &[("auto", cx.t("settings.timeAuto")), ("off", cx.t("switch.off")), ("on", cx.t("switch.on"))],
+            now,
+        )
+    }
+
     fn tick(&self, cx: &Cx, open: bool) -> Option<f32> {
-        // Seconds only while they show (flyout) or while a countdown must end on time.
-        if open || matches!(self.timer, Some(Timer::Countdown { .. })) { Some(to_next_second(cx)) } else { Some(to_next_minute(cx)) }
+        // Seconds only while they show (tile option or flyout) or while a countdown must end on time.
+        if open || show_seconds(cx) || matches!(self.timer, Some(Timer::Countdown { .. })) { Some(to_next_second(cx)) } else { Some(to_next_minute(cx)) }
     }
 }
 
