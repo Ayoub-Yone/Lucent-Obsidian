@@ -262,13 +262,16 @@ impl Search {
             .filter(|raw| self.history_raw.as_deref() != Some(*raw))
             .map(History::parse);
         let hist = history.as_ref().unwrap_or(&self.history);
+        let exes_first = cx.settings.search_exes_first;
         let q_folded = fold(q);
         let exact = |name: &str| if fold(name) == q_folded { 3_500 } else { 0 };
         let mut ranked: Vec<(i32, Item)> = hits
             .iter()
             .map(|h| {
-                let item = Item::App { name: text(h, "name").into(), path: text(h, "path").into(), folder: h.get("folder").and_then(Value::as_str).map(str::to_string) };
-                let score = 500 + exact(text(h, "name")) + hist.boost(&q_folded, &Self::key_of(&item));
+                let path = text(h, "path");
+                let item = Item::App { name: text(h, "name").into(), path: path.into(), folder: h.get("folder").and_then(Value::as_str).map(str::to_string) };
+                let exe_bonus = if exes_first && lucent_core::win32::app_search::is_exe_target(path) { 250 } else { 0 };
+                let score = 500 + exe_bonus + exact(text(h, "name")) + hist.boost(&q_folded, &Self::key_of(&item));
                 (score, item)
             })
             .chain(pages.into_iter().map(|item| {
@@ -280,7 +283,17 @@ impl Search {
         ranked.sort_by(|a, b| b.0.cmp(&a.0));
         out.extend(ranked.into_iter().map(|(_, item)| item));
         let files: &[Value] = if fresh { list(r, "files") } else { &[] };
-        out.extend(files.iter().map(|h| Item::File { name: text(h, "name").into(), path: text(h, "path").into(), is_dir: flag(h, "isDir") }));
+        let mut file_items: Vec<Item> = files
+            .iter()
+            .map(|h| Item::File { name: text(h, "name").into(), path: text(h, "path").into(), is_dir: flag(h, "isDir") })
+            .collect();
+        if exes_first {
+            file_items.sort_by_key(|it| match it {
+                Item::File { path, is_dir: false, .. } if lucent_core::win32::app_search::is_exe_target(path) => 0u8,
+                _ => 1u8,
+            });
+        }
+        out.extend(file_items);
         // Widgets work right inside search: « weather » offers to put the weather on the dock.
         if q.chars().count() >= 3 {
             out.extend(crate::picker::search(q, None, cx.lang, &cx.settings.disabled_modules).into_iter().take(2).map(|d| Item::Widget(d.id)));
@@ -461,15 +474,13 @@ impl Search {
         let mut bottom = cy;
         let mut hit = None;
         for (a, label) in &acts {
-            let w = ui.measure(label, 12.0, 600) + 16.0;
+            let w = ui.pill_button_width(label, 12.0);
             if x > 0.0 && x + w > r[2] {
                 (x, ly) = (0.0, ly + row_h);
             }
-            let (pb, go) = ui.pill_button(ui.at(r, x, w.min(r[2])), ly, label, 12.0, false);
+            let ring = (*a == A::Uninstall).then(|| with_alpha(RED, if p.armed { 0.9 } else { 0.5 }));
+            let (pb, go) = ui.pill_button_ring(ui.at(r, x, w.min(r[2])), ly, label, 12.0, false, ring);
             bottom = bottom.max(pb[1] + pb[3]);
-            if *a == A::Uninstall {
-                ui.quad(lucent_render::Quad::new(pb[0], pb[1], pb[2], pb[3], [0.0; 4]).radius(6.0).border(1.0, with_alpha(RED, if p.armed { 0.9 } else { 0.5 })));
-            }
             if go {
                 hit = Some(a);
             }

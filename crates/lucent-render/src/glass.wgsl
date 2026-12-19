@@ -127,9 +127,11 @@ fn pw(x: f32, y: f32) -> f32 {
     return pow(max(x, 1e-6), y);
 }
 
-// One layer of the music tint (ellipse 42% x 150% of the resting pill, clear at 72%).
+// One layer of the music tint: smooth quadratic falloff so wide expanded menus never show a hard elliptical seam.
 fn ambLayer(uv: vec2f, cx: f32, k: f32) -> f32 {
-    return k * max(0.0, 1.0 - length((uv - vec2f(cx, 0.5)) / vec2f(0.42, 1.5)) / 0.72);
+    let r = length((uv - vec2f(cx, 0.5)) / vec2f(0.55, 1.6));
+    let w = 1.0 - smoothstep(0.0, 1.0, r);
+    return k * w * w;
 }
 
 fn sdRoundedBox(p: vec2f, b: vec2f, r: f32) -> f32 {
@@ -231,7 +233,13 @@ fn outside(p: vec2f, hp: vec2f, r: f32, d: f32, steep: f32) -> f32 {
     return shadow + glow - shadow * glow;
 }
 
-fn musicGlow(d: f32) -> f32 { return 0.55 * u_ambientMix() * (1.0 - smoothstep(-6.0 * u_dpr(), 20.0 * u_dpr(), d)); }
+fn musicGlow(d: f32) -> f32 {
+    // Feather gently across the draw's outer pad (23 px on the dock, 34 px on cards) with an exponential-quadratic tail.
+    let reach = max(cu.pad.x - 1.5 * u_dpr(), 18.0 * u_dpr());
+    let u = clamp(max(d, 0.0) / reach, 0.0, 1.0);
+    let falloff = (1.0 - u) * (1.0 - u) * exp(-2.8 * u);
+    return 0.46 * u_ambientMix() * falloff;
+}
 
 @fragment
 fn fs_composite(v: VsOut) -> @location(0) vec4f {
@@ -245,6 +253,9 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
     let d0 = sdShape(p, hp, r);
     let op = cu.fx.x;
     let amb = cu.amb0.rgb;
+    // Match the outer glow to the local left-to-right glass palette so wide menus blend smoothly on every side.
+    let glowU = clamp((p.x + hp.x) / max(pill_size.x, 1.0), 0.0, 1.0);
+    let glowAmb = mix(mix(cu.amb0.rgb, cu.amb1.rgb, smoothstep(0.0, 0.55, glowU)), cu.amb2.rgb, smoothstep(0.45, 1.0, glowU));
     // Near a widget drop the glass turns thick crystal, like the reference: deep lens, wide prism, bright rim.
     let dd = sdRoundedBox(p - cu.blob.xy, vec2f(cu.blob.z + cu.fx.z, cu.blob.z), cu.blob.z);
     let dropW = step(0.001, cu.blob.z) * (1.0 - smoothstep(0.0, 14.0 * dpr, dd));
@@ -262,7 +273,7 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
         if (cu.fx.y > 0.5) {
             return vec4f(0.0);
         }
-        return op * vec4f(musicGlow(d) * amb, outside(p, hp, r, d, steep));
+        return op * vec4f(musicGlow(d) * glowAmb, outside(p, hp, r, d, steep));
     }
 
     let dxc = p.x - cursorX();
@@ -305,8 +316,8 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
     col = mix(col, cu.tint.rgb, veil);
     col = mix(col, vec3f(1.0), 0.02 + 0.2 * cu.tint.a);
 
-    // Chosen glass tint sweeping left -> right across the palette.
-    let sweep = mix(mix(cu.amb0.rgb, cu.amb1.rgb, clamp(puv.x * 2.0, 0.0, 1.0)), cu.amb2.rgb, clamp(puv.x * 2.0 - 1.0, 0.0, 1.0));
+    // Chosen glass tint sweeping smoothly left -> right across the palette (no midpoint crease on wide menus).
+    let sweep = mix(mix(cu.amb0.rgb, cu.amb1.rgb, smoothstep(0.0, 0.55, puv.x)), cu.amb2.rgb, smoothstep(0.45, 1.0, puv.x));
     col = mix(col, mix(col * sweep * 1.7, sweep, 0.5), 0.6 * u_tintFill());
 
     // Soft inner ambient shadow, heavier along the bottom.
@@ -355,5 +366,5 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
     if (d <= -1.0 * dpr) {
         return op * vec4f(bodyCol, 1.0);
     }
-    return op * vec4f(bodyCol * alpha + (1.0 - alpha) * musicGlow(d) * amb, alpha + (1.0 - alpha) * outside(p, hp, r, d, steep));
+    return op * vec4f(bodyCol * alpha + (1.0 - alpha) * musicGlow(d) * glowAmb, alpha + (1.0 - alpha) * outside(p, hp, r, d, steep));
 }

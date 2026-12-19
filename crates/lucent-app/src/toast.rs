@@ -333,7 +333,7 @@ impl Toasts {
             let mut end_room = 30.0;
             let mut acted = None;
             if let (Some(label), None) = (&spec.action_label, &spec.secondary_label) {
-                let w = ui.measure(label, 12.0, 600) + 16.0;
+                let w = ui.pill_button_width(label, 12.0);
                 let x = if rtl { r[0] + 36.0 } else { r[0] + r[2] - 36.0 };
                 if ui.pill_button(x, r[1] + body_h / 2.0, label, 12.0, !rtl).1 {
                     acted = Some(spec.action.clone());

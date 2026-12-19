@@ -124,6 +124,8 @@ pub enum Act {
     AppIconReset(String),
     /// Put one more widget of this kind at the end of the dock (main.rs, topic `widget:add`).
     AddWidget(&'static str),
+    /// Persist Start menu expanded flag and custom width / middle height / grid rows.
+    StartMenuSize { expanded: bool, width: f64, height: f64, rows: u32 },
     /// Synced lyrics of a track (artist, title, album, duration in ms, sourceApp): answers `lyrics` with `{ key, lines }`.
     Lyrics(String, String, String, i64, String),
     /// Todos of one list (the widget instance); every change answers with `todos:<list>`.
@@ -692,23 +694,33 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
             });
         }
         Act::Search(q) => {
+            let exes_first = lucent_core::storage::settings::Settings::load(host.db()).search_exes_first;
             let (hits, files) = if app_search::looks_like_path(&q) {
                 (value(&app_search::complete_path(&q)), Value::Array(Vec::new()))
             } else {
-                let mut hits = app_search::search(&q);
+                let mut hits = app_search::search_with_limit(&q, 32, exes_first);
+                let mut files = lucent_core::win32::file_search::search(&q, 12);
+                let mut exes = if exes_first { lucent_core::win32::file_search::search_exes(&q, 16) } else { Vec::new() };
+                // « ouvre spotify stp »: what the sentence is about, after what matches it whole.
+                if let Some((what, _)) = super::say::subject(&q) {
+                    hits.extend(app_search::search_with_limit(&what, 32, exes_first));
+                    files.extend(lucent_core::win32::file_search::search(&what, 12));
+                    if exes_first {
+                        exes.extend(lucent_core::win32::file_search::search_exes(&what, 16));
+                    }
+                    let mut seen = std::collections::HashSet::new();
+                    hits.retain(|h| seen.insert(h.path.to_ascii_lowercase()));
+                    files.retain(|f| seen.insert(f.path.to_ascii_lowercase()));
+                    files.truncate(12);
+                }
+                if exes_first && !exes.is_empty() {
+                    hits = app_search::merge_exe_hits(&q, hits, &exes, 32);
+                    let promoted: std::collections::HashSet<String> = hits.iter().map(|h| h.path.to_ascii_lowercase()).collect();
+                    files.retain(|f| !promoted.contains(&f.path.to_ascii_lowercase()));
+                }
                 let own = games_app(host);
                 if means_games(&q, &own.name) {
                     hits.insert(0, own);
-                }
-                let mut files = lucent_core::win32::file_search::search(&q, 5);
-                // « ouvre spotify stp »: what the sentence is about, after what matches it whole.
-                if let Some((what, _)) = super::say::subject(&q) {
-                    hits.extend(app_search::search(&what));
-                    files.extend(lucent_core::win32::file_search::search(&what, 5));
-                    let mut seen = std::collections::HashSet::new();
-                    hits.retain(|h| seen.insert(h.path.clone()));
-                    files.retain(|f| seen.insert(f.path.clone()));
-                    files.truncate(5);
                 }
                 (value(&hits), value(&files))
             };
@@ -1018,6 +1030,12 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
             slow("diagnostics", move || report("diagnostics export", crate::diag::export(&host, owner, lang)));
         }
         Act::Dnd(on) => edit_settings(host, |s| s.do_not_disturb = on),
+        Act::StartMenuSize { expanded, width, height, rows } => edit_settings(host, |s| {
+            s.start_menu_expanded = expanded;
+            s.start_menu_width = width;
+            s.start_menu_height = height;
+            s.start_menu_rows = rows;
+        }),
         Act::Flag(name, on) => edit_settings(host, |s| match name {
             "clear" => s.clear_mode = on,
             "ambiance" => s.music_ambiance = on,

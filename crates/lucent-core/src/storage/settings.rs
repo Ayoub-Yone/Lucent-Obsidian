@@ -230,6 +230,14 @@ pub const MAX_BAR_EXTRA: f64 = 48.0;
 /// Hidden Icons panel icon size range (logical px) for the continuous slider.
 pub const MIN_TRAY_ICON_SIZE: f64 = 14.0;
 pub const MAX_TRAY_ICON_SIZE: f64 = 36.0;
+/// Start menu custom width, middle-area height, and grid-row sanity bounds when expanded/resized.
+/// Runtime layout clamps to the active monitor's available work area rather than a small fixed cap.
+pub const START_MENU_MIN_WIDTH: f64 = 600.0;
+pub const START_MENU_MAX_WIDTH: f64 = 16384.0;
+pub const START_MENU_MIN_HEIGHT: f64 = 252.0;
+pub const START_MENU_MAX_HEIGHT: f64 = 16384.0;
+pub const START_MENU_MIN_ROWS: u32 = 3;
+pub const START_MENU_MAX_ROWS: u32 = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DockAnchor {
@@ -407,6 +415,18 @@ pub struct Settings {
     pub hide_idle_media: bool,
     /// Windows key and Start button open the Search widget instead of the Start menu when Search is on the bar.
     pub win_key_opens_search: bool,
+    /// Open the Start menu expanded (wider and taller).
+    pub start_menu_expanded: bool,
+    /// Center the Start menu horizontally on the monitor (Windows 11 style) instead of over the Start button.
+    pub start_menu_centered: bool,
+    /// Custom expanded Start menu width in CSS px (0 = default expanded width).
+    pub start_menu_width: f64,
+    /// Custom expanded Start menu middle-section height in CSS px (0 = derive from rows / default).
+    pub start_menu_height: f64,
+    /// Custom expanded Start menu grid row count (0 = default expanded rows; kept for compatibility).
+    pub start_menu_rows: u32,
+    /// Rank `.exe` files first like installed apps in Start menu and Search results.
+    pub search_exes_first: bool,
     /// Dynamically resize the Search widget left of the divider (40..260 px) so both sides stay balanced.
     pub auto_balance_search: bool,
     /// Keep the adaptive bar stretched when snapped split-screen windows fill the monitor.
@@ -547,6 +567,12 @@ impl Default for Settings {
             adaptive_keep_stretched: false,
             hide_idle_media: false,
             win_key_opens_search: false,
+            start_menu_expanded: false,
+            start_menu_centered: false,
+            start_menu_width: 0.0,
+            start_menu_height: 0.0,
+            start_menu_rows: 0,
+            search_exes_first: false,
             auto_balance_search: false,
             adaptive_split_stretch: false,
             per_monitor_media: false,
@@ -677,6 +703,19 @@ impl Settings {
         settings.floating_dock_anchor = settings.floating_dock_anchor.filter(|p| p.x.is_finite() && p.y.is_finite()).map(|p| DockAnchor { x: p.x.clamp(0.0, 1.0), y: p.y.clamp(0.0, 1.0) });
         settings.window_gap = if settings.window_gap.is_finite() { settings.window_gap.clamp(0.0, MAX_DOCK_OFFSET) } else { 0.0 };
         settings.dock_offset = if settings.dock_offset.is_finite() { settings.dock_offset.clamp(0.0, MAX_DRAG_OFFSET) } else { DEFAULT_DOCK_OFFSET };
+        settings.start_menu_width = if settings.start_menu_width.is_finite() && settings.start_menu_width > 0.0 {
+            settings.start_menu_width.clamp(START_MENU_MIN_WIDTH, START_MENU_MAX_WIDTH)
+        } else {
+            0.0
+        };
+        settings.start_menu_height = if settings.start_menu_height.is_finite() && settings.start_menu_height > 0.0 {
+            settings.start_menu_height.clamp(START_MENU_MIN_HEIGHT, START_MENU_MAX_HEIGHT)
+        } else {
+            0.0
+        };
+        if settings.start_menu_rows > 0 {
+            settings.start_menu_rows = settings.start_menu_rows.clamp(START_MENU_MIN_ROWS, START_MENU_MAX_ROWS);
+        }
         if !matches!(settings.app_volume_step, 1 | 2 | 5) {
             settings.app_volume_step = 5;
         }

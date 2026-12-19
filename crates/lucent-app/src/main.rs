@@ -681,6 +681,7 @@ struct Bar {
     monitor_rect: RECT,
     scale: f64,
     cursor: (i32, i32),
+    cursor_icon: winit::window::CursorIcon,
     preview_pending: bool,
     preview_checked: Option<(preview_actions::Target, Instant)>,
     interactive: bool,
@@ -693,6 +694,7 @@ struct Bar {
     /// Open flyout / menu: what the capture must cover besides the capsule (screen px; it only grows while one is open),
     /// and the brightness behind it.
     card_area: Option<RECT>,
+    card_reserve: Option<RECT>,
     card_lum: f32,
     lum: f32,
     lum_target: f32,
@@ -840,6 +842,24 @@ impl Bar {
         }
     }
 
+    fn sync_cursor(&mut self) {
+        let icon = if !self.interactive {
+            winit::window::CursorIcon::Default
+        } else {
+            match self.dock.cursor_kind() {
+                widgets::CursorKind::Default => winit::window::CursorIcon::Default,
+                widgets::CursorKind::EwResize => winit::window::CursorIcon::EwResize,
+                widgets::CursorKind::NsResize => winit::window::CursorIcon::NsResize,
+                widgets::CursorKind::NwseResize => winit::window::CursorIcon::NwseResize,
+                widgets::CursorKind::NeswResize => winit::window::CursorIcon::NeswResize,
+            }
+        };
+        if icon != self.cursor_icon {
+            self.cursor_icon = icon;
+            self.window.set_cursor(icon);
+        }
+    }
+
     fn show(&mut self) {
         if !self.shown || !overlay::is_visible(self.hwnd) {
             // A fullscreen game can deny desktop duplication on another output, too.
@@ -971,11 +991,28 @@ impl Bar {
 
     /// The glass behind an open flyout / menu: the bar's, frosted deeper so a page of text reads over it.
     fn card_look(&self) -> Look {
+        const CARD_PAD: f32 = 34.0;
         let s = &self.dock.settings;
         let mut frost = frost_preset(&self.dock.theme.id, (s.glass_frost_level as f32).max(CARD_FROST));
         frost.refraction *= s.glass_refraction as f32;
         let frost = bright_diffusion(frost, (10.0 * smoothstep(0.4, 0.8, self.card_lum)).round() / 10.0);
-        Look { frost, radius: ui::menu::RADIUS, lum: self.card_lum, bulge: 0.0, edge_dir: 1.0, hollow: false, blob: [0.0; 4], blob_ext: 0.0, reach: 0.0, ..self.look() }
+        let base = self.look();
+        Look {
+            frost,
+            radius: ui::menu::RADIUS,
+            pad: CARD_PAD,
+            lum: self.card_lum,
+            bulge: 0.0,
+            edge_dir: 1.0,
+            // Preserve the Music Ambiance / glass tint on menus while letting the wider pad feather the outer glow smoothly.
+            ambient_mix: base.ambient_mix * 0.72,
+            tint_fill: base.tint_fill * 0.85,
+            hollow: false,
+            blob: [0.0; 4],
+            blob_ext: 0.0,
+            reach: 0.0,
+            ..base
+        }
     }
 
     /// The last captured frame holds everything behind the open card.
@@ -999,6 +1036,13 @@ impl Bar {
         let mut target = Self::rect_of(self.to_screen(pill));
         if let Some(c) = self.card_area {
             target = RECT { left: target.left.min(c.left), top: target.top.min(c.top), right: target.right.max(c.right), bottom: target.bottom.max(c.bottom) };
+        }
+        if let Some(c) = self.card_reserve {
+            let w = self.window_rect;
+            let c = RECT { left: c.left.max(w.left), top: c.top.max(w.top), right: c.right.min(w.right), bottom: c.bottom.min(w.bottom) };
+            if c.right > c.left && c.bottom > c.top {
+                target = RECT { left: target.left.min(c.left), top: target.top.min(c.top), right: target.right.max(c.right), bottom: target.bottom.max(c.bottom) };
+            }
         }
         // Before the first layout the bar has no size, or sits off its screen: nothing to capture there yet.
         if target.right <= target.left || target.bottom <= target.top || !dxgi_capture::intersects(&target, &self.monitor_rect) {
@@ -1069,6 +1113,7 @@ impl Bar {
             overlay::place(self.hwnd, r);
             self.sync_client_size();
             self.sync_hit(index, watch);
+            self.sync_cursor();
             self.redraw();
             return false;
         }
@@ -1081,7 +1126,9 @@ impl Bar {
             let w = self.window_rect;
             Some(RECT { left: a.left.min(r.left).max(w.left), top: a.top.min(r.top).max(w.top), right: a.right.max(r.right).min(w.right), bottom: a.bottom.max(r.bottom).min(w.bottom) })
         });
+        self.card_reserve = frame.card_reserve.map(|r| Self::rect_of(self.to_screen(r)));
         self.sync_capture();
+        self.sync_cursor();
         // The cover backdrop drifts: a new band about 20 times a second (a texture change alone presents nothing).
         let drifting = !self.test_pill && !self.live() && self.cover.is_some() && !motion::reduced() && self.dock.has_music_backdrop();
         if drifting && self.cover_at.elapsed() >= COVER_STEP {
@@ -1112,7 +1159,7 @@ impl Bar {
                     GlassDraw {
                         look: Look { opacity: alpha * shown, ..look },
                         hover: Default::default(),
-                        viewport: [(x - PAD) * s, (y - PAD) * s, (w + 2.0 * PAD) * s, (h + 2.0 * PAD) * s],
+                        viewport: [(x - look.pad) * s, (y - look.pad) * s, (w + 2.0 * look.pad) * s, (h + 2.0 * look.pad) * s],
                         inner: [r[0] - o[0] as f32, r[1] - o[1] as f32, r[2], r[3]],
                     }
                 };
@@ -1874,6 +1921,7 @@ impl App {
             monitor_rect: full,
             scale: 1.0,
             cursor: (i32::MIN / 2, i32::MIN / 2),
+            cursor_icon: winit::window::CursorIcon::Default,
             preview_pending: false,
             preview_checked: None,
             interactive: false,
@@ -1883,6 +1931,7 @@ impl App {
             frame_size: (0, 0),
             capture_rect: None,
             card_area: None,
+            card_reserve: None,
             card_lum: 0.0,
             lum: -1.0,
             lum_target: 0.0,
@@ -4207,8 +4256,8 @@ impl ApplicationHandler<UserEvent> for App {
                     return self.tear_off(event_loop, i, cmd);
                 }
                 let bar = &mut self.bars[i];
-                bar.window.set_cursor(if bar.dock.resize_cursor() { winit::window::CursorIcon::EwResize } else { winit::window::CursorIcon::Default });
                 bar.sync_hit(i, &self.watch);
+                bar.sync_cursor();
                 bar.redraw();
             }
             UserEvent::PreviewActions { bar, target, actions, result } => {
@@ -4388,6 +4437,11 @@ impl ApplicationHandler<UserEvent> for App {
                     s.music_ambiance = w.music_ambiance;
                     s.glass_bulge = w.glass_bulge;
                     s.capture_visible = w.capture_visible;
+                    s.start_menu_expanded = w.start_menu_expanded;
+                    s.start_menu_centered = w.start_menu_centered;
+                    s.start_menu_width = w.start_menu_width;
+                    s.start_menu_height = w.start_menu_height;
+                    s.start_menu_rows = w.start_menu_rows;
                     // Search answers (`Act::Tweak`): dock settings said in words.
                     s.size = w.size;
                     s.dock_radius = w.dock_radius;
@@ -4740,6 +4794,27 @@ impl ApplicationHandler<UserEvent> for App {
                             self.set_start_pin_color(&target, &color);
                             continue;
                         }
+                        Act::StartMenuSize { expanded, width, height, rows } => {
+                            // Apply Start menu geometry in-place without calling `bar.layout` so smooth expand/resize never
+                            // tears down the live glass capture or resizes the swapchain mid-animation.
+                            self.settings.start_menu_expanded = expanded;
+                            self.settings.start_menu_width = width;
+                            self.settings.start_menu_height = height;
+                            self.settings.start_menu_rows = rows;
+                            self.host.set_settings(self.settings.clone());
+                            self.settings_save = Some(Instant::now() + Duration::from_millis(250));
+                            for bar in &mut self.bars {
+                                bar.dock.settings.start_menu_expanded = expanded;
+                                bar.dock.settings.start_menu_width = width;
+                                bar.dock.settings.start_menu_height = height;
+                                bar.dock.settings.start_menu_rows = rows;
+                                bar.redraw();
+                            }
+                            if let Some(p) = &self.settings_panel {
+                                p.panel.redraw();
+                            }
+                            continue;
+                        }
                         Act::Toast(t) => {
                             self.toast(event_loop, t);
                             continue;
@@ -4856,6 +4931,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 let bar = &mut self.bars[i];
                 bar.sync_hit(i, &self.watch);
+                bar.sync_cursor();
                 bar.redraw();
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -4902,6 +4978,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 if let Some(bar) = self.bars.get_mut(i) {
                     bar.sync_hit(i, &self.watch);
+                    bar.sync_cursor();
                     bar.redraw();
                 }
             }
@@ -5307,6 +5384,10 @@ fn main() {
     };
     // A second launch leaves before touching anything.
     let _ = lucent_render::ERROR_LOG.set(|line| lucent_core::win32::exit_log(line));
+    // Run from %USERPROFILE% so child launches (terminals, empty-workdir shortcuts) never inherit Lucent's folder.
+    if let Some(home) = apps_enum::default_user_dir() {
+        let _ = std::env::set_current_dir(home);
+    }
     let Some(instance) = shell::single_instance() else {
         eprintln!("lucent-obsidian: already running");
         return;

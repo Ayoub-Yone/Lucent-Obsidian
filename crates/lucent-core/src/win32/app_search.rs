@@ -308,26 +308,65 @@ fn token_score(e: &Entry, q: &str) -> Option<u32> {
     words(&e.name_f).filter_map(|w| near(w, q)).min().map(|d| 95 - d as u32 * 10)
 }
 
-fn entry_score(e: &Entry, tokens: &[String]) -> Option<u32> {
+/// True when the launch target is a direct `.exe` executable.
+pub fn is_exe_target(path: &str) -> bool {
+    Path::new(path).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+}
+
+fn entry_score_ex(e: &Entry, tokens: &[String], exes_first: bool) -> Option<u32> {
     let mut total = 0;
+    let is_exe = e.hit.kind == AppKind::App || is_exe_target(&e.hit.path);
     for t in tokens {
+        if t == "exe" && is_exe {
+            total += 900;
+            continue;
+        }
         total += token_score(e, t)?;
     }
-    // Shortcuts and packaged apps are what the Start Menu shows; App Paths entries are a fallback.
-    if matches!(e.hit.kind, AppKind::Shortcut | AppKind::Packaged) {
+    if exes_first {
+        if is_exe {
+            total += 50;
+        }
+    } else if matches!(e.hit.kind, AppKind::Shortcut | AppKind::Packaged) {
+        // Shortcuts and packaged apps are what the Start Menu shows; App Paths entries are a fallback.
         total += 5;
     }
     Some(total)
 }
 
-fn rank(entries: &[Entry], query: &str, limit: usize) -> Vec<AppHit> {
+fn rank_ex(entries: &[Entry], query: &str, limit: usize, exes_first: bool) -> Vec<AppHit> {
     let tokens: Vec<String> = words(&fold(query.trim())).map(String::from).collect();
     if tokens.is_empty() {
         return Vec::new();
     }
-    let mut scored: Vec<(u32, &Entry)> = entries.iter().filter_map(|e| entry_score(e, &tokens).map(|s| (s, e))).collect();
+    let mut scored: Vec<(u32, &Entry)> = entries.iter().filter_map(|e| entry_score_ex(e, &tokens, exes_first).map(|s| (s, e))).collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.hit.name.len().cmp(&b.1.hit.name.len())).then_with(|| a.1.name_f.cmp(&b.1.name_f)));
     scored.into_iter().take(limit).map(|(_, e)| e.hit.clone()).collect()
+}
+
+#[cfg(test)]
+fn rank(entries: &[Entry], query: &str, limit: usize) -> Vec<AppHit> {
+    rank_ex(entries, query, limit, false)
+}
+
+/// Merge matching `.exe` files into app hits and rank them with `.exe` targets prioritized first.
+pub fn merge_exe_hits(query: &str, hits: Vec<AppHit>, exes: &[super::file_search::FileHit], limit: usize) -> Vec<AppHit> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut entries: Vec<Entry> = Vec::with_capacity(hits.len() + exes.len());
+    for h in hits {
+        if seen.insert(h.path.to_ascii_lowercase()) {
+            entries.push(Entry::new(h.name, h.path, h.kind, h.folder));
+        }
+    }
+    for f in exes {
+        if f.is_dir || !is_exe_target(&f.path) || !seen.insert(f.path.to_ascii_lowercase()) {
+            continue;
+        }
+        let stem = Path::new(&f.name).file_stem().and_then(|s| s.to_str()).unwrap_or(&f.name).to_string();
+        let folder = Path::new(&f.path).parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()).map(str::to_string);
+        entries.push(Entry::new(stem, f.path.clone(), AppKind::App, folder));
+    }
+    rank_ex(&entries, query, limit, true)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -723,11 +762,15 @@ fn command_prompt(query: &str) -> Option<AppHit> {
 }
 
 pub fn search(query: &str) -> Vec<AppHit> {
-    let mut hits = rank(&index(), query, MAX_RESULTS);
+    search_with_limit(query, MAX_RESULTS, false)
+}
+
+pub fn search_with_limit(query: &str, limit: usize, exes_first: bool) -> Vec<AppHit> {
+    let mut hits = rank_ex(&index(), query, limit, exes_first);
     if let Some(cmd) = command_prompt(query) {
         hits.retain(|h| !h.path.eq_ignore_ascii_case(&cmd.path));
         hits.insert(0, cmd);
-        hits.truncate(MAX_RESULTS);
+        hits.truncate(limit);
     }
     hits
 }
@@ -970,6 +1013,24 @@ mod tests {
         assert!(is_noise(&fold("Uninstall Discord")));
         assert!(is_noise(&fold("Désinstaller VLC")));
         assert!(!is_noise(&fold("VALORANT")));
+    }
+
+    #[test]
+    fn exes_first_promotes_and_ranks_executables_ahead_of_shortcuts() {
+        let hits = vec![
+            AppHit { name: "ReClass".into(), path: r"C:\ProgramData\Start Menu\ReClass.lnk".into(), kind: AppKind::Shortcut, folder: None },
+            AppHit { name: "ReClass Notes".into(), path: format!("{APPS_FOLDER_PREFIX}ReClass.Notes!App"), kind: AppKind::Packaged, folder: None },
+        ];
+        let exes = vec![super::super::file_search::FileHit {
+            name: "ReClass.exe".into(),
+            path: r"C:\Users\me\Downloads\ReClass.exe".into(),
+            is_dir: false,
+        }];
+        let merged = merge_exe_hits("reclass", hits.clone(), &exes, 8);
+        assert_eq!(merged[0].path, r"C:\Users\me\Downloads\ReClass.exe");
+        assert_eq!(merged[0].kind, AppKind::App);
+        let with_ext = merge_exe_hits("reclass.exe", hits, &exes, 8);
+        assert_eq!(with_ext[0].path, r"C:\Users\me\Downloads\ReClass.exe");
     }
 
     #[test]

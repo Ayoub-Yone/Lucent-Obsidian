@@ -1153,6 +1153,9 @@ fn build() -> Table {
     b.row(K("settings.adminKeys"), Some("settings.adminKeysHint"), toggle!(admin_keys)).show = |s| s.alt_tab || s.win_key_menu;
     b.row(K("settings.searchHotkey"), Some("settings.searchHotkeyHint"), toggle!(search_hotkey));
     b.row(K("settings.winKeyOpensSearch"), Some("settings.winKeyOpensSearchHint"), toggle!(win_key_opens_search));
+    b.row(K("settings.startMenuExpanded"), Some("settings.startMenuExpandedHint"), toggle!(start_menu_expanded));
+    b.row(K("settings.startMenuCentered"), Some("settings.startMenuCenteredHint"), toggle!(start_menu_centered));
+    b.row(K("settings.searchExesFirst"), Some("settings.searchExesFirstHint"), toggle!(search_exes_first));
 
     // ------------------------------------------------ Appearance
     b.tab = Tab::Appearance;
@@ -2990,7 +2993,7 @@ impl State {
             Custom::Modules => {
                 // « Turn all on » while some are off: a whole catalogue switched off by hand is a long way back.
                 let all_on = lucent_core::i18n::ui(lang, "modules.allOn");
-                let pill_w = if s.disabled_modules.is_empty() { 0.0 } else { ui.measure(all_on, 12.0, 600) + 16.0 + 10.0 };
+                let pill_w = if s.disabled_modules.is_empty() { 0.0 } else { ui.pill_button_width(all_on, 12.0) + 10.0 };
                 if pill_w > 0.0 && ui.pill_button(ui.at(r, r[2] - pill_w + 10.0, pill_w - 10.0), r[1] + FIELD_H / 2.0, all_on, 12.0, false).1 {
                     s.disabled_modules.clear();
                     p.changed = true;

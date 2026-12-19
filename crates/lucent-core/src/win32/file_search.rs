@@ -38,14 +38,34 @@ const MAX_ENTRIES: usize = 200_000;
 const MAX_DEPTH: usize = 8;
 const FRESH: Duration = Duration::from_secs(600);
 
+fn known_dir(id: &windows::core::GUID) -> Option<PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    unsafe {
+        let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const core::ffi::c_void));
+        s.map(PathBuf::from).filter(|p| p.is_dir())
+    }
+}
+
 fn roots() -> Vec<PathBuf> {
-    let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) else { return Vec::new() };
+    use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_PublicDesktop};
     let mut out = Vec::new();
-    for base in [home.clone(), home.join("OneDrive")] {
-        for d in ["Desktop", "Documents", "Downloads", "Pictures", "Videos", "Music", "Bureau", "Images", "Vidéos", "Musique"] {
-            let p = base.join(d);
-            if p.is_dir() && !out.contains(&p) {
-                out.push(p);
+    let mut push_unique = |p: PathBuf| {
+        if p.is_dir() && !out.iter().any(|existing: &PathBuf| existing.to_string_lossy().eq_ignore_ascii_case(&p.to_string_lossy())) {
+            out.push(p);
+        }
+    };
+    for id in [&FOLDERID_Desktop, &FOLDERID_PublicDesktop, &FOLDERID_Downloads, &FOLDERID_Documents] {
+        if let Some(p) = known_dir(id) {
+            push_unique(p);
+        }
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+        for base in [home.clone(), home.join("OneDrive")] {
+            for d in ["Desktop", "Documents", "Downloads", "Pictures", "Videos", "Music", "Bureau", "Images", "Vidéos", "Musique"] {
+                push_unique(base.join(d));
             }
         }
     }
@@ -119,6 +139,24 @@ fn best(entries: &[Entry], q: &str, limit: usize) -> Vec<FileHit> {
     hits.into_iter().take(limit).map(|(_, h)| h.clone()).collect()
 }
 
+fn best_exes(entries: &[Entry], q: &str, limit: usize) -> Vec<FileHit> {
+    let allow_uninst = q.starts_with("unins");
+    let mut hits: Vec<((u8, usize), &FileHit)> = entries
+        .iter()
+        .filter(|e| !e.hit.is_dir && e.folded.ends_with(".exe") && (allow_uninst || !e.folded.contains("unins")))
+        .filter_map(|e| rank(&e.folded, q).map(|k| (k, &e.hit)))
+        .collect();
+    hits.sort_by_key(|(k, _)| *k);
+    hits.into_iter().take(limit).map(|(_, h)| h.clone()).collect()
+}
+
+fn ensure_index(i: &mut Index) {
+    if !i.building && i.built.is_none_or(|t| t.elapsed() > FRESH) {
+        i.building = true;
+        let _ = std::thread::Builder::new().name("lucent-files".into()).spawn(build);
+    }
+}
+
 /// The best `limit` files and folders whose name contains the query (3 letters at least). Empty while the first
 /// index is still being built.
 pub fn search(query: &str, limit: usize) -> Vec<FileHit> {
@@ -127,11 +165,19 @@ pub fn search(query: &str, limit: usize) -> Vec<FileHit> {
         return Vec::new();
     }
     let Ok(mut i) = INDEX.lock() else { return Vec::new() };
-    if !i.building && i.built.is_none_or(|t| t.elapsed() > FRESH) {
-        i.building = true;
-        let _ = std::thread::Builder::new().name("lucent-files".into()).spawn(build);
-    }
+    ensure_index(&mut i);
     best(&i.entries, &q, limit)
+}
+
+/// The best `limit` `.exe` files in user folders (from 2 letters on), without other file types crowding them out.
+pub fn search_exes(query: &str, limit: usize) -> Vec<FileHit> {
+    let q = fold(query.trim());
+    if q.chars().count() < 2 {
+        return Vec::new();
+    }
+    let Ok(mut i) = INDEX.lock() else { return Vec::new() };
+    ensure_index(&mut i);
+    best_exes(&i.entries, &q, limit)
 }
 
 #[cfg(test)]
@@ -148,6 +194,20 @@ mod tests {
         let names: Vec<String> = best(&entries, "holiday", 10).into_iter().map(|h| h.name).collect();
         assert_eq!(names, ["holiday.png", "Holiday 2025.mp4", "old holiday notes.txt", "myholidays.zip"]);
         assert!(skipped("node_modules") && skipped(".git") && !skipped("Photos"));
+    }
+
+    #[test]
+    fn exe_search_filters_and_ranks_executables() {
+        let entries = vec![
+            e("reclass.txt"),
+            e("reclass.zip"),
+            e("ReClass.NET.exe"),
+            e("reclass.exe"),
+            e("unins_reclass.exe"),
+            Entry { folded: fold("reclass"), hit: FileHit { name: "reclass".into(), path: r"C:\reclass".into(), is_dir: true } },
+        ];
+        let names: Vec<String> = best_exes(&entries, "reclass", 5).into_iter().map(|h| h.name).collect();
+        assert_eq!(names, ["reclass.exe", "ReClass.NET.exe"]);
     }
 }
 

@@ -39,6 +39,17 @@ pub const AMBER: Rgba = rgba(0xFF, 0xB3, 0x40, 1.0);
 pub const RED: Rgba = rgba(0xFF, 0x45, 0x3A, 1.0);
 pub const PURPLE: Rgba = rgba(0xBF, 0x5A, 0xF2, 1.0);
 
+/// Linearly blend two RGBA colours by `t` in `0..=1`.
+pub fn mix_rgba(a: Rgba, b: Rgba, t: f32) -> Rgba {
+    let t = t.clamp(0.0, 1.0);
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+        a[3] + (b[3] - a[3]) * t,
+    ]
+}
+
 /// Segoe Fluent Icons code points used by the widgets (checked against the font's cmap).
 pub mod glyph {
     pub const CPU: char = '\u{E950}';
@@ -110,6 +121,8 @@ pub mod glyph {
     pub const FILTER: char = '\u{E71C}';
     pub const COPY: char = '\u{E8C8}';
     pub const WARNING: char = '\u{E7BA}';
+    pub const EXPAND: char = '\u{E740}';
+    pub const COLLAPSE: char = '\u{E73F}';
 }
 
 /// One key or typed text for the focused widget (search).
@@ -342,11 +355,13 @@ pub struct Ui<'a> {
     pub icons: Vec<String>,
     /// Pictures drawn this frame: key and source (empty once loaded).
     pub pictures: Vec<(String, String)>,
+    /// Host window width in CSS px (used by resizable flyouts for edge-clamped drag math).
+    pub window_w: f32,
 }
 
 impl<'a> Ui<'a> {
     pub fn new(p: &'a mut Painter, m: &'a mut dyn Measure, input: &'a mut Input, acts: &'a mut Vec<Act>, cx: &'a Cx<'a>, alpha: f32) -> Ui<'a> {
-        Ui { kb_n: Default::default(), kb_last: std::cell::Cell::new([f32::NAN; 4]), kb_rect: Default::default(), a11y: Default::default(), a11y_name: Default::default(), a11y_kind: std::cell::Cell::new(Kind::Button), p, m, input, acts, dock_lyric: None, cx, alpha, enabled: true, id_base: 0, open: false, toggle_flyout: false, close_flyout: false, backdrop_cover: false, moving: false, wake: None, icons: Vec::new(), pictures: Vec::new() }
+        Ui { kb_n: Default::default(), kb_last: std::cell::Cell::new([f32::NAN; 4]), kb_rect: Default::default(), a11y: Default::default(), a11y_name: Default::default(), a11y_kind: std::cell::Cell::new(Kind::Button), p, m, input, acts, dock_lyric: None, cx, alpha, enabled: true, id_base: 0, open: false, toggle_flyout: false, close_flyout: false, backdrop_cover: false, moving: false, wake: None, icons: Vec::new(), pictures: Vec::new(), window_w: 0.0 }
     }
 
     pub fn id(&self, n: u64) -> u64 {
@@ -700,12 +715,58 @@ impl<'a> Ui<'a> {
         clickable && self.clicked(r)
     }
 
-    /// A list row with hover tint (concentric with the flyout). True on a click.
+    /// Smoothly ease a scalar animation channel toward `target` (respects Windows reduced-motion).
+    pub fn ease(&mut self, key: u64, target: f32, rate: f32) -> f32 {
+        let now = std::time::Instant::now();
+        let mut v = match self.input.anim.get(&key) {
+            Some(&(cur, at)) if !crate::motion::reduced() => {
+                let elapsed = now.duration_since(at).as_secs_f32();
+                // Starting from an idle control: step one frame cleanly instead of jumping 50 ms on frame 0.
+                let dt = if elapsed > 0.06 { 1.0 / 60.0 } else { elapsed.clamp(0.0, 0.05) };
+                cur + (target - cur) * (1.0 - (-dt * rate).exp())
+            }
+            _ => target,
+        };
+        if (v - target).abs() < 0.004 {
+            v = target;
+        } else {
+            self.moving = true;
+        }
+        if self.input.anim.len() > 512 {
+            self.input.anim.clear();
+        }
+        self.input.anim.insert(key, (v, now));
+        v
+    }
+
+    /// Smoothly ease a scalar animation channel keyed by a stable widget-local id `n`.
+    pub fn ease_id(&mut self, n: u64, target: f32, rate: f32) -> f32 {
+        let key = self.id(n);
+        self.ease(key, target, rate)
+    }
+
+    /// Smooth hover (`0..1`) and press (`0..1`) fractions for `r`, keyed by position + `salt`.
+    pub fn hover_press(&mut self, r: [f32; 4], salt: u64) -> (f32, f32) {
+        let base = self.id_base
+            ^ salt
+            ^ ((r[0].round() as i64 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            ^ ((r[1].round() as i64 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+        let h = self.ease(base ^ 0x484F_5652, if self.hovered(r) { 1.0 } else { 0.0 }, 18.0);
+        let p = self.ease(base ^ 0x5052_5353, if self.held(r) { 1.0 } else { 0.0 }, 30.0);
+        (h, p)
+    }
+
+    /// A list row with smooth animated hover tint and tactile press feedback. True on a click.
     pub fn row(&mut self, r: [f32; 4]) -> bool {
-        let hover = self.hovered(r);
-        if hover {
+        let (hov, prs) = self.hover_press(r, 0x524F_5700);
+        if hov > 0.005 || prs > 0.005 {
             let c = self.t().card_hover;
-            self.quad(Quad::new(r[0], r[1], r[2], r[3], c).radius(8.0));
+            let border = self.t().border;
+            let rad = (r[3] * 0.32).clamp(8.0, 12.0);
+            let scale = 1.0 - 0.015 * prs;
+            let fill = [c[0], c[1], c[2], c[3] * (hov * (1.0 - 0.15 * prs))];
+            let edge = [border[0], border[1], border[2], border[3] * 0.65 * hov];
+            self.quad(Quad::new(r[0], r[1], r[2], r[3], fill).radius(rad).border(1.0, edge).scaled(scale));
         }
         self.clicked(r)
     }
@@ -713,7 +774,8 @@ impl<'a> Ui<'a> {
     /// A panel inside a flyout (`MonitorBlock`).
     pub fn panel(&mut self, r: [f32; 4]) {
         let c = self.t().card;
-        self.quad(Quad::new(r[0], r[1], r[2], r[3], c).radius(8.0));
+        let rad = (r[3] * 0.32).clamp(8.0, 12.0);
+        self.quad(Quad::new(r[0], r[1], r[2], r[3], c).radius(rad));
     }
 
     pub fn hairline(&mut self, x: f32, y: f32, w: f32) {
@@ -773,7 +835,7 @@ impl<'a> Ui<'a> {
             self.moving = true;
         }
         // Bounded: scrolling makes new keys; a cleared switch just starts at rest.
-        if self.input.anim.len() > 256 {
+        if self.input.anim.len() > 512 {
             self.input.anim.clear();
         }
         self.input.anim.insert(key, (p, now));
@@ -908,33 +970,73 @@ impl<'a> Ui<'a> {
         if self.cx.settings.accent_controls { self.t().accent } else { foreground }
     }
 
-    /// A round icon button (`lb-icon-btn`). True on a click.
+    /// A round icon button (`lb-icon-btn`) with smooth hover disc, swell, and press spring. True on a click.
     pub fn icon_button(&mut self, r: [f32; 4], g: char, size: f32, color: Rgba, filled: Option<Rgba>) -> bool {
-        let hover = self.hovered(r);
-        let pressed = self.held(r);
+        let (hov, prs) = self.hover_press(r, 0x4943_4F4E);
+        let rad = r[3].min(r[2]) / 2.0;
+        let (card_hover, border) = (self.t().card_hover, self.t().border);
         match filled {
-            Some(f) => self.quad(Quad::new(r[0], r[1], r[2], r[3], f).radius(r[3].min(r[2]) / 2.0).scaled(if pressed { 0.92 } else { 1.0 })),
-            // No disc behind a plain button: the icon itself lights up (fully opaque, a touch larger).
+            Some(f) => {
+                let bg = mix_rgba(f, lighten(f, 0.09), hov);
+                let scale = 1.0 + 0.04 * hov - 0.09 * prs;
+                let edge = [border[0], border[1], border[2], border[3] * (0.45 + 0.45 * hov)];
+                self.quad(Quad::new(r[0], r[1], r[2], r[3], bg).radius(rad).border(1.0, edge).scaled(scale));
+            }
+            None if hov > 0.005 || prs > 0.005 => {
+                let scale = 0.86 + 0.14 * hov - 0.08 * prs;
+                let bg = [card_hover[0], card_hover[1], card_hover[2], card_hover[3] * (hov * (1.0 - 0.12 * prs))];
+                let edge = [border[0], border[1], border[2], border[3] * 0.7 * hov];
+                self.quad(Quad::new(r[0], r[1], r[2], r[3], bg).radius(rad).border(1.0, edge).scaled(scale));
+            }
             None => {}
         }
-        let (size, color) = match (filled, hover) {
-            (None, true) => (size * if pressed { 1.0 } else { 1.14 }, [color[0], color[1], color[2], 1.0]),
-            _ => (size, color),
+        let glyph_scale = 1.0 + 0.08 * hov - 0.09 * prs;
+        let ink = if filled.is_none() {
+            [color[0], color[1], color[2], (color[3] + (1.0 - color[3]) * hov).clamp(0.0, 1.0)]
+        } else {
+            color
         };
-        self.glyph(g, size, r[0] + r[2] / 2.0, r[1] + r[3] / 2.0, color);
+        self.glyph(g, size * glyph_scale, r[0] + r[2] / 2.0, r[1] + r[3] / 2.0, ink);
         self.clicked(r)
     }
 
-    /// A text button (`ClearRamButton`): small pill. True on a click.
+    /// Width of a smooth capsule `pill_button` for `text` at `size`.
+    pub fn pill_button_width(&mut self, text: &str, size: f32) -> f32 {
+        self.measure(text, size, 600) + 20.0
+    }
+
+    /// A text button (`ClearRamButton`): smooth full capsule pill with hover/press animation. True on a click.
     pub fn pill_button(&mut self, x: f32, cy: f32, text: &str, size: f32, from_end: bool) -> ([f32; 4], bool) {
-        let w = self.measure(text, size, 600) + 16.0;
-        let h = size + 9.0;
+        self.pill_button_ring(x, cy, text, size, from_end, None)
+    }
+
+    /// Smooth full capsule pill with an optional tinted glass ring/glow (`ring`). True on a click.
+    pub fn pill_button_ring(&mut self, x: f32, cy: f32, text: &str, size: f32, from_end: bool, ring: Option<Rgba>) -> ([f32; 4], bool) {
+        let w = self.pill_button_width(text, size);
+        let h = size + 12.0;
         let x0 = if from_end { x - w } else { x };
         let r = [x0, cy - h / 2.0, w, h];
-        let hover = self.hovered(r);
-        let (track, hover_c, text_c) = (self.t().track, self.t().card_hover, self.t().text);
-        self.quad(Quad::new(r[0], r[1], r[2], r[3], if hover { hover_c } else { track }).radius(6.0));
-        self.text(text, size, 600, x0 + 8.0, cy, text_c);
+        let rad = h / 2.0;
+        let (hov, prs) = self.hover_press(r, 0x5049_4C4C);
+        let scale = 1.0 + 0.024 * hov - 0.055 * prs;
+        let (track, hover_c, border_c, text_c) = (self.t().track, self.t().card_hover, self.t().border, self.t().text);
+        let base = mix_rgba(track, hover_c, hov);
+        let (fill, edge) = match ring {
+            Some(rc) => {
+                if hov > 0.01 {
+                    let glow_a = 0.26 * hov * (1.0 - prs);
+                    self.quad(Quad::new(r[0] + 1.0, r[1] + 2.0, r[2] - 2.0, r[3], with_alpha(rc, glow_a)).radius(rad).soft(5.0).scaled(scale));
+                }
+                let tint = with_alpha(rc, (0.14 + 0.12 * hov).min(0.32));
+                (mix_rgba(base, tint, 0.55), with_alpha(rc, (rc[3] * (0.75 + 0.25 * hov)).min(1.0)))
+            }
+            None => {
+                let edge_a = (border_c[3] * (0.65 + 0.65 * hov)).clamp(0.06, 0.48);
+                (base, [border_c[0], border_c[1], border_c[2], edge_a])
+            }
+        };
+        self.quad(Quad::new(r[0], r[1], r[2], r[3], fill).radius(rad).border(1.0, edge).scaled(scale));
+        self.text(text, size, 600, x0 + 10.0, cy, text_c);
         (r, self.clicked(r))
     }
 
