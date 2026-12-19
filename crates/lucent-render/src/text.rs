@@ -231,13 +231,9 @@ impl Text {
             }
             let line = (style.size * 1.3).ceil();
             let mut buffer = Buffer::new(&mut self.fonts, Metrics::new(style.size, line));
-            let (text, display) = match text.strip_prefix(DISPLAY) {
-                Some(t) => (t, true),
-                None => (text, false),
-            };
+            let text = text.strip_prefix(DISPLAY).unwrap_or(text);
             let family = match (&self.icon_family, style.icons) {
                 (Some(name), true) => Family::Name(name),
-                _ if display => Family::Name(self.family),
                 _ if has_han(text) => Family::Name(self.han),
                 _ => Family::Name(self.family),
             };
@@ -248,7 +244,7 @@ impl Text {
             buffer.set_size(None, None);
             buffer.set_text(text, &attrs, Shaping::Advanced, None);
             buffer.shape_until_scroll(&mut self.fonts, false);
-            let width = buffer.layout_runs().map(|r| r.line_w).fold(0.0f32, f32::max).ceil();
+            let width = buffer.layout_runs().next().map_or(0.0, |r| r.line_w).ceil();
             // Sized to the text: a right-to-left line is aligned to the buffer's right edge, and only the first line
             // shows. One left-to-right line already sits at 0.
             if buffer.layout_runs().enumerate().any(|(i, r)| i > 0 || r.rtl) {
@@ -277,6 +273,16 @@ impl Text {
         let (under, top) = draws.split_at(over);
         for (n, layer) in [under, top].into_iter().enumerate() {
             let areas = layer.iter().filter_map(|d| {
+                if d.clip[2] <= d.clip[0] || d.clip[3] <= d.clip[1] {
+                    return None;
+                }
+                let left = d.clip[0].round() as i32;
+                let top = d.clip[1].round() as i32;
+                let right = d.clip[2].round() as i32;
+                let bottom = d.clip[3].round() as i32;
+                if left >= right || top >= bottom {
+                    return None;
+                }
                 let (buffer, _) = self.buffers.get(&Key::of(&d.text, d.style))?;
                 let c = d.color.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
                 Some(TextArea {
@@ -284,7 +290,7 @@ impl Text {
                     left: d.x,
                     top: d.y,
                     scale: 1.0,
-                    bounds: TextBounds { left: d.clip[0].floor() as i32, top: d.clip[1].floor() as i32, right: d.clip[2].ceil() as i32, bottom: d.clip[3].ceil() as i32 },
+                    bounds: TextBounds { left, top, right, bottom },
                     default_color: Color::rgba(c[0], c[1], c[2], c[3]),
                     custom_glyphs: &[],
                 })

@@ -240,7 +240,16 @@ impl Island {
         if let Some((start, from)) = self.hold {
             match event {
                 WindowEvent::CursorMoved { .. } => {
-                    if let Some(c) = crate::overlay::cursor() {
+                    // A release outside the window misses MouseInput::Released; check the physical button.
+                    let held = unsafe {
+                        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+                        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+                        let vk = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON.0 } else { VK_LBUTTON.0 };
+                        (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0
+                    };
+                    if !held {
+                        self.hold = None;
+                    } else if let Some(c) = crate::overlay::cursor() {
                         let to = (from.0 + c.0 - start.0, from.1 + c.1 - start.1);
                         if to != self.panel.pos {
                             self.dragged = true;
@@ -283,6 +292,13 @@ impl Island {
     /// Some(s): look again in that long (a new track still loading).
     fn commit(&mut self) -> Option<f32> {
         let l = self.media().clone();
+        if !flag(&l, "available") {
+            self.shown = Value::Null;
+            self.leaving = None;
+            self.swap_at = None;
+            self.waiting = None;
+            return None;
+        }
         let (nt, st) = (text(&l, "title").to_string(), text(&self.shown, "title").to_string());
         if st.is_empty() || (nt == st && text(&l, "artist") == text(&self.shown, "artist")) {
             if !nt.is_empty() || st.is_empty() {
@@ -490,7 +506,7 @@ impl Island {
                 let art = [ui.at(rr, INSET, ART), r[1] + INSET, ART, ART];
                 let thumb = text(t, "thumbnail");
                 ui.quad(Quad::new(art[0], art[1], art[2], art[3], with_alpha(cx.theme.card_hover, a)).radius(RADIUS - INSET));
-                if thumb.is_empty() || !ui.picture(&cover_key(thumb), thumb, art, true, RADIUS - INSET) {
+                if thumb.is_empty() || !ui.picture_alpha(&cover_key(thumb), thumb, art, true, RADIUS - INSET, a) {
                     ui.music_note(art, with_alpha(cx.theme.text, a));
                 }
                 // Title and artist first: the controls' panel then covers the end of a long title (Liner).
@@ -501,8 +517,9 @@ impl Island {
                 ui.label(title, 13.0, 700, x0, tw, ty, Align::Start, with_alpha(white, a));
                 ui.label(artist, 11.0, 400, x0, tw, cy + 9.0, Align::Start, with_alpha(muted, a));
             };
-            // Clipped short of the controls: the leaving track slides out under them, the new one in.
-            let band = [r[0], r[1], r[2] - CONTROLS - 4.0, H];
+            // Clipped short of the controls (in both LTR and RTL): the leaving track slides out under them, the new one in.
+            let band_w = (r[2] - CONTROLS - 4.0).max(0.0);
+            let band = [ui.at(r, 0.0, band_w), r[1], band_w, H];
             let flip = if rtl { -1.0 } else { 1.0 };
             ui.clipped(band, |ui| {
                 if let Some(old) = &leaving {
@@ -515,14 +532,14 @@ impl Island {
             if swap < 1.0 {
                 ui.moving = true;
             }
-            // Transport, plain white.
-            let mut x = r[2] - CONTROLS;
+            // Transport: always Prev / Play / Next left-to-right, placed as one group at the reading end.
+            let mut bx = ui.at(r, r[2] - CONTROLS, CONTROLS);
             for (cmd, g, can) in [
                 (MediaCommand::Previous, glyph::PREV, flag(&m, "canPrevious")),
                 (MediaCommand::TogglePlayPause, if playing { glyph::PAUSE } else { glyph::PLAY }, true),
                 (MediaCommand::Next, glyph::NEXT, flag(&m, "canNext")),
             ] {
-                let b = [ui.at(r, x, BTN), cy - BTN / 2.0, BTN, BTN];
+                let b = [bx, cy - BTN / 2.0, BTN, BTN];
                 let size = if cmd == MediaCommand::TogglePlayPause { 16.0 } else { 13.0 };
                 if ui.icon_button(b, g, size, if can { ui.media_ink(white) } else { muted }, None) && can {
                     match cmd {
@@ -532,7 +549,7 @@ impl Island {
                     }
                     ui.act(Act::Media(cmd));
                 }
-                x += BTN + 2.0;
+                bx += BTN + 2.0;
             }
             // Corner: open the app that plays, ending where the Next button starts (#159).
             crate::widgets::media::open_source(ui, [ui.at(r, r[2] - 17.0, 15.0), r[1] + 1.0, 15.0, 11.0], &m, muted);

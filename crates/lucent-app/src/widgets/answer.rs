@@ -96,19 +96,31 @@ pub fn calc(q: &str) -> Option<f64> {
     if !s.chars().skip(1).any(|c| "+-*/^%".contains(c)) {
         return None;
     }
-    let mut p = Calc { s: s.as_bytes(), i: 0 };
+    let mut p = Calc { s: s.as_bytes(), i: 0, depth: 0 };
     let v = p.sum()?;
     (p.i == p.s.len() && v.is_finite()).then_some(v)
 }
 
+const MAX_CALC_DEPTH: usize = 64;
+
 struct Calc<'a> {
     s: &'a [u8],
     i: usize,
+    depth: usize,
 }
 
 impl Calc<'_> {
     fn peek(&self) -> Option<u8> {
         self.s.get(self.i).copied()
+    }
+    fn nested(&mut self, f: impl FnOnce(&mut Self) -> Option<f64>) -> Option<f64> {
+        if self.depth >= MAX_CALC_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let out = f(self);
+        self.depth -= 1;
+        out
     }
     fn sum(&mut self) -> Option<f64> {
         let mut v = self.product()?;
@@ -132,14 +144,14 @@ impl Calc<'_> {
         let base = self.unary()?;
         if self.peek() == Some(b'^') {
             self.i += 1;
-            return Some(base.powf(self.power()?));
+            return Some(base.powf(self.nested(Self::power)?));
         }
         Some(base)
     }
     fn unary(&mut self) -> Option<f64> {
         if self.peek() == Some(b'-') {
             self.i += 1;
-            return Some(-self.unary()?);
+            return Some(-self.nested(Self::unary)?);
         }
         let mut v = self.atom()?;
         // « 15% » = 0.15.
@@ -152,7 +164,7 @@ impl Calc<'_> {
     fn atom(&mut self) -> Option<f64> {
         if self.peek() == Some(b'(') {
             self.i += 1;
-            let v = self.sum()?;
+            let v = self.nested(Self::sum)?;
             (self.peek() == Some(b')')).then(|| self.i += 1)?;
             return Some(v);
         }

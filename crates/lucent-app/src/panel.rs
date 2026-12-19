@@ -375,6 +375,11 @@ impl Panel {
     pub fn window_event(&mut self, event: &WindowEvent, key: Option<KeyIn>) -> bool {
         let s = self.scale as f32;
         match event {
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.scale = *scale_factor;
+                self.place(self.pos);
+                true
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 self.input.cursor = (position.x as f32 / s, position.y as f32 / s);
                 true

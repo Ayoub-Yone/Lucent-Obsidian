@@ -99,6 +99,7 @@ fn fs_ui(v: VsOut) -> @location(0) vec4f {
     // Edge antialiasing over one device pixel whatever the units (fwidth), so curved corners never step.
     // 1.5 device px: a 1 px ramp still read as steps on the bar's round corners.
     let px = max(fwidth(d), 1e-4) * 1.5;
+    let d_grad = vec2f(dpdx(d), dpdy(d));
     let cover = select(clamp(0.5 - d / px, 0.0, 1.0), 1.0 - smoothstep(-soft, soft, d), soft > 0.0);
 
     let n = v.local / max(size, vec2f(1.0));
@@ -112,11 +113,8 @@ fn fs_ui(v: VsOut) -> @location(0) vec4f {
         let dist = length(delta) / max(v.stops.w, 0.001);
         let pool = 1.0 - smoothstep(0.0, 1.0, dist);
         let face_a = v.fill0.a * pool * pool;
-        // Approximate the rounded surface normal from the nearest side/corner.
-        // Safe normalization also handles the interior where the normal is zero.
-        let local = v.local - half;
-        let raw_normal = max(abs(local) - (half - vec2f(r)), vec2f(0.0)) * sign(local);
-        let normal = raw_normal / max(length(raw_normal), 0.0001);
+        // Exact rim normal from the SDF gradient above.
+        let normal = d_grad / max(length(d_grad), 1e-4);
         let cursor_dir = (v.stops.yz - vec2f(0.5)) * size / max(size.y, 1.0);
         let light_vec = cursor_dir + vec2f(-0.15, -0.30);
         let light_dir = light_vec / max(length(light_vec), 0.0001);

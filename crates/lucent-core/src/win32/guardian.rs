@@ -8,32 +8,39 @@
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 
+use std::sync::Once;
+
 use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{
-    CREATE_NO_WINDOW, DETACHED_PROCESS, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    CREATE_NO_WINDOW, DETACHED_PROCESS, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, ReleaseMutex, WaitForSingleObject,
 };
 
 use super::taskbar;
 
 pub const GUARDIAN_FLAG: &str = "--lucent-guardian";
 
-/// Launch the guardian for the current process. Failure is logged, never fatal.
+/// Launch the guardian once for this process. Failure is logged, never fatal.
 pub fn spawn() {
-    let Ok(exe) = std::env::current_exe() else { return };
-    let result = Command::new(exe)
-        .arg(GUARDIAN_FLAG)
-        .arg(std::process::id().to_string())
-        .creation_flags(CREATE_NO_WINDOW.0 | DETACHED_PROCESS.0)
-        .spawn();
-    if let Err(err) = result {
-        eprintln!("[lucent] could not start taskbar guardian: {err}");
-    }
+    static SPAWNED: Once = Once::new();
+    SPAWNED.call_once(|| {
+        let Ok(exe) = std::env::current_exe() else { return };
+        let result = Command::new(exe)
+            .arg(GUARDIAN_FLAG)
+            .arg(std::process::id().to_string())
+            .creation_flags(CREATE_NO_WINDOW.0 | DETACHED_PROCESS.0)
+            .spawn();
+        if let Err(err) = result {
+            eprintln!("[lucent] could not start taskbar guardian: {err}");
+        }
+    });
 }
 
 /// Guardian entry point: block until `pid` exits, then repair if needed.
 pub fn run(pid: u32) {
     unsafe {
-        let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else {
+        let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+            .or_else(|_| OpenProcess(PROCESS_SYNCHRONIZE, false, pid))
+        else {
             // The watched process is already gone.
             taskbar::repair_from_persisted();
             super::appbar::repair_from_persisted();
@@ -69,8 +76,19 @@ pub const TAURI_MUTEX: &str = r"Global\WinGlassSingleInstanceMutex";
 /// lucent-obsidian's own mutex: one native dock per session. Former name kept, so it never runs beside an old copy.
 pub const OPTIMIZED_MUTEX: &str = r"Local\LucentOptimizedSingleInstance";
 
-/// Keeps the named mutex handle alive for the lifetime of the process.
-pub struct SingleInstanceGuard(#[allow(dead_code)] HANDLE);
+/// Keeps the named mutex alive until dropped.
+pub struct SingleInstanceGuard(HANDLE);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = ReleaseMutex(self.0);
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
 
 // The handle is only held, never used across threads.
 unsafe impl Send for SingleInstanceGuard {}
@@ -111,18 +129,21 @@ unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> BOOL {
 
 /// Install every crash-path restore hook that does not depend on a UI toolkit (panic hook, console Ctrl+C / close).
 pub fn install_crash_guards() {
-    let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let thread = std::thread::current();
-        exit_log(&format!("panic on thread {}: {info}", thread.name().unwrap_or("?")));
-        taskbar::restore();
-        previous(info);
-    }));
-    unsafe {
-        if let Err(err) = SetConsoleCtrlHandler(Some(console_ctrl_handler), true) {
-            eprintln!("[lucent] SetConsoleCtrlHandler failed: {err}");
+    static INSTALLED: Once = Once::new();
+    INSTALLED.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let thread = std::thread::current();
+            exit_log(&format!("panic on thread {}: {info}", thread.name().unwrap_or("?")));
+            taskbar::restore();
+            previous(info);
+        }));
+        unsafe {
+            if let Err(err) = SetConsoleCtrlHandler(Some(console_ctrl_handler), true) {
+                eprintln!("[lucent] SetConsoleCtrlHandler failed: {err}");
+            }
         }
-    }
+    });
 }
 
 static EXIT_WATCHDOG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

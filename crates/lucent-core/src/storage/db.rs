@@ -163,6 +163,7 @@ fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()
 const SCHEMA: &str = r#"
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
+PRAGMA journal_size_limit = 524288;
 CREATE TABLE IF NOT EXISTS kv (
     key        TEXT PRIMARY KEY,
     value      TEXT NOT NULL,
@@ -201,10 +202,19 @@ CREATE TABLE IF NOT EXISTS secrets (
 /// `lucent.db.damaged-<time>`. Rows only the broken index still knew are lost (they were unreadable anyway).
 // shortcut: a table whose scan itself fails midway is skipped whole; copy row by row if that is ever seen.
 fn rebuild(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    let with = |p: &std::path::Path, suffix: &str| {
+        let mut s = p.as_os_str().to_owned();
+        s.push(suffix);
+        PathBuf::from(s)
+    };
     let fresh = path.with_extension("db.rebuild");
     let _ = std::fs::remove_file(&fresh);
+    for suffix in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(with(&fresh, suffix));
+    }
     {
         let conn = Connection::open(&fresh)?;
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
         conn.execute_batch(SCHEMA)?;
         conn.execute("ATTACH ?1 AS old", params![path.to_string_lossy()])?;
         // `WHERE` turns off SQLite's bulk-copy shortcut, which would copy the broken index pages along.
@@ -215,11 +225,6 @@ fn rebuild(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
         }
         conn.execute_batch("DETACH old")?;
     }
-    let with = |p: &std::path::Path, suffix: &str| {
-        let mut s = p.as_os_str().to_owned();
-        s.push(suffix);
-        PathBuf::from(s)
-    };
     let damaged = with(path, &format!(".damaged-{}", now_ts()));
     // The old WAL must leave with its db: replayed onto the fresh file it would corrupt it again.
     for suffix in ["-wal", "-shm"] {
@@ -252,16 +257,32 @@ impl Db {
     /// so settings silently never loaded nor saved. It is rebuilt from every row a table scan still reads.
     pub(crate) fn open_file(path: &std::path::Path) -> rusqlite::Result<Db> {
         let mut conn = Connection::open(path)?;
-        let healthy = conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)).is_ok_and(|s| s == "ok");
-        if !healthy {
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let corrupted = match conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)) {
+            Ok(s) => s != "ok",
+            Err(rusqlite::Error::SqliteFailure(err, _))
+                if matches!(err.code, rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase) =>
+            {
+                true
+            }
+            Err(err) => return Err(err),
+        };
+        if corrupted {
             drop(conn);
             if let Err(err) = rebuild(path) {
                 eprintln!("[lucent] could not rebuild the damaged database: {err}");
             }
             conn = Connection::open(path)?;
+            conn.busy_timeout(std::time::Duration::from_secs(5))?;
         }
         conn.execute_batch(SCHEMA)?;
         Ok(Db { conn: Mutex::new(conn) })
+    }
+
+    /// Merge and truncate the WAL back into `lucent.db` on clean shutdown (since static `HostRef`s keep `Db` alive).
+    pub fn checkpoint(&self) {
+        let conn = self.conn.lock();
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     }
 
     // ---------- key/value ----------

@@ -138,9 +138,13 @@ pub fn reserving() -> bool {
 /// Give the whole screen back now (every exit path, via `taskbar::restore`). Lock-free and idempotent.
 pub fn release_all() {
     // Forget what was asked too, or the same bands asked again later were taken as already applied and nothing was
-    // reserved any more (« the reserve space settings loose it's function »). Never waits: this runs in the panic hook.
-    if let Some(mut d) = DESIRED.try_lock() {
-        d.clear();
+    // reserved any more (« the reserve space settings loose it's function »). Avoid blocking inside a panic hook.
+    if std::thread::panicking() {
+        if let Some(mut d) = DESIRED.try_lock() {
+            d.clear();
+        }
+    } else {
+        DESIRED.lock().clear();
     }
     let mut any = false;
     for slot in &REGISTERED {
@@ -193,7 +197,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         // Another appbar (the Windows taskbar) moved: check ours on the next turn of the loop, never from inside a
         // shell call that is dispatching this message to us.
         WM_APPBAR_NOTIFY => {
-            if wparam.0 as u32 == ABN_POSCHANGED {
+            if wparam.0 as u32 == ABN_POSCHANGED && !super::taskbar::quitting() {
                 super::sentinel::post_appbar_sync();
             }
             LRESULT(0)
@@ -267,6 +271,9 @@ pub fn verify_reserved() {
 /// Sentinel thread only: register / move / remove appbars until they match the wanted bands. Each rect is set only when
 /// it changes (or Explorer dropped the work-area reservation), so a re-check is cheap and loop-free.
 pub(crate) fn sync() {
+    if super::taskbar::quitting() {
+        return;
+    }
     let desired = DESIRED.lock().clone();
     let mut changed = false;
     let icons = std::cell::OnceCell::new();
@@ -303,6 +310,9 @@ pub(crate) fn sync() {
             }
             let mut abd = appbar_data(slot.hwnd);
             let mut rect = proposed;
+            if super::taskbar::quitting() {
+                break;
+            }
             super::tray_host::bypass_for_shell(|| {
                 if REGISTERED[i].load(Ordering::SeqCst) == 0 {
                     abd.uCallbackMessage = WM_APPBAR_NOTIFY;

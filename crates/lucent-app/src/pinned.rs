@@ -269,6 +269,10 @@ pub struct Pinned {
     lyric_on: String,
     lyric_prev: String,
     lyric_at: Option<Instant>,
+    /// Closed notch wheel volume and mini equalizer beat state.
+    notch_vol: crate::widgets::media::Media,
+    beat: f32,
+    beat_phase: f32,
 }
 
 /// The notch's battery chip (glyph + percent), CSS px wide.
@@ -355,7 +359,7 @@ impl Pinned {
         }
         let pages = saved.pages.iter().filter_map(|it| Some((it.clone(), widgets::make(&it.widget)?))).collect();
         let pc_battery = lucent_core::win32::power::has_battery();
-        let mut p = Pinned { panel, item: saved.item.clone(), widget, press: None, save_at: None, wake: None, cover: None, big: false, notch: false, desk: saved.desk, hover: false, clicked: false, grow: 0.0, step_at: Instant::now(), rest: (0.0, 0.0), pages, pc_battery, locked: saved.locked, padlock: None, tab: 0, shelf: widgets::make("shelf").expect("the shelf widget exists"), slots: Vec::new(), tile: (0.0, 0.0), slot_ws: Vec::new(), slot_h: SLOT_H, drag_page: None, keys_page: None, typing: false, keys: [0.0; 4], lyrics_asked: String::new(), sings: false, lyric_on: String::new(), lyric_prev: String::new(), lyric_at: None };
+        let mut p = Pinned { panel, item: saved.item.clone(), widget, press: None, save_at: None, wake: None, cover: None, big: false, notch: false, desk: saved.desk, hover: false, clicked: false, grow: 0.0, step_at: Instant::now(), rest: (0.0, 0.0), pages, pc_battery, locked: saved.locked, padlock: None, tab: 0, shelf: widgets::make("shelf").expect("the shelf widget exists"), slots: Vec::new(), tile: (0.0, 0.0), slot_ws: Vec::new(), slot_h: SLOT_H, drag_page: None, keys_page: None, typing: false, keys: [0.0; 4], lyrics_asked: String::new(), sings: false, lyric_on: String::new(), lyric_prev: String::new(), lyric_at: None, notch_vol: Default::default(), beat: 0.0, beat_phase: 0.0 };
         if saved.desk {
             p.save_at = Some(Instant::now() + Duration::from_millis(80));
         }
@@ -589,8 +593,11 @@ impl Pinned {
                 if self.over_game() {
                     return Out::None;
                 }
-                // The open notch: the page under the cursor is the one that leaves.
-                if self.notch && self.tab == 0 {
+                // Open notch: right-click ejects the hovered page (ignored on the File Shelf tab).
+                if self.notch {
+                    if self.tab != 0 {
+                        return Out::None;
+                    }
                     let c = self.panel.input.cursor;
                     if let Some(i) = self.slots.iter().position(|s| crate::widgets::ui::inside(*s, c)) {
                         for _ in 0..i {
@@ -738,7 +745,7 @@ impl Pinned {
     /// or the file shelf on the second tab.
     fn draw_notch(&mut self, style: &Style, data: &Data) -> Frame {
         use crate::ui::paint::Align;
-        use crate::widgets::data::{list, text};
+        use crate::widgets::data::{flag, list, text};
         use crate::widgets::ui::glyph;
         // Again at each frame: winit rewrites the styles from its own flags. Nothing is written when it is already so.
         if self.locked && self.padlock.is_none() {
@@ -815,12 +822,22 @@ impl Pinned {
         let tile_h = crate::widgets::tile_height(style.size);
         let span = self.item.span;
         let spans: Vec<crate::widgets::Span> = std::iter::once(span).chain(self.pages.iter().map(|p| p.0.span)).collect();
-        let (widget, pages, shelf) = (&mut self.widget, &mut self.pages, &mut self.shelf);
+        let (widget, pages, shelf, notch_vol) = (&mut self.widget, &mut self.pages, &mut self.shelf, &mut self.notch_vol);
         let mut slots: Vec<[f32; 4]> = Vec::new();
         let mut keys = [0.0; 4];
         let mut skips = [[0.0; 4]; 3];
-        // Once shown the track buttons stay: between two tracks the player is empty for a moment, and the notch opened under the click.
-        let has_media = !text(m, "title").is_empty() || !thumb.is_empty() || self.keys[2] > 0.0;
+        // Keep the track buttons across brief track switches, but clear them once no SMTC session exists.
+        let has_media = flag(m, "available") && (!text(m, "title").is_empty() || !thumb.is_empty() || self.keys[2] > 0.0);
+        if playing && g < 0.2 && !crate::motion::reduced() {
+            let src = lucent_core::win32::meter::exe_key(text(m, "sourceApp"));
+            let target = (lucent_core::win32::meter::level(&src).sqrt() * 1.8).clamp(0.0, 2.0);
+            let rate = if target > self.beat { 0.55 } else { 0.22 };
+            self.beat += (target - self.beat) * rate;
+            self.beat_phase = (self.beat_phase + dt * (5.2 + self.beat * 3.5)) % std::f32::consts::TAU;
+        } else if !playing {
+            self.beat = 0.0;
+        }
+        let (beat, beat_phase) = (self.beat, self.beat_phase);
         let (mut lock_hit, mut tab_hit, mut settings) = (false, None, false);
         let mut frame = self.panel.draw(style, data, |ui, r| {
             // The top TUCK px are above the screen.
@@ -865,11 +882,23 @@ impl Pinned {
                     if ui.clicked(toggle) {
                         ui.act(Act::Media(MediaCommand::TogglePlayPause));
                     }
+                    notch_vol.wheel(ui, r, m);
                     if playing {
-                        // Three still bars: the track plays (no animation: the notch never redraws on its own).
-                        for (i, h) in [7.0f32, 11.0, 8.0].into_iter().enumerate() {
+                        // Three equalizer bars driven by the audio meter.
+                        let energy = if beat > 0.02 { (beat / 1.4).clamp(0.15, 1.0) } else { 0.45 };
+                        let phases = [0.0f32, 2.1, 4.2];
+                        for (i, ph) in phases.into_iter().enumerate() {
+                            let wave = if crate::motion::reduced() {
+                                [0.45, 0.85, 0.6][i]
+                            } else {
+                                0.5 + 0.5 * (beat_phase * (1.0 + i as f32 * 0.23) + ph).sin()
+                            };
+                            let h = 4.0 + (11.0 * energy * (0.25 + 0.75 * wave));
                             let bx = ui.at(r, 82.0 + i as f32 * 4.0, 2.5);
                             ui.quad(Quad::new(bx, cy - h / 2.0, 2.5, h, cx.theme.accent).radius(1.25));
+                        }
+                        if !crate::motion::reduced() {
+                            ui.wake_in(1.0 / 24.0);
                         }
                     }
                 }
