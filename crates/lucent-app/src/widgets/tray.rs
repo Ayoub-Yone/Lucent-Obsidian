@@ -1,14 +1,17 @@
 //! Hidden icons (HiddenTrayButton.tsx) and USB Eject (UsbEjectWidget.tsx).
 //!
 //! Hidden icons: a chevron tile; its card is a grid of compact tiles of the notification-area apps (lucent-core
-//! `tray_icons`, never the Windows tray itself). Click = Open, right click = Lucent's own Open / Settings / Quit menu,
-//! hover = the app's name. Icons kept on the bar (`tray_pinned`) sit before the chevron and answer like on Windows'
-//! taskbar: click, double click, the app's own right-click menu. An icon is what the app shows now (`tray:icon:<id>`). Plugged USB drives are listed under the grid. Icons are PNG data URLs, decoded into the
+//! `tray_icons`, never the Windows tray itself). Click = Open, right click = the app's own menu, in the app's own
+//! style (the same one Windows shows for a kept icon; Shift + right click gets Lucent's own Open / Settings / Quit
+//! menu), hover = the app's name. Icons kept on the bar (`tray_pinned`) sit before the chevron
+//! and answer like on Windows' taskbar: click, double click, the app's own right-click menu. An icon is what the app
+//! shows now (`tray:icon:<id>`). Plugged USB drives are listed under the grid. Icons are PNG data URLs, decoded into the
 //! dock's icon layers like app icons.
 
 use lucent_core::win32::tray_icons::Action;
 use lucent_render::Quad;
 use serde_json::Value;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
 
 use super::data::{flag, num, text};
 use super::format;
@@ -263,6 +266,11 @@ fn pin_size(size: &Size) -> (f32, f32) {
     (icon, icon + 8.0)
 }
 
+/// Shift is held: a right click on a tray icon then opens Lucent's own tray menu instead of the app's.
+fn shift_down() -> bool {
+    unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000 != 0 }
+}
+
 impl DockWidget for Tray {
     fn width(&mut self, cx: &Cx, _m: &mut dyn Measure, _span: Span, size: &Size) -> f32 {
         self.pinned = !cx.settings.tray_pinned.is_empty();
@@ -365,10 +373,16 @@ impl DockWidget for Tray {
                     ui.close_flyout = true;
                 }
             } else if ui.clicked_with(b, Button::Right) {
-                // The dock's glass menu, at the cursor, over this card (Pin · App menu · Open · Settings · Quit).
-                let pin = pin_name(icon);
-                let on = cx.settings.tray_pinned.contains(&pin);
-                ui.act(Act::TrayMenu(id, pin, on, flag(icon, "hasMenu")));
+                // The app's own menu, in the app's own style, the way Windows shows it for a kept icon: a plain right
+                // click never draws a Lucent menu (an app that has none leaves nothing behind, as on Windows' bar).
+                // Shift + right click stays Lucent's tray menu (Pin · Open · Settings · Quit).
+                if shift_down() {
+                    let pin = pin_name(icon);
+                    let on = cx.settings.tray_pinned.contains(&pin);
+                    ui.act(Act::TrayMenu(id, pin, on, flag(icon, "hasMenu")));
+                } else {
+                    ui.act(Act::Tray(id, Action::Menu));
+                }
             } else if ui.clicked_with(b, Button::Middle) {
                 // Middle click: quit the app (its windows closed, leftovers ended), like the menu's « Quitter ».
                 ui.act(Act::Tray(id, Action::Quit));

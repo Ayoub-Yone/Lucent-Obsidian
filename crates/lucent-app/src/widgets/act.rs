@@ -832,7 +832,13 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
         Act::Tray(id, action) => {
             let poller = poller.clone();
             slow("tray", move || {
-                report("tray icon", tray_icons::act(&id, action).map(drop));
+                match tray_icons::act(&id, action).map(drop) {
+                    Ok(()) => {}
+                    // An app whose icon never answers a message has no menu we could open (Bloody, NVIDIA's
+                    // container): a plain right click leaves nothing behind, as on Windows' bar — no toast.
+                    Err(_) if action == tray_icons::Action::Menu => {}
+                    Err(e) => report("tray icon", Err(e)),
+                }
                 poller.now(Need::Tray);
             })
         }
