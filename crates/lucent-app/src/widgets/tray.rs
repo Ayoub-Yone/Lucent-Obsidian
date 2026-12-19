@@ -2,6 +2,7 @@
 //!
 //! Hidden icons: a chevron tile; its card is a grid of compact tiles of the notification-area apps (lucent-core
 //! `tray_icons`, never the Windows tray itself). Click = Open, right click = Lucent's own Open / Settings / Quit menu,
+//! including Unpin and access to the native menu for kept icons, when available. On the grid,
 //! hover = the app's name. Icons kept on the bar (`tray_pinned`) sit before the chevron and answer like on Windows'
 //! taskbar: click, double click, the app's own right-click menu. An icon is what the app shows now (`tray:icon:<id>`). Plugged USB drives are listed under the grid. Icons are PNG data URLs, decoded into the
 //! dock's icon layers like app icons.
@@ -126,7 +127,7 @@ struct Tray {
     menu: Option<String>,
     /// Some icon is kept on the bar.
     pinned: bool,
-    /// Those that open their app's own menu, as drawn.
+    /// Kept icons that handle their own right click, as drawn.
     own_menu: Vec<[f32; 4]>,
     /// The last click on a kept icon, for double clicks.
     clicked: Option<(String, std::time::Instant)>,
@@ -284,15 +285,9 @@ impl DockWidget for Tray {
             let ix = (b[0] + (slot - icon_w) / 2.0).round();
             let iy = (r[1] + (r[3] - icon_w) / 2.0).round();
             draw_icon(ui, icon, [ix, iy, icon_w, icon_w]);
-            let id = text(icon, "id").to_string();
-            if flag(icon, "hasMenu") {
-                self.own_menu.push(b);
-                if ui.clicked_with(b, Button::Right) {
-                    ui.act(Act::Tray(id.clone(), Action::Menu));
-                }
-            }
-            if ui.clicked_with(b, Button::Middle) {
-                ui.act(Act::Tray(id.clone(), Action::Quit));
+            self.own_menu.push(b);
+            if ui.clicked_with(b, Button::Right) {
+                ui.act(Act::TrayMenu(text(icon, "id").to_owned(), pin_name(icon), true, flag(icon, "hasMenu")));
             }
             if ui.clicked(b) {
                 ui.act(click_action(&mut self.clicked, icon));
