@@ -137,12 +137,14 @@ fn appbar_data() -> APPBARDATA {
 
 pub fn get_state() -> u32 {
     let mut abd = appbar_data();
+    let _bypass = super::tray_host::bypass_for_shell();
     unsafe { SHAppBarMessage(ABM_GETSTATE, &mut abd) as u32 }
 }
 
 fn set_state(state: u32) {
     let mut abd = appbar_data();
     abd.lParam = LPARAM(state as isize);
+    let _bypass = super::tray_host::bypass_for_shell();
     unsafe {
         SHAppBarMessage(ABM_SETSTATE, &mut abd);
     }
