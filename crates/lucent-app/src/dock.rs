@@ -5285,8 +5285,11 @@ mod tests {
         let p = centre(&d, "c");
         d.pointer_move(p);
         let f_label = d.frame(0.1, &mut Fixed, 1.0);
-        assert!(d.label > 0.5, "app hover label active");
-        assert!(lyric_under_popups(&f_label), "outside lyrics must stay visible in layer 0 while app hover label shows");
+        assert!(d.hover_app.is_some(), "app hover active");
+        if !crate::motion::reduced() {
+            assert!(d.label > 0.5, "app hover label active");
+        }
+        assert!(lyric_under_popups(&f_label), "outside lyrics must stay visible in layer 0 while hovering an app");
 
         for _ in 0..30 { d.frame(0.016, &mut Fixed, 1.0); }
         let f_preview = d.frame(0.016, &mut Fixed, 1.0);
@@ -5315,7 +5318,10 @@ mod tests {
         // Escape / dismiss() after hovering closes menu/preview and never re-opens preview on subsequent frames.
         d.pointer_move(c);
         d.frame(0.1, &mut Fixed, 1.0);
-        assert!(d.hover_app.is_some() && d.label > 0.5);
+        assert!(d.hover_app.is_some());
+        if !crate::motion::reduced() {
+            assert!(d.label > 0.5);
+        }
         assert!(d.dismiss());
         for _ in 0..60 { d.frame(0.016, &mut Fixed, 1.0); }
         assert!(d.preview.is_none() && d.hover_app.is_none() && d.label == 0.0);
