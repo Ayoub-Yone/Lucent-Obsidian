@@ -180,7 +180,8 @@ impl Media {
 
     pub(crate) fn badge(&mut self, ui: &mut Ui, r: [f32; 4], m: &Value) {
         let Some(until) = self.badge_until else { return };
-        if Instant::now() >= until {
+        // A dock tile: the dock shows it on its glass drop.
+        if Instant::now() >= until || (ui.dock_lyric.is_some() && ui.cx.settings.glass_volume()) {
             self.badge_until = None;
             return;
         }
