@@ -53,6 +53,38 @@ fn beat_gain(top: f32) -> f32 {
     (0.8 / top.max(0.01)).clamp(1.0, 5.0)
 }
 
+/// Two highlights travel outwards on a rising peak. A sustained note only triggers once.
+#[derive(Default)]
+struct LyricPulse {
+    age: f32,
+    strength: f32,
+    above: bool,
+}
+
+impl LyricPulse {
+    fn step(&mut self, kick: f32, dt: f32) {
+        self.age += dt;
+        let above = kick >= 0.033;
+        if above && !self.above && (self.strength == 0.0 || self.age > 0.27) {
+            self.age = 0.0;
+            self.strength = (kick * 6.0).clamp(0.28, 1.0);
+        } else if self.age >= 0.46 {
+            self.strength = 0.0;
+        }
+        self.above = above;
+    }
+
+    /// Distance from centre, streak width and opacity. Stay on the straight part of the border.
+    fn highlights(&self, width: f32, height: f32) -> Option<(f32, f32, f32)> {
+        let span = (width - height) * 0.5;
+        if self.strength == 0.0 || span < 5.0 { return None; }
+        let t = (self.age / 0.46).clamp(0.0, 1.0);
+        let opacity = self.strength * (t * 9.0).min(1.0) * (1.0 - t * t);
+        let width = (span * 0.4).min(42.0);
+        Some((width * 0.5 + (span - width) * t, width, opacity))
+    }
+}
+
 /// A preview card, its lift and shadow, or a widget drop.
 const POPUP_ROOM: f32 = 198.0;
 /// Keep the same swapchain across quick reopens of the Start menu.
@@ -435,6 +467,7 @@ pub struct Dock {
     droplet: Droplet,
     /// Â« Onde sonore Â»: the playing app's eased level, 0..1, swelling the glass bulge.
     pub beat: f32,
+    lyric_pulse: LyricPulse,
     /// Whether this dock sits on the monitor currently hosting the active media source.
     pub media_active: bool,
     /// Slow average of the music level: a beat is the level jumping above it.
@@ -618,6 +651,7 @@ impl Dock {
         let mut dock = Dock {
             droplet: Droplet::new(size.height),
             beat: 0.0,
+            lyric_pulse: LyricPulse::default(),
             media_active: true,
             beat_avg: 0.0,
             beat_top: 0.0,
@@ -1732,11 +1766,16 @@ impl Dock {
 
     /// Â« Onde sonore Â»: the level of the app playing the current media (never the rest of the PC's sound) swells the
     /// glass bulge in the middle of the capsule, no bars. Returns the next redraw (~60 Hz while it moves).
-    fn step_beat(&mut self, dt: f32) -> Option<f32> {
+    fn step_beat(&mut self, dt: f32, caption: bool) -> Option<f32> {
         let m = self.widgets.data.get("media:state");
         let text = |k: &str| m.get(k).and_then(serde_json::Value::as_str).unwrap_or_default();
-        let on = self.settings.sound_wave && self.media_active && self.slide <= 0.5 && text("status") == "Playing";
-        if !on && self.beat < 0.003 {
+        let playing = self.media_active && self.slide <= 0.5 && text("status") == "Playing";
+        let on = playing && self.settings.sound_wave;
+        let light = playing && caption && self.settings.lyrics_bass_light && !crate::motion::reduced();
+        if !light {
+            self.lyric_pulse = LyricPulse::default();
+        }
+        if !on && !light && self.beat < 0.003 {
             self.beat = 0.0;
             return None;
         }
@@ -1744,7 +1783,7 @@ impl Dock {
         // Perceptual curve. The level alone only breathes: the bulge jumps on each kick (the level rising above its
         // own ~0.5 s average) on top of a body that follows the loudness, and can swell past the cursor droplet.
         // A bar without the media, easing out, must not overwrite the shared source with "".
-        let v = if on {
+        let v = if on || light {
             let source = lucent_core::win32::meter::exe_key(text("sourceApp"));
             lucent_core::win32::meter::level(&source).sqrt()
         } else {
@@ -1754,12 +1793,20 @@ impl Dock {
         let v = v * beat_gain(self.beat_top);
         self.beat_avg += (v - self.beat_avg) * (1.0 - (-dt * 4.0).exp());
         let kick = (v - self.beat_avg).max(0.0);
+        if light {
+            self.lyric_pulse.step(kick, dt);
+        }
+        if !on && self.beat < 0.003 {
+            self.beat = 0.0;
+            // Do not animate the glass when only the lyric light is enabled.
+            return Some(if self.lyric_pulse.strength > 0.0 { 1.0 / 60.0 } else if v < 0.003 { 0.25 } else { 1.0 / 30.0 });
+        }
         let target = if on { (1.1 * v + 10.0 * kick).min(2.0) } else { 0.0 };
         let rate = if target > self.beat { 70.0 } else { 14.0 };
         self.beat += (target - self.beat) * (1.0 - (-dt * rate).exp());
         // The bulges travel along the bar, faster on each kick.
         self.beat_phase = (self.beat_phase + dt * (1.6 + 30.0 * kick)) % (100.0 * std::f32::consts::TAU); // 0.37 x 100 turns: the slow sway wraps seamlessly too
-        Some(if v < 0.003 && self.beat < 0.003 { 0.25 } else { 1.0 / 60.0 })
+        Some(if v < 0.003 && self.beat < 0.003 && self.lyric_pulse.strength == 0.0 { 0.25 } else { 1.0 / 60.0 })
     }
 
     /// The glass droplet under the cursor, and the music's bulges all along the capsule.
@@ -2086,7 +2133,6 @@ impl Dock {
                 }
             }
         }
-        let wave_wake = self.step_beat(dt);
         let mut p = Painter::new(s, self.window);
         self.paint_clear_capsules(&mut p);
         self.paint_start(&mut p, hovered.as_ref());
@@ -2176,10 +2222,10 @@ impl Dock {
         // Tooltips, previews and context menus sit on `menu` cards: `base_theme`, without the bar's own ink.
         let (mut quads, mut texts) = (std::mem::take(&mut p.quads), std::mem::take(&mut p.texts));
         let bar_theme = std::mem::replace(&mut self.theme, base_theme.clone());
-        if let Some((center, line)) = lyric
-            && calm && !self.tray_dragging() && self.menu.is_none() && self.preview.is_none()
-            && self.widgets.flyout.is_none() && self.label < 0.003
-        {
+        let lyric = lyric.filter(|_| calm && !self.tray_dragging() && self.menu.is_none() && self.preview.is_none()
+            && self.widgets.flyout.is_none() && self.label < 0.003);
+        let wave_wake = self.step_beat(dt, lyric.is_some());
+        if let Some((center, line)) = lyric {
             self.paint_lyric(&mut p, m, center, &line);
         }
         if !self.tray_dragging() { self.paint_label(&mut p, m, &slots); }
@@ -2435,6 +2481,13 @@ impl Dock {
         if y < 0.0 || y + h > self.window.1 { return; }
         let t = &self.theme;
         p.quad(Quad::new(x, y, w, h, t.menu).radius(h / 2.0).border(1.0, t.border));
+        if let Some((offset, width, a)) = self.lyric_pulse.highlights(w, h) {
+            let edge = if self.top() { y + h - 1.0 } else { y + 1.0 };
+            for cx in [x + w * 0.5 - offset, x + w * 0.5 + offset] {
+                p.quad(Quad::new(cx - width * 0.5, edge - 2.0, width, 4.0, with_alpha(t.accent, a * 0.88)).radius(2.0).soft(5.0));
+                p.quad(Quad::new(cx - width * 0.4, edge - 1.0, width * 0.8, 2.0, with_alpha(t.text, a)).radius(1.0));
+            }
+        }
         p.label(m, line, font, 600, x + 12.0, w - 24.0, y + h / 2.0, crate::ui::paint::Align::Center, t.text);
     }
 
@@ -3930,6 +3983,39 @@ mod tests {
             d.widgets.data.apply("lyrics", serde_json::json!({"key":"old", "lines":[[0,"Old"]]}));
             assert!(!d.frame(1.0, &mut Fixed, 1.0).texts.iter().any(|t| t.text == "Old"));
         }
+    }
+
+    #[test]
+    fn bass_light_triggers_once_per_peak_and_stays_on_the_caption() {
+        let (mut settings, _) = Settings::parse("{}");
+        assert!(!settings.lyrics_bass_light);
+        settings.lyrics_bass_light = true;
+        assert!(Settings::parse(&serde_json::to_string(&settings).unwrap()).0.lyrics_bass_light);
+        let mut pulse = LyricPulse::default();
+        assert!(pulse.highlights(210.0, 30.0).is_none());
+        pulse.step(0.20, 0.01);
+        pulse.step(0.20, 0.12);
+        let (first, width, a) = pulse.highlights(210.0, 30.0).unwrap();
+        assert!(a > 0.5 && first > width * 0.5);
+        assert!(pulse.highlights(31.0, 30.0).is_none());
+        pulse.step(0.20, 0.22);
+        let (next, _, _) = pulse.highlights(210.0, 30.0).unwrap();
+        assert!(next > first && next + width * 0.5 <= 90.0);
+        pulse.step(0.20, 0.15);
+        assert!(pulse.highlights(210.0, 30.0).is_none());
+        pulse.step(0.0, 0.01);
+        pulse.step(0.20, 0.01);
+        assert!(pulse.strength > 0.0);
+        let mut d = dock(Lang::En);
+        d.settings.sound_wave = false;
+        d.settings.lyrics_bass_light = true;
+        d.lyric_pulse = pulse;
+        assert!(d.step_beat(0.01, false).is_none());
+        assert_eq!(d.lyric_pulse.strength, 0.0);
+        d.lyric_pulse.step(0.20, 0.01);
+        d.widgets.data.apply("media:state", serde_json::json!({"status":"Paused"}));
+        assert!(d.step_beat(0.01, true).is_none());
+        assert_eq!(d.lyric_pulse.strength, 0.0);
     }
 
     #[test]
