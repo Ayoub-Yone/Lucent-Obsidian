@@ -322,6 +322,7 @@ pub struct Settings {
     pub accent_controls: bool,
     /// « Onde sonore »: the playing app's level swells the glass bulge in the middle of the capsule (on by default).
     pub sound_wave: bool,
+    pub lyrics_bass_light: bool,
     /// « Encoche dynamique »: a black notch at the top centre of the main screen (a widget dropped there joins it).
     pub dynamic_notch: bool,
     /// Live glass on the notch over a borderless game too (off: it costs frames, and NVIDIA's recorder stops).
@@ -519,6 +520,7 @@ impl Default for Settings {
             clear_mode: false,
             accent_controls: false,
             sound_wave: true,
+            lyrics_bass_light: false,
             dynamic_notch: false,
             notch_game_glass: false,
             notch_locked: false,

@@ -200,6 +200,7 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ("settings.lyricsPlacement", "Lyrics position", "Position des paroles"),
     ("settings.lyricsInDock", "Under the song title", "Sous le titre"),
     ("settings.lyricsOutside", "Outside the dock", "À côté du dock"),
+    ("settings.lyricsBassLight", "Bass light for lyrics", "Lumière des basses pour les paroles"),
     ("settings.showLyrics", "Show lyrics", "Afficher les paroles"),
     ("settings.showLyricsHint", "The floating player shows the current line of the song. Sends the artist and title to lrclib.net.", "Le lecteur flottant affiche la ligne en cours de la chanson. Envoie l'artiste et le titre à lrclib.net."),
     ("settings.keepOtherScreens", "Keep the bar on the other screens", "Garder la barre sur les autres écrans"),
