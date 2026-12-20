@@ -372,6 +372,8 @@ pub struct Settings {
     /// « Visible dans les captures »: liquid glass refracts a still snapshot of the desktop so the dock
     /// can drop WDA_EXCLUDEFROMCAPTURE and show up in screenshots / streams.
     pub capture_visible: bool,
+    /// The bar shows in screenshots while its glass stays live: capturable only from the screenshot key to the picture.
+    pub screenshot_dock: bool,
     /// Module Manager: widget modules switched off (their tiles leave the dock and the picker, layout kept).
     pub disabled_modules: Vec<String>,
     /// "all" = every app window on the dock; "monitor" = only windows on the dock's monitor.
@@ -543,6 +545,7 @@ impl Default for Settings {
             dim_minimized: true,
             minimized_opacity: DEFAULT_MINIMIZED_OPACITY,
             capture_visible: false,
+            screenshot_dock: false,
             // « Réseau » (live network speed) is off on a fresh install: the bar is not a speedometer.
             disabled_modules: vec!["network".into()],
             apps_scope: "all".into(),

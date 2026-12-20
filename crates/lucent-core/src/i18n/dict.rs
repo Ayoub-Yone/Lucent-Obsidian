@@ -233,6 +233,8 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ("settings.adaptiveSplitStretchHint", "Keeps the adaptive bar stretched when snapped windows fill the screen.", "Garde la barre adaptative étirée lorsque des fenêtres ancrées remplissent l'écran."),
     ("settings.dynamicNotch", "Dynamic notch", "Encoche dynamique"),
     ("settings.dynamicNotchHint", "A black notch at the top centre of the screen that grows under the cursor. Drag any widget there to put it in the notch.", "Une encoche noire en haut au centre de l'écran, qui s'agrandit sous le curseur. Glissez n'importe quel widget à cet endroit pour le mettre dedans."),
+    ("settings.screenshotDock", "Show the bar in screenshots", "Montrer la barre dans les captures d'écran"),
+    ("settings.screenshotDockHint", "With Print Screen, Windows+Shift+S and the Snipping Tool. The glass pauses for a few seconds, then goes live again.", "Avec Impr. écran, Windows+Maj+S et l'Outil Capture. Le verre se fige quelques secondes, puis redevient vivant."),
     ("settings.musicBulge", "Bubble strength", "Intensité de la bulle"),
     ("settings.accentControls", "Media buttons in the accent color", "Boutons média en couleur d'accent"),
     ("settings.volumeStep", "Volume step of the mouse wheel", "Pas du volume à la molette"),
