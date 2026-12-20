@@ -90,9 +90,8 @@ Write-Host "Run: $($names -join ', ')"
 $taskName = "Lucent Obsidian Startup $([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)"
 $task = Get-ScheduledTask -TaskPath '\' -TaskName $taskName -ErrorAction SilentlyContinue
 if ($From -eq 'none') {
-    Check "fresh installs have a login task for this executable" ($task.Actions.Execute -eq $new -and $task.Triggers.CimClass.CimClassName -contains 'MSFT_TaskLogonTrigger')
-    Check "the task runs without elevation" ($task.Principal.RunLevel -eq 'Limited')
-    Check "no duplicate Run entry" ($names -notcontains 'LucentObsidian')
+    Check "fresh installs keep the registry Run entry" ($names -contains 'LucentObsidian')
+    Check "fresh installs do not add a task by default" ($null -eq $task)
 } else {
     Check "existing installations keep the Run entry" ($names -contains 'LucentObsidian')
     Check "upgrades do not add a task" ($null -eq $task)
