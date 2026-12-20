@@ -4297,7 +4297,6 @@ fn main() {
     // invariant 4b), before anything opens it.
     lucent_core::storage::db::migrate_legacy_data();
     // Lucent's settings, pins and widget layout come from its database.
-    let existing_db = lucent_core::storage::db::data_dir().join("lucent.db").try_exists().unwrap_or(true);
     let db = match Db::open() {
         Ok(db) => db,
         Err(e) => {
@@ -4306,7 +4305,7 @@ fn main() {
         }
     };
     apps_enum::load_pins(&db);
-    let (mut settings, login_sync) = match autostart::load(&db, existing_db) {
+    let (mut settings, login_sync) = match autostart::load(&db) {
         Ok((settings, fresh)) => {
             let sync = autostart::start(&settings, fresh);
             (settings, Some(sync))

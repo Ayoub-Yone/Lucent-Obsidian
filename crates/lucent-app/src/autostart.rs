@@ -21,16 +21,17 @@ fn has_run_entry() -> WinResult<bool> {
     Ok(false)
 }
 
-fn initial_method(existing_db: bool, existing_run: bool) -> LaunchMethod {
-    if existing_db || existing_run { Registry } else { TaskScheduler }
+fn initial_method() -> LaunchMethod {
+    // Keep the standard Run entry as the default. Task Scheduler remains an explicit Settings choice.
+    Registry
 }
 
-pub fn load(db: &lucent_core::storage::db::Db, existing_db: bool) -> Result<(Settings, bool), String> {
+pub fn load(db: &lucent_core::storage::db::Db) -> Result<(Settings, bool), String> {
     if let Some(s) = Settings::try_load(db)? {
         return Ok((s, false));
     }
     // An older release can already own a Run value even if its setup wizard never saved settings.
-    let method = initial_method(existing_db, has_run_entry().map_err(|e| e.to_string())?);
+    let method = initial_method();
     let settings = Settings { launch_method: method, ..Settings::default() };
     settings.save(db)?;
     Ok((settings, method == TaskScheduler))
@@ -231,10 +232,7 @@ mod tests {
 
     #[test]
     fn missing_settings_alone_does_not_mean_a_fresh_install() {
-        assert_eq!(initial_method(false, false), TaskScheduler);
-        assert_eq!(initial_method(false, true), Registry);
-        assert_eq!(initial_method(true, false), Registry);
-        assert_eq!(initial_method(true, true), Registry);
+        assert_eq!(initial_method(), Registry);
     }
 
     #[test]

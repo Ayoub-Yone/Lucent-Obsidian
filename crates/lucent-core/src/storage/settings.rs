@@ -412,7 +412,7 @@ impl Default for Settings {
             do_not_disturb: false,
             // « Lancer au démarrage de Windows » is on for a fresh install.
             launch_at_login: true,
-            launch_method: LaunchMethod::TaskScheduler,
+            launch_method: LaunchMethod::Registry,
             eco_mode: crate::win32::os::low_end_pc(),
             accent: "#0A84FF".into(),
             language: "fr".into(),
@@ -801,9 +801,9 @@ mod tests {
     }
 
     #[test]
-    fn login_method_defaults_only_new_installs_to_the_scheduler() {
+    fn login_method_defaults_to_registry_for_new_and_existing_profiles() {
         let fresh = serde_json::to_value(Settings::default()).unwrap();
-        assert_eq!(fresh["launchMethod"], "taskScheduler");
+        assert_eq!(fresh["launchMethod"], "registry");
         for enabled in [false, true] {
             let old = format!(r#"{{"schema":11,"launchAtLogin":{enabled}}}"#);
             let (s, _) = Settings::parse(&old);
