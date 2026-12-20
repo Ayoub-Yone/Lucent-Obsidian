@@ -1,5 +1,5 @@
 // Every user-facing string. English is the source of truth for the key set; French lives here, the
-// other eleven languages in ./locales/<lang>.ts. Every dictionary is typed against `en`, so a missing or
+// other fifteen languages in ./locales/<lang>.ts. Every dictionary is typed against `en`, so a missing or
 // misspelled key is a compile error; `cargo test --lib i18n` also checks empty values and placeholders.
 import { es } from "./locales/es";
 import { de } from "./locales/de";
@@ -15,11 +15,12 @@ import { zh } from "./locales/zh";
 import { nl } from "./locales/nl";
 import { fa } from "./locales/fa";
 import { pl } from "./locales/pl";
+import { he } from "./locales/he";
 
 // Placeholders use `{name}` and are filled by `translate()` in ./index.tsx.
 // Backend-side strings (tray menu, native toasts) live in src-tauri/src/i18n.rs.
 
-export type Lang = "fr" | "en" | "es" | "ar" | "de" | "tr" | "ja" | "pt" | "it" | "ru" | "ko" | "zh" | "nl" | "fa" | "uk" | "pl";
+export type Lang = "fr" | "en" | "es" | "ar" | "de" | "tr" | "ja" | "pt" | "it" | "ru" | "ko" | "zh" | "nl" | "fa" | "uk" | "pl" | "he";
 
 export const LANGUAGES: Array<{ id: Lang; label: string; locale: string }> = [
   { id: "fr", label: "Français", locale: "fr-FR" },
@@ -39,6 +40,7 @@ export const LANGUAGES: Array<{ id: Lang; label: string; locale: string }> = [
   // Gregorian calendar: Intl defaults fa to the Solar Hijri one, which the month grid does not use.
   { id: "fa", label: "فارسی", locale: "fa-IR-u-ca-gregory" },
   { id: "pl", label: "Polski", locale: "pl-PL" },
+  { id: "he", label: "עברית", locale: "he-IL" },
 ];
 
 export const DEFAULT_LANG: Lang = "fr";
@@ -245,6 +247,18 @@ const en = {
   "menu.quit": "Restore Windows Taskbar & Quit",
   "menu.widgetSize": "{name} size",
   "menu.removeWidget": "Remove {name}",
+  "menu.widgetOptions": "Widget settings",
+  "wopt.toggles": "Switches shown",
+  "wopt.view": "Display",
+  "wopt.graph": "Graph",
+  "wopt.bar": "Bar",
+  "wopt.number": "Number only",
+  "wopt.viewHint": "Applies to the 2x1 and 3x1 sizes.",
+  "wopt.unit": "Unit",
+  "wopt.gb": "GB",
+  "wopt.show": "Show",
+  "wopt.free": "Free space",
+  "wopt.used": "Used space",
   "dock.addWidgets": "Add widgets",
   "dock.releaseTop": "Release to dock at the top",
   "dock.releaseBottom": "Release to dock at the bottom",
@@ -621,9 +635,14 @@ const en = {
   "settings.taskbar.hintKeep": "Left untouched",
 
   "settings.keysNotice": "Keys are encrypted with Windows DPAPI for your user account and never leave this PC except to the provider you configure.",
+  "settings.desktopDoubleClickIcons": "Double-click empty desktop space to toggle icons",
+  "settings.dockSnap": "Snap the dock to an edge",
+  "settings.appAttentionFlash": "Flash dock icons when apps request attention",
   "settings.aiLimits": "AI usage limits",
   "settings.localCli": "Use local CLI credentials",
   "settings.localCliHint": "Read the sign-ins of Claude Code (~/.claude), Codex (~/.codex) and Gemini CLI (~/.gemini) when no key is set",
+  "settings.aiQuotaRestored": "AI quota restored",
+  "settings.aiQuotaSound": "Notification sound",
   "settings.otherAccounts": "Revenue, mail, social & developer",
   "settings.secret.stored": "•••••••• (stored encrypted)",
   "settings.secret.paste": "Paste value",
@@ -1044,6 +1063,8 @@ const en = {
   "recipes.error.version": "This recipe needs a newer Lucent.",
   "recipes.error.size": "This file is too large for a recipe.",
   "recipes.error.empty": "This recipe has no widget or setting Lucent knows.",
+  "recipes.saveCurrent": "Save current dock",
+  "recipes.nameField": "Recipe name",
   "recipes.minimal-dock.name": "Minimalist Dock",
   "recipes.minimal-dock.desc": "Apps only, centred glass, clock at the end",
   "recipes.power-dev.name": "Power-User Dev Bar",
@@ -1283,6 +1304,18 @@ const fr: Dictionary = {
   "menu.quit": "Restaurer la barre des tâches et quitter",
   "menu.widgetSize": "Taille de {name}",
   "menu.removeWidget": "Retirer {name}",
+  "menu.widgetOptions": "Paramètres du widget",
+  "wopt.toggles": "Interrupteurs affichés",
+  "wopt.view": "Affichage",
+  "wopt.graph": "Graphique",
+  "wopt.bar": "Barre",
+  "wopt.number": "Nombre seul",
+  "wopt.viewHint": "S'applique aux tailles 2x1 et 3x1.",
+  "wopt.unit": "Unité",
+  "wopt.gb": "Go",
+  "wopt.show": "Afficher",
+  "wopt.free": "Espace libre",
+  "wopt.used": "Espace utilisé",
   "dock.addWidgets": "Ajouter des widgets",
   "dock.releaseTop": "Relâchez pour ancrer en haut",
   "dock.releaseBottom": "Relâchez pour ancrer en bas",
@@ -1659,9 +1692,14 @@ const fr: Dictionary = {
   "settings.taskbar.hintKeep": "Laissée telle quelle",
 
   "settings.keysNotice": "Les clés sont chiffrées avec Windows DPAPI pour votre compte utilisateur et ne quittent jamais ce PC, sauf vers le service que vous configurez.",
+  "settings.desktopDoubleClickIcons": "Double-cliquer sur le bureau vide pour afficher ou masquer les icônes",
+  "settings.dockSnap": "Ancrer la barre au bord de l’écran",
+  "settings.appAttentionFlash": "Faire clignoter les icônes des applications qui demandent votre attention",
   "settings.aiLimits": "Limites d'utilisation IA",
   "settings.localCli": "Utiliser les identifiants CLI locaux",
   "settings.localCliHint": "Lit les connexions de Claude Code (~/.claude), Codex (~/.codex) et Gemini CLI (~/.gemini) lorsqu'aucune clé n'est définie",
+  "settings.aiQuotaRestored": "Quota IA rétabli",
+  "settings.aiQuotaSound": "Son de notification",
   "settings.otherAccounts": "Revenus, courrier, réseaux sociaux et développement",
   "settings.secret.stored": "•••••••• (stocké chiffré)",
   "settings.secret.paste": "Collez la valeur",
@@ -2082,6 +2120,8 @@ const fr: Dictionary = {
   "recipes.error.version": "Cette recette demande une version plus récente de Lucent.",
   "recipes.error.size": "Ce fichier est trop gros pour une recette.",
   "recipes.error.empty": "Cette recette ne contient aucun widget ni réglage connu de Lucent.",
+  "recipes.saveCurrent": "Enregistrer le dock",
+  "recipes.nameField": "Nom de la recette",
   "recipes.minimal-dock.name": "Dock minimaliste",
   "recipes.minimal-dock.desc": "Les applications seules, verre centré, horloge au bout",
   "recipes.power-dev.name": "Barre développeur",
@@ -2116,4 +2156,4 @@ const fr: Dictionary = {
   "island.usbRemoved": "Clé USB retirée",
 };
 
-export const TRANSLATIONS: Record<Lang, Dictionary> = { en, fr, es, de, tr, ar, ja, pt, it, ru, ko, zh, nl, fa, uk, pl };
+export const TRANSLATIONS: Record<Lang, Dictionary> = { en, fr, es, de, tr, ar, ja, pt, it, ru, ko, zh, nl, fa, uk, pl, he };

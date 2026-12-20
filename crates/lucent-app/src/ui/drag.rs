@@ -2,6 +2,8 @@
 //! horizontal motion, the dragged icon follows the pointer, its neighbours make room one slot over, and the drop
 //! writes the new order to `appOrder` (`orderApps` / `moveId` in src/lib/dockApps.ts).
 
+use lucent_core::win32::apps_enum::{AppEntry, exe_matches};
+
 pub const START_PX: f32 = 6.0;
 
 /// A press becomes a drag once it moved this way.
@@ -37,9 +39,19 @@ pub fn move_id(ids: &[String], from: usize, to: usize) -> Vec<String> {
     next
 }
 
-/// `items` sorted by their place in `order`, unknown ones after in their own order; `max` > 0 keeps the first ones.
-pub fn order_by<T>(items: Vec<T>, id: impl Fn(&T) -> &str, order: &[String], max: usize) -> Vec<T> {
-    let mut ranked: Vec<(usize, T)> = items.into_iter().enumerate().map(|(i, t)| (order.iter().position(|o| o == id(&t)).unwrap_or(order.len() + i), t)).collect();
+/// The apps in their saved order. An id changes when its app is pinned, or when its pin moves to the app's launcher
+/// (`app-1.0.9\Discord.exe` -> `Discord.exe`): its program then finds the place.
+pub fn order_apps(apps: Vec<AppEntry>, order: &[String], max: usize) -> Vec<AppEntry> {
+    let place = |a: &AppEntry| {
+        let by_exe = |exe: &String| order.iter().position(|o| exe_matches(o, exe));
+        order.iter().position(|o| *o == a.id).or_else(|| a.exe_path.as_ref().filter(|_| !a.id.to_ascii_lowercase().starts_with("shell:")).and_then(by_exe))
+    };
+    order_by(apps, place, max)
+}
+
+/// `items` sorted by their `place`, those without one after in their own order; `max` > 0 keeps the first ones.
+fn order_by<T>(items: Vec<T>, place: impl Fn(&T) -> Option<usize>, max: usize) -> Vec<T> {
+    let mut ranked: Vec<((bool, usize), T)> = items.into_iter().enumerate().map(|(i, t)| (place(&t).map_or((true, i), |p| (false, p)), t)).collect();
     ranked.sort_by_key(|(r, _)| *r);
     let mut out: Vec<T> = ranked.into_iter().map(|(_, t)| t).collect();
     if max > 0 {
@@ -77,8 +89,19 @@ mod tests {
     #[test]
     fn saved_order_first_then_the_rest() {
         let order = ["c".to_string(), "a".to_string()];
-        let got = order_by(vec!["a", "b", "c", "d"], |s| *s, &order, 0);
+        let place = |s: &&str| order.iter().position(|o| o == s);
+        let got = order_by(vec!["a", "b", "c", "d"], place, 0);
         assert_eq!(got, ["c", "a", "b", "d"]);
-        assert_eq!(order_by(vec!["a", "b", "c"], |s| *s, &order, 2), ["c", "a"]);
+        assert_eq!(order_by(vec!["a", "b", "c"], place, 2), ["c", "a"]);
+    }
+
+    #[test]
+    fn an_app_keeps_its_place_when_its_id_changes() {
+        let app = |id: &str, exe: &str| AppEntry { id: id.into(), name: id.into(), exe_path: Some(exe.into()), icon_key: id.into(), pinned_path: None, launch_path: None, windows: vec![], is_active: false };
+        let order = [r"C:\D\app-1.0.9\Discord.exe", r"c:\p\paint.exe", r"c:\b\browser.exe", "z.lnk"].map(String::from);
+        // Discord's pin moved to its launcher, Paint was pinned through its shortcut; a web app is not its browser.
+        let apps = vec![app(r"C:\Start\Paint.lnk", r"C:\P\Paint.exe"), app(r"shell:AppsFolder\Web", r"C:\B\browser.exe"), app("z.lnk", r"C:\z.exe"), app(r"C:\D\Discord.exe", r"C:\D\Discord.exe")];
+        let got: Vec<String> = order_apps(apps, &order, 0).into_iter().map(|a| a.id).collect();
+        assert_eq!(got, [r"C:\D\Discord.exe", r"C:\Start\Paint.lnk", "z.lnk", r"shell:AppsFolder\Web"]);
     }
 }

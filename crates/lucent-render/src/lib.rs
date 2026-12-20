@@ -20,9 +20,11 @@ pub use ui::{ICON_LAYERS, ICON_MIPS, ICON_SIZE, NO_CLIP, PICTURE_LAYERS, PICTURE
 const SLOT: u64 = 256;
 /// 6 levels down + 5 up + 2 Gaussian passes.
 const MAX_PASSES: u64 = 13;
+/// Glass shapes drawn in one frame: the capsule and the open cards over it (a flyout, a menu).
+const MAX_GLASS: usize = 3;
 
 /// The glass hover state (port of `GlassHover` in src/lib/magnify.ts), all in CSS px.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Hover {
     /// 0..1 envelope.
     pub active: f32,
@@ -34,14 +36,14 @@ pub struct Hover {
     pub y: f32,
     /// Droplet sigma.
     pub radius: f32,
-    /// The music: bulges all along the capsule, 0..~1.6 (0 = none).
+    /// The music: the tallest crest along the capsule (0 = none).
     pub wave: f32,
     /// Where those bulges are, radians (advances with the music).
     pub phase: f32,
 }
 
 /// Everything the composite pass needs besides the hover.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Look {
     pub frost: Frost,
     /// Corner radius, CSS px.
@@ -75,7 +77,7 @@ pub struct Look {
 }
 
 /// Where the glass goes this frame.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GlassDraw {
     pub look: Look,
     pub hover: Hover,
@@ -113,11 +115,50 @@ struct CompU {
     fx: [f32; 4],
 }
 
+#[derive(Clone)]
 struct Target {
     tex: wgpu::Texture,
     view: wgpu::TextureView,
     w: u32,
     h: u32,
+}
+
+/// The frosted copies of the backdrop for one depth of blur.
+struct Blur {
+    uniforms: wgpu::Buffer,
+    /// Output of each pass: `levels` down, `levels - 1` up, then two half-res Gaussian ones. Some share a texture.
+    chain: Vec<Target>,
+    levels: u32,
+    /// Input of each pass (the source, then the previous target).
+    groups: Vec<wgpu::BindGroup>,
+    comp_group: Option<wgpu::BindGroup>,
+    key: Option<(u64, u32, u32, u32)>,
+}
+
+impl Blur {
+    /// Drop everything that reads the capture.
+    fn clear(&mut self) {
+        self.comp_group = None;
+        self.groups.clear();
+        self.chain.clear();
+        self.levels = 0;
+        self.key = None;
+    }
+}
+
+/// The upsweep can overwrite each smaller downsample once it has been read. Keep the first
+/// half-resolution image for the composite's sharp sample, and use two more half-resolution
+/// targets for the final upsample and the Gaussian ping-pong.
+fn blur_chain<T: Clone>(levels: u32, mut allocate: impl FnMut(u32) -> T) -> Vec<T> {
+    let mut passes: Vec<_> = (1..=levels).map(&mut allocate).collect();
+    for index in (1..levels as usize - 1).rev() {
+        passes.push(passes[index].clone());
+    }
+    let half = allocate(1);
+    passes.push(half.clone());
+    passes.push(allocate(1));
+    passes.push(half);
+    passes
 }
 
 pub struct GlassRenderer {
@@ -132,22 +173,17 @@ pub struct GlassRenderer {
     up: wgpu::RenderPipeline,
     gauss: wgpu::RenderPipeline,
     comp: wgpu::RenderPipeline,
-    blur_uniforms: wgpu::Buffer,
     comp_uniforms: wgpu::Buffer,
     /// Raw capture (BGRA), reused until the captured region changes size.
     source: Option<Target>,
-    /// `levels` down targets, `levels - 1` up targets, then two half-res Gaussian targets; one pass each.
-    chain: Vec<Target>,
-    chain_levels: u32,
-    /// Input of each pass (the source, then the previous target).
-    blur_groups: Vec<wgpu::BindGroup>,
-    comp_group: Option<wgpu::BindGroup>,
+    /// The capsule's frost, and the cards' (deeper, made only while one is open).
+    blurs: [Blur; 2],
     frame_seq: u64,
     /// Bytes handed to `write_texture` since the last submit. Each upload sits in a staging buffer until a submit: a
     /// bar that draws nothing (behind a fullscreen game) while its captures keep coming filled the GPU and froze the PC.
     staged: u64,
-    blur_key: Option<(u64, u32, u32, u32)>,
     ui: ui::UiPipeline,
+    text_cache: glyphon::Cache,
     text: Text,
 }
 
@@ -206,6 +242,13 @@ pub enum GpuChoice {
 
 static CHOICE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+static DESKTOP_PC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// This PC has no battery: the automatic choice may use the dedicated card (see `Gpu::new`).
+pub fn set_desktop_pc(desktop: bool) {
+    DESKTOP_PC.store(desktop, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// What every `Gpu::new` asks for from now on (the docks are rebuilt when the setting changes).
 pub fn set_gpu_choice(choice: GpuChoice) {
     use std::sync::atomic::Ordering;
@@ -236,6 +279,32 @@ pub struct Gpu {
     pub is_software: bool,
     /// The preference this device was made for (a forced choice ignores the monitor's scan-out GPU).
     pub choice: GpuChoice,
+    /// The integrated GPU this device stands in for (see `new`).
+    avoided: Option<(u32, u32)>,
+    text_cache: glyphon::Cache,
+    ui_cache: std::sync::Arc<[std::sync::OnceLock<ui::Shared>; 2]>,
+}
+
+fn watch_errors(device: &wgpu::Device) {
+    // wgpu's default answer to an error is a panic, which took the whole bar down (« Out of Memory » behind a game):
+    // the error is written down and the next frame tries again.
+    device.on_uncaptured_error(std::sync::Arc::new(|e: wgpu::Error| {
+        let line = format!("lucent-obsidian: GPU error: {e}");
+        eprintln!("{line}");
+        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if let Some(log) = ERROR_LOG.get().filter(|_| LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20) {
+            log(&line);
+        }
+    }));
+    // A lost device draws nothing forever: the bar stayed invisible after sleep while Lucent kept the Win key.
+    device.set_device_lost_callback(|reason, msg| {
+        if reason == wgpu::DeviceLostReason::Unknown {
+            DEVICE_LOST.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(log) = ERROR_LOG.get() {
+                log(&format!("lucent-obsidian: GPU device lost: {msg}"));
+            }
+        }
+    });
 }
 
 impl Gpu {
@@ -257,6 +326,12 @@ impl Gpu {
                 list.push(a);
             }
         };
+        // AMD's integrated GPUs lose ~260 KB in D3D12Core at every DirectComposition present (#163): a desktop PC with
+        // another card draws on that one. Not a laptop: it would keep its big GPU awake on battery.
+        let is_amd_igpu = |a: &wgpu::Adapter| a.get_info().vendor == 0x1002 && a.get_info().device_type == wgpu::DeviceType::IntegratedGpu;
+        let avoided = (gpu_choice() == GpuChoice::Auto && DESKTOP_PC.load(std::sync::atomic::Ordering::Relaxed) && all.iter().any(|a| a.get_info().device_type == wgpu::DeviceType::DiscreteGpu))
+            .then(|| all.iter().find(|a| is_amd_igpu(a)).map(|a| (a.get_info().vendor, a.get_info().device)))
+            .flatten();
         if let Some((vendor, device)) = scanout {
             if let Some(a) = all.iter().find(|a| (a.get_info().vendor, a.get_info().device) == (vendor, device)) {
                 push(a.clone(), &mut candidates);
@@ -287,6 +362,9 @@ impl Gpu {
         };
         if let Some(wanted) = forced {
             candidates.sort_by_key(|a| a.get_info().device_type != wanted);
+        } else if avoided.is_some() {
+            // Still ahead of the software renderer, as a fallback.
+            candidates.sort_by_key(|a| (a.get_info().device_type == wgpu::DeviceType::Cpu, is_amd_igpu(a)));
         }
         // `LUCENT_SOFTWARE_GPU=1`: WARP first, for a GPU whose driver accepts the device but draws nothing right.
         if std::env::var_os("LUCENT_SOFTWARE_GPU").is_some_and(|v| v == "1") {
@@ -294,6 +372,7 @@ impl Gpu {
         }
         let mut errors = Vec::new();
         let mut found = None;
+        let mut blank = None;
         'adapters: for adapter in candidates {
             // DX12 sizes its shader-visible view heap from max_non_sampler_bindings (default 1 000 000 descriptors,
             // tens of MB of committed memory); the docks bind a few dozen each. Some drivers refuse that reduced
@@ -302,48 +381,45 @@ impl Gpu {
             for limits in [reduced, adapter.limits()] {
                 match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("lucent"), required_limits: limits, memory_hints: wgpu::MemoryHints::MemoryUsage, ..Default::default() })) {
                     Ok((device, queue)) => {
-                        found = Some((adapter, device, queue));
+                        watch_errors(&device);
+                        let ui = ui::Shared::new(&device, wgpu::TextureFormat::Bgra8Unorm);
+                        let software = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
+                        // Some old cards take every command and draw nothing: a bar with no icon on it, or no bar at all
+                        // (#133, #141). Tried on one rectangle, off screen; kept only if nothing else draws either.
+                        if !software && ui::draws(&device, &queue, &ui) == Some(false) {
+                            let line = format!("{}: accepts Direct3D 12 and draws nothing", adapter.get_info().name);
+                            if let Some(log) = ERROR_LOG.get() {
+                                log(&format!("lucent-obsidian: {line}"));
+                            }
+                            errors.push(line);
+                            blank.get_or_insert((adapter, device, queue, ui));
+                            continue 'adapters;
+                        }
+                        found = Some((adapter, device, queue, ui));
                         break 'adapters;
                     }
                     Err(e) => errors.push(format!("{}: {e}", adapter.get_info().name)),
                 }
             }
         }
-        let Some((adapter, device, queue)) = found else {
+        let Some((adapter, device, queue, ui)) = found.or(blank) else {
             return Err(if errors.is_empty() { "no DX12 adapter can draw on this screen".into() } else { format!("request_device: {}", errors.join("; ")) });
         };
-        // wgpu's default answer to an error is a panic, which took the whole bar down (« Out of Memory » behind a game):
-        // the error is written down and the next frame tries again.
-        device.on_uncaptured_error(std::sync::Arc::new(|e: wgpu::Error| {
-            let line = format!("lucent-obsidian: GPU error: {e}");
-            eprintln!("{line}");
-            static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if let Some(log) = ERROR_LOG.get().filter(|_| LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20) {
-                log(&line);
-            }
-        }));
-        // A lost device draws nothing forever: the bar stayed invisible after sleep while Lucent kept the Win key.
-        device.set_device_lost_callback(|reason, msg| {
-            if reason == wgpu::DeviceLostReason::Unknown {
-                DEVICE_LOST.store(true, std::sync::atomic::Ordering::Relaxed);
-                if let Some(log) = ERROR_LOG.get() {
-                    log(&format!("lucent-obsidian: GPU device lost: {msg}"));
-                }
-            }
-        });
         if !errors.is_empty() {
             eprintln!("lucent-obsidian: GPU fallback to {} after: {}", adapter.get_info().name, errors.join("; "));
         }
         let info = adapter.get_info();
         let is_software = info.device_type == wgpu::DeviceType::Cpu;
-        Ok(Gpu { instance: instance.clone(), ids: (info.vendor, info.device), choice, adapter, device, queue, is_software })
+        let text_cache = glyphon::Cache::new(&device);
+        let ui_cache = std::sync::Arc::new([std::sync::OnceLock::from(ui), std::sync::OnceLock::new()]);
+        Ok(Gpu { text_cache, ui_cache, instance: instance.clone(), ids: (info.vendor, info.device), choice, avoided, adapter, device, queue, is_software })
     }
 
     /// This device can drive a window on the monitor scanned out by `scanout` without a cross-adapter copy.
     pub fn serves(&self, scanout: Option<(u32, u32)>, surface: &wgpu::Surface<'static>) -> bool {
         // A forced processor is the same on every monitor, whatever scans it out; an automatic one must own the
-        // monitor's output (no cross-adapter copy per present).
-        let ids_match = self.choice != GpuChoice::Auto || scanout.is_none_or(|ids| ids == self.ids);
+        // monitor's output (no cross-adapter copy per present), but for the one `new` steps around.
+        let ids_match = self.choice != GpuChoice::Auto || scanout.is_none_or(|ids| ids == self.ids || Some(ids) == self.avoided);
         ids_match && self.adapter.is_surface_supported(surface)
     }
 }
@@ -397,8 +473,8 @@ impl GlassRenderer {
             count: None,
         };
         let blur_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("blur"), entries: &[tex_entry(0), sampler_entry(1), uniform_entry(2, true)] });
-        let comp_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("composite"), entries: &[tex_entry(0), tex_entry(1), sampler_entry(2), uniform_entry(3, false)] });
-        let pipeline = |layout: &wgpu::BindGroupLayout, entry: &str, format: wgpu::TextureFormat| {
+        let comp_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("composite"), entries: &[tex_entry(0), tex_entry(1), sampler_entry(2), uniform_entry(3, true)] });
+        let pipeline = |layout: &wgpu::BindGroupLayout, entry: &str, format: wgpu::TextureFormat, blend: Option<wgpu::BlendState>| {
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(entry), bind_group_layouts: &[Some(layout)], ..Default::default() });
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(entry),
@@ -410,8 +486,7 @@ impl GlassRenderer {
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
                     entry_point: Some(entry),
-                    // No blending: the composite writes premultiplied colour over a cleared target.
-                    targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                    targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],
                     compilation_options: Default::default(),
                 }),
                 multiview_mask: None,
@@ -419,26 +494,38 @@ impl GlassRenderer {
             })
         };
         let chain_format = wgpu::TextureFormat::Rgba8Unorm;
-        let down = pipeline(&blur_layout, "fs_down", chain_format);
-        let up = pipeline(&blur_layout, "fs_up", chain_format);
-        let gauss = pipeline(&blur_layout, "fs_gauss", chain_format);
-        let comp = pipeline(&comp_layout, "fs_composite", format);
-        let blur_uniforms = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("blur uniforms"),
-            size: SLOT * MAX_PASSES,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+        let down = pipeline(&blur_layout, "fs_down", chain_format, None);
+        let up = pipeline(&blur_layout, "fs_up", chain_format, None);
+        let gauss = pipeline(&blur_layout, "fs_gauss", chain_format, None);
+        // Premultiplied: a card's shadow falls on the capsule under it.
+        let comp = pipeline(&comp_layout, "fs_composite", format, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING));
+        let blurs = std::array::from_fn(|_| Blur {
+            uniforms: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("blur uniforms"),
+                size: SLOT * MAX_PASSES,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            chain: Vec::new(),
+            levels: 0,
+            groups: Vec::new(),
+            comp_group: None,
+            key: None,
         });
         let comp_uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("composite uniforms"),
-            size: std::mem::size_of::<CompU>() as u64,
+            size: SLOT * MAX_GLASS as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let ui = ui::UiPipeline::new(&device, &queue, format);
-        let text = Text::new(&device, &queue, format, locale);
+        let slot = usize::from(format == wgpu::TextureFormat::Rgba8Unorm);
+        let shared = gpu.ui_cache[slot].get_or_init(|| ui::Shared::new(&device, format));
+        let ui = ui::UiPipeline::new(&device, &queue, shared);
+        let text_cache = gpu.text_cache.clone();
+        let text = Text::with_cache(&device, &queue, format, locale, &text_cache);
         Ok(GlassRenderer {
             ui,
+            text_cache,
             text,
             device,
             queue,
@@ -451,16 +538,11 @@ impl GlassRenderer {
             up,
             gauss,
             comp,
-            blur_uniforms,
             comp_uniforms,
             source: None,
-            chain: Vec::new(),
-            chain_levels: 0,
-            blur_groups: Vec::new(),
-            comp_group: None,
+            blurs,
             frame_seq: 0,
             staged: 0,
-            blur_key: None,
         })
     }
 
@@ -474,6 +556,12 @@ impl GlassRenderer {
         }
     }
 
+    /// Block (at most 50 ms) until the GPU has finished the last submitted frame, so a present lands before a
+    /// window move that depends on it.
+    pub fn finish(&self) {
+        let _ = self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(std::time::Duration::from_millis(50)) });
+    }
+
     /// A new backdrop: tightly packed BGRA rows (`width * height * 4`). The texture is reused while the size
     /// stays; a new size also drops the blur chain.
     pub fn upload(&mut self, width: u32, height: u32, bgra: &[u8]) {
@@ -481,8 +569,10 @@ impl GlassRenderer {
             return;
         }
         if self.source.as_ref().is_none_or(|s| (s.w, s.h) != (width, height)) {
+            // The bind groups retain the old capture and its blur textures.
+            // A hidden dock may not present another frame for some time.
+            self.blurs.iter_mut().for_each(Blur::clear);
             self.source = Some(target(&self.device, width, height, wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, "source"));
-            self.chain_levels = 0;
         }
         let source = self.source.as_ref().expect("source texture");
         self.queue.write_texture(
@@ -501,6 +591,7 @@ impl GlassRenderer {
         self.staged += bytes as u64;
         if self.staged > 16 << 20 {
             self.queue.submit(std::iter::empty());
+            let _ = self.device.poll(wgpu::PollType::Poll);
             self.staged = 0;
         }
     }
@@ -516,19 +607,31 @@ impl GlassRenderer {
 
     /// The UI language changed: a new font system for its CJK fallback (the window and its GPU state stay).
     pub fn set_locale(&mut self, locale: &str) {
-        self.text = Text::new(&self.device, &self.queue, self.config.format, locale);
+        self.text = Text::with_cache(&self.device, &self.queue, self.config.format, locale, &self.text_cache);
+    }
+
+    /// Drop scratch resources for a hidden dock. Keep the captured input and live
+    /// image layers so the very first frame after a game has the correct contents.
+    pub fn release_transient(&mut self) {
+        self.text.release_layouts();
+        self.ui.release_transient(&self.device);
+        self.blurs.iter_mut().for_each(|b| b.clear());
+        if self.staged > 0 {
+            self.queue.submit(std::iter::empty());
+            self.staged = 0;
+        }
     }
 
     /// Fill icon layer `layer` (see `ui::UiPipeline::set_icon`).
     pub fn set_icon(&mut self, layer: u32, mips: &[Vec<u8>]) {
-        self.ui.set_icon(&self.queue, layer, mips);
+        self.ui.set_icon(&self.device, &self.queue, layer, mips);
         self.staged(mips.iter().map(Vec::len).sum());
     }
 
     /// The Start button picture, premultiplied RGBA8.
     /// A widget picture layer (album art, image frame), mips from `PICTURE_SIZE` down.
     pub fn set_picture(&mut self, layer: u32, mips: &[Vec<u8>]) {
-        self.ui.set_picture(&self.queue, layer, mips);
+        self.ui.set_picture(&self.device, &self.queue, layer, mips);
         self.staged(mips.iter().map(Vec::len).sum());
     }
 
@@ -538,20 +641,21 @@ impl GlassRenderer {
     }
 
     /// (Re)build the pyramid for `levels` and the bind groups that read it. Same sizes as the WebGL version.
-    fn ensure_chain(&mut self, levels: u32) {
-        if self.chain_levels == levels && !self.chain.is_empty() {
+    fn ensure_chain(&mut self, b: usize, levels: u32) {
+        if self.blurs[b].levels == levels && !self.blurs[b].chain.is_empty() {
             return;
         }
         let source = self.source.as_ref().expect("source texture");
         let (sw, sh) = (source.w, source.h);
         let size = |level: u32| ((sw as f32 / 2f32.powi(level as i32)).round().max(1.0) as u32, (sh as f32 / 2f32.powi(level as i32)).round().max(1.0) as u32);
-        let mut sizes: Vec<(u32, u32)> = (1..=levels).map(size).collect();
-        sizes.extend((0..levels - 1).map(|i| size(levels - 1 - i)));
-        sizes.extend([size(1), size(1)]);
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
-        self.chain = sizes.into_iter().map(|(w, h)| target(&self.device, w, h, wgpu::TextureFormat::Rgba8Unorm, usage, "glass chain")).collect();
-        let inputs: Vec<&wgpu::TextureView> = std::iter::once(&source.view).chain(self.chain.iter().map(|t| &t.view)).take(self.chain.len()).collect();
-        self.blur_groups = inputs
+        let blur = &mut self.blurs[b];
+        blur.chain = blur_chain(levels, |level| {
+            let (w, h) = size(level);
+            target(&self.device, w, h, wgpu::TextureFormat::Rgba8Unorm, usage, "glass chain")
+        });
+        let inputs: Vec<&wgpu::TextureView> = std::iter::once(&source.view).chain(blur.chain.iter().map(|t| &t.view)).take(blur.chain.len()).collect();
+        blur.groups = inputs
             .into_iter()
             .map(|view| {
                 self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -562,42 +666,46 @@ impl GlassRenderer {
                         wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                         wgpu::BindGroupEntry {
                             binding: 2,
-                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &self.blur_uniforms, offset: 0, size: wgpu::BufferSize::new(std::mem::size_of::<BlurU>() as u64) }),
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &blur.uniforms, offset: 0, size: wgpu::BufferSize::new(std::mem::size_of::<BlurU>() as u64) }),
                         },
                     ],
                 })
             })
             .collect();
-        let blurred = &self.chain[self.chain.len() - 1].view;
-        let sharp = &self.chain[0].view;
-        self.comp_group = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let blurred = &blur.chain[blur.chain.len() - 1].view;
+        let sharp = &blur.chain[0].view;
+        blur.comp_group = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("composite"),
             layout: &self.comp_layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(blurred) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(sharp) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                wgpu::BindGroupEntry { binding: 3, resource: self.comp_uniforms.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &self.comp_uniforms, offset: 0, size: wgpu::BufferSize::new(std::mem::size_of::<CompU>() as u64) }),
+                },
             ],
         }));
-        self.chain_levels = levels;
-        self.blur_key = None;
+        blur.levels = levels;
+        blur.key = None;
     }
 
-    /// Record the blur chain when the frame or the optics changed since the last one.
-    fn encode_blur(&mut self, encoder: &mut wgpu::CommandEncoder, frost: &Frost) {
+    /// Record blur chain `b` when the frame or the optics changed since the last one.
+    fn encode_blur(&mut self, b: usize, encoder: &mut wgpu::CommandEncoder, frost: &Frost) {
         let levels = frost.levels.clamp(2, 6);
         let key = (self.frame_seq, levels, frost.offset.to_bits(), frost.gauss.to_bits());
-        self.ensure_chain(levels);
-        if self.blur_key == Some(key) {
+        self.ensure_chain(b, levels);
+        if self.blurs[b].key == Some(key) {
             return;
         }
-        self.blur_key = Some(key);
+        self.blurs[b].key = Some(key);
+        let blur = &self.blurs[b];
         let source = self.source.as_ref().expect("source texture");
-        let passes = self.chain.len();
+        let passes = blur.chain.len();
         let mut slots = [0u8; (SLOT * MAX_PASSES) as usize];
         for k in 0..passes {
-            let (in_w, in_h) = if k == 0 { (source.w, source.h) } else { (self.chain[k - 1].w, self.chain[k - 1].h) };
+            let (in_w, in_h) = if k == 0 { (source.w, source.h) } else { (blur.chain[k - 1].w, blur.chain[k - 1].h) };
             let gauss = k + 2 >= passes;
             let horizontal = k + 2 == passes;
             let u = BlurU {
@@ -616,7 +724,7 @@ impl GlassRenderer {
             let at = k * SLOT as usize;
             slots[at..at + std::mem::size_of::<BlurU>()].copy_from_slice(bytemuck::bytes_of(&u));
         }
-        self.queue.write_buffer(&self.blur_uniforms, 0, &slots[..passes * SLOT as usize]);
+        self.queue.write_buffer(&blur.uniforms, 0, &slots[..passes * SLOT as usize]);
         let levels = levels as usize;
         for k in 0..passes {
             let pipeline = if k < levels {
@@ -629,7 +737,7 @@ impl GlassRenderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("blur"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.chain[k].view,
+                    view: &blur.chain[k].view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
@@ -637,33 +745,14 @@ impl GlassRenderer {
                 ..Default::default()
             });
             pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &self.blur_groups[k], &[(k as u64 * SLOT) as u32]);
+            pass.set_bind_group(0, &blur.groups[k], &[(k as u64 * SLOT) as u32]);
             pass.draw(0..3, 0..1);
         }
     }
 
-    /// Draw the glass, then `quads` and `texts` over it, and present. `over`: the first quad and the first text of the
-    /// top layer (a menu): texts are drawn after the quads of their layer, so one layer's card never covers its own
-    /// texts, and everything under the top one is covered by it. False when there is nothing to draw yet
-    /// (no backdrop) or the surface is unavailable this time (minimised, occluded, lost: reconfigured for the
-    /// next call).
-    pub fn render(&mut self, glass: &GlassDraw, quads: &[Quad], texts: &[TextDraw], over: (usize, usize)) -> bool {
+    /// Where `glass` is drawn in the target and its uniforms.
+    fn uniforms(&self, glass: &GlassDraw) -> ([f32; 4], CompU) {
         let (look, hover) = (&glass.look, &glass.hover);
-        if self.source.is_none() {
-            return false;
-        }
-        let frame = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface.configure(&self.device, &self.config);
-                return false;
-            }
-            _ => return false,
-        };
-        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("glass") });
-        self.encode_blur(&mut encoder, &look.frost);
-
         let source = self.source.as_ref().expect("source texture");
         // The composite covers the capsule's viewport only; the rest of the (large) window stays cleared.
         let (tw, th) = (self.config.width as f32, self.config.height as f32);
@@ -699,7 +788,49 @@ impl GlassRenderer {
             blob: [look.blob[0] * dpr, -look.blob[1] * dpr, look.blob[2] * dpr, look.blob[3] * dpr],
             fx: [look.opacity.clamp(0.0, 1.0), if look.hollow { 1.0 } else { 0.0 }, look.blob_ext * dpr, hover.phase],
         };
-        self.queue.write_buffer(&self.comp_uniforms, 0, bytemuck::bytes_of(&u));
+        ([vx, vy, w, h], u)
+    }
+
+    /// Draw the glass, then the glass of the open `cards` (menus, flyouts: all with the first one's frost), then `quads`
+    /// and `texts` over it, and present. `over`: the first quad and the first text of the
+    /// top layer (a menu): texts are drawn after the quads of their layer, so one layer's card never covers its own
+    /// texts, and everything under the top one is covered by it. False when there is nothing to draw yet
+    /// (no backdrop) or the surface is unavailable this time (minimised, occluded, lost: reconfigured for the
+    /// next call).
+    pub fn render(&mut self, glass: &GlassDraw, cards: &[GlassDraw], quads: &[Quad], texts: &[TextDraw], over: (usize, usize)) -> bool {
+        if self.source.is_none() {
+            return false;
+        }
+        let frame = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                self.surface.configure(&self.device, &self.config);
+                return false;
+            }
+            _ => return false,
+        };
+        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("glass") });
+        self.encode_blur(0, &mut encoder, &glass.look.frost);
+        let cards = &cards[..cards.len().min(MAX_GLASS - 1)];
+        match cards.first() {
+            Some(c) => self.encode_blur(1, &mut encoder, &c.look.frost),
+            None if self.blurs[1].levels != 0 => self.blurs[1].clear(),
+            None => {}
+        }
+        let (tw, th) = (self.config.width as f32, self.config.height as f32);
+        let mut slots = [0u8; SLOT as usize * MAX_GLASS];
+        let views: Vec<[f32; 4]> = std::iter::once(glass)
+            .chain(cards)
+            .enumerate()
+            .map(|(i, g)| {
+                let (view, u) = self.uniforms(g);
+                let at = i * SLOT as usize;
+                slots[at..at + std::mem::size_of::<CompU>()].copy_from_slice(bytemuck::bytes_of(&u));
+                view
+            })
+            .collect();
+        self.queue.write_buffer(&self.comp_uniforms, 0, &slots);
         self.ui.prepare(&self.device, &self.queue, [tw, th], quads);
         self.text.prepare(&self.device, &self.queue, [self.config.width, self.config.height], texts, over.1);
         {
@@ -713,10 +844,12 @@ impl GlassRenderer {
                 })],
                 ..Default::default()
             });
-            pass.set_viewport(vx, vy, w, h, 0.0, 1.0);
             pass.set_pipeline(&self.comp);
-            pass.set_bind_group(0, self.comp_group.as_ref(), &[]);
-            pass.draw(0..3, 0..1);
+            for (i, [x, y, w, h]) in views.into_iter().enumerate() {
+                pass.set_viewport(x, y, w, h, 0.0, 1.0);
+                pass.set_bind_group(0, self.blurs[i.min(1)].comp_group.as_ref(), &[(i as u64 * SLOT) as u32]);
+                pass.draw(0..3, 0..1);
+            }
             pass.set_viewport(0.0, 0.0, tw, th, 0.0, 1.0);
             let (split, end) = (over.0 as u32, quads.len() as u32);
             for (layer, range) in [0..split, split..end].into_iter().enumerate() {
@@ -727,6 +860,7 @@ impl GlassRenderer {
         self.queue.submit([encoder.finish()]);
         self.staged = 0;
         self.queue.present(frame);
+        let _ = self.device.poll(wgpu::PollType::Poll);
         self.text.trim();
         true
     }
@@ -734,6 +868,22 @@ impl GlassRenderer {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn blur_reuses_targets_without_changing_pass_sizes_or_overwriting_the_sharp_sample() {
+        for levels in 2..=6 {
+            let mut allocations = 0;
+            let passes = super::blur_chain(levels, |level| {
+                allocations += 1;
+                (allocations, level)
+            });
+            let original_levels = (1..=levels).chain((1..levels).rev()).chain([1, 1]);
+            assert!(passes.iter().map(|&(_, level)| level).eq(original_levels));
+            assert_eq!(allocations, levels + 2);
+            assert!(passes.windows(2).all(|pair| pair[0].0 != pair[1].0));
+            assert!(passes[1..].iter().all(|pass| pass.0 != passes[0].0));
+        }
+    }
+
     #[test]
     fn the_glass_shader_validates() {
         let module = naga::front::wgsl::parse_str(include_str!("glass.wgsl")).unwrap_or_else(|e| panic!("{}", e.emit_to_string(include_str!("glass.wgsl"))));

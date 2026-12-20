@@ -174,6 +174,34 @@ fn uninstall_icon(sub: &str) -> Option<String> {
     keys.iter().find_map(|(hive, path)| reg_value(*hive, &format!(r"{path}\{sub}"), "DisplayIcon")).map(|i| i.trim_matches('"').to_string())
 }
 
+/// The one file of `dir` that `keep` accepts (a lower-case name); None when several fit.
+fn only_file(dir: &Path, keep: impl Fn(&str) -> bool) -> Option<PathBuf> {
+    let mut found = std::fs::read_dir(dir).ok()?.flatten().filter(|e| keep(&e.file_name().to_string_lossy().to_lowercase())).map(|e| e.path());
+    found.next().filter(|_| found.next().is_none())
+}
+
+/// A program at the top of a game's folder that can be the game itself.
+fn game_exe(name: &str) -> bool {
+    name.ends_with(".exe") && !["crash", "unins", "setup", "install", "redist", "report", "helper"].iter().any(|w| name.contains(w))
+}
+
+/// Steam's small copy of a game's icon: `<40 hex digits>.jpg`.
+fn steam_small_icon(name: &str) -> bool {
+    name.strip_suffix(".jpg").is_some_and(|hash| hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Steam registers an icon for most games, not all: then the game's own program, then Steam's small copy.
+fn steam_icon(root: &Path, library: &Path, id: &str, folder: Option<String>) -> String {
+    if let Some(ico) = uninstall_icon(&format!("Steam App {id}")).filter(|i| Path::new(i).is_file()) {
+        return format!("file:{ico}");
+    }
+    let exe = folder.and_then(|f| only_file(&library.join(r"steamapps\common").join(f), game_exe)).map(|p| p.to_string_lossy().into_owned());
+    if let Some(exe) = exe.filter(|e| super::tray_icons::has_own_icon(e)) {
+        return exe;
+    }
+    only_file(&root.join(r"appcache\librarycache").join(id), steam_small_icon).map(|p| format!("file:{}", p.display())).unwrap_or_default()
+}
+
 fn steam(out: &mut Vec<Game>) {
     let Some(root) = steam_root() else { return };
     let mut libraries = vec![root.clone()];
@@ -199,7 +227,7 @@ fn steam(out: &mut Vec<Game>) {
             if !installed || STEAM_SKIP.contains(&id.as_str()) || skipped(&name) || known(out, &name) {
                 continue;
             }
-            let icon = uninstall_icon(&format!("Steam App {id}")).filter(|i| Path::new(i).exists()).map(|i| format!("file:{i}")).unwrap_or_default();
+            let icon = steam_icon(&root, &lib, &id, vdf_value(&text, "installdir"));
             out.push(Game { name, source: "steam", launch: format!("steam://rungameid/{id}"), args: String::new(), icon });
         }
     }
@@ -313,6 +341,8 @@ mod tests {
         assert_eq!(vdf_paths(vdf), vec![r"C:\Program Files (x86)\Steam".to_string(), r"D:\SteamLibrary".to_string()]);
         let yaml = "product_install_full_path: \"C:/Riot Games/VALORANT/live\"\nproduct_install_root: \"C:/Riot Games\"";
         assert_eq!(yaml_value(yaml, "product_install_full_path").as_deref(), Some("C:/Riot Games/VALORANT/live"));
+        assert!(game_exe("faar.exe") && !game_exe("unitycrashhandler64.exe") && !game_exe("readme.txt"));
+        assert!(steam_small_icon("7807d6dcd71d8161465619b4f041794b0353a6d0.jpg") && !steam_small_icon("header.jpg") && !steam_small_icon("library_600x900.jpg"));
         assert!(skipped("Steamworks Common Redistributables") && skipped("Rockstar Games Launcher") && !skipped("VALORANT"));
     }
 

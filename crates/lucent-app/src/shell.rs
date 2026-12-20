@@ -8,6 +8,7 @@
 //! on every way out of `main` (normal exit, error, unwinding).
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use lucent_core::win32::dock::{DockEdge, MonitorRect};
 use lucent_core::win32::guardian::{self, GUARDIAN_FLAG, OPTIMIZED_MUTEX, SingleInstanceGuard, TAURI_MUTEX};
@@ -24,10 +25,20 @@ pub enum Event {
     Quit,
     /// Explorer came back: hide its new taskbar again, register the bands again.
     TaskbarRecreated,
+    /// The session moved to or back from Remote Desktop: the bars and their bands are made again.
+    SessionReturned,
     /// Another window took the foreground: the fullscreen check runs now.
     Foreground,
+    /// A window changed size/zoom/minimize state: the dock watcher checks now.
+    WindowState,
     /// The PC woke from sleep: the bars are made again.
     Resumed,
+    /// Opt-in Alt+Space hotkey (`searchHotkey`): toggle Lucent search on the cursor's screen.
+    SearchHotkey,
+    /// A volume arrived or left (`WM_DEVICECHANGE`): refresh the USB widget immediately when active.
+    DevicesChanged,
+    /// Laptop panel brightness changed outside Lucent (`PBT_POWERSETTINGCHANGE`): refresh brightness when active.
+    BrightnessChanged,
 }
 
 /// `lucent-obsidian --lucent-guardian <pid>`: the guardian copy of this exe (started by `guardian::spawn`). Runs it and
@@ -154,11 +165,19 @@ pub fn start_sentinel<E: From<Event> + 'static + Send + std::fmt::Debug>(proxy: 
                 Event::Quit
             }
             SentinelEvent::TaskbarRecreated => Event::TaskbarRecreated,
+            SentinelEvent::SessionReturned => {
+                exit_log("lucent-obsidian: session moved to or back from Remote Desktop");
+                Event::SessionReturned
+            }
             SentinelEvent::ForegroundChanged(_) => Event::Foreground,
+            SentinelEvent::WindowStateChanged => Event::WindowState,
             SentinelEvent::Resumed => {
                 exit_log("lucent-obsidian: woke from sleep");
                 Event::Resumed
             }
+            SentinelEvent::SearchHotkey => Event::SearchHotkey,
+            SentinelEvent::DevicesChanged => Event::DevicesChanged,
+            SentinelEvent::BrightnessChanged(_) => Event::BrightnessChanged,
             _ => return,
         };
         let _ = proxy.lock().send_event(ev.into());
@@ -223,14 +242,14 @@ fn startup_times(first: windows::Win32::Foundation::FILETIME) -> (Option<u64>, O
 }
 
 /// Sample immediately after the main dock's first successful present. Session queries run off the UI thread.
-pub fn log_first_frame(configured: Option<lucent_core::storage::settings::LaunchMethod>) {
+pub fn log_first_frame() {
     static FIRST: std::sync::Once = std::sync::Once::new();
     FIRST.call_once(|| {
         let first = unsafe { windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime() };
         let _ = std::thread::Builder::new().name("login-timing".into()).spawn(move || {
             let (login, frame) = startup_times(first);
             let ms = |t: Option<u64>| t.map_or_else(|| "n/a".into(), |v| v.to_string());
-            exit_log(&format!("lucent-obsidian: startup configured={configured:?} login_to_process_ms={} process_to_first_frame_ms={}", ms(login), ms(frame)));
+            exit_log(&format!("lucent-obsidian: startup login_to_process_ms={} process_to_first_frame_ms={}", ms(login), ms(frame)));
         });
     });
 }
@@ -239,12 +258,30 @@ fn taskbar_modified() -> bool {
     HIDING.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// After a screen changed, Explorer re-docks its taskbars and may give auto-hide up on the way
+/// (`taskbar::auto_hide_dropped`): watched this long (Explorer is done within seconds).
+const SCREENS_WATCH: Duration = Duration::from_secs(30);
+/// Auto-hide is put back once no screen nor work area changed for this long: sooner, a taskbar still on its way to its
+/// new place makes Explorer refuse again.
+const SCREENS_STILL: Duration = Duration::from_secs(3);
+/// Put back at most this many times per change of the screens: Explorer refusing every time must not become a stream
+/// of boxes.
+const MAX_PUT_BACK: u8 = 2;
+/// Explorer's box can come a moment after it gave auto-hide up: still closed this long after auto-hide was put back.
+const LATE_BOX: Duration = Duration::from_secs(5);
+
 /// Owns the Windows taskbar while lucent-obsidian hides it. Dropping it gives everything back (the taskbar, its
 /// auto-hide state, the work areas).
 pub struct TaskbarGuard {
     mode: TaskbarMode,
     initialized: bool,
     applied: bool,
+    /// The last change of a screen itself (gone, back, moved) while it is watched, the last change of anything on the
+    /// screens (work areas included), and the times auto-hide was put back since that screen change (the last one).
+    screens_at: Option<Instant>,
+    still_since: Instant,
+    put_back: u8,
+    put_back_at: Option<Instant>,
 }
 
 impl TaskbarGuard {
@@ -255,7 +292,15 @@ impl TaskbarGuard {
             eprintln!("lucent-obsidian: Lucent (Tauri) is running and owns the taskbar: --hide-taskbar ignored");
             return None;
         }
-        let mut guard = TaskbarGuard { mode: TaskbarMode::parse(mode), initialized: false, applied: false };
+        let mut guard = TaskbarGuard {
+            mode: TaskbarMode::parse(mode),
+            initialized: false,
+            applied: false,
+            screens_at: None,
+            still_since: Instant::now(),
+            put_back: 0,
+            put_back_at: None,
+        };
         if taskbar::primary().is_some() {
             guard.initialize();
         }
@@ -312,11 +357,42 @@ impl TaskbarGuard {
         }
     }
 
-    /// The 500 ms watcher: Windows re-shows a hidden tray when Start opens.
-    pub fn enforce(&self) {
-        if self.applied {
+    /// The screens changed (`screen`: a screen itself went, came back or moved; else only a work area). Explorer
+    /// re-docks its taskbars meanwhile: `enforce` watches what it does to auto-hide.
+    pub fn screens_changed(&mut self, screen: bool) {
+        self.still_since = Instant::now();
+        if screen {
+            self.screens_at = Some(Instant::now());
+            self.put_back = 0;
+        }
+    }
+
+    /// The 500 ms watcher: Windows re-shows a hidden tray when Start opens. After a screen changed, Explorer may give
+    /// auto-hide up: its box is closed at once, and auto-hide put back once the screens are still.
+    pub fn enforce(&mut self) {
+        if !self.applied {
+            return;
+        }
+        // Not behind a game: a window shown or hidden there can take its cursor lock away.
+        if !lucent_core::win32::dock::gaming() {
             taskbar::enforce_hidden();
-            appbar::verify_reserved();
+        }
+        appbar::verify_reserved();
+        if self.screens_at.is_some_and(|at| at.elapsed() > SCREENS_WATCH) {
+            self.screens_at = None;
+        }
+        if self.screens_at.is_none() || !self.hides() {
+            return;
+        }
+        let dropped = taskbar::auto_hide_dropped();
+        if (dropped || self.put_back_at.is_some_and(|at| at.elapsed() < LATE_BOX)) && taskbar::close_auto_hide_box() {
+            exit_log("lucent-obsidian: Explorer gave auto-hide up after the screens changed, its box closed");
+        }
+        if dropped && self.still_since.elapsed() >= SCREENS_STILL && self.put_back < MAX_PUT_BACK {
+            self.put_back += 1;
+            self.put_back_at = Some(Instant::now());
+            exit_log("lucent-obsidian: auto-hide put back after the screens changed");
+            taskbar::reapply();
         }
     }
 }

@@ -1,6 +1,6 @@
 //! App icons and the Start button picture, decoded to premultiplied RGBA8 for `lucent_render`.
 //!
-//! Icons: lucent-core's PNG (HICON / shell image, its own disk + LRU caches) -> fitted into a 64 px square ->
+//! Icons: lucent-core's PNG (HICON / shell image, its own disk + LRU caches) -> fitted into a 128 px square ->
 //! premultiplied -> a 2x2 box-filtered mip chain, one layer of the renderer's icon array. Layers are handed out
 //! least-recently-used once all 64 are taken.
 
@@ -35,7 +35,8 @@ fn clamp_premultiplied(img: &mut RgbaImage) {
 fn fit(img: &RgbaImage, w: u32, h: u32, filter: FilterType) -> RgbaImage {
     let (iw, ih) = img.dimensions();
     let k = (w as f32 / iw as f32).min(h as f32 / ih as f32);
-    let (fw, fh) = (((iw as f32 * k).round() as u32).clamp(1, w), ((ih as f32 * k).round() as u32).clamp(1, h));
+    // A box of 0 px would give `clamp` its bounds the wrong way round, and that panics.
+    let (fw, fh) = (((iw as f32 * k).round() as u32).clamp(1, w.max(1)), ((ih as f32 * k).round() as u32).clamp(1, h.max(1)));
     let mut out = if (fw, fh) == (iw, ih) { img.clone() } else { image::imageops::resize(img, fw, fh, filter) };
     clamp_premultiplied(&mut out);
     out
@@ -81,6 +82,13 @@ pub fn lucide_mips(name: &str) -> Option<Vec<Vec<u8>>> {
         .collect()
 }
 
+fn fit_square(img: &RgbaImage, n: u32, filter: FilterType) -> RgbaImage {
+    let fitted = fit(img, n, n, filter);
+    let mut level = RgbaImage::new(n, n);
+    image::imageops::overlay(&mut level, &fitted, ((n - fitted.width()) / 2) as i64, ((n - fitted.height()) / 2) as i64);
+    level
+}
+
 pub fn icon_mips(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
     let mut img = image::load_from_memory(bytes).ok()?.to_rgba8();
     if img.width() == 0 || img.height() == 0 {
@@ -88,16 +96,51 @@ pub fn icon_mips(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
     }
     // Premultiplied before filtering: transparent pixels never bleed their colour into the edge.
     premultiply(&mut img);
-    let fitted = fit(&img, ICON_SIZE, ICON_SIZE, FilterType::Lanczos3);
-    let mut level = RgbaImage::new(ICON_SIZE, ICON_SIZE);
-    image::imageops::overlay(&mut level, &fitted, ((ICON_SIZE - fitted.width()) / 2) as i64, ((ICON_SIZE - fitted.height()) / 2) as i64);
+    let src_edge = img.width().max(img.height());
     let mut mips = Vec::with_capacity(ICON_MIPS as usize);
-    for _ in 0..ICON_MIPS {
-        let next = half(&level);
-        mips.push(level.into_raw());
-        level = next;
+    let mut down: Option<RgbaImage> = None;
+    for k in 0..ICON_MIPS {
+        let n = (ICON_SIZE >> k).max(1);
+        let level = if n > src_edge {
+            // Upscaling a small source (e.g. a 16x16 or 24x24 tray icon): avoid Lanczos3 ringing.
+            fit_square(&img, n, FilterType::Triangle)
+        } else if let Some(prev) = down.take() {
+            // Once at or below source resolution, keep the standard 2x2 box mip chain.
+            half(&prev)
+        } else {
+            // First mip at or below source resolution: exact 1:1 copy when matching (e.g. 16x16 -> mip 16,
+            // 32x32 -> mip 32), or a single Lanczos3 downscale from a larger source.
+            fit_square(&img, n, FilterType::Lanczos3)
+        };
+        mips.push(level.as_raw().clone());
+        if n <= src_edge {
+            down = Some(level);
+        }
     }
     Some(mips)
+}
+
+/// Read a tray PNG's longest edge from its IHDR without decoding the image on the UI thread.
+pub fn png_max_edge(key: &str) -> Option<u32> {
+    use base64::Engine;
+    let prefix = key.strip_prefix("data:image/png;base64,")?.get(..32)?;
+    let mut header = [0; 24];
+    base64::engine::general_purpose::STANDARD.decode_slice(prefix, &mut header).ok()?;
+    if header[..16] != *b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes(header[16..20].try_into().ok()?);
+    let height = u32::from_be_bytes(header[20..24].try_into().ok()?);
+    (width > 0 && height > 0).then_some(width.max(height))
+}
+
+/// Center the square icon layer within its slot using physical pixels. The layer already
+/// contains any padding needed to preserve the bitmap's aspect ratio.
+pub fn native_icon_rect(r: [f32; 4], native_edge: u32, scale: f32) -> [f32; 4] {
+    let side = (r[2].min(r[3]) * scale).floor().min(native_edge.min(ICON_SIZE) as f32);
+    let x = ((r[0] + r[2] / 2.0) * scale - side / 2.0).round();
+    let y = ((r[1] + r[3] / 2.0) * scale - side / 2.0).round();
+    [x / scale, y / scale, side / scale, side / scale]
 }
 
 /// Which icon key sits in which layer of the renderer's icon array.
@@ -140,9 +183,16 @@ impl Layers {
         !self.slots.contains_key(key) && self.asked.insert(key.to_string())
     }
 
+    /// Do not populate unrelated windows when a shared decode completes.
+    pub fn wants(&self, key: &str) -> bool {
+        self.asked.contains(key) || self.slots.contains_key(key)
+    }
+
     /// A layer for a freshly loaded `key`: a free one, else the least recently used one.
     pub fn assign(&mut self, key: &str) -> u32 {
-        self.tick += 1;
+        if let Some(layer) = self.get(key) {
+            return layer;
+        }
         let layer = if (self.slots.len() as u32) < self.cap {
             self.slots.len() as u32
         } else {
@@ -178,8 +228,7 @@ impl Pictures {
     pub fn assign(&mut self, key: &str, uv: [f32; 4]) -> u32 {
         let layer = self.layers.assign(key);
         // The evicted key's box goes with its layer.
-        let live: HashSet<&String> = self.layers.slots.keys().collect();
-        self.boxes.retain(|k, _| live.contains(k));
+        self.boxes.retain(|k, _| self.layers.slots.contains_key(k));
         self.boxes.insert(key.to_string(), uv);
         layer
     }
@@ -325,6 +374,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tray_icon_cap_uses_the_source_bitmap_at_the_monitors_dpi() {
+        use base64::Engine;
+        let url = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png(16, 12, [12, 34, 56, 255])));
+        let native = png_max_edge(&url).unwrap();
+        assert_eq!(native, 16);
+        assert_eq!(png_max_edge("data:image/png;base64,a"), None);
+        assert_eq!(native_icon_rect([0.0, 0.0, 22.0, 22.0], native, 1.0), [3.0, 3.0, 16.0, 16.0]);
+        let hi_dpi = native_icon_rect([0.0, 0.0, 22.0, 22.0], native, 1.5);
+        assert_eq!(hi_dpi.map(|v| v * 1.5), [9.0, 9.0, 16.0, 16.0]);
+        assert_eq!(native_icon_rect([0.0, 0.0, 22.0, 22.0], 32, 1.0), [0.0, 0.0, 22.0, 22.0]);
+        assert_eq!(native_icon_rect([0.0, 0.0, 40.0, 40.0], 256, 2.0), [0.0, 0.0, 40.0, 40.0]);
+        assert_eq!(native_icon_rect([0.0, 0.0, 80.0, 80.0], 256, 2.0), [8.0, 8.0, 64.0, 64.0]);
+    }
+
+    #[test]
     fn a_cover_palette_puts_its_vivid_colour_first() {
         // Mostly grey with a red band: red leads, grey never wins over a colour.
         let mut img = RgbaImage::from_pixel(40, 40, image::Rgba([128, 128, 128, 255]));
@@ -350,19 +414,52 @@ mod tests {
 
     #[test]
     fn icons_become_a_premultiplied_mip_chain() {
-        // Half-transparent red, 32x16: fitted to 64x32 in the middle of the square.
+        // Half-transparent red, 32x16: fitted to 128x64 in the middle of the square.
         let mips = icon_mips(&png(32, 16, [255, 0, 0, 128])).expect("decoded");
         assert_eq!(mips.len(), ICON_MIPS as usize);
         for (k, m) in mips.iter().enumerate() {
             let edge = (ICON_SIZE >> k).max(1) as usize;
             assert_eq!(m.len(), edge * edge * 4);
         }
-        let at = |x: usize, y: usize| &mips[0][(y * 64 + x) * 4..(y * 64 + x) * 4 + 4];
-        assert_eq!(at(32, 32), [128, 0, 0, 128], "premultiplied");
-        assert_eq!(at(32, 4), [0, 0, 0, 0], "letterboxed");
+        let at = |x: usize, y: usize| &mips[0][(y * 128 + x) * 4..(y * 128 + x) * 4 + 4];
+        assert_eq!(at(64, 64), [128, 0, 0, 128], "premultiplied");
+        assert_eq!(at(64, 8), [0, 0, 0, 0], "letterboxed");
         // The 1 px level averages the whole square: half of it is covered.
-        assert_eq!(mips[6], [64, 0, 0, 64]);
+        assert_eq!(mips[7], [64, 0, 0, 64]);
         assert!(icon_mips(b"not an image").is_none());
+    }
+
+    #[test]
+    fn small_16px_icons_keep_exact_pixels_in_their_native_mip_without_ringing() {
+        // 16x16 checkerboard of sharp opaque pixels (like a 16x16 tray icon with digits): mip 3 (16x16) must hold the
+        // exact 1:1 pixels rather than an upscaled-then-box-filtered blur.
+        let mut img = RgbaImage::new(16, 16);
+        for y in 0..16 {
+            for x in 0..16 {
+                let c = if (x + y) % 2 == 0 { [0, 220, 80, 255] } else { [20, 20, 20, 255] };
+                img.put_pixel(x, y, image::Rgba(c));
+            }
+        }
+        let mut bytes = Vec::new();
+        img.write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap();
+        let mips = icon_mips(&bytes).expect("decoded");
+        assert_eq!(mips[3], img.into_raw(), "mip 16 keeps exact 1:1 pixels of a 16x16 tray icon");
+    }
+
+    #[test]
+    fn repeated_uploads_keep_the_same_layer_and_do_not_evict_a_neighbour() {
+        let mut layers = Layers::with_cap(2);
+        assert!(layers.should_load("requested"));
+        assert!(layers.wants("requested"));
+        assert!(!layers.wants("unrelated"));
+        let a = layers.assign("requested");
+        assert_eq!(layers.assign("requested"), a);
+        let b = layers.assign("neighbour");
+        assert_ne!(a, b);
+        assert_eq!(layers.assign("requested"), a);
+        assert_eq!(layers.peek("neighbour"), Some(b));
+        assert_eq!(layers.assign("new"), b);
+        assert!(!layers.wants("neighbour"));
     }
 
     #[test]

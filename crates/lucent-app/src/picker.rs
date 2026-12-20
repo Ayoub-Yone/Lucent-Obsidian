@@ -49,6 +49,7 @@ pub const CATEGORIES: [&str; 9] = ["Apps", "AI", "Media", "Productivity", "Reven
 /// Generated from src/widgets/WidgetRegistry.ts (the parity test below re-reads it).
 pub const CATALOG: &[Def] = &[
     Def { id: "apps", name: "Pinned & Running Apps", desc: "Taskbar pins and open windows with focus dots", category: "Apps", sizes: &["auto"], keywords: "taskbar windows launcher pinned" },
+    Def { id: "ai-chat", name: "AI Chat", desc: "Talk to Claude or Antigravity with your own sign-in, and switch AI mid-conversation", category: "AI", sizes: &["1x1", "2x1"], keywords: "chat conversation assistant ask question claude antigravity gemini discuter ia" },
     Def { id: "claude", name: "Claude", desc: "Session, weekly and Opus usage limits", category: "AI", sizes: &["1x1", "2x1", "3x1"], keywords: "anthropic limits usage opus" },
     Def { id: "chatgpt", name: "ChatGPT", desc: "5-hour and weekly Codex/ChatGPT limits", category: "AI", sizes: &["1x1", "2x1", "3x1"], keywords: "openai codex gpt usage" },
     Def { id: "gemini", name: "Gemini", desc: "Pro and Flash quota with reset timers", category: "AI", sizes: &["1x1", "2x1", "3x1"], keywords: "google quota flash pro" },
@@ -216,6 +217,10 @@ impl Picker {
             return;
         }
         if let WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } = event {
+            // The window that kept the keys beeps at every letter typed in the search.
+            if !crate::overlay::has_keyboard(self.panel.hwnd) {
+                crate::overlay::take_foreground(self.panel.hwnd);
+            }
             if inside(self.grip, self.panel.input.cursor) {
                 let _ = self.panel.window.drag_window();
                 return;
@@ -469,7 +474,8 @@ impl Picker {
                         let room = dw - 2.0 * dsize.padding - 12.0;
                         let span = preview_span(d, chosen, room, dsize);
                         let cx = ui.cx;
-                        let tw = widget.width(cx, &mut *ui.m, span, dsize).clamp(1.0, room);
+                        // A picker narrower than its padding leaves no room, and a clamp with its bounds the wrong way round panics.
+                        let tw = widget.width(cx, &mut *ui.m, span, dsize).clamp(1.0, room.max(1.0));
                         let th = tile_height(dsize);
                         let tile = [band[0] + (dw - tw) / 2.0, band[1] + (band[3] - th) / 2.0, tw, th];
                         let (enabled, moving, id_base, wake_before) = (ui.enabled, ui.moving, ui.id_base, ui.wake.take());
@@ -637,7 +643,7 @@ mod tests {
 
     #[test]
     fn the_catalog_matches_the_dock() {
-        assert_eq!(CATALOG.len(), 64);
+        assert_eq!(CATALOG.len(), 65);
         for d in CATALOG {
             assert!(CATEGORIES.contains(&d.category));
             assert!(crate::widgets::KNOWN.iter().any(|(id, _)| *id == d.id), "{} unknown to the dock", d.id);
@@ -653,7 +659,7 @@ mod tests {
 
     #[test]
     fn every_widget_and_category_is_translated() {
-        let langs = ["fr", "en", "es", "de", "tr", "ar", "ja", "pt", "it", "ru", "ko", "zh", "nl", "fa", "uk", "pl"].map(|c| Lang::parse(c));
+        let langs = ["fr", "en", "es", "de", "tr", "ar", "ja", "pt", "it", "ru", "ko", "zh", "nl", "fa", "uk", "pl", "he"].map(|c| Lang::parse(c));
         for l in langs {
             for d in CATALOG.iter().filter(|d| d.id != "folder") {
                 for k in [format!("widget.{}.name", d.id), format!("widget.{}.desc", d.id), format!("category.{}", d.category)] {
@@ -670,7 +676,7 @@ mod tests {
         assert!(search("MÉTÉO", None, Lang::Fr, &none).iter().any(|d| d.id == "weather"));
         assert!(search("usage opus", None, Lang::En, &none).iter().all(|d| d.id == "claude"));
         assert!(search("", Some("AI"), Lang::En, &none).iter().all(|d| d.category == "AI"));
-        assert_eq!(search("", None, Lang::En, &none).len(), 64);
+        assert_eq!(search("", None, Lang::En, &none).len(), 65);
         assert!(!search("", None, Lang::En, &["weather".to_string()]).iter().any(|d| d.id == "weather"));
         // smartFilter: typos and synonyms, best first.
         assert_eq!(search("wether", None, Lang::En, &none).first().map(|d| d.id), Some("weather"));

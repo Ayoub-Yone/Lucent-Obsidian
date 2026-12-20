@@ -53,7 +53,7 @@ pub fn shell_display_name(item: &windows::Win32::UI::Shell::IShellItem, kind: wi
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppEntry {
     /// Stable id: pinned shortcut path, or lowercase exe path for unpinned running apps.
@@ -69,7 +69,7 @@ pub struct AppEntry {
     pub is_active: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppWindow {
     pub hwnd: i64,
@@ -159,9 +159,57 @@ pub fn save_pins(db: &crate::storage::db::Db, pins: Vec<Pin>) -> Result<(), Stri
 
 /// The saved pin list, if any (else `pins()` seeds from the Windows taskbar on first use).
 pub fn load_pins(db: &crate::storage::db::Db) {
-    if let Some(pins) = db.kv_get("pinned_apps").and_then(|j| serde_json::from_str(&j).ok()) {
+    if let Some(mut pins) = db.kv_get("pinned_apps").and_then(|j| serde_json::from_str::<Vec<Pin>>(&j).ok()) {
+        for pin in &mut pins {
+            let stable = stable_target(&pin.target);
+            if stable != pin.target {
+                if pin.icon_key == pin.target {
+                    pin.icon_key = stable.clone();
+                }
+                pin.target = stable;
+            }
+        }
         set_pins(pins);
     }
+}
+
+/// What to pin for an app that keeps each version in a folder of its own (Discord, Slack: `Discord\app-1.0.9\Discord.exe`):
+/// the launcher above it, which starts the newest one. A pin on the versioned file went away with that version.
+/// A file inside a Store package cannot be started by its path (and moves with every update): its Start entry.
+pub fn stable_target(target: &str) -> String {
+    if let Some(aumid) = package_family(target).and_then(store_aumid) {
+        return format!("{APPS_FOLDER_PREFIX}{aumid}");
+    }
+    let launcher = target.rsplit_once('\\').and_then(|(dir, file)| Some(format!(r"{}\{file}", version_root(dir)?)));
+    launcher.filter(|l| Path::new(l).is_file()).unwrap_or_else(|| target.to_string())
+}
+
+/// `C:\Program Files\WindowsApps\Name_1.0.0.0_x64__hash\App.exe` -> `Name_hash`.
+fn package_family(path: &str) -> Option<String> {
+    const FOLDER: &str = r"\program files\windowsapps\";
+    let at = path.to_ascii_lowercase().find(FOLDER)? + FOLDER.len();
+    let full = path.get(at..)?.split('\\').next()?;
+    let (name, hash) = (full.split('_').next()?, full.rsplit('_').next()?);
+    (name != full).then(|| format!("{name}_{hash}"))
+}
+
+/// The app of an installed package, when it has only one.
+fn store_aumid(family: String) -> Option<String> {
+    use windows::Management::Deployment::PackageManager;
+    use windows::core::HSTRING;
+    with_com(move || {
+        let found = PackageManager::new().ok()?.FindPackagesByUserSecurityIdPackageFamilyName(&HSTRING::new(), &HSTRING::from(family)).ok()?;
+        let apps = found.into_iter().next()?.GetAppListEntries().ok()?;
+        (apps.Size().ok()? == 1).then(|| apps.GetAt(0).ok()?.AppUserModelId().ok()).flatten().map(|id| id.to_string())
+    })
+    .flatten()
+}
+
+/// `…\Discord\app-1.0.9` -> `…\Discord`.
+fn version_root(dir: &str) -> Option<&str> {
+    let (root, last) = dir.rsplit_once('\\')?;
+    let version = last.get(..4).filter(|p| p.eq_ignore_ascii_case("app-")).map(|_| &last[4..])?;
+    version.starts_with(|c: char| c.is_ascii_digit()).then_some(root)
 }
 
 pub fn pins() -> Vec<Pin> {
@@ -173,6 +221,60 @@ pub fn pins() -> Vec<Pin> {
         .map(|s| Pin { target: s.path.clone(), name: s.name, icon_key: s.path, exe: s.target })
         .collect();
     PINS.lock().get_or_insert(seed).clone()
+}
+
+/// Windows' own property sheet of a file. The shell shows it from a thread of its own.
+pub fn show_properties(target: &str) -> Result<(), String> {
+    use windows::Win32::UI::Shell::{SHObjectProperties, SHOP_FILEPATH};
+    let target = target.to_string();
+    let shown = with_com(move || unsafe {
+        let file = wide(&target);
+        SHObjectProperties(None, SHOP_FILEPATH, PCWSTR(file.as_ptr()), PCWSTR::null()).as_bool()
+    });
+    if shown == Some(true) { Ok(()) } else { Err("no property sheet for this app".into()) }
+}
+
+/// A file pin whose file is gone for good. Only a fixed drive can tell: a link (`steam://…`) is not a file, an unplugged
+/// or network drive comes back (and asking an offline share blocks for seconds).
+pub fn file_gone(target: &str) -> bool {
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    const DRIVE_FIXED: u32 = 3;
+    let b = target.as_bytes();
+    if b.len() < 4 || !b[0].is_ascii_alphabetic() || b[1] != b':' || b[2] != b'\\' {
+        return false;
+    }
+    let root = wide(&target[..3]);
+    let fixed = unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } == DRIVE_FIXED;
+    fixed && !Path::new(target).exists()
+}
+
+/// Is a pin's target still there? Uninstalling an app takes its shortcut with it, and Windows drops such a pin too;
+/// a packaged app is asked through its AUMID, which ends up in no folder once the package is gone.
+pub fn target_alive(target: &str) -> bool {
+    let Some(aumid) = target.strip_prefix(APPS_FOLDER_PREFIX) else {
+        return !file_gone(target);
+    };
+    // Asked once per half minute: the bar lists its pins a few times a second.
+    static SEEN: Lazy<Mutex<std::collections::HashMap<String, (bool, Instant)>>> = Lazy::new(Default::default);
+    let now = Instant::now();
+    if let Some((alive, at)) = SEEN.lock().get(aumid).copied() {
+        if now.duration_since(at) < Duration::from_secs(30) {
+            return alive;
+        }
+    }
+    let name = format!("{APPS_FOLDER_PREFIX}{aumid}");
+    let alive = with_com(move || unsafe {
+        let wname = wide(&name);
+        let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+        let found = SHParseDisplayName(PCWSTR(wname.as_ptr()), None, &mut pidl, 0, None).is_ok();
+        if !pidl.is_null() {
+            ILFree(Some(pidl as *const ITEMIDLIST));
+        }
+        found
+    })
+    .unwrap_or(false);
+    SEEN.lock().insert(aumid.to_string(), (alive, now));
+    alive
 }
 
 /// Executable behind a launch target, for matching its windows.
@@ -209,9 +311,9 @@ type StaJob = Box<dyn FnOnce() + Send>;
 
 /// Dedicated single-threaded-apartment worker. Shell APIs (SHGetFileInfoW, IShellLinkW) require
 /// an STA; Tauri's blocking pool threads may already be MTA, where those calls fail.
-static STA: Lazy<Mutex<std::sync::mpsc::Sender<StaJob>>> = Lazy::new(|| {
+static STA: Lazy<Mutex<Option<std::sync::mpsc::Sender<StaJob>>>> = Lazy::new(|| {
     let (tx, rx) = std::sync::mpsc::channel::<StaJob>();
-    std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("lucent-shell-sta".into())
         .spawn(move || {
             let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
@@ -222,9 +324,13 @@ static STA: Lazy<Mutex<std::sync::mpsc::Sender<StaJob>>> = Lazy::new(|| {
                 job();
             }
             unsafe { CoUninitialize() };
-        })
-        .expect("spawn shell STA thread");
-    Mutex::new(tx)
+        });
+    if let Err(err) = spawned {
+        super::exit_log(&format!("[lucent] spawn shell STA thread failed: {err}"));
+        Mutex::new(None)
+    } else {
+        Mutex::new(Some(tx))
+    }
 });
 
 /// Run `f` on the shell STA thread and wait for its result.
@@ -233,7 +339,8 @@ pub fn with_com<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Op
     let job: StaJob = Box::new(move || {
         let _ = tx.send(f());
     });
-    STA.lock().send(job).ok()?;
+    let sender = STA.lock().clone()?;
+    sender.send(job).ok()?;
     rx.recv_timeout(Duration::from_secs(10)).ok()
 }
 
@@ -247,6 +354,20 @@ pub fn process_image_path(pid: u32) -> Option<String> {
         ok.ok()?;
         Some(String::from_utf16_lossy(&buf[..len as usize]))
     }
+}
+
+/// When the process started (100 ns steps).
+fn process_started(pid: u32) -> Option<u64> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::GetProcessTimes;
+    let [mut start, mut exit, mut kernel, mut user] = [FILETIME::default(); 4];
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let read = GetProcessTimes(process, &mut start, &mut exit, &mut kernel, &mut user);
+        let _ = CloseHandle(process);
+        read.ok()?;
+    }
+    Some((start.dwHighDateTime as u64) << 32 | start.dwLowDateTime as u64)
 }
 
 pub fn window_pid(hwnd: HWND) -> u32 {
@@ -278,6 +399,10 @@ fn cloak(hwnd: HWND) -> u32 {
 
 /// DWM_CLOAKED_APP: the app cloaked the window itself.
 const CLOAKED_APP: u32 = 0x1;
+
+pub fn cloaked_by_app(hwnd: HWND) -> bool {
+    cloak(hwnd) & CLOAKED_APP != 0
+}
 
 /// Hidden like Windows' taskbar hides it: cloaked by the shell (another virtual desktop) or through its owner. A window
 /// its own app cloaked stays listed, as on the taskbar: a browser window restored in the background, never opened yet.
@@ -353,7 +478,7 @@ const PKEY_APP_USER_MODEL_ID: windows::Win32::Foundation::PROPERTYKEY =
     windows::Win32::Foundation::PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3), pid: 5 };
 
 /// The AUMID a window set for itself, e.g. `Chrome._crx_<id>` for a Chromium web app. Needs COM on this thread.
-fn window_aumid(hwnd: HWND) -> Option<String> {
+pub fn window_aumid(hwnd: HWND) -> Option<String> {
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
     use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
@@ -601,6 +726,22 @@ fn stable_order<T>(order: &mut Vec<String>, groups: &mut [(String, T)]) {
 }
 
 #[cfg(test)]
+mod alive_tests {
+    use super::*;
+
+    #[test]
+    fn a_pin_to_a_missing_app_is_not_alive() {
+        assert!(!target_alive("C:\\definitely-not-installed\\app.lnk"));
+        assert!(target_alive("C:\\Windows\\notepad.exe"));
+        // Not files, or not answerable: never taken away.
+        assert!(target_alive("steam://rungameid/570"));
+        assert!(target_alive("\\\\nas\\apps\\tool.exe"));
+        // A package that is not on the machine answers with nothing to bind.
+        assert!(!target_alive("shell:AppsFolder\\NoSuchPackage_0000000000000!App"));
+    }
+}
+
+#[cfg(test)]
 mod order_tests {
     use super::stable_order;
 
@@ -644,10 +785,14 @@ pub fn list_apps() -> Vec<AppEntry> {
     let mut out = Vec::new();
 
     for pin in pins() {
+        // The pin of an app that is no longer installed goes, as it does from the Windows taskbar.
+        if !target_alive(&pin.target) {
+            continue;
+        }
         let pin_aumid = pin.target.strip_prefix(APPS_FOLDER_PREFIX);
         let mut windows = Vec::new();
         for (i, w) in raw.iter().enumerate() {
-            if !used[i] && pin_claims(pin_exe(&pin).as_deref(), pin_aumid, w) {
+            if !used[i] && (pin_claims(pin_exe(&pin).as_deref(), pin_aumid, w) || pin_named_like(&pin, w)) {
                 used[i] = true;
                 windows.push(to_window(w));
             }
@@ -680,7 +825,13 @@ pub fn list_apps() -> Vec<AppEntry> {
             None => groups.push((key, vec![i])),
         }
     }
-    stable_order(&mut LAUNCH_ORDER.lock(), &mut groups);
+    let mut order = LAUNCH_ORDER.lock();
+    // Several at once: Lucent just started. The order they were launched in, not the one they were last used in.
+    if groups.iter().filter(|(k, _)| !order.contains(k)).count() > 1 {
+        groups.sort_by_cached_key(|(_, windows)| windows.iter().filter_map(|&i| process_started(window_pid(raw[i].hwnd))).min().unwrap_or(u64::MAX));
+    }
+    stable_order(&mut order, &mut groups);
+    drop(order);
     for (key, indices) in groups {
         let first = &raw[indices[0]];
         let windows: Vec<AppWindow> = indices.iter().map(|&i| to_window(&raw[i])).collect();
@@ -702,12 +853,23 @@ pub fn list_apps() -> Vec<AppEntry> {
                     (None, true) => format!("hwnd:{}", first.hwnd.0 as i64),
                     (None, false) => first.exe.clone(),
                 },
-                exe_path.clone(),
+                match &first.aumid {
+                    // A packaged exe does not start from its path: pinned that way, the click did nothing (#181).
+                    Some(aumid) if is_packaged_exe(&first.exe) => Some(format!("{}{aumid}", APPS_FOLDER_PREFIX)),
+                    _ => exe_path.clone(),
+                },
             ),
         };
         out.push(AppEntry { id: key, name, exe_path, icon_key, pinned_path: None, launch_path, windows, is_active });
     }
     out
+}
+
+/// An exe that belongs to a package (Store apps, Windows' own Settings…). A program started by a packaged app also
+/// carries that app's AUMID: only the folder tells them apart.
+fn is_packaged_exe(exe: &str) -> bool {
+    let exe = exe.to_ascii_lowercase();
+    [r"\windowsapps\", r"\systemapps\", r"\immersivecontrolpanel\"].iter().any(|dir| exe.contains(dir))
 }
 
 /// A pin collects the windows of its executable, or of its AUMID for a `shell:AppsFolder` pin (Store apps, web apps).
@@ -720,17 +882,31 @@ fn pin_claims(pin_exe: Option<&str>, pin_aumid: Option<&str>, w: &RawWindow) -> 
     }
 }
 
+/// A shortcut whose program could not be read (the taskbar's `Claude.lnk` points at a package, not at a file) takes the
+/// windows of the program that has its name: else the open app got a second icon next to its pin.
+fn pin_named_like(pin: &Pin, w: &RawWindow) -> bool {
+    if w.app_id.is_some() || !pin.target.to_ascii_lowercase().ends_with(".lnk") || pin_exe(pin).is_some() {
+        return false;
+    }
+    let file = w.exe.rsplit(['\\', '/']).next().unwrap_or("");
+    let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+    !stem.is_empty() && stem.eq_ignore_ascii_case(pin.name.trim())
+}
+
 /// A pin's executable claims a window's: the same file, or the same file name somewhere under the pin's folder
 /// (Squirrel apps such as Discord: the shortcut runs `Discord\Discord.exe`, the window is `Discord\app-1.0.x\Discord.exe`).
-fn exe_matches(pin: &str, win: &str) -> bool {
+/// The pin may also be an older version of the window's, or the `Update.exe --processStart` their older shortcuts run:
+/// taken for another app, the window got a second icon next to the pin (#182). A Store app's folder is named after its
+/// version too: the same file name in another version of the package is the same app.
+pub fn exe_matches(pin: &str, win: &str) -> bool {
     if pin.eq_ignore_ascii_case(win) {
         return true;
     }
     let (p, w) = (pin.to_ascii_lowercase().replace('/', "\\"), win.to_ascii_lowercase().replace('/', "\\"));
-    match (p.rsplit_once('\\'), w.rsplit_once('\\')) {
-        (Some((pd, pf)), Some((_, wf))) => pf == wf && w.starts_with(&format!("{pd}\\")),
-        _ => false,
-    }
+    let (Some((pd, pf)), Some((wd, wf))) = (p.rsplit_once('\\'), w.rsplit_once('\\')) else { return false };
+    let root = version_root(pd).unwrap_or(pd);
+    let same_package = || package_family(&p).is_some_and(|family| package_family(&w) == Some(family));
+    (pf == wf && (w.starts_with(&format!("{root}\\")) || same_package())) || (pf == "update.exe" && version_root(wd) == Some(root))
 }
 
 /// The executable a pin stands for. File Explorer's taskbar shortcut points at a shell folder, not an exe.
@@ -747,7 +923,7 @@ fn pin_exe(pin: &Pin) -> Option<String> {
 
 #[cfg(test)]
 mod claim_tests {
-    use super::{exe_matches, hidden_by_cloak};
+    use super::{exe_matches, hidden_by_cloak, is_packaged_exe, package_family, stable_target};
 
     #[test]
     fn only_shell_or_inherited_cloaking_hides_a_window() {
@@ -764,6 +940,34 @@ mod claim_tests {
         assert!(exe_matches(pin, r"c:\u\appdata\local\discord\DISCORD.EXE"));
         assert!(!exe_matches(pin, r"C:\U\AppData\Local\Discord\app-1.0.9\Update.exe"));
         assert!(!exe_matches(pin, r"C:\Other\Discord.exe"));
+        // Pinned from the version that ran then, or from the shortcut an older installer made.
+        let current = r"C:\U\AppData\Local\Discord\app-1.0.10\Discord.exe";
+        assert!(exe_matches(r"C:\U\AppData\Local\Discord\app-1.0.9\Discord.exe", current));
+        assert!(exe_matches(r"C:\U\AppData\Local\Discord\Update.exe", current));
+        assert!(!exe_matches(r"C:\U\AppData\Local\Slack\Update.exe", current));
+        assert!(!exe_matches(r"C:\Tools\Update.exe", r"C:\Tools\Other\Discord.exe"));
+        // A Store app after an update.
+        let store = |folder: &str| format!(r"C:\Program Files\WindowsApps\{folder}\app\chat.exe");
+        assert!(exe_matches(&store("Chat_18.5.1.0_x64__abc"), &store("Chat_19.2.1.0_x64__abc")));
+        assert!(!exe_matches(&store("Chat_18.5.1.0_x64__abc"), &store("Other_18.5.1.0_x64__abc")));
+    }
+
+    #[test]
+    fn a_pin_of_a_versioned_app_goes_to_its_launcher() {
+        let dir = std::env::temp_dir().join(format!("lucent-stable-{}", std::process::id()));
+        let old = dir.join("app-1.0.9");
+        std::fs::create_dir_all(&old).unwrap();
+        let target = old.join("Chat.exe").to_string_lossy().into_owned();
+        assert_eq!(stable_target(&target), target, "no launcher: the file itself");
+        std::fs::write(dir.join("Chat.exe"), b"").unwrap();
+        assert_eq!(stable_target(&target), dir.join("Chat.exe").to_string_lossy());
+        assert_eq!(stable_target(r"shell:AppsFolder\A!App"), r"shell:AppsFolder\A!App");
+        let store = r"C:\Program Files\WindowsApps\Contoso.Chat_1.2.0.0_x64__8wekyb3d8bbwe\app\Chat.exe";
+        assert_eq!(package_family(store).as_deref(), Some("Contoso.Chat_8wekyb3d8bbwe"));
+        assert_eq!(package_family(&target), None);
+        assert_eq!(stable_target(store), store, "not installed: left as it is");
+        assert!(is_packaged_exe(store) && !is_packaged_exe(&target));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -776,20 +980,21 @@ struct DibCanvas {
     bitmap: HBITMAP,
     old: HGDIOBJ,
     bits: *mut u8,
-    size: i32,
+    len: usize,
 }
 
 impl DibCanvas {
-    unsafe fn new(size: i32) -> Option<DibCanvas> {
+    unsafe fn new(width: i32, height: i32) -> Option<DibCanvas> {
         unsafe {
+            let len = (width * height * 4) as usize;
             let screen = GetDC(None);
             let dc = CreateCompatibleDC(Some(screen));
             ReleaseDC(None, screen);
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: size,
-                    biHeight: -size,
+                    biWidth: width,
+                    biHeight: -height,
                     biPlanes: 1,
                     biBitCount: 32,
                     biCompression: BI_RGB.0,
@@ -806,13 +1011,13 @@ impl DibCanvas {
                 }
             };
             let old = SelectObject(dc, bitmap.into());
-            std::ptr::write_bytes(bits as *mut u8, 0, (size * size * 4) as usize);
-            Some(DibCanvas { dc, bitmap, old, bits: bits as *mut u8, size })
+            std::ptr::write_bytes(bits as *mut u8, 0, len);
+            Some(DibCanvas { dc, bitmap, old, bits: bits as *mut u8, len })
         }
     }
 
     fn pixels(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.bits, (self.size * self.size * 4) as usize) }
+        unsafe { std::slice::from_raw_parts(self.bits, self.len) }
     }
 }
 
@@ -826,46 +1031,57 @@ impl Drop for DibCanvas {
     }
 }
 
-/// Native icon size from GetIconInfo (falls back to 32).
-fn icon_size(icon: HICON) -> i32 {
+/// Raster size before Windows draws the icon into a requested box.
+fn icon_dimensions(icon: HICON) -> Option<(i32, i32)> {
     unsafe {
         let mut info = ICONINFO::default();
-        if GetIconInfo(icon, &mut info).is_err() {
-            return 32;
-        }
-        let source = if !info.hbmColor.is_invalid() { info.hbmColor } else { info.hbmMask };
+        GetIconInfo(icon, &mut info).ok()?;
+        let monochrome = info.hbmColor.is_invalid();
+        let source = if monochrome { info.hbmMask } else { info.hbmColor };
         let mut bm = BITMAP::default();
         let got = GetObjectW(source.into(), std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _));
-        let mut size = if got > 0 { bm.bmWidth } else { 32 };
-        if info.hbmColor.is_invalid() {
-            // Monochrome icon: mask holds AND + XOR halves stacked vertically.
-            size = bm.bmWidth;
-        }
-        if !info.hbmColor.is_invalid() {
+        if !monochrome {
             let _ = DeleteObject(info.hbmColor.into());
         }
         if !info.hbmMask.is_invalid() {
             let _ = DeleteObject(info.hbmMask.into());
         }
-        size.clamp(16, 256)
+        // A monochrome bitmap holds the AND and XOR masks stacked vertically.
+        let height = bm.bmHeight.checked_abs()? / if monochrome { 2 } else { 1 };
+        (got > 0 && bm.bmWidth > 0 && height > 0).then_some((bm.bmWidth, height))
     }
 }
 
+/// Edge asked of the shell for app icons (px): a 36 px dock icon, magnified, on a 200 % screen still has every pixel.
+pub const ICON_PX: i32 = 128;
+
+fn hicon_to_png(icon: HICON) -> Option<Vec<u8>> {
+    let size = icon_dimensions(icon).map_or(32, |(width, _)| width.clamp(32, ICON_PX));
+    draw_icon_png(icon, size, size)
+}
+
+/// Keep the tray bitmap at its supplied dimensions, downsampling exceptionally large icons only.
+pub fn native_icon_png(icon: HICON) -> Option<Vec<u8>> {
+    let (width, height) = icon_dimensions(icon)?;
+    let largest = width.max(height).max(256) as i64;
+    let fit = |edge: i32| (i64::from(edge) * 256 / largest).max(1) as i32;
+    draw_icon_png(icon, fit(width), fit(height))
+}
+
 /// Render an HICON into straight-alpha RGBA and encode as PNG.
-pub fn hicon_to_png(icon: HICON) -> Option<Vec<u8>> {
-    let size = icon_size(icon).min(64).max(32);
+fn draw_icon_png(icon: HICON, width: i32, height: i32) -> Option<Vec<u8>> {
     unsafe {
-        let color = DibCanvas::new(size)?;
-        DrawIconEx(color.dc, 0, 0, icon, size, size, 0, None, DI_NORMAL).ok()?;
-        let mut rgba = Vec::with_capacity((size * size * 4) as usize);
+        let color = DibCanvas::new(width, height)?;
+        DrawIconEx(color.dc, 0, 0, icon, width, height, 0, None, DI_NORMAL).ok()?;
         let px = color.pixels();
+        let mut rgba = Vec::with_capacity(px.len());
         let has_alpha = px.chunks_exact(4).any(|p| p[3] != 0);
 
         let mask_pixels = if has_alpha {
             None
         } else {
-            let mask = DibCanvas::new(size)?;
-            DrawIconEx(mask.dc, 0, 0, icon, size, size, 0, None, DI_MASK).ok()?;
+            let mask = DibCanvas::new(width, height)?;
+            DrawIconEx(mask.dc, 0, 0, icon, width, height, 0, None, DI_MASK).ok()?;
             Some(mask.pixels().to_vec())
         };
 
@@ -885,7 +1101,7 @@ pub fn hicon_to_png(icon: HICON) -> Option<Vec<u8>> {
             }
         }
 
-        let img = image::RgbaImage::from_raw(size as u32, size as u32, rgba)?;
+        let img = image::RgbaImage::from_raw(width as u32, height as u32, rgba)?;
         let mut png = Vec::new();
         img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
         Some(png)
@@ -941,9 +1157,9 @@ unsafe fn pidl_icon(pidl: *const ITEMIDLIST) -> Option<HICON> {
 /// icon location if it has one, else the icon of the item it points to (an exe, File Explorer, a
 /// packaged app's AppsFolder entry). Asking the shell for the `.lnk` itself is what adds the arrow.
 /// Must run on the STA thread.
-fn shortcut_target_icon(path: &str) -> Option<HICON> {
+fn shortcut_target_png(path: &str) -> Option<Vec<u8>> {
     use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
-    use windows::Win32::UI::Shell::SHDefExtractIconW;
+    use windows::Win32::UI::Shell::{SHCreateItemFromIDList, SHDefExtractIconW};
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
         let persist: IPersistFile = windows::core::Interface::cast(&link).ok()?;
@@ -957,8 +1173,8 @@ fn shortcut_target_icon(path: &str) -> Option<HICON> {
             let n = ExpandEnvironmentStringsW(PCWSTR(raw.as_ptr()), Some(&mut expanded));
             let file = if n > 0 && (n as usize) <= expanded.len() { expanded } else { raw };
             let mut icon = HICON::default();
-            if SHDefExtractIconW(PCWSTR(file.as_ptr()), index, 0, Some(&mut icon), None, 64).is_ok() && !icon.is_invalid() {
-                return Some(icon);
+            if SHDefExtractIconW(PCWSTR(file.as_ptr()), index, 0, Some(&mut icon), None, ICON_PX as u32).is_ok() && !icon.is_invalid() {
+                return owned_icon_png(icon);
             }
         }
 
@@ -966,10 +1182,19 @@ fn shortcut_target_icon(path: &str) -> Option<HICON> {
         if pidl.is_null() {
             return None;
         }
-        let icon = pidl_icon(pidl);
+        let png = SHCreateItemFromIDList(pidl).ok().and_then(|item| image_png(&item)).or_else(|| pidl_icon(pidl).and_then(owned_icon_png));
         ILFree(Some(pidl as *const ITEMIDLIST));
-        icon
+        png
     }
+}
+
+/// The PNG of an icon that is ours to destroy.
+fn owned_icon_png(icon: HICON) -> Option<Vec<u8>> {
+    let png = hicon_to_png(icon);
+    unsafe {
+        let _ = DestroyIcon(icon);
+    }
+    png
 }
 
 fn is_shortcut(path: &str) -> bool {
@@ -987,17 +1212,24 @@ fn window_icon(hwnd: HWND) -> Option<HICON> {
     }
 }
 
-/// 64x64 PNG of a shell item (`shell:AppsFolder\<AUMID>`, an `.exe`) via IShellItemImageFactory:
-/// packaged apps' real tile artwork instead of SHGetFileInfo's 32 px icon. Must run on the STA thread.
+/// PNG of a shell item (`shell:AppsFolder\<AUMID>`, a program, a folder, a `.url`): see `image_png`.
+/// Must run on the STA thread.
 fn shell_image_png(parsing_name: &str) -> Option<Vec<u8>> {
+    use windows::Win32::System::Com::IBindCtx;
+    use windows::Win32::UI::Shell::SHCreateItemFromParsingName;
+    let wname = wide(parsing_name);
+    image_png(&unsafe { SHCreateItemFromParsingName(PCWSTR(wname.as_ptr()), None::<&IBindCtx>) }.ok()?)
+}
+
+/// The item's icon at `ICON_PX`, via IShellItemImageFactory: the large frame of a program, the tile artwork of a
+/// packaged app. SHGetFileInfo stops at 32 px, which looked blurred on the bar.
+fn image_png(item: &windows::Win32::UI::Shell::IShellItem) -> Option<Vec<u8>> {
     use windows::Win32::Foundation::SIZE;
     use windows::Win32::Graphics::Gdi::GetDIBits;
-    use windows::Win32::System::Com::IBindCtx;
-    use windows::Win32::UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_ICONONLY};
-    let wname = wide(parsing_name);
+    use windows::Win32::UI::Shell::{IShellItemImageFactory, SIIGBF_ICONONLY};
     unsafe {
-        let factory: IShellItemImageFactory = SHCreateItemFromParsingName(PCWSTR(wname.as_ptr()), None::<&IBindCtx>).ok()?;
-        let bmp = factory.GetImage(SIZE { cx: 64, cy: 64 }, SIIGBF_ICONONLY).ok()?;
+        let factory: IShellItemImageFactory = windows::core::Interface::cast(item).ok()?;
+        let bmp = factory.GetImage(SIZE { cx: ICON_PX, cy: ICON_PX }, SIIGBF_ICONONLY).ok()?;
         let mut bm = BITMAP::default();
         let got = GetObjectW(bmp.into(), std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _));
         let (w, h) = (bm.bmWidth, bm.bmHeight.abs());
@@ -1034,15 +1266,42 @@ fn shell_image_png(parsing_name: &str) -> Option<Vec<u8>> {
             p[1] = g;
             p[2] = b;
         }
-        let img = image::RgbaImage::from_raw(w as u32, h as u32, px)?;
+        let img = unpadded(image::RgbaImage::from_raw(w as u32, h as u32, px)?);
         let mut png = Vec::new();
         img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
         Some(png)
     }
 }
 
-/// `%APPDATA%\lucent\icon_cache\<fnv64(key + mtime)>.png`: launcher icons survive restarts. A file
-/// key includes its modification time, so a reinstalled app's new icon is picked up.
+/// A program that only ships a small icon comes back from the shell as that picture, as is, in the middle of a big empty
+/// square (with a thin frame around it): cut down to the picture. Anything that covers 15 % of its square is left alone.
+fn unpadded(img: image::RgbaImage) -> image::RgbaImage {
+    let (w, h) = img.dimensions();
+    if w != h || w < 64 {
+        return img;
+    }
+    let (margin, centre) = (w / 16, w as i32 / 2);
+    let bg = *img.get_pixel(margin, h / 2);
+    let (mut count, mut half) = (0u32, 0i32);
+    for (x, y, p) in img.enumerate_pixels() {
+        // The frame does not count.
+        let inside = (margin..w - margin).contains(&x) && (margin..h - margin).contains(&y);
+        if inside && (0..4).any(|k| p[k].abs_diff(bg[k]) > 40) {
+            count += 1;
+            let out = |v: u32| if v as i32 >= centre { v as i32 + 1 - centre } else { centre - v as i32 };
+            half = half.max(out(x)).max(out(y));
+        }
+    }
+    if half < 8 || count * 100 >= w * h * 15 {
+        return img;
+    }
+    let from = (centre - half) as u32;
+    image::imageops::crop_imm(&img, from, from, 2 * half as u32, 2 * half as u32).to_image()
+}
+
+/// `%APPDATA%\lucent\icon_cache_128_cut\<fnv64(key + mtime)>.png`: launcher icons survive restarts. A file
+/// key includes its modification time, so a reinstalled app's new icon is picked up. The folder is named after the
+/// icons' size and cut (`unpadded`): the ones of earlier versions stay out of it.
 fn disk_icon_path(key: &str) -> Option<PathBuf> {
     let mtime = std::fs::metadata(key)
         .and_then(|m| m.modified())
@@ -1054,24 +1313,106 @@ fn disk_icon_path(key: &str) -> Option<PathBuf> {
     for byte in key.to_ascii_lowercase().bytes().chain(mtime.to_le_bytes()) {
         hash = (hash ^ byte as u64).wrapping_mul(0x0100_0000_01b3);
     }
-    let dir = crate::storage::db::data_dir().join("icon_cache");
+    let data = crate::storage::db::data_dir();
+    static OLD: std::sync::Once = std::sync::Once::new();
+    OLD.call_once(|| {
+        for old in ["icon_cache", "icon_cache_128"] {
+            let _ = std::fs::remove_dir_all(data.join(old));
+        }
+    });
+    let dir = data.join(format!("icon_cache_{ICON_PX}_cut"));
     std::fs::create_dir_all(&dir).ok()?;
     Some(dir.join(format!("{hash:016x}.png")))
 }
 
-/// Data URL for an icon key (file path, or `hwnd:<n>`), served from the bounded LRU cache.
-pub fn icon_data_url(key: &str) -> Option<String> {
-    if let Some(hit) = ICON_CACHE.lock().get(key) {
+/// PNG data URL of a window's own icon, at the size the window gave (tray apps without a better picture).
+pub fn window_icon_data_url(hwnd: HWND) -> Option<String> {
+    let key = format!("hwnd:{}", hwnd.0 as isize);
+    if let Some(hit) = ICON_CACHE.lock().get(&key) {
         return Some(hit);
     }
-    let url = icon_png(key).map(|bytes| format!("data:image/png;base64,{}", STANDARD.encode(bytes)))?;
-    ICON_CACHE.lock().insert(key.to_string(), url.clone());
+    let url = format!("data:image/png;base64,{}", STANDARD.encode(window_icon(hwnd).and_then(native_icon_png)?));
+    ICON_CACHE.lock().insert(key, url.clone());
     Some(url)
 }
 
-/// PNG bytes of an icon key (file path, or `hwnd:<n>`): the disk cache, else a fresh extraction (then cached on disk).
+/// Icon key of a picture stored in a program's resources: `res:<resource name>|<module path>`.
+const RESOURCE_PREFIX: &str = "res:";
+
+/// Tray apps hand Windows a 16 px icon; most of them load it from their own program, which also holds the same picture
+/// in larger sizes. The key of that picture, when it has more pixels than `icon`.
+pub fn resource_icon_key(icon: HICON) -> Option<String> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetIconInfoExW, ICONINFOEXW};
+    static EDGES: Lazy<Mutex<LruCache<i32>>> = Lazy::new(|| Mutex::new(LruCache::new(ICON_CACHE_CAPACITY)));
+    let mut info = ICONINFOEXW { cbSize: std::mem::size_of::<ICONINFOEXW>() as u32, ..Default::default() };
+    unsafe {
+        if !GetIconInfoExW(icon, &mut info).as_bool() {
+            return None;
+        }
+        for bitmap in [info.hbmColor, info.hbmMask].into_iter().filter(|b| !b.is_invalid()) {
+            let _ = DeleteObject(bitmap.into());
+        }
+    }
+    let module = from_wide(&info.szModName);
+    let name = if info.wResID != 0 { format!("#{}", info.wResID) } else { from_wide(&info.szResName) };
+    // A local file only: opening one from a share would reach out to another PC.
+    if name.is_empty() || module.get(1..3) != Some(":\\") {
+        return None;
+    }
+    let key = format!("{RESOURCE_PREFIX}{name}|{module}");
+    let known = EDGES.lock().get(&key);
+    let edge = known.unwrap_or_else(|| {
+        // Really loaded, so the key never names a picture that cannot be shown. A PNG holds its width at byte 16.
+        let png = resource_icon_png(&key);
+        let edge = png.and_then(|p| Some(i32::from_be_bytes(p.get(16..20)?.try_into().ok()?))).unwrap_or(0);
+        EDGES.lock().insert(key.clone(), edge);
+        edge
+    });
+    (edge > icon_dimensions(icon)?.0).then_some(key)
+}
+
+/// PNG of the largest size a `res:` key's icon holds. The module is opened as data, its code never runs.
+fn resource_icon_png(key: &str) -> Option<Vec<u8>> {
+    use windows::Win32::Foundation::{FreeLibrary, HMODULE};
+    use windows::Win32::System::LibraryLoader::{
+        FindResourceW, LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_AS_IMAGE_RESOURCE, LoadLibraryExW, LoadResource, LockResource, SizeofResource,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{CreateIconFromResourceEx, LR_DEFAULTCOLOR, RT_GROUP_ICON, RT_ICON};
+    unsafe fn bytes<'a>(module: HMODULE, name: PCWSTR, kind: PCWSTR) -> Option<&'a [u8]> {
+        unsafe {
+            let found = FindResourceW(Some(module), name, kind);
+            if found.is_invalid() {
+                return None;
+            }
+            let data = LockResource(LoadResource(Some(module), found).ok()?) as *const u8;
+            (!data.is_null()).then(|| std::slice::from_raw_parts(data, SizeofResource(Some(module), found) as usize))
+        }
+    }
+    let (name, path) = key.strip_prefix(RESOURCE_PREFIX)?.split_once('|')?;
+    let (name, path) = (wide(name), wide(path));
+    unsafe {
+        let module = LoadLibraryExW(PCWSTR(path.as_ptr()), None, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE).ok()?;
+        // GRPICONDIR: a 6-byte header, then 14 bytes per size: its width first (0 = 256), its colours at 6, its id at 12.
+        // Not `LoadImageW`, which refuses the 256 px size of some programs (Discord).
+        let png = bytes(module, PCWSTR(name.as_ptr()), RT_GROUP_ICON)
+            .and_then(|group| group.get(6..)?.chunks_exact(14).max_by_key(|e| (if e[0] == 0 { 256 } else { e[0] as u16 }, e[6])))
+            .and_then(|e| bytes(module, PCWSTR(u16::from_le_bytes([e[12], e[13]]) as usize as *const u16), RT_ICON))
+            .and_then(|frame| CreateIconFromResourceEx(frame, true, 0x0003_0000, 0, 0, LR_DEFAULTCOLOR).ok())
+            .and_then(|icon| {
+                let png = native_icon_png(icon);
+                let _ = DestroyIcon(icon);
+                png
+            });
+        let _ = FreeLibrary(module);
+        png
+    }
+}
+
+/// PNG bytes of an icon key (file path, `hwnd:<n>` or `res:…`): the disk cache, else a fresh extraction (then cached on disk).
 pub fn icon_png(key: &str) -> Option<Vec<u8>> {
-    if let Some(raw) = key.strip_prefix("hwnd:") {
+    if key.starts_with(RESOURCE_PREFIX) {
+        resource_icon_png(key)
+    } else if let Some(raw) = key.strip_prefix("hwnd:") {
         raw.parse::<i64>().ok().and_then(|h| {
             // Window icons are owned by the window; never destroy them.
             window_icon(HWND(h as isize as *mut core::ffi::c_void)).and_then(hicon_to_png)
@@ -1081,26 +1422,8 @@ pub fn icon_png(key: &str) -> Option<Vec<u8>> {
     } else {
         let path = key.to_string();
         let png = with_com(move || {
-            let packaged = path.starts_with(APPS_FOLDER_PREFIX);
-            if packaged || path.to_ascii_lowercase().ends_with(".exe") {
-                if let Some(png) = shell_image_png(&path) {
-                    return Some(png);
-                }
-            }
-            let icon = if packaged {
-                shell_item_icon(&path)
-            } else if is_shortcut(&path) {
-                shortcut_target_icon(&path).or_else(|| file_icon(&path))
-            } else {
-                file_icon(&path)
-            };
-            icon.and_then(|icon| {
-                let png = hicon_to_png(icon);
-                unsafe {
-                    let _ = DestroyIcon(icon);
-                }
-                png
-            })
+            let large = if is_shortcut(&path) { shortcut_target_png(&path) } else { shell_image_png(&path) };
+            large.or_else(|| if path.starts_with(APPS_FOLDER_PREFIX) { shell_item_icon(&path) } else { file_icon(&path) }.and_then(owned_icon_png))
         })
         .flatten();
         if let (Some(bytes), Some(file)) = (&png, disk_icon_path(key)) {
@@ -1125,19 +1448,25 @@ pub enum Activation {
     Focus,
 }
 
+fn activation_for_state(hwnd: HWND, foreground: HWND, minimized: bool) -> Activation {
+    if minimized {
+        Activation::Restore
+    } else if hwnd == foreground {
+        Activation::Minimize
+    } else {
+        Activation::Focus
+    }
+}
+
 /// The click's effect on `hwnd`; Err once the window is gone. Shared by the Tauri dock (genie) and lucent-obsidian.
+/// Read from the actual foreground: the last window outside Lucent stays highlighted in the dock while a Lucent window
+/// (Settings, search) has the focus, and a click on it then means « go back to it », not « minimize ».
 pub fn activation(hwnd: HWND) -> Result<Activation, String> {
     unsafe {
         if !IsWindowVisible(hwnd).as_bool() {
             return Err("window no longer exists".into());
         }
-        Ok(if IsIconic(hwnd).as_bool() {
-            Activation::Restore
-        } else if last_external_foreground() == hwnd.0 as isize {
-            Activation::Minimize
-        } else {
-            Activation::Focus
-        })
+        Ok(activation_for_state(hwnd, GetForegroundWindow(), IsIconic(hwnd).as_bool()))
     }
 }
 
@@ -1198,10 +1527,36 @@ pub fn close_window(hwnd: i64) -> Result<(), String> {
     unsafe { PostMessageW(Some(h), WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0)) }.map_err(|e| e.to_string())
 }
 
+/// Brings `hwnd` in front of every other app. Windows often refuses SetForegroundWindow from the dock (the click's
+/// foreground right is spent, or the genie restores on its own thread) and only flashes the button: then we share the
+/// foreground thread's input state, and if Windows still says no, lift the window above every non-topmost one anyway.
 pub fn focus(hwnd: HWND) {
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HWND_NOTOPMOST, IsHungAppWindow, HWND_TOPMOST, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, WS_EX_TOPMOST,
+    };
     unsafe {
-        if !SetForegroundWindow(hwnd).as_bool() {
+        if SetForegroundWindow(hwnd).as_bool() && GetForegroundWindow() == hwnd {
+            return;
+        }
+        let fg = GetForegroundWindow();
+        let (me, them) = (GetCurrentThreadId(), GetWindowThreadProcessId(fg, None));
+        // Never to a frozen app: sharing its input queue would freeze the dock with it.
+        let attached = them != 0 && them != me && !IsHungAppWindow(fg).as_bool() && AttachThreadInput(me, them, true).as_bool();
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        if attached {
+            let _ = AttachThreadInput(me, them, false);
+        }
+        if GetForegroundWindow() != hwnd {
             SwitchToThisWindow(hwnd, true);
+        }
+        // Never steals an app's own « always on top »: only a window that was not topmost goes through it.
+        if GetForegroundWindow() != hwnd && GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 == 0 {
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+            let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
         }
     }
 }
@@ -1213,7 +1568,13 @@ pub fn focus(hwnd: HWND) {
 /// `target` must already be validated by the caller (`commands::launch_app`).
 pub fn launch(target: &str) -> Result<(), String> {
     let target = target.to_string();
-    on_launch_thread(move || launch_on_sta(&target))
+    on_launch_thread(move || launch_on_sta(&target, true))
+}
+
+/// Open the configured target with its own launch settings so its startup code can read the held keys.
+pub fn launch_direct(target: &str) -> Result<(), String> {
+    let target = target.to_string();
+    on_launch_thread(move || launch_on_sta(&target, false))
 }
 
 /// The switch that makes a running browser open a new window instead of focusing its last one: `--new-window` for the
@@ -1240,7 +1601,7 @@ pub fn launch_new_window(target: &str) -> Result<(), String> {
             if let Some(exe) = known_folder_exe(aumid) {
                 return shell_open(&exe, new_window_flag(&exe));
             }
-            return activate_packaged(aumid).map(drop).or_else(|_| shell_open("explorer.exe", Some(&target)));
+            return activate_packaged(aumid, "").map(drop).or_else(|_| shell_open("explorer.exe", Some(&target)));
         }
         if is_shortcut(&target) {
             if let Some((exe, args)) = shortcut_target_and_args(Path::new(&target)) {
@@ -1276,7 +1637,8 @@ pub fn launch_elevated(target: &str) -> Result<(), String> {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
         }
         let file = if target.starts_with(APPS_FOLDER_PREFIX) {
-            desktop_exe(&target).ok_or("Store apps cannot run as administrator")?
+            // A packaged desktop app (Terminal, Notepad) has Windows' own « runas » verb; a UWP app answers with an error.
+            desktop_exe(&target).unwrap_or(target)
         } else {
             target
         };
@@ -1422,6 +1784,22 @@ pub fn open_files_with(target: &str, files: Vec<String>) -> Result<(), String> {
     })
 }
 
+/// A task of an app's jump list: `file` with `args`. A packaged app is activated with them, its file cannot be run.
+pub fn launch_with(target: &str, file: &str, args: &str) -> Result<(), String> {
+    let (target, file, args) = (target.to_string(), file.to_string(), args.to_string());
+    on_launch_thread(move || {
+        unsafe {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+        }
+        if let Some(aumid) = file.strip_prefix(APPS_FOLDER_PREFIX).or_else(|| target.strip_prefix(APPS_FOLDER_PREFIX).filter(|_| package_family(&file).is_some())) {
+            if activate_packaged(aumid, &args).is_ok() {
+                return Ok(());
+            }
+        }
+        shell_open(&file, Some(args.as_str()).filter(|a| !a.is_empty()))
+    })
+}
+
 /// Paths are validated (existing, local) so they never contain `"`; quoting keeps spaces intact.
 fn quote_args(files: &[String]) -> String {
     files.iter().map(|f| format!("\"{f}\"")).collect::<Vec<_>>().join(" ")
@@ -1471,7 +1849,7 @@ fn on_launch_thread(job: impl FnOnce() -> Result<(), String> + Send + 'static) -
 
 const LAUNCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
-fn launch_on_sta(target: &str) -> Result<(), String> {
+fn launch_on_sta(target: &str, focus_existing: bool) -> Result<(), String> {
     // The click on the dock was the last input, so this process may set the foreground: pass that
     // right on. The dock is never activated, and a consent prompt or window requested from the
     // background only flashes a button on the (hidden) taskbar: the "nothing happens" launch bug.
@@ -1481,22 +1859,24 @@ fn launch_on_sta(target: &str) -> Result<(), String> {
     if let Some(aumid) = target.strip_prefix(APPS_FOLDER_PREFIX) {
         // Desktop apps listed by path (`{FOLDERID}\Taskmgr.exe`) are plain executables.
         if let Some(exe) = known_folder_exe(aumid) {
-            return if surface_existing(&exe) { Ok(()) } else { shell_open(&exe, None) };
+            return if focus_existing && surface_existing(&exe) { Ok(()) } else { shell_open(&exe, None) };
         }
-        if activate_packaged(aumid).is_ok() {
+        if activate_packaged(aumid, "").is_ok() {
             return Ok(());
         }
         return shell_open("explorer.exe", Some(target));
     }
-    let exe = if is_shortcut(target) {
-        resolve_shortcut(Path::new(target))
-    } else if target.to_ascii_lowercase().ends_with(".exe") {
-        Some(target.to_string())
-    } else {
-        None
-    };
-    if exe.as_deref().is_some_and(surface_existing) {
-        return Ok(());
+    if focus_existing {
+        let exe = if is_shortcut(target) {
+            resolve_shortcut(Path::new(target))
+        } else if target.to_ascii_lowercase().ends_with(".exe") {
+            Some(target.to_string())
+        } else {
+            None
+        };
+        if exe.as_deref().is_some_and(surface_existing) {
+            return Ok(());
+        }
     }
     shell_open(target, None)
 }
@@ -1518,13 +1898,13 @@ fn known_folder_exe(aumid: &str) -> Option<String> {
 }
 
 /// MSIX / Store app by AUMID (also brings a running instance to the front).
-fn activate_packaged(aumid: &str) -> windows::core::Result<u32> {
+fn activate_packaged(aumid: &str, args: &str) -> windows::core::Result<u32> {
     use windows::Win32::System::Com::CLSCTX_LOCAL_SERVER;
     use windows::Win32::UI::Shell::{AO_NONE, ApplicationActivationManager, IApplicationActivationManager};
-    let id = wide(aumid);
+    let (id, wargs) = (wide(aumid), wide(args));
     unsafe {
         let manager: IApplicationActivationManager = CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)?;
-        manager.ActivateApplication(PCWSTR(id.as_ptr()), PCWSTR::null(), AO_NONE)
+        manager.ActivateApplication(PCWSTR(id.as_ptr()), if args.is_empty() { PCWSTR::null() } else { PCWSTR(wargs.as_ptr()) }, AO_NONE)
     }
 }
 
@@ -1543,7 +1923,7 @@ pub fn show_player(source: &str) -> Result<(), String> {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
         }
         if source.contains('!') {
-            return activate_packaged(&source).map(drop).map_err(|e| e.to_string());
+            return activate_packaged(&source, "").map(drop).map_err(|e| e.to_string());
         }
         let key = exe_key(&source);
         if key.is_empty() {
@@ -1657,8 +2037,15 @@ pub fn working_dir(target: &str) -> Option<String> {
     path.parent().filter(|p| !p.as_os_str().is_empty()).map(|p| p.to_string_lossy().into_owned())
 }
 
+// For .lnk files, forcing "open" enumerates shell verbs and can leave dozens
+// of registry handles in this process per launch. Let Windows activate the
+// shortcut normally, preserving its arguments, working directory and flags.
+fn explicit_verb<'a>(verb: &'a str, target: &str) -> Option<&'a str> {
+    (!(verb == "open" && is_shortcut(target) && !target.contains("://"))).then_some(verb)
+}
+
 fn shell_exec(verb: &str, target: &str, args: Option<&str>, show: SHOW_WINDOW_CMD) -> Result<(), String> {
-    let wverb = wide(verb);
+    let wverb = explicit_verb(verb, target).map(wide);
     let wtarget = wide(target);
     let wargs = args.map(wide);
     // Start in the program's own folder, like Explorer does: apps such as G-Helper only open their window when
@@ -1669,7 +2056,7 @@ fn shell_exec(verb: &str, target: &str, args: Option<&str>, show: SHOW_WINDOW_CM
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC,
-        lpVerb: PCWSTR(wverb.as_ptr()),
+        lpVerb: wverb.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
         lpFile: PCWSTR(wtarget.as_ptr()),
         lpParameters: wargs.as_ref().map(|a| PCWSTR(a.as_ptr())).unwrap_or(PCWSTR::null()),
         lpDirectory: wdir.as_ref().map(|d| PCWSTR(d.as_ptr())).unwrap_or(PCWSTR::null()),
@@ -1682,6 +2069,40 @@ fn shell_exec(verb: &str, target: &str, args: Option<&str>, show: SHOW_WINDOW_CM
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_small_icon_in_a_big_framed_square_is_cut_out() {
+        let square = |from: u32, to: u32, frame: bool| image::RgbaImage::from_fn(128, 128, |x, y| {
+            let edge = x == 0 || y == 0 || x == 127 || y == 127;
+            if (from..to).contains(&x) && (from..to).contains(&y) || (frame && edge) { image::Rgba([200, 30, 30, 255]) } else { image::Rgba([0; 4]) }
+        });
+        assert_eq!(unpadded(square(40, 88, true)).dimensions(), (48, 48));
+        assert_eq!(unpadded(square(48, 80, false)).dimensions(), (32, 32));
+        assert_eq!(unpadded(square(16, 112, false)).dimensions(), (128, 128));
+        assert_eq!(unpadded(square(0, 0, false)).dimensions(), (128, 128));
+    }
+
+    #[test]
+    fn only_ordinary_shortcut_launches_use_the_default_shell_verb() {
+        assert_eq!(explicit_verb("open", r"C:\Test Files\app.LNK"), None);
+        assert_eq!(explicit_verb("runas", "app.lnk"), Some("runas"));
+        assert_eq!(explicit_verb("open", "app.lnk.exe"), Some("open"));
+        assert_eq!(explicit_verb("open", "example.url"), Some("open"));
+        assert_eq!(explicit_verb("open", "https://example.org/app.lnk"), Some("open"));
+    }
+
+    #[test]
+    fn tray_png_preserves_small_rectangular_icon_dimensions() {
+        use windows::Win32::UI::WindowsAndMessaging::CreateIcon;
+        // 16-bit-wide monochrome rows, 24 rows in each mask.
+        let and = [0xffu8; 48];
+        let xor = [0u8; 48];
+        let icon = unsafe { CreateIcon(None, 16, 24, 1, 1, and.as_ptr(), xor.as_ptr()) }.unwrap();
+        let bytes = native_icon_png(icon);
+        let _ = unsafe { DestroyIcon(icon) };
+        let raster = image::load_from_memory(&bytes.unwrap()).unwrap();
+        assert_eq!((raster.width(), raster.height()), (16, 24));
+    }
 
     #[test]
     fn explorer_pins_accept_only_launchers_and_folders() {
@@ -1723,6 +2144,15 @@ mod tests {
         assert_eq!(tidy_name("Contoso Host.App"), "Contoso Host.App");
         assert_eq!(tidy_name("Foo.Bar"), "Foo.Bar");
         assert_eq!(tidy_name(".Root"), ".Root");
+    }
+
+    #[test]
+    fn dock_click_uses_the_actual_foreground_for_minimize() {
+        let app = HWND(std::ptr::without_provenance_mut(1));
+        let settings = HWND(std::ptr::without_provenance_mut(2));
+        assert_eq!(activation_for_state(app, settings, false), Activation::Focus);
+        assert_eq!(activation_for_state(app, app, false), Activation::Minimize);
+        assert_eq!(activation_for_state(app, settings, true), Activation::Restore);
     }
 
     #[test]
@@ -1789,7 +2219,7 @@ mod tests {
 
 #[cfg(test)]
 mod aumid_tests {
-    use super::{RawWindow, own_app_id, pin_claims};
+    use super::{RawWindow, own_app_id, Pin, pin_claims, pin_named_like};
     use windows::Win32::Foundation::HWND;
 
     #[test]
@@ -1821,6 +2251,15 @@ mod aumid_tests {
         assert!(!pin_claims(None, Some(tiktok_id), &window(edge, None, None)));
         let calc = window(r"C:\Program Files\WindowsApps\Calc\CalculatorApp.exe", Some(calc_id), None);
         assert!(pin_claims(None, Some(calc_id), &calc), "a Store pin takes its app's windows");
+
+        // A shortcut Lucent could not resolve: by its name, and only then.
+        let claude = window(r"C:\Program Files\WindowsApps\Claude\app\claude.exe", None, None);
+        let pin = |target: &str, name: &str, exe: Option<&str>| Pin { target: target.into(), name: name.into(), icon_key: String::new(), exe: exe.map(Into::into) };
+        assert!(pin_named_like(&pin(r"C:\Pins\Claude.lnk", "Claude", None), &claude));
+        assert!(!pin_named_like(&pin(r"C:\Pins\Claude.lnk", "Claude", Some(edge)), &claude), "its own program decides");
+        assert!(!pin_named_like(&pin(r"C:\Pins\Notes.lnk", "Notes", None), &claude));
+        assert!(!pin_named_like(&pin(r"C:\Projects\Claude", "Claude", None), &claude), "a folder");
+        assert!(!pin_named_like(&pin(r"C:\Pins\msedge.lnk", "msedge", None), &tiktok), "a web app keeps its own icon");
     }
 
     /// Hand check: open a browser and an installed web app first. `cargo test --lib live_window_aumids -- --ignored --nocapture`
@@ -1849,5 +2288,22 @@ mod aumid_tests {
     #[test]
     fn desktop_process_has_no_aumid() {
         assert_eq!(super::process_aumid(std::process::id()), None);
+    }
+}
+
+#[cfg(test)]
+mod live_focus {
+    /// Hand check: Notepad minimized behind another app, run from a background process (no click right).
+    /// `cargo test -p lucent-core --lib live_focus -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn a_restored_window_comes_in_front() {
+        use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetForegroundWindow, IsIconic};
+        let h = unsafe { FindWindowW(windows::core::w!("Notepad"), None) }.expect("open Notepad first");
+        assert!(unsafe { IsIconic(h) }.as_bool(), "minimize Notepad first");
+        super::restore_window(h);
+        super::focus(h);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(unsafe { GetForegroundWindow() }, h, "Notepad is not in front");
     }
 }

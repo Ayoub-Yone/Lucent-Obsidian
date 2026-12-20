@@ -3,7 +3,7 @@
 //! Hidden icons: a chevron tile; its card is a grid of compact tiles of the notification-area apps (lucent-core
 //! `tray_icons`, never the Windows tray itself). Click = Open, right click = Lucent's own Open / Settings / Quit menu,
 //! hover = the app's name. Icons kept on the bar (`tray_pinned`) sit before the chevron and answer like on Windows'
-//! taskbar: click, double click, the app's own right-click menu. An icon is what the app shows now (`tray:icon:<exe>`). Plugged USB drives are listed under the grid. Icons are PNG data URLs, decoded into the
+//! taskbar: click, double click, the app's own right-click menu. An icon is what the app shows now (`tray:icon:<id>`). Plugged USB drives are listed under the grid. Icons are PNG data URLs, decoded into the
 //! dock's icon layers like app icons.
 
 use lucent_core::win32::tray_icons::Action;
@@ -28,23 +28,91 @@ pub fn make(id: &str) -> Option<Box<dyn DockWidget>> {
 
 const COLUMNS: usize = 5;
 
-/// The card follows the bar instead of a fixed 28 / 10 px: at the medium preset (icon 30) a cell is
-/// 28 px with a 7.5 px gap, and a bar dragged down to 30 px gives 20 px cells with a 4.7 px gap.
-fn cell(size: &Size) -> f32 {
-    (size.icon * 0.933).clamp(20.0, 44.0)
+pub(crate) const TRAY_SMALL_PX: f32 = 16.0;
+pub(crate) const TRAY_LARGE_PX: f32 = 28.0;
+
+/// Default drawn icon size (logical px) when `tray_icon_size == "medium"` (follows the dock bar).
+pub(crate) fn default_icon_px(size: &Size) -> f32 {
+    let c = (size.icon * 0.933).clamp(20.0, 44.0).round();
+    let u = (size.icon / 30.0).clamp(0.72, 1.4);
+    (c - 2.0 * (3.0 * u).round()).max(14.0)
 }
 
-fn gap(size: &Size) -> f32 {
-    (size.icon * 0.25).clamp(4.0, 10.0)
+/// Effective drawn icon size (logical px) for `size` and `pref` (`"small" | "medium" | "large" | "<14..=36>"`).
+pub(crate) fn tray_icon_px(size: &Size, pref: &str) -> f32 {
+    match pref {
+        "small" => TRAY_SMALL_PX,
+        "medium" => default_icon_px(size),
+        "large" => TRAY_LARGE_PX,
+        other => other
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|v| v.round().clamp(lucent_core::storage::settings::MIN_TRAY_ICON_SIZE as f32, lucent_core::storage::settings::MAX_TRAY_ICON_SIZE as f32))
+            .unwrap_or_else(|| default_icon_px(size)),
+    }
+}
+
+/// The card follows the bar at "medium", or sizes cleanly around the chosen pixel size ("small" = 16 px,
+/// "large" = 28 px, or any custom 14..=36 px value from the Settings slider).
+fn cell_for(size: &Size, pref: &str) -> f32 {
+    if pref == "medium" || (!matches!(pref, "small" | "large") && pref.parse::<f32>().ok().filter(|v| v.is_finite()).is_none()) {
+        return (size.icon * 0.933).clamp(20.0, 44.0);
+    }
+    let icon = tray_icon_px(size, pref);
+    let u = (icon / 22.0).clamp(0.72, 1.55);
+    let pad = (3.0 * u).round().max(2.0);
+    icon + 2.0 * pad
+}
+
+fn gap_for(size: &Size, pref: &str) -> f32 {
+    if pref == "medium" || (!matches!(pref, "small" | "large") && pref.parse::<f32>().ok().filter(|v| v.is_finite()).is_none()) {
+        return (size.icon * 0.25).clamp(4.0, 10.0);
+    }
+    let icon = tray_icon_px(size, pref);
+    (icon * 0.34).round().clamp(4.0, 12.0)
 }
 
 /// Paddings and row heights of the card, as a multiplier on the medium preset (icon 30).
-fn unit(size: &Size) -> f32 {
-    (size.icon / 30.0).clamp(0.72, 1.4)
+fn unit_for(size: &Size, pref: &str) -> f32 {
+    if pref == "medium" || (!matches!(pref, "small" | "large") && pref.parse::<f32>().ok().filter(|v| v.is_finite()).is_none()) {
+        return (size.icon / 30.0).clamp(0.72, 1.4);
+    }
+    (tray_icon_px(size, pref) / 22.0).clamp(0.72, 1.55)
 }
 
+fn grid_w_for(size: &Size, pref: &str) -> f32 {
+    COLUMNS as f32 * cell_for(size, pref) + (COLUMNS as f32 - 1.0) * gap_for(size, pref)
+}
+
+/// Whole-pixel grid metrics for the Hidden Icons flyout: `(cell_px, gap_px, pad_px, icon_px, unit)`.
+fn flyout_metrics(size: &Size, pref: &str) -> (f32, f32, f32, f32, f32) {
+    let cell_px = cell_for(size, pref).round();
+    let gap_px = gap_for(size, pref).round();
+    let u = unit_for(size, pref);
+    let pad_px = (3.0 * u).round().max(2.0);
+    let icon_px = (cell_px - 2.0 * pad_px).max(12.0);
+    (cell_px, gap_px, pad_px, icon_px, u)
+}
+
+#[cfg(test)]
+fn cell(size: &Size) -> f32 {
+    cell_for(size, "medium")
+}
+
+#[cfg(test)]
+fn gap(size: &Size) -> f32 {
+    gap_for(size, "medium")
+}
+
+#[cfg(test)]
+fn unit(size: &Size) -> f32 {
+    unit_for(size, "medium")
+}
+
+#[cfg(test)]
 fn grid_w(size: &Size) -> f32 {
-    COLUMNS as f32 * cell(size) + (COLUMNS as f32 - 1.0) * gap(size)
+    grid_w_for(size, "medium")
 }
 
 /// The tile's width: the icon size + 10 px (`calc(var(--lb-icon) + 10px)`), the USB pill the same.
@@ -56,8 +124,6 @@ fn chevron_width(size: &Size) -> f32 {
 struct Tray {
     /// The icon whose menu is open (its id).
     menu: Option<String>,
-    /// Apps just quit: hidden from the grid until the list drops them (5 s at most), so the next one can be quit at once.
-    quitting: Vec<(String, std::time::Instant)>,
     /// Some icon is kept on the bar.
     pinned: bool,
     /// Those that open their app's own menu, as drawn.
@@ -67,7 +133,7 @@ struct Tray {
 }
 
 /// `C:\…\UniKeyNT.exe` -> `unikeynt`, as `tray_pinned` stores it.
-fn pin_name(icon: &Value) -> String {
+pub(crate) fn pin_name(icon: &Value) -> String {
     let exe = text(icon, "exe").to_lowercase();
     let file = exe.rsplit(['\\', '/']).next().unwrap_or_default();
     file.strip_suffix(".exe").unwrap_or(file).to_string()
@@ -80,14 +146,17 @@ fn kept<'a>(cx: &Cx<'a>) -> Vec<&'a Value> {
 }
 
 /// What the app shows now, else the picture of the last listing.
+pub(crate) fn picture<'a>(data: &'a super::data::Data, icon: &'a Value) -> Option<&'a str> {
+    // Never use a sibling icon as the fallback for an app with multiple live icons.
+    let live = |key: &str| data.get(&format!("tray:icon:{key}")).as_str();
+    live(text(icon, "id")).or_else(|| icon.get("iconPng").and_then(Value::as_str))
+}
+
 fn draw_icon(ui: &mut Ui, icon: &Value, r: [f32; 4]) {
-    let live = ui.cx.data.get(&format!("tray:icon:{}", text(icon, "exe").to_lowercase()));
-    match live.as_str().or_else(|| icon.get("iconPng").and_then(Value::as_str)) {
-        Some(png) => ui.app_icon(png, r),
-        None => {
-            let muted = ui.t().muted;
-            ui.glyph(glyph::LAYERS, r[2] * 0.68, r[0] + r[2] / 2.0, r[1] + r[3] / 2.0, muted)
-        }
+    let png = picture(ui.cx.data, icon);
+    if !png.is_some_and(|png| ui.tray_icon(png, r)) {
+        let muted = ui.t().muted;
+        ui.glyph(glyph::LAYERS, r[2] * 0.68, r[0] + r[2] / 2.0, r[1] + r[3] / 2.0, muted);
     }
 }
 
@@ -147,6 +216,47 @@ fn eject_status(ui: &mut Ui, r: [f32; 4], y: f32) -> f32 {
     18.0
 }
 
+pub(crate) fn click_action(last: &mut Option<(String, std::time::Instant)>, icon: &Value) -> Act {
+    let id = text(icon, "id").to_owned();
+    let double = std::time::Duration::from_millis(unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() } as u64);
+    let again = flag(icon, "hasMenu") && last.take().is_some_and(|(c, at)| c == id && at.elapsed() < double);
+    if !again {
+        *last = Some((id.clone(), std::time::Instant::now()));
+    }
+    Act::Tray(id, if again { Action::DoubleClick } else { Action::Click })
+}
+
+/// The card's header, above the grid.
+fn head_h(u: f32) -> f32 {
+    (30.0 * u).round().max(24.0)
+}
+
+/// The `i`th icon of the grid, for the card's content rect `r` (reading order: the first icon at the reading start).
+fn grid_cell(size: &Size, pref: &str, rtl: bool, r: [f32; 4], i: usize) -> [f32; 4] {
+    let (col, row) = (i % COLUMNS, i / COLUMNS);
+    let col = if rtl { COLUMNS - 1 - col } else { col };
+    let (cell, gap, _, _, u) = flyout_metrics(size, pref);
+    let x = (r[0] + (r[2] - (COLUMNS as f32 * (cell + gap) - gap)) / 2.0).round();
+    [x + col as f32 * (cell + gap), (r[1].round() + head_h(u)).round() + row as f32 * (cell + gap), cell, cell]
+}
+
+pub(crate) fn icons(data: &super::data::Data) -> impl Iterator<Item = &Value> {
+    data.get("tray").as_array().into_iter().flatten().filter(|i| !flag(i, "isSelf"))
+}
+
+/// The pointer is already unfolded into the same virtual space as the card.
+pub(crate) fn hit(widgets: &super::Widgets, size: &Size, pref: &str, rtl: bool, p: (f32, f32)) -> Option<String> {
+    let f = widgets.flyout.as_ref()?;
+    if f.closing || f.alpha <= 0.5 || widgets.items.get(f.index)?.widget != "hidden-tray" || !super::ui::inside(f.rect, p) {
+        return None;
+    }
+    let mut r = f.rect;
+    r[1] += super::FLYOUT_PAD;
+    let (_, icon) = icons(&widgets.data).enumerate().find(|(i, _)| super::ui::inside(grid_cell(size, pref, rtl, r, *i), p))?;
+    let id = text(icon, "id");
+    (!id.is_empty()).then(|| id.to_owned())
+}
+
 /// Size of a kept icon and its slot.
 fn pin_size(size: &Size) -> (f32, f32) {
     let icon = (size.icon * 0.72).round();
@@ -171,7 +281,9 @@ impl DockWidget for Tray {
             if ui.hovered(b) {
                 ui.quad(Quad::new(b[0], b[1], b[2], b[3], cx.theme.card_hover).radius(cx.card_radius.min(8.0)));
             }
-            draw_icon(ui, icon, [b[0] + (slot - icon_w) / 2.0, r[1] + (r[3] - icon_w) / 2.0, icon_w, icon_w]);
+            let ix = (b[0] + (slot - icon_w) / 2.0).round();
+            let iy = (r[1] + (r[3] - icon_w) / 2.0).round();
+            draw_icon(ui, icon, [ix, iy, icon_w, icon_w]);
             let id = text(icon, "id").to_string();
             if flag(icon, "hasMenu") {
                 self.own_menu.push(b);
@@ -183,12 +295,7 @@ impl DockWidget for Tray {
                 ui.act(Act::Tray(id.clone(), Action::Quit));
             }
             if ui.clicked(b) {
-                let double = std::time::Duration::from_millis(unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() } as u64);
-                let again = flag(icon, "hasMenu") && self.clicked.take().is_some_and(|(c, at)| c == id && at.elapsed() < double);
-                if !again {
-                    self.clicked = Some((id.clone(), std::time::Instant::now()));
-                }
-                ui.act(Act::Tray(id, if again { Action::DoubleClick } else { Action::Click }));
+                ui.act(click_action(&mut self.clicked, icon));
             }
         }
         let r = [ui.at(r, r[2] - chevron, chevron), r[1], chevron, r[3]];
@@ -201,8 +308,9 @@ impl DockWidget for Tray {
     }
 
     fn flyout_width(&self, cx: &Cx) -> Option<f32> {
-        let u = unit(&cx.size);
-        Some(grid_w(&cx.size) + 2.0 * 16.0 * u + 24.0 * u)
+        let pref = cx.settings.tray_icon_size.as_str();
+        let u = unit_for(&cx.size, pref);
+        Some((grid_w_for(&cx.size, pref) + 2.0 * 16.0 * u + 24.0 * u).round())
     }
 
     fn opened(&mut self, _acts: &mut Vec<Act>) {
@@ -213,57 +321,49 @@ impl DockWidget for Tray {
         let cx = ui.cx;
         let (text_c, muted_c, hover_c) = (cx.theme.text, cx.theme.muted, cx.theme.card_hover);
         let tray = cx.data.get("tray");
-        // shortcut: Lucent's own entry is left out (its Open / Quit belong to the Settings window, Step 3b).
-        self.quitting.retain(|(_, at)| at.elapsed().as_secs() < 5);
-        let quitting = &self.quitting;
-        let icons: Vec<&Value> =
-            tray.as_array().into_iter().flatten().filter(|i| !flag(i, "isSelf") && !quitting.iter().any(|(q, _)| q == text(i, "id"))).collect();
-        let mut y = r[1];
-        let (cell, gap, u) = (cell(&cx.size), gap(&cx.size), unit(&cx.size));
+        let icons: Vec<&Value> = icons(cx.data).collect();
+        let mut y = r[1].round();
+        let pref = cx.settings.tray_icon_size.as_str();
+        let (cell_px, gap_px, pad_px, icon_px, u) = flyout_metrics(&cx.size, pref);
         if icons.is_empty() {
-            ui.label(cx.t(if tray.is_null() { "tray.loading" } else { "tray.none" }), cx.size.small, 400, r[0], r[2], y + 10.0 * u, Align::Center, muted_c);
-            y += 24.0 * u;
+            ui.label(cx.t(if tray.is_null() { "tray.loading" } else { "tray.none" }), cx.size.small, 400, r[0], r[2], (y + 10.0 * u).round(), Align::Center, muted_c);
+            y += (24.0 * u).round();
         }
-        // The header: the hovered app's name, else the card's own title. Inside the card, so never cut off.
-        let grid_w = COLUMNS as f32 * cell + (COLUMNS as f32 - 1.0) * gap;
-        let gx = r[0] + (r[2] - grid_w) / 2.0;
-        let head = 30.0 * u;
+        // The header: the hovered app's name, nothing otherwise (the icons say what the card is). Inside the card, so never cut off.
+        // Keep a constant font size and whole-pixel vertical centre across hover states so the name never jitters 1 px.
+        let head = head_h(u);
+        let pill_h = (((head - 8.0) / 2.0).round() * 2.0).max(16.0);
+        let head_cy = (y + head / 2.0 - 2.0).round();
         let hovered_name = icons.iter().enumerate().find_map(|(i, icon)| {
-            let (col, row) = (i % COLUMNS, i / COLUMNS);
-            let col = if cx.rtl { COLUMNS - 1 - col } else { col };
-            let b = [gx + col as f32 * (cell + gap), y + head + row as f32 * (cell + gap), cell, cell];
+            let b = grid_cell(&cx.size, pref, cx.rtl, r, i);
             ui.hovered(b).then(|| text(icon, "name").to_string())
         });
         if !icons.is_empty() {
-            match hovered_name.filter(|n| !n.is_empty()) {
-                Some(name) => {
-                    let size = cx.size.small + 0.5;
-                    let w = (ui.measure(&name, size, 600) + 24.0).min(r[2]);
-                    let x = r[0] + (r[2] - w) / 2.0;
-                    ui.quad(Quad::new(x, y + 2.0, w, head - 8.0, with_alpha(text_c, 0.08)).radius((head - 8.0) / 2.0).border(1.0, with_alpha(text_c, 0.10)));
-                    ui.label(&name, size, 600, x + 12.0, w - 24.0, y + 2.0 + (head - 8.0) / 2.0, Align::Center, text_c);
-                }
-                None => {
-                    ui.label(cx.t("widget.hidden-tray.name"), cx.size.small, 500, r[0], r[2], y + 2.0 + (head - 8.0) / 2.0, Align::Center, muted_c);
-                }
+            if let Some(name) = hovered_name.filter(|n| !n.is_empty()) {
+                let size = cx.size.small;
+                let w = (ui.measure(&name, size, 600) + 24.0).min(r[2]);
+                let x = (r[0] + (r[2] - w) / 2.0).round();
+                ui.quad(Quad::new(x, head_cy - pill_h / 2.0, w, pill_h, with_alpha(text_c, 0.08)).radius(pill_h / 2.0).border(1.0, with_alpha(text_c, 0.10)));
+                ui.label(&name, size, 600, x + 12.0, w - 24.0, head_cy, Align::Center, text_c);
             }
-            y += head;
+            y = (y + head).round();
         }
         for (i, icon) in icons.iter().enumerate() {
-            let (col, row) = (i % COLUMNS, i / COLUMNS);
-            // Reading order: the first icon at the reading start.
-            let col = if cx.rtl { COLUMNS - 1 - col } else { col };
-            let b = [gx + col as f32 * (cell + gap), y + row as f32 * (cell + gap), cell, cell];
+            let b = grid_cell(&cx.size, pref, cx.rtl, r, i);
             let id = text(icon, "id").to_string();
             if ui.hovered(b) {
-                ui.quad(Quad::new(b[0] - 3.0 * u, b[1] - 3.0 * u, b[2] + 6.0 * u, b[3] + 6.0 * u, hover_c).radius(8.0 * u));
+                ui.quad(Quad::new(b[0] - pad_px, b[1] - pad_px, b[2] + 2.0 * pad_px, b[3] + 2.0 * pad_px, hover_c).radius(8.0 * u));
             }
-            let inner = [b[0] + 3.0 * u, b[1] + 3.0 * u, cell - 6.0 * u, cell - 6.0 * u];
+            let inner = [b[0] + pad_px, b[1] + pad_px, icon_px, icon_px];
             draw_icon(ui, icon, inner);
             if ui.clicked(b) {
                 self.menu = None;
-                ui.act(Act::Tray(id.clone(), Action::Open));
-                ui.close_flyout = true;
+                if flag(icon, "hasMenu") {
+                    ui.act(click_action(&mut self.clicked, icon));
+                } else {
+                    ui.act(Act::Tray(id.clone(), Action::Open));
+                    ui.close_flyout = true;
+                }
             } else if ui.clicked_with(b, Button::Right) {
                 // The dock's glass menu, at the cursor, over this card (Pin · App menu · Open · Settings · Quit).
                 let pin = pin_name(icon);
@@ -275,7 +375,7 @@ impl DockWidget for Tray {
             }
         }
         if !icons.is_empty() {
-            y += icons.len().div_ceil(COLUMNS) as f32 * (cell + gap) - gap;
+            y += icons.len().div_ceil(COLUMNS) as f32 * (cell_px + gap_px) - gap_px;
         }
         let usb = drives(cx);
         if !usb.is_empty() {
@@ -324,7 +424,7 @@ impl DockWidget for Usb {
             let x = ui.at(r, r[2] - 4.0 - w, w);
             let accent = cx.theme.accent;
             ui.quad(Quad::new(x, r[1] + 4.0, w, 15.0, accent).radius(7.5));
-            ui.label_ltr(&n, 9.5, 700, x, w, r[1] + 11.5, Align::Center, [1.0; 4]);
+            ui.label_ltr(&n, 9.5, 700, x, w, r[1] + 11.5, Align::Center, crate::ui::theme::ink_on(accent));
         }
     }
 
@@ -374,5 +474,27 @@ mod tests {
         let tall = size("large");
         assert!(cell(&tall) > cell(&medium), "a taller bar gives bigger cells");
         assert!(unit(&tall) > 1.0 && unit(&short) < 1.0, "paddings follow the bar too");
+    }
+
+    #[test]
+    fn tray_icon_size_presets_scale_cells_gaps_and_card_width() {
+        let medium = size("medium");
+        let small_cell = cell_for(&medium, "small");
+        let med_cell = cell_for(&medium, "medium");
+        let large_cell = cell_for(&medium, "large");
+        assert!(small_cell < med_cell && med_cell < large_cell, "{small_cell} < {med_cell} < {large_cell}");
+        assert!(gap_for(&medium, "small") < gap_for(&medium, "medium"));
+        assert!(gap_for(&medium, "medium") < gap_for(&medium, "large"));
+        assert!(grid_w_for(&medium, "small") < grid_w_for(&medium, "medium"));
+        assert!(grid_w_for(&medium, "medium") < grid_w_for(&medium, "large"));
+        // At "small" on the medium preset, the drawn icon lands on the native 16 px Windows tray size.
+        assert_eq!(flyout_metrics(&medium, "small").3, 16.0);
+        // Custom continuous pixel values scale smoothly and keep exact pixel sizes.
+        assert_eq!(flyout_metrics(&medium, "14").3, 14.0);
+        assert_eq!(flyout_metrics(&medium, "20").3, 20.0);
+        assert_eq!(flyout_metrics(&medium, "32").3, 32.0);
+        assert!(cell_for(&medium, "20") > cell_for(&medium, "small") && cell_for(&medium, "20") < med_cell);
+        // Unknown values fall back cleanly to "medium".
+        assert_eq!(cell_for(&medium, "invalid"), med_cell);
     }
 }

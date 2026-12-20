@@ -27,6 +27,7 @@ pub fn locale(lang: Lang) -> &'static str {
         Lang::Nl => "nl-NL",
         Lang::Fa => "fa-IR",
         Lang::Pl => "pl-PL",
+        Lang::He => "he-IL",
     }
 }
 
@@ -74,16 +75,39 @@ pub fn bps(lang: Lang, v: f64) -> String {
     }
 }
 
-/// `formatDuration`: 21900 -> "6h 05m" (fr) / "6h 5m".
+/// Short minute label ("5 min" / "5 мин" / "5 分"), using the locale's dictionary.
+pub fn minutes_short(lang: Lang, minutes: i64) -> String {
+    lucent_core::i18n::ui_fill(lang, "prayer.minutesShort", &[("minutes", &minutes.to_string())])
+}
+
+/// Short (hour, minute, second, spaced) units matching each locale's `fmt.*` strings.
+fn time_units(lang: Lang) -> (&'static str, &'static str, &'static str, bool) {
+    match lang {
+        Lang::Nl => ("u", "m", "s", false),
+        Lang::Tr => ("sa", "dk", "sn", true),
+        Lang::Ru => ("ч", "мин", "с", true),
+        Lang::Uk => ("год", "хв", "с", true),
+        Lang::Ar => ("س", "د", "ث", true),
+        Lang::Fa => ("ساعت", "دقیقه", "ثانیه", true),
+        Lang::Ja => ("時間", "分", "秒", false),
+        Lang::Ko => ("시간", "분", "초", false),
+        Lang::Zh => ("小时", "分", "秒", false),
+        _ => ("h", "m", "s", false),
+    }
+}
+
+/// `formatDuration`: 21900 -> "6h 05m" (fr) / "6h 5m" (en) / "6 ч 5 мин" (ru).
 pub fn duration(lang: Lang, secs: f64) -> String {
     let s = secs.max(0.0).round() as i64;
     let (h, m) = (s / 3600, (s % 3600) / 60);
+    let (hu, mu, su, spaced) = time_units(lang);
+    let sp = if spaced { " " } else { "" };
     if h > 0 {
-        if lang == Lang::Fr { format!("{h}h {m:02}m") } else { format!("{h}h {m}m") }
+        if lang == Lang::Fr { format!("{h}{sp}{hu} {m:02}{sp}{mu}") } else { format!("{h}{sp}{hu} {m}{sp}{mu}") }
     } else if m > 0 {
-        format!("{m}m")
+        format!("{m}{sp}{mu}")
     } else {
-        format!("{s}s")
+        format!("{s}{sp}{su}")
     }
 }
 
@@ -163,11 +187,13 @@ pub fn countdown(lang: Lang, minutes: f64, short: bool) -> String {
     let total = minutes.ceil() as i64;
     if short && minutes > 0.0 {
         if minutes < 60.0 {
-            return format!("{} min", total.max(1));
+            return minutes_short(lang, total.max(1));
         }
         let h = total / 60;
         if h < 24 {
-            return format!("{h}h {:02}m", total % 60);
+            let (hu, mu, _, spaced) = time_units(lang);
+            let sp = if spaced { " " } else { "" };
+            return format!("{h}{sp}{hu} {:02}{sp}{mu}", total % 60);
         }
         return format!("{} {}", (h as f64 / 24.0).round(), lucent_core::i18n::ui(lang, "fmt.unitDay"));
     }
@@ -196,15 +222,17 @@ pub fn reset_in(lang: Lang, secs: f64) -> String {
     if secs <= 0.0 {
         return lucent_core::i18n::ui(lang, "fmt.nowLower").to_string();
     }
+    let (hu, mu, _, spaced) = time_units(lang);
+    let sp = if spaced { " " } else { "" };
     let minutes = (secs / 60.0).floor() as i64;
     if minutes < 60 {
-        return format!("{minutes}m");
+        return format!("{minutes}{sp}{mu}");
     }
     let h = minutes / 60;
     if h < 24 {
-        return if lang == Lang::Fr { format!("{h}h {:02}m", minutes % 60) } else { format!("{h}h {}m", minutes % 60) };
+        return if lang == Lang::Fr { format!("{h}{sp}{hu} {:02}{sp}{mu}", minutes % 60) } else { format!("{h}{sp}{hu} {}{sp}{mu}", minutes % 60) };
     }
-    format!("{}{} {}h", h / 24, lucent_core::i18n::ui(lang, "fmt.unitDay"), h % 24)
+    format!("{}{sp}{} {}{sp}{hu}", h / 24, lucent_core::i18n::ui(lang, "fmt.unitDay"), h % 24)
 }
 
 /// `formatHour`: "16h" (French, 24 h) / "4pm".
@@ -345,6 +373,16 @@ pub fn ordered_date(order: &str, d: NaiveDate) -> Option<String> {
     })
 }
 
+/// A numeric date with its year taken out ("18/12/2026" -> "18/12", "2026-12-18" -> "12-18"); unchanged when the year
+/// is not written in full.
+pub fn without_year(date: &str, year: i32) -> String {
+    let y = year.to_string();
+    if !date.contains(&y) {
+        return date.to_string();
+    }
+    date.replacen(&y, "", 1).trim_matches(|c: char| !c.is_alphanumeric()).to_string()
+}
+
 /// `formatNumericDate`: the locale's short date ("05/12/2026", "12/5/2026").
 pub fn numeric_date(lang: Lang, d: NaiveDate) -> String {
     windows_date(lang, d, DATE_SHORTDATE)
@@ -405,6 +443,7 @@ fn ordered(lang: Lang, d: NaiveDate, wd: String, mo: String) -> String {
         Lang::Ja | Lang::Zh => format!("{m}月{day}日{wd}"),
         Lang::Ko => format!("{m}월 {day}일 {wd}"),
         Lang::Ar => format!("{wd}، {day} {mo}"),
+        Lang::He => format!("{wd}, {day} {mo}"),
         _ => format!("{wd} {day} {mo}"),
     }
 }
@@ -418,6 +457,10 @@ mod tests {
         assert_eq!(super::ordered_date("mdy", d).as_deref(), Some("12/03/2026"));
         assert_eq!(super::ordered_date("ymd", d).as_deref(), Some("2026-12-03"));
         assert_eq!(super::ordered_date("auto", d), None);
+        assert_eq!(super::without_year("18/12/2026", 2026), "18/12");
+        assert_eq!(super::without_year("2026-12-18", 2026), "12-18");
+        assert_eq!(super::without_year("18.12.2026", 2026), "18.12");
+        assert_eq!(super::without_year("18/12/26", 2026), "18/12/26");
     }
 
     use super::*;
@@ -446,6 +489,13 @@ mod tests {
         assert_eq!(countdown(Lang::En, -3.0, false), "Started 3 min ago");
         assert_eq!(reset_in(Lang::En, 2.0 * 3600.0 + 14.0 * 60.0), "2h 14m");
         assert_eq!(reset_in(Lang::Fr, 76.0 * 3600.0), "3j 4h");
+        assert_eq!(minutes_short(Lang::En, 5), "5 min");
+        assert_eq!(minutes_short(Lang::Ru, 5), "5 мин");
+        assert_eq!(minutes_short(Lang::Uk, 5), "5 хв");
+        assert_eq!(minutes_short(Lang::Ja, 5), "5 分");
+        assert_eq!(countdown(Lang::Ru, 4.2, true), "5 мин");
+        assert_eq!(duration(Lang::Ru, 21900.0), "6 ч 5 мин");
+        assert_eq!(reset_in(Lang::Ru, 76.0 * 3600.0), "3 дн. 4 ч");
         assert_eq!(hour(Lang::En, "auto", 16), "4pm");
         assert_eq!(hour(Lang::Fr, "auto", 16), "16h");
         assert_eq!(month_year(Lang::Fr, 2026, 11), "Novembre 2026");

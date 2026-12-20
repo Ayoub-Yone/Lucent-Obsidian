@@ -2,6 +2,7 @@
 
 pub mod accounts;
 pub mod api_poller;
+pub mod chat;
 pub mod ical_parser;
 pub mod lyrics;
 pub mod prayer_times;

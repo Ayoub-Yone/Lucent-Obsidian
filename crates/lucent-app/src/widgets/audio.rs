@@ -101,6 +101,12 @@ impl DockWidget for Volume {
         let gc = if muted || !available || shown <= 0.0 { RED } else { cx.theme.text };
         let cy = r[1] + r[3] / 2.0;
         let label = if !available { "–".to_string() } else if muted { "0%".to_string() } else { format!("{}%", shown.round()) };
+        // A side bar's tile is too narrow for glyph and number in a row: one above the other.
+        if span == Span::One && cx.settings.side() {
+            ui.glyph(g, 15.0, r[0] + r[2] / 2.0, cy - crate::widgets::ls(6.0), gc);
+            ui.label_ltr(&label, cx.size.small, 600, r[0] + 2.0, r[2] - 4.0, cy + crate::widgets::ls(8.0), Align::Center, cx.theme.text);
+            return;
+        }
         if span == Span::One {
             ui.glyph(g, 17.0, ui.at(r, 7.0, 17.0) + 8.5, cy, gc);
             let w = r[2] - 32.0 - 7.0;
@@ -296,6 +302,16 @@ impl Brightness {
 }
 
 impl DockWidget for Brightness {
+    /// The smallest tile holds its name and "100%" whole at every bar size.
+    fn width(&mut self, cx: &Cx, m: &mut dyn Measure, span: Span, size: &Size) -> f32 {
+        let fixed = span_width(size, span);
+        if span != Span::One {
+            return fixed;
+        }
+        let name = text_w(m, cx.t("brightness.short"), size.small, 400);
+        fixed.max(name.max(text_w(m, &format::percent(cx.lang, 100.0), size.font + 4.0, 600)) + 48.0)
+    }
+
     fn tile(&mut self, ui: &mut Ui, r: [f32; 4], span: Span) {
         let cx = ui.cx;
         let list = self.displays(cx);

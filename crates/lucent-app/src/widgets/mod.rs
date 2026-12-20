@@ -20,6 +20,7 @@ pub mod ui;
 
 mod activity;
 pub mod ai;
+mod chat;
 pub(crate) mod audio;
 pub mod brand;
 mod calendar;
@@ -38,8 +39,9 @@ mod revenue;
 mod search;
 mod social;
 mod start;
+pub(crate) use start::has_location;
 pub mod system;
-mod tray;
+pub(crate) mod tray;
 mod utility;
 mod weather;
 mod workspace;
@@ -199,7 +201,7 @@ pub fn note_with_ratio(data: &Data, id: &str, ratio: f32) -> String {
 
 /// Every widget id of the registry, with its default span (`apps` is the dock's own app strip).
 pub const KNOWN: &[(&str, &str)] = &[
-    ("apps", "auto"), ("claude", "2x1"), ("chatgpt", "2x1"), ("gemini", "2x1"), ("antigravity", "2x1"), ("grok", "2x1"), ("deepseek", "2x1"), ("glm", "2x1"),
+    ("apps", "auto"), ("ai-chat", "2x1"), ("claude", "2x1"), ("chatgpt", "2x1"), ("gemini", "2x1"), ("antigravity", "2x1"), ("grok", "2x1"), ("deepseek", "2x1"), ("glm", "2x1"),
     ("media-frame", "auto"), ("media", "2x1"), ("screen-time", "2x1"), ("calendar", "2x1"), ("pomodoro", "2x1"), ("todos", "2x1"),
     ("day-timeline", "3x1"), ("clipboard", "2x1"), ("notes", "1x1"), ("stripe", "3x1"), ("polar", "2x1"), ("dodo", "2x1"),
     ("datafast", "2x1"), ("gmail", "2x1"), ("x", "1x1"), ("youtube", "1x1"), ("instagram", "1x1"), ("tiktok", "1x1"),
@@ -307,6 +309,36 @@ impl Cx<'_> {
     pub fn tf(&self, key: &'static str, args: &[(&str, &str)]) -> String {
         lucent_core::i18n::ui_fill(self.lang, key, args)
     }
+
+    /// This instance's own choice for `key` (« Paramètres du widget »), None = the global setting.
+    pub fn opt(&self, key: &str) -> Option<&str> {
+        opt(self.settings, self.instance, key)
+    }
+}
+
+/// Instance `instance`'s own choice for `key`, if it made one.
+pub fn opt<'a>(s: &'a Settings, instance: &str, key: &str) -> Option<&'a str> {
+    s.widget_options.get(instance)?.get(key).map(String::as_str)
+}
+
+/// Widgets with a « Paramètres du widget » panel (`DockWidget::options`).
+pub fn has_options(widget: &str) -> bool {
+    matches!(widget, "quick-toggles" | "cpu" | "ram" | "gpu" | "cpu-temp" | "storage")
+}
+
+/// Width of the options panel.
+const OPTIONS_W: f32 = 300.0;
+
+/// One option of the panel: its title, then a segmented choice of `(value, label)`; a pick is saved at once.
+/// Returns the height used.
+pub fn option_choice(ui: &mut Ui, r: [f32; 4], y: f32, key: &'static str, title: &str, choices: &[(&str, &str)], current: &str) -> f32 {
+    let cx = ui.cx;
+    ui.label(title, 12.0, 600, r[0], r[2], y + 8.0, crate::ui::paint::Align::Start, cx.theme.muted);
+    let items: Vec<(String, Option<lucent_render::Rgba>, bool)> = choices.iter().map(|(v, l)| (l.to_string(), None, *v == current)).collect();
+    if let Some(k) = crate::settings::pills_in(ui, [r[0], y + 22.0, r[2], 28.0], &items, false, true) {
+        ui.act(Act::WidgetOption(cx.instance.to_string(), key, choices[k].0.to_string()));
+    }
+    56.0
 }
 
 /// One widget kind on the dock.
@@ -344,6 +376,10 @@ pub trait DockWidget {
     fn takes_right_click(&self, _p: (f32, f32)) -> bool {
         false
     }
+    /// « Paramètres du widget »: paint its own options in `r` (`has_options` lists who has some); height used.
+    fn options(&mut self, _ui: &mut Ui, _r: [f32; 4]) -> f32 {
+        0.0
+    }
     /// Its open flyout takes the keyboard (search).
     fn wants_focus(&self) -> bool {
         false
@@ -369,6 +405,7 @@ pub fn make(id: &str) -> Option<Box<dyn DockWidget>> {
         .or_else(|| games::make(id))
         .or_else(|| workspace::make(id))
         .or_else(|| ai::make(id))
+        .or_else(|| chat::make(id))
         .or_else(|| social::make(id))
         .or_else(|| revenue::make(id))
         .or_else(|| dev::make(id))
@@ -410,12 +447,23 @@ pub struct Flyout {
     pub need: f32,
     /// Opened from a neighbour's open flyout: the card glides from that card (rect) to its own place, t 0..1.
     pub slide: Option<([f32; 4], f32)>,
+    /// Shows the widget's options (« Paramètres du widget ») instead of its flyout.
+    pub options: bool,
+}
+
+/// Visible clip window for the scrolling widget strip (screen CSS px), fade widths at its two ends,
+/// and the widget indices belonging to that contiguous scrolled run.
+#[derive(Clone, Debug)]
+pub struct TileClip {
+    pub rect: [f32; 4],
+    pub fades: [f32; 2],
+    pub widgets: Vec<usize>,
 }
 
 /// The widgets of one dock.
 pub struct Widgets {
-    /// Tiles are cut to this (screen CSS px) while the widget strip scrolls, faded over these widths at its two ends.
-    pub tile_clip: Option<([f32; 4], [f32; 2])>,
+    /// Tiles belonging to the scrolling widget strip are cut to this (screen CSS px), faded over these widths at its two ends.
+    pub tile_clip: Option<TileClip>,
     pub items: Vec<Item>,
     inst: Vec<Box<dyn DockWidget>>,
     pub widths: Vec<f32>,
@@ -432,6 +480,9 @@ pub struct Widgets {
     pub side: bool,
     /// Acts of a flyout opened outside a frame (the Start menu from the Win key), sent with the next frame.
     pending: Vec<Act>,
+    /// The live glass behind the open card (set by main.rs), and that card as drawn last frame (rect, opacity).
+    pub glass: ui::CardGlass,
+    pub card: Option<([f32; 4], f32)>,
 }
 
 /// The Start menu: the last instance of every dock, never on the strip; its anchor is the Start button.
@@ -442,7 +493,7 @@ impl Widgets {
         let (mut items, mut inst): (Vec<Item>, Vec<Box<dyn DockWidget>>) = items.into_iter().filter(|i| i.widget != "apps").filter_map(|i| make(&i.widget).map(|w| (i, w))).unzip();
         items.push(Item { instance: MENU.into(), widget: MENU.into(), span: Span::Auto });
         inst.push(start::make());
-        Widgets { tile_clip: None, widths: vec![0.0; items.len()], tiles: vec![[0.0; 4]; items.len()], items, inst, data: Data::default(), input: Input::default(), flyout: None, want_icons: Vec::new(), want_pictures: Vec::new(), side: false, pending: Vec::new() }
+        Widgets { tile_clip: None, widths: vec![0.0; items.len()], tiles: vec![[0.0; 4]; items.len()], items, inst, data: Data::default(), input: Input::default(), flyout: None, want_icons: Vec::new(), want_pictures: Vec::new(), side: false, glass: ui::CardGlass::default(), card: None, pending: Vec::new() }
     }
 
     /// A new layout from the picker: instances that stay are kept (a running Pomodoro keeps running), the others
@@ -489,6 +540,28 @@ impl Widgets {
         self.menu_open()
     }
 
+    fn search_index(&self) -> Option<usize> {
+        self.items.iter().position(|it| it.widget == "search")
+    }
+
+    pub fn has_search(&self) -> bool {
+        self.search_index().is_some()
+    }
+
+    /// True while this bar's Search widget flyout is open.
+    pub fn search_open(&self) -> bool {
+        self.search_index().is_some_and(|i| self.open_index() == Some(i))
+    }
+
+    /// Open or close the Search widget flyout; `None` when this bar has no Search widget.
+    pub fn toggle_search(&mut self) -> Option<bool> {
+        let i = self.search_index()?;
+        let mut acts = Vec::new();
+        self.toggle(i, true, &mut acts);
+        self.pending.extend(acts);
+        Some(self.open_index() == Some(i))
+    }
+
     /// The strip with the dock's app list where `apps` sits in the stored layout.
     pub fn strip(all: &[Item], widgets: &Widgets) -> Vec<StripEntry> {
         let mut k = 0;
@@ -513,6 +586,11 @@ impl Widgets {
 
     pub fn open_index(&self) -> Option<usize> {
         self.flyout.as_ref().filter(|f| !f.closing).map(|f| f.index)
+    }
+
+    /// Widget id of the currently open (not closing) flyout, if any.
+    pub fn open_widget_id(&self) -> Option<&str> {
+        self.open_index().map(|i| self.items[i].widget.as_str())
     }
 
     pub fn takes_right_click(&self, i: usize, p: (f32, f32)) -> bool {
@@ -544,17 +622,40 @@ impl Widgets {
             // From a shown neighbour: no fade, the card slides over from where that one is.
             let slide = self.flyout.as_ref().filter(|f| !f.closing && f.alpha > 0.5 && f.rect[3] > 0.0).map(|f| (f.rect, 0.0));
             let (alpha, fits) = if slide.is_some() { (1.0, true) } else { (0.0, false) };
-            self.flyout = Some(Flyout { index: i, rect: [0.0; 4], alpha, closing: false, fits, need: 0.0, slide });
+            self.flyout = Some(Flyout { index: i, rect: [0.0; 4], alpha, closing: false, fits, need: 0.0, slide, options: false });
             self.input.scroll.clear();
         }
     }
 
+    /// « Paramètres du widget »: the flyout of widget `i` opens on its options.
+    pub fn open_options(&mut self, i: usize) {
+        if i >= self.menu_index() {
+            return;
+        }
+        self.flyout = Some(Flyout { index: i, rect: [0.0; 4], alpha: 0.0, closing: false, fits: false, need: 0.0, slide: None, options: true });
+        self.input.scroll.clear();
+    }
+
     /// Open the flyout of the first `widget` instance (debug screenshots).
-    #[cfg(debug_assertions)]
+    #[cfg(any(debug_assertions, test))]
     pub fn open_widget(&mut self, widget: &str) {
         if let Some(i) = self.items.iter().position(|it| it.widget == widget) {
             self.toggle(i, true, &mut Vec::new());
         }
+    }
+
+    /// Ensure the first instance of `widget` has its flyout open without closing it when already open.
+    /// Returns `(found, opened_now, acts)`.
+    pub fn ensure_widget_open(&mut self, widget: &str) -> (bool, bool, Vec<Act>) {
+        let Some(i) = self.items.iter().position(|it| it.widget == widget) else {
+            return (false, false, Vec::new());
+        };
+        let mut acts = Vec::new();
+        let opened_now = self.open_index() != Some(i);
+        if opened_now {
+            self.toggle(i, true, &mut acts);
+        }
+        (true, opened_now, acts)
     }
 
     /// Tile widths for this frame (CSS px).
@@ -568,21 +669,46 @@ impl Widgets {
         &self.widths
     }
 
+    /// True when point `p` hits tile `i`'s visible (unclipped) area.
+    pub fn tile_hit(&self, i: usize, p: (f32, f32)) -> bool {
+        let Some(&r) = self.tiles.get(i) else { return false };
+        if !ui::inside(r, p) {
+            return false;
+        }
+        match &self.tile_clip {
+            Some(c) if c.widgets.contains(&i) => ui::inside(c.rect, p),
+            _ => true,
+        }
+    }
+
     /// Paint every tile (rects from the dock layout) and the open flyout. `window` = its size, CSS px.
-    pub fn paint(&mut self, out: &mut Frame, cx: &CxParts, m: &mut dyn Measure, tiles: &[(usize, [f32; 4])], window: (f32, f32), dt: f32) {
+    /// `flyout_theme` is used for the flyout card so adaptive dark bar ink never turns dark-on-dark inside
+    /// a dark glass flyout.
+    pub fn paint(&mut self, out: &mut Frame, cx: &CxParts, flyout_theme: &crate::ui::theme::Theme, m: &mut dyn Measure, tiles: &[(usize, [f32; 4])], window: (f32, f32), dt: f32) {
         out.acts.append(&mut self.pending);
         let mut toggles = Vec::new();
         let open = self.open_index();
-        let clip = self.tile_clip.map(|(c, _)| out.painter.push_clip(c));
-        let from = (out.painter.quads.len(), out.painter.texts.len());
         // Tiles of a resized bar: their line offsets grow with its font (flyouts keep theirs).
         set_line_scale((cx.size.font / 13.0).max(1.0));
         for &(i, r) in tiles {
             self.tiles[i] = r;
+            let clipped = self.tile_clip.as_ref().filter(|c| c.widgets.contains(&i));
+            let old_clip = clipped.map(|c| out.painter.push_clip(c.rect));
+            let from = (out.painter.quads.len(), out.painter.texts.len());
             let c = cx.cx(&self.data, &self.items[i].instance);
             let mut ui = Ui::new(out.painter, m, &mut self.input, &mut out.acts, &c, 1.0);
+            if let Some(tc) = clipped {
+                // Scrolled-out tiles must not receive clicks, hovers, or wheel events outside their clip window.
+                ui.enabled = ui::inside(tc.rect, ui.input.cursor);
+            }
             ui.id_base = i as u64 * 1_000_003;
             ui.open = open == Some(i);
+            if !self.side && cx.settings.lyrics_placement == "outside" && clipped.is_none_or(|c| {
+                let center = r[0] + r[2] / 2.0;
+                center >= c.rect[0] && center <= c.rect[0] + c.rect[2]
+            }) {
+                ui.dock_lyric = Some(&mut out.lyric);
+            }
             self.inst[i].tile(&mut ui, r, span_on(self.items[i].span, self.side));
             out.moving |= ui.moving;
             self.want_icons.append(&mut ui.icons);
@@ -593,18 +719,18 @@ impl Widgets {
             let wake = ui.wake;
             out.wake_at(wake);
             out.wake_at(self.inst[i].tick(&c, self.open_index() == Some(i)));
+            if let Some(old) = old_clip {
+                out.painter.pop_clip(old);
+            }
+            if let Some(tc) = clipped {
+                out.painter.fade_ends(m, from, tc.rect, tc.fades);
+            }
         }
         set_line_scale(1.0);
-        if let Some(old) = clip {
-            out.painter.pop_clip(old);
-        }
-        if let Some((r, ends)) = self.tile_clip {
-            out.painter.fade_ends(m, from, r, ends);
-        }
         // A click released on another tile that opened nothing: the open flyout closes.
         if toggles.is_empty() {
             if let (Some(o), Some((x, y, _))) = (self.open_index(), self.input.release) {
-                if self.tiles.iter().enumerate().any(|(j, t)| j != o && ui::inside(*t, (x, y))) {
+                if (0..self.tiles.len()).any(|j| j != o && self.tile_hit(j, (x, y))) {
                     self.close();
                 }
             }
@@ -616,10 +742,13 @@ impl Widgets {
             out.acts.extend(acts);
             out.moving = true;
         }
-        self.paint_flyout(out, cx, m, window, dt);
+        let flyout_cx = CxParts { theme: flyout_theme, ..*cx };
+        self.paint_flyout(out, &flyout_cx, m, window, dt);
+        out.wake_at(self.input.acted().then_some(0.0));
     }
 
     fn paint_flyout(&mut self, out: &mut Frame, cx: &CxParts, m: &mut dyn Measure, window: (f32, f32), dt: f32) {
+        self.card = None;
         let Some(f) = &mut self.flyout else { return };
         let i = f.index;
         let rate = if f.closing { FLYOUT_OUT } else { FLYOUT_IN };
@@ -643,9 +772,9 @@ impl Widgets {
             f.slide = None;
         }
         let slide = f.slide;
-        let (old, alpha, closing) = (f.rect, f.alpha, f.closing);
+        let (old, alpha, closing, options) = (f.rect, f.alpha, f.closing, f.options);
         let c = cx.cx(&self.data, &self.items[i].instance);
-        let Some(w) = self.inst[i].flyout_width(&c) else {
+        let Some(w) = (if options { Some(OPTIONS_W) } else { self.inst[i].flyout_width(&c) }) else {
             self.flyout = None;
             return;
         };
@@ -678,7 +807,7 @@ impl Widgets {
                 ui.id_base = i as u64 * 1_000_003 + 500_000;
                 ui.enabled = input_ok;
                 ui.open = true;
-                let h = inst.flyout(&mut ui, content);
+                let h = if options { inst.options(&mut ui, content) } else { inst.flyout(&mut ui, content) };
                 want.append(&mut ui.icons);
                 want_pics.append(&mut ui.pictures);
                 (h, ui.moving, ui.close_flyout, ui.wake)
@@ -733,7 +862,8 @@ impl Widgets {
         }
         // The flyout is drawn over the tiles: it never overlaps them (it opens above the capsule), so the text-after-
         // quads order of the renderer cannot put a tile's label over it.
-        ui::flyout_card(out.painter, cx.theme, card, alpha);
+        ui::flyout_card(out.painter, cx.theme, card, alpha, cx.theme.menu[3].max(0.94), self.glass);
+        self.card = Some((card, alpha));
         out.painter.quads.append(&mut sub.quads);
         out.painter.texts.append(&mut sub.texts);
         if let Some(f) = &mut self.flyout {
@@ -772,6 +902,7 @@ impl Widgets {
 pub struct Frame<'p> {
     pub painter: &'p mut crate::ui::paint::Painter,
     pub acts: Vec<Act>,
+    pub lyric: Option<(f32, String)>,
     pub moving: bool,
     pub wake: Option<f32>,
 }
@@ -821,7 +952,7 @@ mod tests {
         let missing: Vec<&str> = KNOWN.iter().map(|&(id, _)| id).filter(|&id| id != "apps" && make(id).is_none()).collect();
         let allowed: Vec<&str> = if lucent_core::win32::power::has_battery() { Vec::new() } else { vec!["battery"] };
         assert_eq!(missing, allowed, "no native widget for {missing:?}");
-        assert_eq!(KNOWN.len(), 64, "the WebView registry has 55 widgets, plus the native folder, device batteries, Gaming Hub, Games, Notifications, Lucent links, Wi-Fi, Desktop and Antigravity widgets");
+        assert_eq!(KNOWN.len(), 65, "the WebView registry has 55 widgets, plus the native folder, device batteries, Gaming Hub, Games, Notifications, Lucent links, Wi-Fi, Desktop, Antigravity and AI Chat widgets");
     }
 
     #[test]
@@ -855,5 +986,21 @@ mod tests {
         assert_eq!(place_flyout([4.0, 300.0, 36.0, 38.0], 320.0, 100.0, 1920.0, false)[0], EDGE);
         // Wider than the window: pinned to the start edge.
         assert_eq!(place_flyout([4.0, 300.0, 36.0, 38.0], 400.0, 100.0, 300.0, false)[0], EDGE);
+    }
+
+    #[test]
+    fn ensure_widget_open_is_idempotent() {
+        let mut w = Widgets::new(vec![Item { instance: "t1".into(), widget: "hidden-tray".into(), span: Span::Auto }]);
+        assert_eq!(w.open_widget_id(), None);
+        assert_eq!(w.ensure_widget_open("missing").0, false);
+
+        let (found, opened_now, _) = w.ensure_widget_open("hidden-tray");
+        assert!(found && opened_now);
+        assert_eq!(w.open_widget_id(), Some("hidden-tray"));
+
+        // Second call keeps the flyout open instead of toggling it closed.
+        let (found, opened_now, _) = w.ensure_widget_open("hidden-tray");
+        assert!(found && !opened_now);
+        assert_eq!(w.open_widget_id(), Some("hidden-tray"));
     }
 }

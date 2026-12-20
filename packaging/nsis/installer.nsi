@@ -83,6 +83,7 @@ Var DesktopLnk
 !insertmacro MUI_LANGUAGE "Dutch"
 !insertmacro MUI_LANGUAGE "Farsi"
 !insertmacro MUI_LANGUAGE "Polish"
+!insertmacro MUI_LANGUAGE "Hebrew"
 
 Function .onInit
   ${IfNot} ${RunningX64}
@@ -90,7 +91,7 @@ Function .onInit
     MessageBox MB_ICONSTOP "${NAME} needs 64-bit Windows 10 or later." /SD IDOK
     Abort
   ${EndIf}
-  ; The pages follow Windows' display language (one of the 15 above, else English): no language prompt.
+  ; The pages follow Windows' display language (one of the 16 above, else English): no language prompt.
   SetRegView 64
   StrCpy $Relaunch 0
   ${GetParameters} $0
@@ -241,7 +242,12 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\${NAME}.lnk"
   Delete "$DESKTOP\${NAME}.lnk"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "LucentObsidian"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "LucentOptimized"
   DeleteRegKey HKCU "${UNINSTKEY}"
+  ; The name Windows shows on the app's notifications (notify.rs).
+  DeleteRegKey HKCU "Software\Classes\AppUserModelId\com.ayoubyone.lucent-obsidian"
+  ; The graphics card asked for this exe (dxgi_capture.rs).
+  DeleteRegValue HKCU "Software\Microsoft\DirectX\UserGpuPreferences" "$INSTDIR\${BIN}"
 
   ; Settings, widgets and the taskbar state stay unless asked: an uninstall is not a reset. The shared « lucent » folder is the Tauri
   ; Lucent's too, so it is kept while that one is installed.

@@ -8,7 +8,7 @@
 //! * opt-in Alt+Space search hotkey (`searchHotkey`), registered and released on this thread
 //! * the work-area appbars of « Réserver l'espace » (appbar.rs), which need a thread that pumps messages
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use once_cell::sync::OnceCell;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
@@ -19,14 +19,18 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetMessageW,
-    MSG, RegisterClassW, RegisterWindowMessageW, TranslateMessage, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_ENDSESSION, WM_HOTKEY, WM_QUERYENDSESSION, WNDCLASSW,
-    WM_CLOSE, WS_EX_TOOLWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT, WS_POPUP, LWA_ALPHA,
-    SetLayeredWindowAttributes, ShowWindow, SW_SHOWNOACTIVATE, DestroyWindow, PostThreadMessageW, WM_QUIT, WM_DEVICECHANGE,
-    DEVICE_NOTIFY_WINDOW_HANDLE, PBT_POWERSETTINGCHANGE, WM_POWERBROADCAST, PostMessageW, SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_APP,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, EVENT_OBJECT_LOCATIONCHANGE,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
+    EVENT_SYSTEM_MOVESIZEEND, GetForegroundWindow, GetMessageW, IsZoomed, MSG, RegisterClassW,
+    RegisterWindowMessageW, TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    WM_ENDSESSION, WM_HOTKEY, WM_QUERYENDSESSION, WNDCLASSW, WM_CLOSE, WS_EX_TOOLWINDOW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT, WS_POPUP, LWA_ALPHA,
+    SetLayeredWindowAttributes, ShowWindow, SW_SHOWNOACTIVATE, DestroyWindow, PostThreadMessageW,
+    WM_QUIT, WM_DEVICECHANGE, DEVICE_NOTIFY_WINDOW_HANDLE, PBT_POWERSETTINGCHANGE,
+    WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, PostMessageW, SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_APP,
 };
 use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification};
 use windows::Win32::System::Power::{POWERBROADCAST_SETTING, RegisterPowerSettingNotification, UnregisterPowerSettingNotification};
 
 use super::brightness;
@@ -53,11 +57,15 @@ pub enum SentinelEvent {
     /// WM_CLOSE (e.g. a graceful `taskkill`): restore and quit the whole app.
     CloseRequested,
     TaskbarRecreated,
+    /// The session moved to a Remote Desktop screen, or back to this PC.
+    SessionReturned,
     /// A volume arrived or left (WM_DEVICECHANGE): the USB widget re-lists its drives.
     DevicesChanged,
     /// The laptop panel's brightness changed outside Lucent (Fn keys, Windows' slider), in percent.
     BrightnessChanged(u32),
     ForegroundChanged(isize),
+    /// The foreground window maximized, unmaximized, minimized, or finished moving/resizing.
+    WindowStateChanged,
     /// Alt+Space (`searchHotkey`): open Lucent search.
     SearchHotkey,
     /// Ctrl+Alt+Shift+B: snapshot Lucent's state, then open the bug report.
@@ -182,6 +190,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             LRESULT(1)
         }
+        // Console connect (1) and remote connect (3): the watcher already follows the screens themselves.
+        WM_WTSSESSION_CHANGE if matches!(wparam.0, 1 | 3) => {
+            dispatch(SentinelEvent::SessionReturned);
+            LRESULT(0)
+        }
         WM_CLOSE => {
             taskbar::restore();
             dispatch(SentinelEvent::CloseRequested);
@@ -214,6 +227,42 @@ unsafe extern "system" fn foreground_hook(
     }
 }
 
+/// Wakes the dock watcher right away on maximize / restore / minimize / snap without polling lag.
+unsafe extern "system" fn window_state_hook(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _thread: u32,
+    time: u32,
+) {
+    static LAST_HWND: AtomicIsize = AtomicIsize::new(0);
+    static LAST_ZOOMED: AtomicBool = AtomicBool::new(false);
+    static LAST_POKE_MS: AtomicU64 = AtomicU64::new(0);
+
+    if id_object != 0 || id_child != 0 || hwnd.is_invalid() {
+        return;
+    }
+    if event == EVENT_OBJECT_LOCATIONCHANGE {
+        if hwnd != unsafe { GetForegroundWindow() } {
+            return;
+        }
+        let raw = hwnd.0 as isize;
+        let zoomed = unsafe { IsZoomed(hwnd).as_bool() };
+        let prev_hwnd = LAST_HWND.swap(raw, Ordering::Relaxed);
+        let prev_zoomed = LAST_ZOOMED.swap(zoomed, Ordering::Relaxed);
+        let state_flipped = prev_hwnd != raw || prev_zoomed != zoomed;
+        let now_ms = u64::from(time);
+        let prev_ms = LAST_POKE_MS.load(Ordering::Relaxed);
+        if !state_flipped && now_ms.wrapping_sub(prev_ms) < 50 {
+            return;
+        }
+        LAST_POKE_MS.store(now_ms, Ordering::Relaxed);
+    }
+    dispatch(SentinelEvent::WindowStateChanged);
+}
+
 /// End the sentinel's message loop (app exit). Restoration never depends on it: every exit path
 /// restores the taskbar itself.
 pub fn stop() {
@@ -229,7 +278,7 @@ pub fn stop() {
 /// logged and the rest of the sentinel (session-end + Explorer restart handling) still runs.
 pub fn start(callback: Callback) {
     let _ = CALLBACK.set(callback);
-    std::thread::Builder::new()
+    if let Err(err) = std::thread::Builder::new()
         .name("lucent-sentinel".into())
         .spawn(|| unsafe {
             let instance = GetModuleHandleW(None).unwrap_or_default();
@@ -269,6 +318,8 @@ pub fn start(callback: Callback) {
             };
 
             let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
+            // Remote Desktop: without it a dock that lost its band while the session was away stays off.
+            let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
             if let Err(err) = RegisterHotKey(
@@ -286,15 +337,44 @@ pub fn start(callback: Callback) {
 
             // Out of context: Windows posts the event to this thread's queue, nothing is loaded
             // into other processes.
-            let hook = SetWinEventHook(
-                EVENT_SYSTEM_FOREGROUND,
-                EVENT_SYSTEM_FOREGROUND,
-                None,
-                Some(foreground_hook),
-                0,
-                0,
-                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-            );
+            let hooks = [
+                SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND,
+                    EVENT_SYSTEM_FOREGROUND,
+                    None,
+                    Some(foreground_hook),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                ),
+                SetWinEventHook(
+                    EVENT_SYSTEM_MOVESIZEEND,
+                    EVENT_SYSTEM_MOVESIZEEND,
+                    None,
+                    Some(window_state_hook),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                ),
+                SetWinEventHook(
+                    EVENT_SYSTEM_MINIMIZESTART,
+                    EVENT_SYSTEM_MINIMIZEEND,
+                    None,
+                    Some(window_state_hook),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                ),
+                SetWinEventHook(
+                    EVENT_OBJECT_LOCATIONCHANGE,
+                    EVENT_OBJECT_LOCATIONCHANGE,
+                    None,
+                    Some(window_state_hook),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                ),
+            ];
             THREAD_ID.store(GetCurrentThreadId(), Ordering::SeqCst);
             HWND_SENTINEL.store(hwnd.0 as isize, Ordering::SeqCst);
             // Whatever was asked before this thread ran: Alt+Space and the reserved bands.
@@ -312,14 +392,19 @@ pub fn start(callback: Callback) {
             if let Some(note) = brightness_note {
                 let _ = UnregisterPowerSettingNotification(note);
             }
-            if !hook.is_invalid() {
-                let _ = UnhookWinEvent(hook);
+            for hook in hooks {
+                if !hook.is_invalid() {
+                    let _ = UnhookWinEvent(hook);
+                }
             }
             HWND_SENTINEL.store(0, Ordering::SeqCst);
+            let _ = WTSUnRegisterSessionNotification(hwnd);
             let _ = UnregisterHotKey(Some(hwnd), HOTKEY_RESTORE_ID);
             let _ = UnregisterHotKey(Some(hwnd), HOTKEY_SEARCH_ID);
             let _ = UnregisterHotKey(Some(hwnd), HOTKEY_REPORT_ID);
             let _ = DestroyWindow(hwnd);
         })
-        .expect("spawn sentinel thread");
+    {
+        super::exit_log(&format!("[lucent] spawn sentinel thread failed: {err}"));
+    }
 }
