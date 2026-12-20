@@ -40,6 +40,7 @@ For custom CSS and recipe import and export, see [Lucent 2.1.6](https://github.c
 - **Ctrl + Alt + Shift + R** gives the Windows taskbar back at any time.
 - Updates: the app checks this repository's releases and installs one only when you ask for it. Each update is checked against a SHA-256 hash and a signature before it runs.
 - No telemetry. Your data stays in `%APPDATA%\lucent-obsidian`.
+- A Start menu tile that opens a website gets that site's own icon: Lucent asks the site for it (and whatever address the site keeps its icon at), never a favicon service, and keeps a copy.
 - Lyrics are off by default: turning them on sends the title of the song that plays to [lrclib.net](https://lrclib.net).
 - 17 languages, Arabic, Persian and Hebrew right to left.
 

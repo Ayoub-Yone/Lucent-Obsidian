@@ -1,15 +1,18 @@
 //! Start menu (SystemMenu.tsx), drawn natively over the Start button. Top to bottom: a search pill, a 6 x 3 grid
 //! (the dock pins, or the search results) or the A to Z « All apps » list, then the
-//! Tauri menu's option rows (glassy switches) and its footer band: account, Lucent settings, power (Restart / Shut down
+//! quick tiles (Wi-Fi, Bluetooth and three switches the user picks) and its footer band: account, Lucent settings, power (Restart / Shut down
 //! ask once more).
 //!
 //! The open menu takes the keyboard: typing searches, arrows move through the grid, Enter launches, Esc steps back
 //! (pin bar, power confirmation, query) and then closes. A right-click on an app puts a Pin / Unpin bar in place of
 //! the section header (the renderer draws texts after quads, so a popover over the grid would let labels through).
 
+use std::collections::HashSet;
 use std::time::Instant;
 
 use lucent_core::i18n::{self, Dock, Text, tr};
+use lucent_core::providers::site_icon;
+use lucent_core::storage::settings::custom_start_tile;
 use lucent_core::win32::power::PowerAction;
 use serde_json::Value;
 
@@ -258,6 +261,12 @@ impl LetterWater {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Adding {
+    App,
+    Site,
+}
+
 #[derive(Default)]
 struct StartMenu {
     groups: Vec<Group>,
@@ -317,6 +326,20 @@ struct StartMenu {
     held: [Option<(bool, Instant)>; 2],
     /// The Wi-Fi (0) or Bluetooth (1) list open under the radio pills.
     radio_list: Option<usize>,
+    /// Quick tiles being edited, and the slot whose picker covers the app grid.
+    editing: bool,
+    picking: Option<usize>,
+    /// Inside the picker: choosing an app (the search box filters them) or typing a web address.
+    adding: Option<Adding>,
+    site: String,
+    site_caret: Caret,
+    site_bad: bool,
+    /// « Reset layout » was clicked once: the next click does it.
+    reset_armed: bool,
+    /// Edit mode: the tile (false) or footer icon (true) being dragged.
+    moving_item: Option<(bool, &'static str)>,
+    /// Website tiles whose icon was already asked for: once per run, so an offline or iconless site is left alone.
+    icons_asked: HashSet<String>,
 }
 
 fn pins(cx: &Cx) -> Vec<App> {
@@ -566,6 +589,38 @@ impl StartMenu {
     fn keys(&mut self, ui: &mut Ui) {
         let cx = ui.cx;
         for k in ui.keys() {
+            // Esc leaves the tile picker, then Edit mode.
+            // Choosing an app or a web address: Esc goes back to the picker.
+            if let Some(adding) = self.adding {
+                if matches!(k, KeyIn::Escape) {
+                    self.adding = None;
+                    self.query.clear();
+                    continue;
+                }
+                if adding == Adding::Site {
+                    match k {
+                        KeyIn::Enter => self.add_site(ui),
+                        _ => {
+                            self.site_bad = false;
+                            self.site_caret.key(&mut self.site, &k);
+                        }
+                    }
+                    continue;
+                }
+                // Enter must not launch the search behind the app list.
+                if matches!(k, KeyIn::Enter) {
+                    continue;
+                }
+            }
+            if matches!(k, KeyIn::Escape) && self.radio_list.take().is_some() {
+                continue;
+            }
+            if matches!(k, KeyIn::Escape) && (self.picking.is_some() || self.editing) {
+                if self.picking.take().is_none() {
+                    self.editing = false;
+                }
+                continue;
+            }
             // Renaming a profile: the keys edit its name; Enter keeps it, Esc drops it.
             if let Some((old, name)) = self.profile_renaming.as_mut() {
                 match k {
@@ -1446,13 +1501,327 @@ impl StartMenu {
     /// The bottom bar: round quick actions (Wi-Fi, Bluetooth, folders, Windows settings) at the start, Lucent settings
     /// and power at the end. A left click on a radio switches it, a right click lists its networks / devices above.
     /// Power: its row of actions (or the Restart / Shut down confirmation) opens above the bar.
+    /// Wi-Fi (0) or Bluetooth (1). A wide tile shows the state under the name.
+    fn radio_tile(&mut self, ui: &mut Ui, b: [f32; 4], i: usize, network: &str, wide: bool) {
+        let cx = ui.cx;
+        let link = i == 0 && network == "ethernet";
+        let on = self.radio(cx, i);
+        let on_off = |on: Option<bool>| cx.t(match on { None => "sysmenu.unavailable", Some(true) => "sysmenu.on", Some(false) => "sysmenu.off" });
+        let (g, key, status) = if link {
+            (glyph::ETHERNET, "sysmenu.ethernet", cx.t("sysmenu.connected"))
+        } else if i == 0 {
+            (glyph::WIFI, "sysmenu.wifi", if on == Some(true) && network == "wifi" { cx.t("sysmenu.connected") } else { on_off(on) })
+        } else {
+            (glyph::BLUETOOTH, "sysmenu.bluetooth", on_off(on))
+        };
+        let cy = b[1] + b[3] / 2.0;
+        tile_face(ui, b, g, !link && on == Some(true));
+        let tw = b[2] - 52.0 - 40.0;
+        if wide {
+            ui.label(cx.t(key), 12.5, 600, ui.at(b, 52.0, tw), tw, cy - crate::widgets::ls(8.0), Align::Start, cx.theme.text);
+            ui.label(status, 11.0, 400, ui.at(b, 52.0, tw), tw, cy + crate::widgets::ls(9.0), Align::Start, cx.theme.muted);
+        } else {
+            ui.label(cx.t(key), 12.0, 500, ui.at(b, 52.0, tw), tw, cy, Align::Start, cx.theme.text);
+        }
+        if self.editing {
+            return;
+        }
+        // No radio of this kind: no list to open.
+        if on.is_some() {
+            let m = [ui.at(b, b[2] - 36.0, 32.0), cy - 18.0, 32.0, 36.0];
+            let chevron = if cx.rtl { glyph::CHEVRON_LEFT } else { glyph::CHEVRON_RIGHT };
+            if ui.icon_button(m, chevron, 11.0, cx.theme.muted, None) || ui.clicked_with(b, Button::Right) {
+                self.radio_list = if self.radio_list == Some(i) { None } else { Some(i) };
+                return;
+            }
+        }
+        if ui.clicked(b) {
+            if link {
+                ui.act(Act::Open("ms-settings:network-ethernet".into()));
+                ui.close_flyout = true;
+            } else if let Some(v) = on {
+                self.held[i] = Some((!v, Instant::now()));
+                ui.act(Act::Radio(RADIOS[i], !v));
+            }
+        }
+    }
+
+    /// The chosen switch in `slot`, or « + Add » when it is empty.
+    fn switch_tile(&mut self, ui: &mut Ui, b: [f32; 4], slot: usize) {
+        let cx = ui.cx;
+        let st = &cx.settings;
+        let id = st.start_tile(slot);
+        let w = b[2];
+        let cy = b[1] + b[3] / 2.0;
+        if id.is_empty() {
+            // An empty slot keeps its place, so the other tiles never jump.
+            let fill = if ui.hovered(b) { cx.theme.card_hover } else { [0.0; 4] };
+            ui.quad(lucent_render::Quad::new(b[0], b[1], b[2], b[3], fill).radius(cx.card_radius.min(12.0)).border(1.0, cx.theme.border));
+            let label = cx.t("sysmenu.addTile");
+            let tw = ui.measure(label, 12.0, 500).min(w - 44.0);
+            let x = b[0] + (w - tw - 22.0) / 2.0;
+            let (gx, lx) = if cx.rtl { (x + tw + 16.0, x) } else { (x + 6.0, x + 22.0) };
+            ui.glyph(glyph::ADD, 12.0, gx, cy, cx.theme.muted);
+            ui.label(label, 12.0, 500, lx, tw, cy, Align::Start, cx.theme.muted);
+            if ui.clicked(b) || ui.clicked_with(b, Button::Right) {
+                self.picking = Some(slot);
+            }
+            return;
+        }
+        let custom = custom_start_tile(&id);
+        let (g, key) = start_tile(&id);
+        let picture = tile_picture_key(&id);
+        // A website's icon replaces the globe once it is loaded.
+        let g = match custom {
+            Some(("url", ..)) if picture.as_deref().is_some_and(|k| cx.icons.peek(k).is_some()) => ' ',
+            Some(_) => tile_glyph(&id),
+            None => g,
+        };
+        if let Some(("url", url, _)) = custom {
+            if picture.is_none() && self.icons_asked.insert(url.to_string()) {
+                ui.act(Act::SiteIcon(url.to_string()));
+            }
+        }
+        let (flag, on) = match id.as_str() {
+            "clear" => ("clear", st.clear_mode),
+            "ambiance" => ("ambiance", st.music_ambiance),
+            "bulge" => ("bulge", st.glass_bulge),
+            "capture" => ("capture", st.capture_visible),
+            "autohide" => ("autohide", st.auto_hide_dock),
+            "eco" => ("eco", st.eco_mode),
+            _ => ("dnd", st.do_not_disturb),
+        };
+        // The remove badge is read before the tile under it.
+        let badge = [ui.at(b, w - 26.0, 22.0), b[1] + 4.0, 22.0, 22.0];
+        let remove = self.editing && ui.clicked(badge);
+        tile_face(ui, b, g, custom.is_none() && on && !self.editing);
+        if let Some(key) = &picture {
+            let at = [ui.at(b, 16.0, 20.0), cy - 10.0, 20.0, 20.0];
+            if matches!(custom, Some(("app", ..))) {
+                ui.app_icon(key, at);
+            } else {
+                // No placeholder: the globe shows until the icon is in.
+                ui.loaded_icon(key, at);
+            }
+        }
+        let tw = w - 60.0 - if self.editing { 20.0 } else { 0.0 };
+        let label = custom.map_or_else(|| cx.t(key), |(_, _, name)| name);
+        if ui.measure(label, 12.0, 500) <= tw {
+            ui.label(label, 12.0, 500, ui.at(b, 52.0, tw), tw, cy, Align::Start, cx.theme.text);
+        } else {
+            ui.wrapped(label, 12.0, 500, ui.at(b, 52.0, tw), tw, cy - 15.0, 15.0, cx.theme.text);
+        }
+        if self.editing {
+            ui.icon_button(badge, glyph::CLOSE, 9.0, cx.theme.text, Some(cx.theme.track));
+        }
+        if remove {
+            ui.act(Act::StartTile(slot, String::new()));
+        } else if ui.clicked_with(b, Button::Right) || (self.editing && ui.clicked(b) && !dragged(ui)) {
+            self.picking = Some(slot);
+        } else if ui.clicked(b) {
+            if let Some((kind, target, _)) = custom {
+                ui.act(if kind == "app" { Act::Launch(target.to_string()) } else { Act::Open(target.to_string()) });
+                ui.close_flyout = true;
+            } else if flag == "dnd" {
+                ui.act(Act::Dnd(!on));
+            } else {
+                ui.act(Act::Flag(flag, !on));
+            }
+        }
+    }
+
+    /// Edit mode dragging within one group: the pressed item follows the pointer, and letting go over another one of
+    /// the group swaps the two.
+    fn drag_swap(&mut self, ui: &mut Ui, footer: bool, rects: &[(&'static str, [f32; 4])], ghost: impl Fn(&mut Ui, &'static str, [f32; 2])) {
+        if let Some((x, y, Button::Left)) = ui.input.press {
+            if let Some((id, _)) = rects.iter().find(|(_, b)| inside(*b, (x, y))) {
+                self.moving_item = Some((footer, *id));
+            }
+        }
+        let Some((group, id)) = self.moving_item else { return };
+        if group != footer {
+            return;
+        }
+        let over = rects.iter().find(|(other, b)| *other != id && inside(*b, ui.input.cursor));
+        if ui.input.down {
+            if dragged(ui) {
+                if let Some((_, b)) = over {
+                    ui.quad(lucent_render::Quad::new(b[0], b[1], b[2], b[3], [0.0; 4]).radius(10.0).border(2.0, ui.cx.theme.accent));
+                }
+                ghost(ui, id, [ui.input.cursor.0, ui.input.cursor.1]);
+            }
+            ui.moving = true;
+            return;
+        }
+        if let (true, Some(&(other, _))) = (dragged(ui), over) {
+            ui.act(Act::StartSwap(footer, id, other));
+        }
+        self.moving_item = None;
+    }
+
+    /// The tile picker, in place of the app grid: every switch as a tile, the hovered one explained underneath.
+    fn picker(&mut self, ui: &mut Ui, r: [f32; 4], y: f32, slot: usize) {
+        let cx = ui.cx;
+        match self.adding {
+            Some(Adding::App) => return self.app_choices(ui, r, y, slot),
+            Some(Adding::Site) => return self.site_field(ui, r, y),
+            None => {}
+        }
+        let current = cx.settings.start_tile(slot);
+        ui.label(cx.t("sysmenu.chooseTile"), 13.0, 600, ui.at(r, 8.0, r[2] / 2.0), r[2] / 2.0, y + 14.0, Align::Start, cx.theme.text);
+        if ui.icon_button([ui.at(r, r[2] - 28.0, 28.0), y, 28.0, 28.0], glyph::CLOSE, 10.0, cx.theme.muted, None) {
+            self.picking = None;
+        }
+        if !current.is_empty() {
+            let end = if cx.rtl { r[0] + 36.0 } else { r[0] + r[2] - 36.0 };
+            let (b, remove) = ui.pill_button(end, y + 14.0, cx.t("sysmenu.removeTile"), 12.0, !cx.rtl);
+            ui.quad(lucent_render::Quad::new(b[0], b[1], b[2], b[3], [0.0; 4]).radius(6.0).border(1.0, cx.theme.border));
+            if remove {
+                ui.act(Act::StartTile(slot, String::new()));
+                self.picking = None;
+            }
+        }
+        let used: Vec<String> = (0..3).map(|i| cx.settings.start_tile(i)).collect();
+        let w = (r[2] - 12.0) / 3.0;
+        let top = y + 40.0;
+        let mut hint = None;
+        for (i, id) in lucent_core::storage::settings::START_TILES.into_iter().enumerate() {
+            let (g, key) = start_tile(id);
+            let b = [ui.at(r, (i % 3) as f32 * (w + 6.0), w), top + (i / 3) as f32 * (TILE_H + 6.0), w, TILE_H];
+            let cy = b[1] + TILE_H / 2.0;
+            if ui.hovered(b) {
+                hint = Some(start_tile_hint(id));
+            }
+            let here = current == id;
+            let added = !here && used.iter().any(|u| u == id);
+            let alpha = ui.alpha;
+            if added {
+                ui.alpha = alpha * 0.55;
+            }
+            tile_face(ui, b, g, here);
+            let tw = w - 60.0;
+            if added {
+                ui.label(cx.t(key), 12.0, 500, ui.at(b, 52.0, tw), tw, cy - crate::widgets::ls(8.0), Align::Start, cx.theme.text);
+                ui.label(cx.t("sysmenu.added"), 11.0, 400, ui.at(b, 52.0, tw), tw, cy + crate::widgets::ls(9.0), Align::Start, cx.theme.muted);
+            } else if ui.measure(cx.t(key), 12.0, 500) <= tw {
+                ui.label(cx.t(key), 12.0, 500, ui.at(b, 52.0, tw), tw, cy, Align::Start, cx.theme.text);
+            } else {
+                ui.wrapped(cx.t(key), 12.0, 500, ui.at(b, 52.0, tw), tw, cy - 15.0, 15.0, cx.theme.text);
+            }
+            ui.alpha = alpha;
+            if ui.clicked(b) {
+                ui.act(Act::StartTile(slot, id.to_string()));
+                self.picking = None;
+            }
+        }
+        // Under the switches: tiles that open something.
+        let row = top + 3.0 * (TILE_H + 6.0);
+        for (i, (g, key)) in [('\u{E71D}', "sysmenu.openApp"), (glyph::FOLDER, "sysmenu.openFolder"), (glyph::GLOBE, "sysmenu.openSite")].into_iter().enumerate() {
+            let b = [ui.at(r, i as f32 * (w + 6.0), w), row, w, TILE_H];
+            let cy = b[1] + TILE_H / 2.0;
+            tile_face(ui, b, g, false);
+            let tw = w - 60.0;
+            if ui.measure(cx.t(key), 12.0, 500) <= tw {
+                ui.label(cx.t(key), 12.0, 500, ui.at(b, 52.0, tw), tw, cy, Align::Start, cx.theme.text);
+            } else {
+                ui.wrapped(cx.t(key), 12.0, 500, ui.at(b, 52.0, tw), tw, cy - 15.0, 15.0, cx.theme.text);
+            }
+            if ui.clicked(b) {
+                match i {
+                    0 => self.adding = Some(Adding::App),
+                    1 => {
+                        ui.act(Act::PickStartFolder(slot, cx.t("sysmenu.openFolder").to_string()));
+                        self.picking = None;
+                        ui.close_flyout = true;
+                    }
+                    _ => {
+                        self.adding = Some(Adding::Site);
+                        self.site.clear();
+                        self.site_caret = Caret::default();
+                        self.site_bad = false;
+                    }
+                }
+            }
+        }
+        if let Some(key) = hint {
+            ui.wrapped(cx.t(key), 12.0, 400, r[0] + 8.0, r[2] - 16.0, row + TILE_H + 8.0, 16.0, cx.theme.muted);
+        }
+    }
+
+    /// The picker's title with a × back to the tile choices.
+    fn sub_header(&mut self, ui: &mut Ui, r: [f32; 4], y: f32, key: &'static str) {
+        let cx = ui.cx;
+        ui.label(cx.t(key), 13.0, 600, ui.at(r, 8.0, r[2] / 2.0), r[2] / 2.0, y + 14.0, Align::Start, cx.theme.text);
+        if ui.icon_button([ui.at(r, r[2] - 28.0, 28.0), y, 28.0, 28.0], glyph::CLOSE, 10.0, cx.theme.muted, None) {
+            self.adding = None;
+            self.query.clear();
+        }
+    }
+
+    /// Every installed app, narrowed by the search box; a click makes it the tile.
+    fn app_choices(&mut self, ui: &mut Ui, r: [f32; 4], y: f32, slot: usize) {
+        use lucent_core::win32::app_search::fold;
+        let cx = ui.cx;
+        self.sub_header(ui, r, y, "sysmenu.openApp");
+        let want = fold(self.query.trim());
+        let apps: Vec<App> = cx.data.get("apps:all").as_array().into_iter().flatten().map(hit).filter(|a| fold(&a.name).contains(&want)).collect();
+        let top = y + 34.0;
+        let height = ROWS as f32 * CELL_H;
+        if apps.is_empty() {
+            let key = if cx.data.get("apps:all").is_array() { "search.noResults" } else { "common.loading" };
+            ui.label(cx.t(key), 12.0, 400, r[0], r[2], top + 40.0, Align::Center, cx.theme.muted);
+            return;
+        }
+        ui.scroll(2, [r[0], top, r[2], height], apps.len() as f32 * LIST_ROW, |ui, off| {
+            for (k, app) in apps.iter().enumerate() {
+                let ry = top + k as f32 * LIST_ROW - off;
+                // Only what shows: hundreds of apps would otherwise load their icons at once.
+                if ry + LIST_ROW < top || ry > top + height {
+                    continue;
+                }
+                let row = [r[0], ry, r[2], LIST_ROW - 2.0];
+                if ui.row(row) {
+                    ui.act(Act::StartTile(slot, format!("app\t{}\t{}", app.target, app.name)));
+                    self.picking = None;
+                    self.adding = None;
+                    self.query.clear();
+                }
+                ui.app_icon(&app.icon, [ui.at(row, 8.0, 22.0), ry + 6.0, 22.0, 22.0]);
+                let tw = row[2] - 48.0;
+                ui.label(&app.name, 12.5, 500, ui.at(row, 40.0, tw), tw, ry + 17.0, Align::Start, cx.theme.text);
+            }
+        });
+    }
+
+    fn site_field(&mut self, ui: &mut Ui, r: [f32; 4], y: f32) {
+        let cx = ui.cx;
+        self.sub_header(ui, r, y, "sysmenu.openSite");
+        let f = [r[0] + 6.0, y + 44.0, r[2] - 96.0, 32.0];
+        let x = ui.at(r, 6.0, f[2]);
+        ui.quad(lucent_render::Quad::new(x, f[1], f[2], f[3], cx.theme.track).radius(8.0).border(1.0, if self.site_bad { with_alpha(RED, 0.9) } else { with_alpha(cx.theme.accent, 0.7) }));
+        ui.edit_line([x + 8.0, f[1], f[2] - 16.0, f[3]], &self.site, "example.com", Some(&mut self.site_caret), 13.0);
+        let end = if cx.rtl { r[0] + 6.0 } else { r[0] + r[2] - 6.0 };
+        if ui.pill_button(end, f[1] + 16.0, cx.t("sysmenu.addTile"), 12.0, !cx.rtl).1 {
+            self.add_site(ui);
+        }
+        if self.site_bad {
+            ui.wrapped(cx.t("sysmenu.siteHint"), 12.0, 400, r[0] + 8.0, r[2] - 16.0, f[1] + 42.0, 16.0, RED);
+        }
+    }
+
+    fn add_site(&mut self, ui: &mut Ui) {
+        let (Some(slot), Some((url, name))) = (self.picking, web_address(&self.site)) else {
+            self.site_bad = true;
+            return;
+        };
+        ui.act(Act::StartTile(slot, format!("url\t{url}\t{name}")));
+        self.picking = None;
+        self.adding = None;
+    }
+
     fn footer(&mut self, ui: &mut Ui, r: [f32; 4], mut y: f32) -> f32 {
         let cx = ui.cx;
         let top = y;
-        if let Some(i) = self.radio_list {
-            let on = self.radio(cx, i);
-            y = super::system::radio_list(ui, r, y, i, on) + 8.0;
-        }
         if let Some(a) = self.armed {
             let (_, label, _) = POWER.iter().find(|p| p.0 == a).copied().unwrap_or(POWER[3]);
             let ask = cx.t(if a == PowerAction::Restart { "sysmenu.confirmRestart" } else { "sysmenu.confirmShutdown" });
@@ -1495,65 +1864,49 @@ impl StartMenu {
         if self.profiles_open {
             y = self.profiles_row(ui, r, y);
         }
-        // The options: two columns of rows like the Tauri menu, a glassy switch (or a chevron) at the end of each.
-        let ethernet = cx.data.sample().is_some_and(|s| text(s, "networkType") == "ethernet");
-        let st = &cx.settings;
-        let opts: [(char, &str, Opt); 8] = [
-            (if ethernet { glyph::ETHERNET } else { glyph::WIFI }, if ethernet { "sysmenu.ethernet" } else { "sysmenu.wifi" }, if ethernet { Opt::Link("ms-settings:network-ethernet") } else { Opt::Radio(0) }),
-            (glyph::BLUETOOTH, "sysmenu.bluetooth", Opt::Radio(1)),
-            (glyph::SUN, "sysmenu.clear", Opt::Flag("clear", st.clear_mode)),
-            (glyph::MUSIC, "sysmenu.ambiance", Opt::Flag("ambiance", st.music_ambiance)),
-            (glyph::BELL_OFF, "sysmenu.dnd", Opt::Flag("dnd", st.do_not_disturb)),
-            ('', "sysmenu.bulge", Opt::Flag("bulge", st.glass_bulge)),
-            ('', "sysmenu.captureVisible", Opt::Flag("capture", st.capture_visible)),
-            (glyph::SETTINGS, "sysmenu.windowsSettings", Opt::Link("ms-settings:")),
-        ];
-        let w = (r[2] - 6.0) / 2.0;
-        for (k, (g, key, opt)) in opts.into_iter().enumerate() {
-            let b = [ui.at(r, (k % 2) as f32 * (w + 6.0), w), y + (k / 2) as f32 * (OPT_H + 6.0), w, OPT_H];
-            let cy = b[1] + OPT_H / 2.0;
-            let on = match opt {
-                Opt::Radio(i) => self.radio(cx, i) == Some(true),
-                Opt::Flag(_, v) => v,
-                Opt::Link(_) => false,
-            };
-            let fill = if ui.hovered(b) { cx.theme.card_hover } else { cx.theme.card };
-            ui.quad(lucent_render::Quad::new(b[0], b[1], b[2], b[3], fill).radius(cx.card_radius.min(12.0)).border(1.0, cx.theme.border));
-            ui.glyph(g, 14.0, ui.at(b, 12.0, 16.0) + 8.0, cy, if on { cx.theme.accent } else { cx.theme.muted });
-            let more = matches!(opt, Opt::Radio(_));
-            let tw = w - 40.0 - 48.0 - if more { 26.0 } else { 0.0 };
-            ui.label(cx.t(key), 12.0, 500, ui.at(b, 36.0, tw), tw, cy, Align::Start, cx.theme.text);
-            let end = ui.at(b, w - 48.0, 36.0);
-            let mut hit = false;
-            match opt {
-                Opt::Link(_) => ui.glyph(if cx.rtl { glyph::CHEVRON_LEFT } else { glyph::CHEVRON_RIGHT }, 11.0, end + 26.0, cy, cx.theme.muted),
-                _ => hit = ui.glass_toggle(end, cy, on),
-            }
-            if let Opt::Radio(i) = opt {
-                let m = [ui.at(b, w - 48.0 - 28.0, 24.0), cy - crate::widgets::ls(12.0), 24.0, 24.0];
-                if ui.icon_button(m, '', 12.0, cx.theme.muted, None) || ui.clicked_with(b, Button::Right) {
-                    self.radio_list = if self.radio_list == Some(i) { None } else { Some(i) };
-                    continue;
-                }
-            }
-            if hit || ui.clicked(b) {
-                match opt {
-                    Opt::Radio(i) => {
-                        if let Some(v) = self.radio(cx, i) {
-                            self.held[i] = Some((!v, Instant::now()));
-                            ui.act(Act::Radio(RADIOS[i], !v));
-                        }
-                    }
-                    Opt::Flag("dnd", v) => ui.act(Act::Dnd(!v)),
-                    Opt::Flag(n, v) => ui.act(Act::Flag(n, !v)),
-                    Opt::Link(t) => {
-                        ui.act(Act::Open(t.into()));
-                        ui.close_flyout = true;
-                    }
-                }
+        // Quick tiles: two wide places over three small ones, filled in the saved order (`start_layout`). In Edit mode
+        // they are dragged onto each other to trade places.
+        let network = cx.data.sample().map(|s| text(s, "networkType").to_string()).unwrap_or_default();
+        let layout = cx.settings.start_layout_ids();
+        let (wide_w, small_w) = ((r[2] - 6.0) / 2.0, (r[2] - 12.0) / 3.0);
+        let rects: Vec<(&'static str, [f32; 4])> = layout
+            .iter()
+            .enumerate()
+            .map(|(pos, &item)| {
+                let b = if pos < 2 {
+                    [ui.at(r, pos as f32 * (wide_w + 6.0), wide_w), y, wide_w, TILE_H]
+                } else {
+                    [ui.at(r, (pos - 2) as f32 * (small_w + 6.0), small_w), y + TILE_H + 6.0, small_w, TILE_H]
+                };
+                (item, b)
+            })
+            .collect();
+        for (pos, &(item, b)) in rects.iter().enumerate() {
+            match item {
+                "wifi" => self.radio_tile(ui, b, 0, &network, pos < 2),
+                "bluetooth" => self.radio_tile(ui, b, 1, &network, pos < 2),
+                _ => self.switch_tile(ui, b, item.as_bytes()[4] as usize - b'0' as usize),
             }
         }
-        y += 4.0 * (OPT_H + 6.0) + 8.0;
+        if self.editing {
+            self.drag_swap(ui, false, &rects, |ui, item, at| {
+                let id = match item {
+                    "wifi" | "bluetooth" => String::new(),
+                    _ => ui.cx.settings.start_tile(item.as_bytes()[4] as usize - b'0' as usize),
+                };
+                ui.quad(lucent_render::Quad::new(at[0] - 18.0, at[1] - 18.0, 36.0, 36.0, ui.cx.theme.accent).radius(18.0));
+                if tile_picture_key(&id).is_some_and(|k| ui.loaded_icon(&k, [at[0] - 10.0, at[1] - 10.0, 20.0, 20.0])) {
+                    return;
+                }
+                let g = match item {
+                    "wifi" => glyph::WIFI,
+                    "bluetooth" => glyph::BLUETOOTH,
+                    _ => tile_glyph(&id),
+                };
+                ui.glyph(g, 15.0, at[0], at[1], [1.0; 4]);
+            });
+        }
+        y += 2.0 * (TILE_H + 6.0) + 8.0;
         // The footer band: the account at the start, Lucent settings and power at the end.
         let h = 52.0;
         let band = [r[0] - 12.0, y, r[2] + 24.0, h];
@@ -1572,28 +1925,104 @@ impl StartMenu {
         ui.quad(lucent_render::Quad::new(ax, cy - crate::widgets::ls(14.0), 28.0, 28.0, cx.theme.track).radius(14.0));
         ui.glyph('', 13.0, ax + 14.0, cy, cx.theme.text);
         ui.label(&user, 13.0, 500, ui.at(acc, 42.0, aw - 48.0), aw - 48.0, cy, Align::Start, cx.theme.text);
-        let p = [ui.at(r, r[2] - QUICK, QUICK), cy - QUICK / 2.0, QUICK, QUICK];
-        let lit = (self.power_open || self.armed.is_some()).then_some(cx.theme.card_hover);
-        if ui.icon_button(p, glyph::POWER, 15.0, cx.theme.text, lit) {
-            // The dock's glass menu at the button, over the card: Lock · Sleep · Restart · Shut down.
-            self.power_open = false;
-            self.armed = None;
-            ui.act(Act::PowerMenu);
+        // The icons at the end, in the saved order (`start_footer`), with the Edit pencil before them. The gear and
+        // Discord can be hidden: in Edit mode each carries a × (or, hidden, shows faded with a + to bring it back).
+        let (show_win, show_discord) = (cx.settings.start_show_windows_settings, cx.settings.start_show_discord);
+        let shown: Vec<&'static str> = cx
+            .settings
+            .start_footer_ids()
+            .into_iter()
+            .filter(|id| self.editing || match *id { "winsettings" => show_win, "discord" => show_discord, _ => true })
+            .collect();
+        let at = |ui: &Ui, from_end: usize| [ui.at(r, r[2] - (from_end + 1) as f32 * QUICK - from_end as f32 * 4.0, QUICK), cy - QUICK / 2.0, QUICK, QUICK];
+        let rects: Vec<(&'static str, [f32; 4])> = shown.iter().enumerate().map(|(i, &id)| (id, at(ui, shown.len() - 1 - i))).collect();
+        for &(id, b) in &rects {
+            let hidden = (id == "winsettings" && !show_win) || (id == "discord" && !show_discord);
+            let alpha = ui.alpha;
+            if hidden {
+                ui.alpha = alpha * 0.4;
+            }
+            let hit = match id {
+                "power" => {
+                    let lit = (self.power_open || self.armed.is_some()).then_some(cx.theme.card_hover);
+                    ui.icon_button(b, glyph::POWER, 15.0, cx.theme.text, lit)
+                }
+                "lucent" => ui.icon_button(b, '', 15.0, cx.theme.text, None),
+                "winsettings" => ui.icon_button(b, glyph::SETTINGS, 15.0, cx.theme.text, None),
+                _ => {
+                    let hit = ui.icon_button(b, ' ', 1.0, cx.theme.text, None);
+                    let k = 18.0;
+                    ui.app_icon(crate::settings::DISCORD_ICON, [b[0] + (b[2] - k) / 2.0, b[1] + (b[3] - k) / 2.0, k, k]);
+                    hit
+                }
+            };
+            ui.alpha = alpha;
+            if self.editing {
+                // Editing: the icons do nothing but move; the gear and Discord also hide or come back.
+                if matches!(id, "winsettings" | "discord") {
+                    edit_badge(ui, b, !hidden);
+                    if hit {
+                        ui.act(Act::Flag(if id == "discord" { "discord" } else { "winsettings" }, hidden));
+                    }
+                }
+            } else if hit {
+                match id {
+                    "power" => {
+                        // The dock's glass menu at the button, over the card: Lock · Sleep · Restart · Shut down.
+                        self.power_open = false;
+                        self.armed = None;
+                        ui.act(Act::PowerMenu);
+                    }
+                    "lucent" => {
+                        ui.act(Act::LucentSettings);
+                        ui.close_flyout = true;
+                    }
+                    "winsettings" => {
+                        ui.act(Act::Open("ms-settings:".into()));
+                        ui.close_flyout = true;
+                    }
+                    _ => {
+                        ui.act(Act::Open(crate::settings::DISCORD_URL.into()));
+                        ui.close_flyout = true;
+                    }
+                }
+            }
         }
-        let s = [ui.at(r, r[2] - 2.0 * QUICK - 4.0, QUICK), cy - QUICK / 2.0, QUICK, QUICK];
-        if ui.icon_button(s, '', 15.0, cx.theme.text, None) {
-            ui.act(Act::LucentSettings);
-            ui.close_flyout = true;
+        if self.editing {
+            self.drag_swap(ui, true, &rects, |ui, item, at| {
+                ui.quad(lucent_render::Quad::new(at[0] - 16.0, at[1] - 16.0, 32.0, 32.0, ui.cx.theme.accent).radius(16.0));
+                match item {
+                    "discord" => ui.app_icon(crate::settings::DISCORD_ICON, [at[0] - 9.0, at[1] - 9.0, 18.0, 18.0]),
+                    "power" => ui.glyph(glyph::POWER, 15.0, at[0], at[1], [1.0; 4]),
+                    "lucent" => ui.glyph('', 15.0, at[0], at[1], [1.0; 4]),
+                    _ => ui.glyph(glyph::SETTINGS, 15.0, at[0], at[1], [1.0; 4]),
+                }
+            });
         }
-        // Discord: the Lucent server (every wallpaper from the video).
-        let d = [ui.at(r, r[2] - 3.0 * QUICK - 8.0, QUICK), cy - QUICK / 2.0, QUICK, QUICK];
-        if ui.icon_button(d, ' ', 1.0, cx.theme.text, None) {
-            ui.act(Act::Open(crate::settings::DISCORD_URL.into()));
-            ui.close_flyout = true;
+        let pencil = at(ui, shown.len());
+        let (g, color, fill) = if self.editing { (glyph::CHECK, [1.0; 4], Some(cx.theme.accent)) } else { ('\u{E70F}', cx.theme.text, None) };
+        if ui.icon_button(pencil, g, 14.0, color, fill) {
+            self.editing = !self.editing;
+            self.picking = None;
+            self.adding = None;
+            self.radio_list = None;
+            self.moving_item = None;
         }
-        let k = 18.0;
-        ui.app_icon(crate::settings::DISCORD_ICON, [d[0] + (d[2] - k) / 2.0, d[1] + (d[3] - k) / 2.0, k, k]);
-        let s = d;
+        let s = pencil;
+        if self.editing {
+            let end = if cx.rtl { s[0] + s[2] + 6.0 } else { s[0] - 6.0 };
+            let label = cx.t(if self.reset_armed { "sysmenu.resetConfirm" } else { "sysmenu.resetLayout" });
+            let (b, go) = ui.pill_button(end, cy, label, 12.0, !cx.rtl);
+            ui.quad(lucent_render::Quad::new(b[0], b[1], b[2], b[3], [0.0; 4]).radius(6.0).border(1.0, if self.reset_armed { with_alpha(RED, 0.9) } else { cx.theme.border }));
+            if go {
+                if self.reset_armed {
+                    ui.act(Act::StartReset);
+                }
+                self.reset_armed = !self.reset_armed;
+            }
+            return y + h - top;
+        }
+        self.reset_armed = false;
         // The active profile (or « Profils »): opens the profiles row above the options.
         let label = cx.data.get("profiles").get("active").and_then(Value::as_str).map(str::to_string);
         let label = label.unwrap_or_else(|| super::folder::s(cx.lang, "Profils", "Profiles").to_string());
@@ -1637,15 +2066,95 @@ fn folder_icon(ui: &mut Ui, g: &Group, f: [f32; 4]) {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Opt {
-    Radio(usize),
-    Flag(&'static str, bool),
-    Link(&'static str),
+/// A quick tile's height.
+const TILE_H: f32 = 52.0;
+
+/// A quick tile's icon and label key.
+pub(crate) fn start_tile(id: &str) -> (char, &'static str) {
+    match id {
+        "clear" => (glyph::SUN, "sysmenu.clear"),
+        "ambiance" => (glyph::MUSIC, "sysmenu.ambiance"),
+        "bulge" => ('\u{E91F}', "sysmenu.bulge"),
+        "capture" => ('\u{E8A2}', "sysmenu.captureVisible"),
+        "autohide" => (glyph::DOWN, "sysmenu.autoHide"),
+        "eco" => ('\u{E8BE}', "sysmenu.eco"),
+        _ => (glyph::BELL_OFF, "sysmenu.dnd"),
+    }
 }
 
-/// An option row's height.
-const OPT_H: f32 = 40.0;
+/// Edit mode's corner mark on a footer icon: × hides it, + brings it back.
+fn edit_badge(ui: &mut Ui, b: [f32; 4], shown: bool) {
+    let cx = ui.cx;
+    let x = ui.at(b, b[2] - 14.0, 14.0);
+    ui.quad(lucent_render::Quad::new(x, b[1], 14.0, 14.0, if shown { cx.theme.track } else { cx.theme.accent }).radius(7.0));
+    ui.glyph(if shown { glyph::CLOSE } else { glyph::ADD }, 7.0, x + 7.0, b[1] + 7.0, if shown { cx.theme.text } else { [1.0; 4] });
+}
+
+/// The pointer has left the spot it was pressed on.
+fn dragged(ui: &Ui) -> bool {
+    ui.input.press_at.is_some_and(|(x, y, _)| (x - ui.input.cursor.0).hypot(y - ui.input.cursor.1) > 6.0)
+}
+
+/// What was typed as a web address: the full URL and the site's name for its tile. None when it is not one.
+fn web_address(typed: &str) -> Option<(String, String)> {
+    let typed = typed.trim();
+    if typed.is_empty() || typed.contains(char::is_whitespace) {
+        return None;
+    }
+    let url = if typed.contains("://") { typed.to_string() } else { format!("https://{typed}") };
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let name = host.strip_prefix("www.").unwrap_or(host);
+    let name = name.to_string();
+    (name.contains('.') && !name.starts_with('.') && !name.ends_with('.')).then_some((url, name))
+}
+
+/// A tile's icon: a switch's own, or what a custom tile opens.
+fn tile_glyph(id: &str) -> char {
+    match custom_start_tile(id) {
+        Some(("folder", ..)) => glyph::FOLDER,
+        Some(("url", ..)) => glyph::GLOBE,
+        // An app's own picture goes over the empty disc.
+        Some(_) => ' ',
+        None => start_tile(id).0,
+    }
+}
+
+/// The icon key of a custom tile's own picture: an app's, or a website's once it has been saved.
+fn tile_picture_key(id: &str) -> Option<String> {
+    match custom_start_tile(id)? {
+        ("app", target, _) => Some(target.to_string()),
+        ("url", url, _) => {
+            let file = site_icon::path(url);
+            file.exists().then(|| format!("file:{}", file.display()))
+        }
+        _ => None,
+    }
+}
+
+/// What a quick tile does, for the picker.
+fn start_tile_hint(id: &str) -> &'static str {
+    match id {
+        "clear" => "sysmenu.clearHint",
+        "ambiance" => "sysmenu.ambianceHint",
+        "bulge" => "sysmenu.bulgeHint",
+        "capture" => "sysmenu.captureVisibleHint",
+        "autohide" => "settings.autoHideDockHint",
+        "eco" => "settings.ecoModeHint",
+        _ => "sysmenu.dndHint",
+    }
+}
+
+/// A quick tile's surface and icon disc, which fills with the accent while the switch is on.
+fn tile_face(ui: &mut Ui, b: [f32; 4], g: char, on: bool) {
+    let cx = ui.cx;
+    let fill = if ui.hovered(b) { cx.theme.card_hover } else { cx.theme.card };
+    ui.quad(lucent_render::Quad::new(b[0], b[1], b[2], b[3], fill).radius(cx.card_radius.min(12.0)).border(1.0, cx.theme.border));
+    let x = ui.at(b, 10.0, 32.0);
+    let cy = b[1] + b[3] / 2.0;
+    ui.quad(lucent_render::Quad::new(x, cy - 16.0, 32.0, 32.0, if on { cx.theme.accent } else { cx.theme.track }).radius(16.0));
+    ui.glyph(g, 14.0, x + 16.0, cy, if on { [1.0; 4] } else { cx.theme.muted });
+}
 
 impl DockWidget for StartMenu {
     fn width(&mut self, _cx: &Cx, _m: &mut dyn crate::dock::Measure, _span: Span, _size: &crate::ui::theme::Size) -> f32 {
@@ -1677,6 +2186,28 @@ impl DockWidget for StartMenu {
         ui.glyph(glyph::SEARCH, 14.0, ui.at(r, 18.0, 14.0) + 7.0, y + SEARCH_H / 2.0, cx.theme.muted);
         ui.edit_line([ui.at(r, 42.0, r[2] - 60.0), y, r[2] - 60.0, SEARCH_H], &self.query, cx.t("sysmenu.searchPlaceholder"), if self.renaming.is_none() { Some(&mut self.caret) } else { None }, 14.0);
         y += SEARCH_H + 16.0;
+        if !self.query.is_empty() && self.adding != Some(Adding::App) {
+            self.picking = None;
+            self.adding = None;
+            self.radio_list = None;
+        }
+        // The tile picker and the Wi-Fi / Bluetooth list take the app grid's place, so the menu never grows off screen.
+        if self.picking.is_some() || self.radio_list.is_some() {
+            if let Some(slot) = self.picking {
+                self.picker(ui, r, y, slot);
+            } else if let Some(i) = self.radio_list {
+                let title = cx.t(if i == 0 { "sysmenu.wifi" } else { "sysmenu.bluetooth" });
+                ui.label(title, 13.0, 600, ui.at(r, 8.0, r[2] / 2.0), r[2] / 2.0, y + 14.0, Align::Start, cx.theme.text);
+                if ui.icon_button([ui.at(r, r[2] - 28.0, 28.0), y, 28.0, 28.0], glyph::CLOSE, 10.0, cx.theme.muted, None) {
+                    self.radio_list = None;
+                }
+                let on = self.radio(cx, i);
+                super::system::radio_list(ui, r, y + 34.0, i, on);
+            }
+            y += 34.0 + ROWS as f32 * CELL_H + 14.0;
+            y += self.footer(ui, r, y);
+            return y - r[1];
+        }
         let (cmds, grid, searching) = self.results(cx);
         let selected = self.pick(cx, &cmds, &grid).and_then(|i| i.checked_sub(cmds.len())).and_then(|i| grid.get(i));
         let app = match selected { Some(Item::App(a, _)) => Some(a), _ => None };
@@ -1975,5 +2506,18 @@ mod location_tests {
         assert!(!super::has_location(r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"));
         assert!(!super::has_location("https://example.com"));
         assert!(!super::has_location("C:"));
+    }
+}
+
+#[cfg(test)]
+mod web_address_tests {
+    #[test]
+    fn typed_addresses_become_web_links() {
+        use super::web_address;
+        assert_eq!(web_address(" www.example.com/a "), Some(("https://www.example.com/a".into(), "example.com".into())));
+        assert_eq!(web_address("http://a.b"), Some(("http://a.b".into(), "a.b".into())));
+        for bad in ["", "hello", "two words.com", "file://c.txt", "javascript:alert(1)", ".com"] {
+            assert_eq!(web_address(bad), None, "{bad}");
+        }
     }
 }

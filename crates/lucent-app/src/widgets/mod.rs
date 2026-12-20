@@ -32,6 +32,7 @@ pub mod devices;
 mod folder;
 pub(crate) mod media;
 pub use media::{frame_file, frame_ratio, frame_with_ratio, FRAME_MAX_RATIO};
+pub(crate) use start::start_tile;
 mod notifications;
 pub mod prayer;
 mod provider;

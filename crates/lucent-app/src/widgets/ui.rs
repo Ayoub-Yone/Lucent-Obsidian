@@ -753,11 +753,6 @@ impl<'a> Ui<'a> {
         self.lens_switch([x, cy - crate::widgets::ls(13.0), 46.0, 26.0], on, Some(id))
     }
 
-    /// The Start menu's switch, 36 x 20.
-    pub fn glass_toggle(&mut self, x: f32, cy: f32, on: bool) -> bool {
-        self.lens_switch([x, cy - crate::widgets::ls(10.0), 36.0, 20.0], on, None)
-    }
-
     /// A switch's eased travel 0..1 (~0.2 s); `held`: where the pointer holds it.
     fn switch_travel(&mut self, key: u64, on: bool, held: Option<f32>) -> f32 {
         let target = if on { 1.0 } else { 0.0 };
