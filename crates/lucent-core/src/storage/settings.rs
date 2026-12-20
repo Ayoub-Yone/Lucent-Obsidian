@@ -427,6 +427,8 @@ pub struct Settings {
     pub bar_outline: bool,
     /// Clock format: "auto" (the language decides) | "12h" | "24h" (any language).
     pub time_format: String,
+    /// Show seconds on the dock clock tile (off by default to wake once a minute).
+    pub show_seconds: bool,
     /// The clock's date order: "auto" (the language's) | "dmy" (31/12/2026) | "mdy" (12/31/2026) | "ymd" (2026-12-31).
     pub date_format: String,
     /// The dock's Start button picture: a `storage::media` file name (GIF / PNG / JPG / WebP in `widget_media`),
@@ -565,6 +567,7 @@ impl Default for Settings {
             auto_hide_style: "slide".into(),
             bar_outline: true,
             time_format: "auto".into(),
+            show_seconds: false,
             date_format: "auto".into(),
             start_button_image_path: None,
             start_button_windows_logo: false,
@@ -939,6 +942,8 @@ mod tests {
         assert_eq!(s.time_format, "24h");
         let (s, _) = Settings::parse(r#"{"schema":8,"timeFormat":"25h"}"#);
         assert_eq!((s.time_format.as_str(), d.time_format.as_str()), ("auto", "auto"));
+        assert!(!d.show_seconds);
+        assert!(Settings::parse(r#"{"showSeconds":true}"#).0.show_seconds);
         assert_eq!(Settings::parse(r#"{"appVolumeStep":1}"#).0.app_volume_step, 1);
         assert_eq!(Settings::parse(r#"{"appVolumeStep":2}"#).0.app_volume_step, 2);
         assert_eq!(Settings::parse(r#"{"appVolumeStep":0}"#).0.app_volume_step, 5);

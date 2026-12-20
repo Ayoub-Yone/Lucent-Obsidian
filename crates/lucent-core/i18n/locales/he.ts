@@ -934,6 +934,8 @@ export const he: Dictionary = {
   "settings.dockOffsetHint": "הרווח בין הסרגל לקצה המסך, מ-0 עד 48 px.",
   "settings.timeFormat": "שעון",
   "settings.timeFormatHint": "שעה בפורמט 12 או 24 שעות, ללא קשר לשפה. אוטומטי עוקב אחר השפה.",
+  "settings.showSeconds": "הצג שניות",
+  "settings.showSecondsHint": "הצגת שניות בשעון של הרציף. כבוי כברירת מחדל כדי לצייר מחדש פעם בדקה.",
   "settings.timeAuto": "אוטומטי",
   "settings.time12": "12 שעות",
   "settings.time24": "24 שעות",
@@ -1019,4 +1021,5 @@ export const he: Dictionary = {
   "wopt.show": "הצגה",
   "wopt.free": "שטח פנוי",
   "wopt.used": "שטח בשימוש",
+  "wopt.seconds": "שניות",
 };

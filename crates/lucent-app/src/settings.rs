@@ -1257,6 +1257,7 @@ fn build() -> Table {
             .into()
         }),
     );
+    b.row(K("settings.showSeconds"), Some("settings.showSecondsHint"), toggle!(show_seconds));
     // shortcut: only the setting is saved here; writing the Run key needs the user's go-ahead and lands in Step 4b.
     b.row(K("settings.launchAtLogin"), None, toggle!(launch_at_login));
     // One lone Win press cannot do both.

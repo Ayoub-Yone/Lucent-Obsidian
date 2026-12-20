@@ -326,20 +326,34 @@ fn system_time(t: &impl Timelike, d: &impl Datelike) -> SYSTEMTIME {
 /// `formatTime`: `timeFormat` "24h" / "12h" force the clock, "auto" is 24 h in French and the locale's default
 /// elsewhere (`12:05 ص` in Arabic, never an en-US "AM" that bidi reorders).
 pub fn time(lang: Lang, time_format: &str, t: &(impl Timelike + Datelike)) -> String {
+    format_time(lang, time_format, t, false)
+}
+
+/// `formatTime` with seconds: respects `timeFormat` ("24h" / "12h" / "auto").
+pub fn time_with_seconds(lang: Lang, time_format: &str, t: &(impl Timelike + Datelike)) -> String {
+    format_time(lang, time_format, t, true)
+}
+
+fn format_time(lang: Lang, time_format: &str, t: &(impl Timelike + Datelike), show_seconds: bool) -> String {
     let st = system_time(t, t);
-    let picture = match (time_format, lang) {
-        ("24h", _) | ("auto", Lang::Fr) => Some("HH:mm"),
-        ("12h", _) => Some("h:mm tt"),
+    let picture = match (time_format, lang, show_seconds) {
+        ("24h", _, false) | ("auto", Lang::Fr, false) => Some("HH:mm"),
+        ("12h", _, false) => Some("h:mm tt"),
+        ("24h", _, true) | ("auto", Lang::Fr, true) => Some("HH:mm:ss"),
+        ("12h", _, true) => Some("h:mm:ss tt"),
         _ => None,
     };
     let loc = HSTRING::from(locale(lang));
     let pic = picture.map(HSTRING::from);
     let mut buf = [0u16; 64];
+    let flags = if !show_seconds && picture.is_none() { TIME_NOSECONDS } else { Default::default() };
     let n = unsafe {
-        GetTimeFormatEx(&loc, if picture.is_none() { TIME_NOSECONDS } else { Default::default() }, Some(&st), pic.as_ref().map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr())), Some(&mut buf))
+        GetTimeFormatEx(&loc, flags, Some(&st), pic.as_ref().map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr())), Some(&mut buf))
     };
     if n > 1 {
         String::from_utf16_lossy(&buf[..n as usize - 1])
+    } else if show_seconds {
+        format!("{:02}:{:02}:{:02}", t.hour(), t.minute(), t.second())
     } else {
         format!("{:02}:{:02}", t.hour(), t.minute())
     }
@@ -511,6 +525,9 @@ mod tests {
         assert_eq!(weekday(Lang::En, 4), "Friday");
         assert!(!month(Lang::Ar, 1).is_ascii());
         assert_eq!(time_seconds(Lang::En, &t), "16:05:00");
+        assert_eq!(time_with_seconds(Lang::Fr, "auto", &t), "16:05:00");
+        assert_eq!(time_with_seconds(Lang::En, "24h", &t), "16:05:00");
+        assert!(time_with_seconds(Lang::En, "12h", &t).starts_with("4:05:00"), "{}", time_with_seconds(Lang::En, "12h", &t));
         assert_eq!(numeric_date(Lang::Fr, t.date()), "04/12/2026");
         assert!(full_date(Lang::En, t.date()).contains("2026"));
         assert_eq!(medium_date(Lang::En, t.date()), "Fri, Dec 4");
