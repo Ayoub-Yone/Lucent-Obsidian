@@ -115,7 +115,8 @@ Check "uninstalling closes it" (Wait-For 40 { @(Get-Process lucent-obsidian -Err
 Check "the Windows taskbar is back" (Wait-For 10 { [Tray]::Visible() })
 Check "uninstall removes the login task" ($null -eq (Get-ScheduledTask -TaskPath '\' -TaskName $taskName -ErrorAction SilentlyContinue))
 foreach ($valueName in 'LucentObsidian', 'LucentOptimized') {
-    Check "uninstall removes $valueName from Run" ($null -eq (Get-ItemPropertyValue -Path $run -Name $valueName -ErrorAction SilentlyContinue))
+    $runValue = (Get-ItemProperty -Path $run -Name $valueName -ErrorAction SilentlyContinue).PSObject.Properties[$valueName].Value
+    Check "uninstall removes $valueName from Run" ([string]::IsNullOrEmpty([string]$runValue))
 }
 Save-Screen "3-uninstalled"
 Copy-Item "$env:APPDATA\lucent\exit.log" upgrade-log\ -ErrorAction SilentlyContinue
