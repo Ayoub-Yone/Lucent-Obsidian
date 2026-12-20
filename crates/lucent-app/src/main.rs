@@ -1304,6 +1304,8 @@ struct App {
     toast_due: Option<Instant>,
     /// The Alt+Tab switcher, built once the dock shows and kept hidden.
     switcher: Option<switcher::Switcher>,
+    /// When the Windows key last opened Start: a second press soon after shows All apps instead of closing it.
+    win_opened: Option<Instant>,
     /// The widget picker while it is open.
     picker: Option<picker::Picker>,
     /// Settings while it is open; when its last change is written to lucent.db (a slider drag is one write).
@@ -2157,6 +2159,7 @@ impl App {
                 return;
             }
             bar.dock.toggle_win_key();
+            self.win_opened = (!bar.dock.settings.win_key_opens_search).then(Instant::now);
             // At once, not on the watcher's next poll: a slid-away bar comes back, a bar hidden behind a
             // fullscreen app shows over it until the menu closes (`peek`).
             bar.auto_hidden = false;
@@ -2167,6 +2170,14 @@ impl App {
             // Else it still believes the bar slid away, and never hides it again.
             self.watch.update(0, |d| d.revealed = true);
             bar.redraw();
+            return;
+        }
+        // Pressed twice fast: All apps (the menu stays open).
+        if self.win_opened.take().is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(400)) {
+            widgets::start::show_all_apps();
+            for i in open {
+                self.bars[i].redraw();
+            }
             return;
         }
         for i in open {
@@ -5512,6 +5523,7 @@ fn main() {
         reset_toasts: toast::Toasts::default(),
         toast_due: None,
         switcher: None,
+        win_opened: None,
         picker: None,
         settings_panel: None,
         settings_save: None,

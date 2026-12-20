@@ -273,7 +273,13 @@ pub struct Pinned {
     /// it turned, so the notch stays a pill until the cursor leaves or clicks.
     vol: widgets::media::Media,
     quiet: bool,
+    /// An app took the microphone (a call): since when, and the closed pill's chip that mutes it (window CSS px).
+    call: Option<Instant>,
+    call_key: [f32; 4],
 }
+
+/// The closed notch's call chip (mic glyph + elapsed time), CSS px wide.
+const CALL_W: f32 = 64.0;
 
 /// The notch's battery chip (glyph + percent), CSS px wide.
 const BATT_W: f32 = 52.0;
@@ -359,7 +365,7 @@ impl Pinned {
         }
         let pages = saved.pages.iter().filter_map(|it| Some((it.clone(), widgets::make(&it.widget)?))).collect();
         let pc_battery = lucent_core::win32::power::has_battery();
-        let mut p = Pinned { panel, item: saved.item.clone(), widget, press: None, save_at: None, wake: None, cover: None, big: false, notch: false, desk: saved.desk, hover: false, clicked: false, grow: 0.0, step_at: Instant::now(), rest: (0.0, 0.0), pages, pc_battery, locked: saved.locked, padlock: None, tab: 0, shelf: widgets::make("shelf").expect("the shelf widget exists"), slots: Vec::new(), tile: (0.0, 0.0), slot_ws: Vec::new(), slot_h: SLOT_H, drag_page: None, keys_page: None, typing: false, keys: [0.0; 4], lyrics_asked: String::new(), sings: false, lyric_on: String::new(), lyric_prev: String::new(), lyric_at: None, vol: Default::default(), quiet: false };
+        let mut p = Pinned { panel, item: saved.item.clone(), widget, press: None, save_at: None, wake: None, cover: None, big: false, notch: false, desk: saved.desk, hover: false, clicked: false, grow: 0.0, step_at: Instant::now(), rest: (0.0, 0.0), pages, pc_battery, locked: saved.locked, padlock: None, tab: 0, shelf: widgets::make("shelf").expect("the shelf widget exists"), slots: Vec::new(), tile: (0.0, 0.0), slot_ws: Vec::new(), slot_h: SLOT_H, drag_page: None, keys_page: None, typing: false, keys: [0.0; 4], lyrics_asked: String::new(), sings: false, lyric_on: String::new(), lyric_prev: String::new(), lyric_at: None, vol: Default::default(), quiet: false, call: None, call_key: [0.0; 4] };
         if saved.desk {
             p.save_at = Some(Instant::now() + Duration::from_millis(80));
         }
@@ -502,6 +508,8 @@ impl Pinned {
     fn layout_notch(&mut self, size: &Size) {
         self.tile = card(&self.item, size);
         let rest = if self.sings { (LYRIC_PILL_W, PILL.1) } else { PILL };
+        // A call widens the pill by its chip.
+        let rest = (rest.0 + if self.call.is_some() { CALL_W } else { 0.0 }, rest.1);
         self.rest = rest;
         let open = self.open_size();
         let win = (open.0, open.1 + TUCK);
@@ -553,6 +561,7 @@ impl Pinned {
         let mut n: Vec<Need> = std::iter::once(&self.widget).chain(self.pages.iter().map(|p| &p.1)).flat_map(|w| w.needs(self.desk || self.notch)).collect();
         if self.notch {
             n.push(if self.pc_battery { Need::Telemetry } else { Need::Batteries });
+            n.push(Need::Mic);
         }
         n
     }
@@ -744,7 +753,7 @@ impl Pinned {
     /// or the file shelf on the second tab.
     fn draw_notch(&mut self, style: &Style, data: &Data) -> Frame {
         use crate::ui::paint::Align;
-        use crate::widgets::data::{list, text};
+        use crate::widgets::data::{flag, list, text};
         use crate::widgets::ui::glyph;
         // Again at each frame: winit rewrites the styles from its own flags. Nothing is written when it is already so.
         if self.locked && self.padlock.is_none() {
@@ -760,7 +769,7 @@ impl Pinned {
         let now = Instant::now();
         let dt = now.duration_since(self.step_at).as_secs_f32().min(0.05);
         self.step_at = now;
-        let on_keys = self.grow == 0.0 && crate::widgets::ui::inside(self.keys, self.panel.input.cursor);
+        let on_keys = self.grow == 0.0 && [self.keys, self.call_key].iter().any(|k| crate::widgets::ui::inside(*k, self.panel.input.cursor));
         let target = if self.drag_page.is_some() || self.typing || (notch_opens(self.hover, self.clicked, self.over_game()) && !self.locked && !on_keys && !self.quiet) { 1.0 } else { 0.0 };
         let opening = self.grow == 0.0 && target == 1.0;
         self.grow = if crate::motion::reduced() { target } else { self.grow + (target - self.grow) * (1.0 - (-dt * 18.0).exp()) };
@@ -807,12 +816,20 @@ impl Pinned {
         };
         let slide = 1.0 - (1.0 - slide).powi(3);
         let prev_line = (slide < 1.0).then(|| self.lyric_prev.clone()).filter(|l| !l.is_empty());
+        // A call (any app on the microphone: Discord, Teams, Zoom): its time and a mute switch in the closed pill.
+        let mic = data.get("mic");
+        let in_call = !list(mic, "inUse").is_empty();
+        if in_call != self.call.is_some() {
+            self.call = in_call.then(Instant::now);
+        }
         self.layout_notch(style.size);
         let charge = self.charge(data);
         let (g, locked, tab) = (self.grow, self.locked, self.tab);
         let playing = text(m, "status") == "Playing";
         let thumb = text(m, "thumbnail").to_string();
         let unread = list(data.get("notifications"), "notes").len();
+        let call = self.call.map(|t| (t.elapsed().as_secs_f64(), flag(mic, "muted")));
+        let mut call_key = [0.0; 4];
         let names: Vec<String> = self.items().into_iter().map(|it| it.widget).collect();
         let (drag, slot_h) = (self.drag_page, self.slot_h);
         let keys_page = self.keys_page;
@@ -884,7 +901,7 @@ impl Pinned {
                     }
                 }
                 let mut end = r[2] - 8.0;
-                let lyric_end = end - if charge.is_some() { BATT_W } else { 0.0 } - if unread > 0 { 34.0 } else { 0.0 } - 8.0;
+                let lyric_end = end - if charge.is_some() { BATT_W } else { 0.0 } - if call.is_some() { CALL_W } else { 0.0 } - if unread > 0 { 34.0 } else { 0.0 } - 8.0;
                 // The padlock takes the sung line's place under the cursor.
                 let padlock = locked && (over != AWAY || line.is_none());
                 if let Some(v) = vol.level().filter(|_| !padlock) {
@@ -941,6 +958,21 @@ impl Pinned {
                 if charge.is_some() {
                     end -= BATT_W;
                     battery(ui, ui.at(r, end, BATT_W), cy);
+                }
+                if let Some((secs, muted)) = call {
+                    end -= CALL_W;
+                    let b = [ui.at(r, end, CALL_W), cy - 11.0, CALL_W, 22.0];
+                    call_key = b;
+                    if ui.hovered(b) {
+                        ui.quad(Quad::new(b[0], b[1], b[2], b[3], tint(0.12)).radius(11.0));
+                    }
+                    let (mic_glyph, color) = if muted { ('\u{EC54}', crate::widgets::ui::RED) } else { (glyph::MIC, crate::widgets::ui::GREEN) };
+                    ui.glyph(mic_glyph, 12.0, b[0] + 14.0, cy, color);
+                    ui.label_ltr(&crate::widgets::format::clock(secs), 11.0, 600, b[0] + 24.0, CALL_W - 28.0, cy, Align::Start, white);
+                    if ui.clicked(b) {
+                        ui.act(Act::MicMute(!muted));
+                    }
+                    ui.wake_in(1.0 - (secs.fract() as f32));
                 }
                 if unread > 0 {
                     end -= 34.0;
@@ -1022,6 +1054,7 @@ impl Pinned {
         });
         self.slots = slots;
         self.keys = keys;
+        self.call_key = call_key;
         self.quiet |= scrolled;
         if let Some(l) = &self.padlock {
             let (r, s) = (self.panel.card_rect(), self.panel.scale as f32);

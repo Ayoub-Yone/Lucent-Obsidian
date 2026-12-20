@@ -38,7 +38,7 @@ mod provider;
 mod revenue;
 mod search;
 mod social;
-mod start;
+pub mod start;
 pub(crate) use start::has_location;
 pub mod system;
 pub(crate) mod tray;

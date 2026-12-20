@@ -431,7 +431,7 @@ fn read_state(enumerator: &IMMDeviceEnumerator, bound: Option<&Bound>) -> AudioS
 }
 
 /// Every session on the device with its volume control.
-fn device_sessions(device: &IMMDevice) -> Result<Vec<(RawSession, ISimpleAudioVolume)>, String> {
+pub(super) fn device_sessions(device: &IMMDevice) -> Result<Vec<(RawSession, ISimpleAudioVolume)>, String> {
     let own = std::process::id();
     let mut out = Vec::new();
     unsafe {

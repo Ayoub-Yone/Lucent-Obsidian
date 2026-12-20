@@ -276,13 +276,19 @@ impl Chat {
                 *self = Chat { ai: self.ai.take(), next_id: self.next_id, asked: self.asked, ..Chat::default() };
             }
         }
-        let area = [ui.at(r, 0.0, r[2] - right), y + 3.0, r[2] - right, HEADER - 6.0];
+        // Top start: Settings › AI Chat (add an AI, keys, models).
+        let left = 30.0;
+        if ui.icon_button([ui.at(r, 0.0, 24.0), cy - 12.0, 24.0, 24.0], glyph::SETTINGS, 13.0, t.muted, None) {
+            ui.act(Act::Setup("ai-chat".into()));
+            ui.close_flyout = true;
+        }
+        let area = [ui.at(r, left, r[2] - right - left), y + 3.0, r[2] - right - left, HEADER - 6.0];
         if ui.hovered(area) || self.picking {
             ui.quad(Quad::new(area[0], area[1], area[2], area[3], t.card_hover).radius(12.0));
         }
         // The AI's badge: a tinted circle, its rank inside.
         let d = 30.0;
-        let bx = ui.at(r, 6.0, d);
+        let bx = ui.at(r, left + 6.0, d);
         ui.quad(Quad::new(bx, cy - d / 2.0, d, d, with_alpha(t.accent, 0.18)).radius(d / 2.0));
         let rank = self.ai.as_ref().and_then(|a| ranked(ais).iter().position(|x| x == a));
         match rank {
@@ -291,7 +297,7 @@ impl Chat {
             }
             None => ui.glyph(glyph::CHAT, 14.0, bx + d / 2.0, cy, t.accent),
         }
-        let x = 6.0 + d + 10.0;
+        let x = left + 6.0 + d + 10.0;
         let w = r[2] - right - x - 30.0;
         match &self.ai {
             Some(a) => {

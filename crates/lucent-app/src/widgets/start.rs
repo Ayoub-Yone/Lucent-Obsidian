@@ -7,7 +7,15 @@
 //! (pin bar, power confirmation, query) and then closes. A right-click on an app puts a Pin / Unpin bar in place of
 //! the section header (the renderer draws texts after quads, so a popover over the grid would let labels through).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
+
+/// The Windows key pressed twice fast: the open menu turns to All apps at its next frame.
+static SHOW_ALL: AtomicBool = AtomicBool::new(false);
+
+pub fn show_all_apps() {
+    SHOW_ALL.store(true, Ordering::Relaxed);
+}
 
 use lucent_core::i18n::{self, Dock, Text, tr};
 use lucent_core::win32::power::PowerAction;
@@ -1667,6 +1675,10 @@ impl DockWidget for StartMenu {
     }
 
     fn flyout(&mut self, ui: &mut Ui, r: [f32; 4]) -> f32 {
+        if SHOW_ALL.swap(false, Ordering::Relaxed) {
+            self.all_apps = true;
+            self.letters_open = false;
+        }
         self.sync(ui.cx);
         self.prune(ui);
         self.keys(ui);

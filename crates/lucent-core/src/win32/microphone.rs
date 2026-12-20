@@ -3,14 +3,14 @@
 //!
 //! * Level: `IAudioMeterInformation` peak, non-zero only while some app is capturing (Lucent never
 //!   opens a capture stream itself, so it never lights Windows' "microphone in use" indicator).
-//! * In use: the registry Windows' own privacy indicator reads,
+//! * In use: the apps with a live capture session (`capture_sessions`), plus the registry Windows' privacy indicator reads,
 //!   `HKCU\…\CapabilityAccessManager\ConsentStore\microphone` (packaged apps by family name, desktop apps
 //!   under `NonPackaged` with `#` for `\`): an app is capturing while `LastUsedTimeStop` is 0.
 //! * Every call initialises COM on its own blocking thread (invariant 5) and holds nothing afterwards.
 
 use serde::Serialize;
 use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
-use windows::Win32::Media::Audio::{IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eCommunications};
+use windows::Win32::Media::Audio::{DEVICE_STATE_ACTIVE, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eCommunications};
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, RRF_RT_REG_QWORD, RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
@@ -99,7 +99,7 @@ fn scan(path: &str, packaged: bool, out: &mut Vec<String>) {
         if packaged && label == "NonPackaged" {
             continue;
         }
-        if capturing(qword(key, sub, "LastUsedTimeStart"), qword(key, sub, "LastUsedTimeStop")) {
+        if capturing(qword(key, sub, "LastUsedTimeStart"), qword(key, sub, "LastUsedTimeStop")) && (packaged || running(&label)) {
             let app = app_label(&label, packaged);
             if !app.is_empty() && !out.contains(&app) {
                 out.push(app);
@@ -111,8 +111,41 @@ fn scan(path: &str, packaged: bool, out: &mut Vec<String>) {
     }
 }
 
+/// A desktop app's entry (`C:#…#Discord.exe`) counts only while that exe runs: Windows leaves `LastUsedTimeStop` at 0
+/// when an app dies mid-capture, and an updated app's old folder (Discord's `app-1.0.9238`) kept it « in use » for months.
+fn running(label: &str) -> bool {
+    let path = label.replace('#', "\\").to_ascii_lowercase();
+    if !std::path::Path::new(&path).exists() {
+        return false;
+    }
+    let name = path.rsplit('\\').next().unwrap_or(&path).to_string();
+    super::tray_icons::processes().iter().any(|(_, p)| *p == path || *p == name)
+}
+
+/// Apps with a live capture session on any microphone (the sessions Windows' volume mixer lists), by exe name.
+fn capture_sessions() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else { return out };
+        let Ok(devices) = enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) else { return out };
+        for i in 0..devices.GetCount().unwrap_or(0) {
+            let Ok(device) = devices.Item(i) else { continue };
+            for (s, _) in super::audio::device_sessions(&device).unwrap_or_default() {
+                let app = std::path::Path::new(&s.exe).file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                if s.active && !s.is_system && !app.is_empty() && !out.contains(&app) {
+                    out.push(app);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Live capture sessions first; the registry adds exclusive-mode captures where Windows still writes it (Windows 11 build
+/// 26300 stopped updating it in October 2026).
 fn apps_in_use() -> Vec<String> {
-    let mut out = Vec::new();
+    let mut out = capture_sessions();
     scan(CONSENT_KEY, true, &mut out);
     scan(&format!("{CONSENT_KEY}\\NonPackaged"), false, &mut out);
     out
@@ -180,5 +213,20 @@ mod tests {
         assert!(!capturing(Some(133_000_000_000_000_000), Some(133_000_000_100_000_000)));
         assert!(!capturing(None, Some(0)));
         assert!(!capturing(Some(0), Some(0)));
+    }
+
+    #[test]
+    #[ignore]
+    fn live_capture_sessions() {
+        println!("sessions: {:?}", capture_sessions());
+        println!("registry: {:?}", apps_in_use());
+    }
+
+    #[test]
+    fn a_deleted_or_closed_app_is_not_listening() {
+        assert!(!running("C:#Users#me#AppData#Local#Discord#app-0.0.1#Discord.exe"));
+        // The test runner itself is a running exe.
+        let me = std::env::current_exe().unwrap().to_string_lossy().replace('\\', "#");
+        assert!(running(&me));
     }
 }
