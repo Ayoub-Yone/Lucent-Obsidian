@@ -136,16 +136,20 @@ fn appbar_data() -> APPBARDATA {
 }
 
 pub fn get_state() -> u32 {
-    let mut abd = appbar_data();
-    unsafe { SHAppBarMessage(ABM_GETSTATE, &mut abd) as u32 }
+    super::tray_host::bypass_for_shell(|| {
+        let mut abd = appbar_data();
+        unsafe { SHAppBarMessage(ABM_GETSTATE, &mut abd) as u32 }
+    })
 }
 
 fn set_state(state: u32) {
-    let mut abd = appbar_data();
-    abd.lParam = LPARAM(state as isize);
-    unsafe {
-        SHAppBarMessage(ABM_SETSTATE, &mut abd);
-    }
+    super::tray_host::bypass_for_shell(|| {
+        let mut abd = appbar_data();
+        abd.lParam = LPARAM(state as isize);
+        unsafe {
+            SHAppBarMessage(ABM_SETSTATE, &mut abd);
+        }
+    });
 }
 
 /// Auto-hide on / off as asked, sent only when it really changes: each ABM_SETSTATE resizes the work area and
@@ -310,15 +314,29 @@ pub fn close_auto_hide_box() -> bool {
 /// Restore for good: the process is exiting.
 pub fn restore_for_exit() {
     QUITTING.store(true, Ordering::SeqCst);
-    if MODIFIED.load(Ordering::SeqCst) {
-        // A normal quit has time to keep the desktop icons in place; restore() below stays the plain, instant path.
-        show_all();
-        let original = ORIGINAL_STATE.load(Ordering::SeqCst);
-        if original != u32::MAX {
-            change_state(original, true);
+    CURRENT_MODE.store(0, Ordering::SeqCst);
+    let reserved = super::appbar::reserving();
+    let modified = MODIFIED.load(Ordering::SeqCst);
+    let original = ORIGINAL_STATE.load(Ordering::SeqCst);
+    let flips = modified && original != u32::MAX && get_state() & ABS_AUTOHIDE != original & ABS_AUTOHIDE;
+    let icons = if reserved || flips { super::desktop_icons::snapshot() } else { None };
+    // Release appbars before restoring auto-hide so both work-area changes settle in one icon pass.
+    super::appbar::release_all();
+    show_all();
+    if modified {
+        if flips {
+            set_state(original);
         }
+        if shell_running() {
+            MODIFIED.store(false, Ordering::SeqCst);
+            clear_persisted();
+        }
+    } else if shell_running() {
+        clear_persisted();
     }
-    restore();
+    if let Some(icons) = icons {
+        icons.settle(&[150, 450]);
+    }
 }
 
 /// Lucent is exiting: nothing may hide the taskbar or reserve screen space again.
@@ -341,20 +359,20 @@ pub fn restore() {
     // Both change the work area and Explorer re-flows the desktop icons: read where they are first (« Lucent is
     // messing up my desktop icons »). Not on the way out, where `restore_for_exit` already kept them.
     let icons = if (reserved || flips) && !QUITTING.load(Ordering::SeqCst) { super::desktop_icons::snapshot() } else { None };
+    CURRENT_MODE.store(0, Ordering::SeqCst);
     super::appbar::release_all();
     show_all();
-    let mut applied = true;
-    if MODIFIED.swap(false, Ordering::SeqCst) {
+    let shell = shell_running();
+    if modified {
         if flips {
             set_state(original);
         }
-        // No shell to take it (Explorer already closed at shutdown, or crashed): it keeps auto-hide on and the next
-        // launch would read "on" as the user's own setting, so Windows' « Automatically hide the taskbar » came back
-        // on after every restart (#19). The file stays and the next launch's `init` restores the real original.
-        applied = shell_running();
-    }
-    CURRENT_MODE.store(0, Ordering::SeqCst);
-    if applied {
+        // Clear the flag and persisted file only while Explorer is running to receive ABM_SETSTATE (#19).
+        if shell {
+            MODIFIED.store(false, Ordering::SeqCst);
+            clear_persisted();
+        }
+    } else if shell {
         clear_persisted();
     }
     if let Some(icons) = icons {

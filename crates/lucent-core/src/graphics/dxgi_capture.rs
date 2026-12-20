@@ -183,17 +183,19 @@ fn targets() -> (Option<RECT>, Option<RECT>) {
 pub fn set_panel(hwnd: isize, rect: Option<RECT>) {
     let rect = rect.filter(|_| live_supported());
     let mut current = PANEL_RECT.lock();
-    if *current == rect && PANEL_HWND.load(Ordering::SeqCst) == hwnd {
+    let had_rect = current.is_some();
+    let prev_hwnd = PANEL_HWND.load(Ordering::SeqCst);
+    if *current == rect && prev_hwnd == hwnd {
         return;
     }
     *current = rect;
     drop(current);
-    let previous = PANEL_HWND.swap(hwnd, Ordering::SeqCst);
-    if previous != 0 && previous != hwnd {
+    let previous = PANEL_HWND.swap(if rect.is_some() { hwnd } else { 0 }, Ordering::SeqCst);
+    if previous != 0 && (previous != hwnd || rect.is_none()) {
         release_panel(previous);
     }
     PANEL_DONE.store(false, Ordering::SeqCst);
-    if rect.is_some() && hwnd != 0 {
+    if rect.is_some() && hwnd != 0 && (!had_rect || previous != hwnd) {
         set_affinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
         *PANEL_EXCLUDED_AT.lock() = Instant::now();
     }
@@ -763,7 +765,7 @@ struct ScreenState {
     seq: u64,
     log: VecDeque<(u64, Option<Vec<RECT>>)>,
     latest: Option<ID3D11Texture2D>,
-    metadata: Vec<u8>,
+    metadata: Vec<u32>,
 }
 
 // COM pointers of a free-threaded device; the duplication and the immediate context are only used under `state`.
@@ -909,23 +911,24 @@ impl Screen {
 }
 
 /// The dirty and move rects of the acquired frame; None (everything) when they cannot be read.
-fn changed_rects(duplication: &IDXGIOutputDuplication, size: usize, metadata: &mut Vec<u8>) -> Option<Vec<RECT>> {
+fn changed_rects(duplication: &IDXGIOutputDuplication, size: usize, metadata: &mut Vec<u32>) -> Option<Vec<RECT>> {
     // A presented image without rects (an app taking the screen over directly): all of it may be new. `read_region`
     // still drops one that is the same.
     if size == 0 {
         return None;
     }
-    if metadata.len() < size {
-        metadata.resize(size, 0);
+    let words = size.div_ceil(4);
+    if metadata.len() < words {
+        metadata.resize(words, 0);
     }
+    let buf_bytes = (metadata.len() * 4) as u32;
     let mut out = Vec::new();
     let mut required = 0u32;
     unsafe {
-        if duplication.GetFrameMoveRects(size as u32, metadata.as_mut_ptr() as *mut DXGI_OUTDUPL_MOVE_RECT, &mut required).is_ok() {
-            let count = required as usize / std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
-            out.extend(std::slice::from_raw_parts(metadata.as_ptr() as *const DXGI_OUTDUPL_MOVE_RECT, count).iter().map(|m| m.DestinationRect));
-        }
-        duplication.GetFrameDirtyRects(size as u32, metadata.as_mut_ptr() as *mut RECT, &mut required).ok()?;
+        duplication.GetFrameMoveRects(buf_bytes, metadata.as_mut_ptr() as *mut DXGI_OUTDUPL_MOVE_RECT, &mut required).ok()?;
+        let count = required as usize / std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
+        out.extend(std::slice::from_raw_parts(metadata.as_ptr() as *const DXGI_OUTDUPL_MOVE_RECT, count).iter().map(|m| m.DestinationRect));
+        duplication.GetFrameDirtyRects(buf_bytes, metadata.as_mut_ptr() as *mut RECT, &mut required).ok()?;
         out.extend_from_slice(std::slice::from_raw_parts(metadata.as_ptr() as *const RECT, required as usize / std::mem::size_of::<RECT>()));
     }
     Some(out)
@@ -1368,6 +1371,9 @@ pub fn start(sink: Sink) {
                     std::thread::sleep(Duration::from_millis(30));
                     continue;
                 }
+                // Consume flags before acquiring so a concurrent `set_rect`/`set_panel` arriving mid-read is not lost.
+                let dock_force = dock_region.is_some() && FORCE_FULL.swap(false, Ordering::SeqCst);
+                let panel_force = panel_region.is_some() && PANEL_FORCE.swap(false, Ordering::SeqCst);
                 let forced = dock_force || panel_force;
                 let timeout = if forced { 100 } else { ACQUIRE_TIMEOUT_MS };
                 let screen = cap.screen.clone();
@@ -1381,10 +1387,15 @@ pub fn start(sink: Sink) {
                         // (Snapshot mode needs its real capture: the exclusion flips around it.)
                         if dock_force && !panel_force && !SNAPSHOT.load(Ordering::SeqCst) {
                             if let Some(seq) = cap.dock_read.zip(dock_region).and_then(|(read, (_, pill))| republish(&LATEST, &read, &pill)) {
-                                FORCE_FULL.store(false, Ordering::SeqCst);
                                 notify("dock", "glass:frame", seq);
                                 continue;
                             }
+                        }
+                        if dock_force {
+                            FORCE_FULL.store(true, Ordering::SeqCst);
+                        }
+                        if panel_force {
+                            PANEL_FORCE.store(true, Ordering::SeqCst);
                         }
                         if forced {
                             screen.refresh();
@@ -1392,6 +1403,12 @@ pub fn start(sink: Sink) {
                         continue;
                     }
                     Err(err) => {
+                        if dock_force {
+                            FORCE_FULL.store(true, Ordering::SeqCst);
+                        }
+                        if panel_force {
+                            PANEL_FORCE.store(true, Ordering::SeqCst);
+                        }
                         // DXGI_ERROR_ACCESS_LOST (mode change, secure desktop, UAC) or similar.
                         // Logged once per distinct code: a GPU reset or device removal leaves a trace in exit.log.
                         let code = err.code().0;
@@ -1408,6 +1425,12 @@ pub fn start(sink: Sink) {
                     }
                 };
                 if shot_active() {
+                    if dock_force {
+                        FORCE_FULL.store(true, Ordering::SeqCst);
+                    }
+                    if panel_force {
+                        PANEL_FORCE.store(true, Ordering::SeqCst);
+                    }
                     continue; // the bar itself may be in this one
                 }
 
@@ -1419,9 +1442,6 @@ pub fn start(sink: Sink) {
                             Ok(seq) => {
                                 cap.dock_read = Some(local);
                                 cap.read_at = Instant::now();
-                                if dock_force {
-                                    FORCE_FULL.store(false, Ordering::SeqCst);
-                                }
                                 if let Some(seq) = seq {
                                     notify("dock", "glass:frame", seq);
                                 }
@@ -1433,7 +1453,12 @@ pub fn start(sink: Sink) {
                                     apply_affinity();
                                 }
                             }
-                            Err(err) => set_status(&format!("error: {err}")),
+                            Err(err) => {
+                                if dock_force {
+                                    FORCE_FULL.store(true, Ordering::SeqCst);
+                                }
+                                set_status(&format!("error: {err}"));
+                            }
                         }
                     }
                 }
@@ -1451,10 +1476,6 @@ pub fn start(sink: Sink) {
                         let baked = pointer.map(|(x, y)| (x - cap.desktop.left, y - cap.desktop.top));
                         match cap.read_panel(texture, &local, inner_rect(&rect, &screen), baked) {
                             Ok(seq) => {
-                                // Only the read that consumed the flag clears it: one set meanwhile (switch, move) still counts.
-                                if panel_force {
-                                    PANEL_FORCE.store(false, Ordering::SeqCst);
-                                }
                                 PANEL_PENDING.store(false, Ordering::SeqCst);
                                 last_panel = Instant::now();
                                 if let Some(seq) = seq {
@@ -1467,7 +1488,12 @@ pub fn start(sink: Sink) {
                                     release_panel(PANEL_HWND.load(Ordering::SeqCst));
                                 }
                             }
-                            Err(err) => set_status(&format!("error: {err}")),
+                            Err(err) => {
+                                if panel_force {
+                                    PANEL_FORCE.store(true, Ordering::SeqCst);
+                                }
+                                set_status(&format!("error: {err}"));
+                            }
                         }
                     }
                 }

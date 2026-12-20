@@ -69,17 +69,32 @@ impl Painter {
     /// Fade what was painted since `from` (quads, texts) at the left and right ends of `r`, over `widths` (CSS px; 0 =
     /// a plain end). A shape in a fade is drawn in slices, each more see-through, so it works over live glass too.
     pub fn fade_ends(&mut self, m: &mut dyn Measure, from: (usize, usize), r: [f32; 4], widths: [f32; 2]) {
-        const SLICES: usize = 14;
+        self.fade_ends_slices(m, from, r, widths, 14);
+    }
+
+    /// Same as `fade_ends` with a caller-chosen slice count per faded end, intersecting each `TextDraw`
+    /// with its existing clip rect so clipped interior bands never get redundantly sliced.
+    pub fn fade_ends_slices(&mut self, m: &mut dyn Measure, from: (usize, usize), r: [f32; 4], widths: [f32; 2], slices: usize) {
+        let slices = slices.max(1);
         let s = self.s;
         let (l, rr) = ((r[0] * s).round(), ((r[0] + r[2]) * s).round());
-        let (fl, fr) = ((widths[0] * s).round(), (widths[1] * s).round());
-        if fl + fr < 1.0 || fl + fr > rr - l {
+        let span = (rr - l).max(0.0);
+        let (mut fl, mut fr) = ((widths[0] * s).round().max(0.0), (widths[1] * s).round().max(0.0));
+        if fl + fr < 1.0 || span < 1.0 {
             return;
+        }
+        if fl + fr > span {
+            let k = span / (fl + fr);
+            fl = (fl * k).floor();
+            fr = (fr * k).floor();
+            if fl + fr < 1.0 {
+                return;
+            }
         }
         // (left, right, alpha), left to right.
         let mut parts = vec![(l + fl, rr - fr, 1.0)];
-        for i in 0..SLICES {
-            let (a, b) = (i as f32 / SLICES as f32, (i + 1) as f32 / SLICES as f32);
+        for i in 0..slices {
+            let (a, b) = (i as f32 / slices as f32, (i + 1) as f32 / slices as f32);
             let t = (a + b) / 2.0;
             let alpha = t * t * (3.0 - 2.0 * t);
             parts.push((l + (a * fl).round(), l + (b * fl).round(), alpha));
@@ -91,7 +106,10 @@ impl Painter {
         };
         for q in self.quads.split_off(from.0) {
             let pad = q.shape[2] * 2.0 + 1.0;
-            let (x0, x1) = (q.rect[0] - pad, q.rect[0] + q.rect[2] + pad);
+            let (x0, x1) = ((q.rect[0] - pad).max(q.clip[0]), (q.rect[0] + q.rect[2] + pad).min(q.clip[2]));
+            if x1 <= x0 {
+                continue;
+            }
             if x0 >= l + fl && x1 <= rr - fr {
                 self.quads.push(q);
             } else {
@@ -99,7 +117,10 @@ impl Painter {
             }
         }
         for t in self.texts.split_off(from.1) {
-            let (x0, x1) = (t.x - 2.0, t.x + m.measure(&t.text, t.style)[0] + 2.0);
+            let (x0, x1) = ((t.x - 2.0).max(t.clip[0]), (t.x + m.measure(&t.text, t.style)[0] + 2.0).min(t.clip[2]));
+            if x1 <= x0 {
+                continue;
+            }
             if x0 >= l + fl && x1 <= rr - fr {
                 self.texts.push(t);
             } else {
@@ -130,6 +151,11 @@ impl Painter {
         m.measure(text, self.style(size, weight, icons))[0] / self.s
     }
 
+    /// Width of the first `char_end` chars of `text`, CSS px (reads from `text`'s single shaped buffer).
+    pub fn measure_prefix(&self, m: &mut dyn Measure, text: &str, char_end: usize, size: f32, weight: u16, icons: bool) -> f32 {
+        m.measure_prefix(text, char_end, self.style(size, weight, icons)) / self.s
+    }
+
     /// `text` vertically centred on `cy`; `x` is its start edge, or its end edge when `from_end`. Returns its width.
     #[allow(clippy::too_many_arguments)]
     pub fn text(&mut self, m: &mut dyn Measure, text: &str, size: f32, weight: u16, icons: bool, x: f32, cy: f32, from_end: bool, color: Rgba) -> f32 {
@@ -148,8 +174,34 @@ impl Painter {
             return 0.0;
         }
         let style = self.style(size, weight, false);
-        let fitted = ellipsize(text, w, |t| m.measure(t, style)[0] / self.s);
-        let tw = m.measure(&fitted, style)[0] / self.s;
+        let full_w = m.measure(text, style)[0] / self.s;
+        let fitted = if full_w <= w {
+            text.to_string()
+        } else {
+            let ell_w = m.measure("…", style)[0] / self.s;
+            let budget = (w - ell_w).max(0.0);
+            let chars: Vec<char> = text.chars().collect();
+            let (mut lo, mut hi) = (0usize, chars.len());
+            while lo < hi {
+                let mid = (lo + hi).div_ceil(2);
+                if m.measure_prefix(text, mid, style) / self.s <= budget {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            if lo == 0 {
+                String::new()
+            } else {
+                let prefix: String = chars[..lo].iter().collect();
+                let trimmed = prefix.trim_end();
+                if trimmed.is_empty() { String::new() } else { format!("{trimmed}…") }
+            }
+        };
+        if fitted.is_empty() {
+            return 0.0;
+        }
+        let tw = if fitted == text { full_w } else { m.measure(&fitted, style)[0] / self.s };
         let left = match align {
             Align::Start => x,
             Align::Center => x + (w - tw) / 2.0,
@@ -167,6 +219,7 @@ impl Painter {
 }
 
 /// `text` cut to fit `max` px (measured by `width`), with « … » when shortened.
+#[cfg(test)]
 pub fn ellipsize(text: &str, max: f32, mut width: impl FnMut(&str) -> f32) -> String {
     if width(text) <= max {
         return text.to_string();
@@ -186,7 +239,9 @@ pub fn ellipsize(text: &str, max: f32, mut width: impl FnMut(&str) -> f32) -> St
     if lo == 0 {
         return String::new();
     }
-    chars[..lo].iter().collect::<String>().trim_end().to_string() + "…"
+    let prefix: String = chars[..lo].iter().collect();
+    let trimmed = prefix.trim_end();
+    if trimmed.is_empty() { String::new() } else { format!("{trimmed}…") }
 }
 
 #[cfg(test)]

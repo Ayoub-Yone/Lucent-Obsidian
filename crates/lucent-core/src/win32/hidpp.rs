@@ -11,10 +11,10 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
 };
 use windows::Win32::Devices::HumanInterfaceDevice::{HIDP_CAPS, HidD_FreePreparsedData, HidD_GetHidGuid, HidD_GetPreparsedData, HidP_GetCaps, PHIDP_PREPARSED_DATA};
-use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Storage::FileSystem::{CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile, WriteFile};
-use windows::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
-use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 use windows::core::PCWSTR;
 
 const LONG: u8 = 0x11;
@@ -92,10 +92,22 @@ impl Dev {
         out[..4].copy_from_slice(&[LONG, idx, feat, (func << 4) | SW_ID]);
         out[4..4 + params.len()].copy_from_slice(params);
         unsafe {
+            let _ = ResetEvent(self.event);
             let mut ov = OVERLAPPED { hEvent: self.event, ..Default::default() };
-            if WriteFile(self.h, Some(&out), None, Some(&mut ov)).is_err() && WaitForSingleObject(self.event, 150) != WAIT_OBJECT_0 {
-                let _ = CancelIo(self.h);
-                return None;
+            let mut written = 0u32;
+            if WriteFile(self.h, Some(&out), None, Some(&mut ov)).is_err() {
+                if GetLastError() != ERROR_IO_PENDING {
+                    return None;
+                }
+                if WaitForSingleObject(self.event, 150) != WAIT_OBJECT_0 {
+                    // Always drain the cancelled IRP before stack-local `ov`/`out` go out of scope.
+                    let _ = CancelIoEx(self.h, Some(&ov));
+                    let _ = GetOverlappedResult(self.h, &ov, &mut written, true);
+                    return None;
+                }
+                if GetOverlappedResult(self.h, &ov, &mut written, false).is_err() {
+                    return None;
+                }
             }
         }
         let end = Instant::now() + TIMEOUT;
@@ -103,14 +115,23 @@ impl Dev {
             let mut buf = [0u8; 20];
             let mut got = 0u32;
             unsafe {
+                let _ = ResetEvent(self.event);
                 let mut ov = OVERLAPPED { hEvent: self.event, ..Default::default() };
-                let _ = ReadFile(self.h, Some(&mut buf), None, Some(&mut ov));
-                let left = end.saturating_duration_since(Instant::now()).as_millis() as u32;
-                if WaitForSingleObject(self.event, left.max(1)) != WAIT_OBJECT_0 {
-                    let _ = CancelIo(self.h);
+                if ReadFile(self.h, Some(&mut buf), None, Some(&mut ov)).is_err() {
+                    if GetLastError() != ERROR_IO_PENDING {
+                        return None;
+                    }
+                    let left = end.saturating_duration_since(Instant::now()).as_millis() as u32;
+                    if WaitForSingleObject(self.event, left.max(1)) != WAIT_OBJECT_0 {
+                        let _ = CancelIoEx(self.h, Some(&ov));
+                        let _ = GetOverlappedResult(self.h, &ov, &mut got, true);
+                        return None;
+                    }
+                }
+                if GetOverlappedResult(self.h, &ov, &mut got, true).is_err() {
                     return None;
                 }
-                if GetOverlappedResult(self.h, &ov, &mut got, false).is_err() || got < 20 {
+                if got < 20 {
                     continue;
                 }
             }
@@ -208,8 +229,9 @@ fn long_collections() -> Vec<Vec<u16>> {
             let Ok(h) = CreateFileW(PCWSTR(path.as_ptr()), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, Default::default(), None) else { continue };
             let mut pre = PHIDP_PREPARSED_DATA::default();
             let mut caps = HIDP_CAPS::default();
-            let ok = HidD_GetPreparsedData(h, &mut pre) && HidP_GetCaps(pre, &mut caps).is_ok();
-            if ok {
+            let got_pre = HidD_GetPreparsedData(h, &mut pre);
+            let ok = got_pre && HidP_GetCaps(pre, &mut caps).is_ok();
+            if got_pre {
                 let _ = HidD_FreePreparsedData(pre);
             }
             let _ = CloseHandle(h);

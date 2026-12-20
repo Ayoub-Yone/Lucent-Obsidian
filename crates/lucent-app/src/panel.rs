@@ -85,6 +85,7 @@ pub struct Panel {
     /// last captured frame (frame px), with its mean luminance.
     pub live: Option<String>,
     inner: [f32; 4],
+    frame_origin: Option<[i32; 2]>,
     lum: f32,
     /// Deep matte frost over the live desktop (Settings, System Settings style): heavy blur, no lens refraction.
     pub matte: bool,
@@ -154,6 +155,7 @@ impl Panel {
             instance: "panel".into(),
             live: None,
             inner: [0.0, 0.0, 32.0, 16.0],
+            frame_origin: None,
             lum: 0.0,
         };
         panel.place(pos);
@@ -212,14 +214,15 @@ impl Panel {
             let x = (inner[0].max(0.0) as u32).min(f.width);
             let y = (inner[1].max(0.0) as u32).min(f.height);
             let on = [x, y, ((inner[0] + inner[2]).max(0.0) as u32).min(f.width).saturating_sub(x), ((inner[1] + inner[3]).max(0.0) as u32).min(f.height).saturating_sub(y)];
-            (inner, crate::pill_luminance(&f.bgra, f.width, on).0)
+            (inner, f.origin, crate::pill_luminance(&f.bgra, f.width, on).0)
         });
-        let Some((inner, lum)) = got else { return };
+        let Some((inner, origin, lum)) = got else { return };
         // Live glass is excluded from screenshots: this line is the proof a card gets its capture.
         if cfg!(debug_assertions) && !self.is_live() {
             eprintln!("lucent-obsidian: {label} first frame");
         }
         self.inner = inner;
+        self.frame_origin = Some(origin);
         self.lum = lum;
         self.dirty = true;
         self.window.request_redraw();
@@ -235,6 +238,7 @@ impl Panel {
         }
         self.live = label;
         self.inner = [0.0, 0.0, 32.0, 16.0];
+        self.frame_origin = None;
         if self.live.is_none() {
             self.renderer.upload(32, 16, &[0x20u8, 0x20, 0x20, 0xFF].repeat(32 * 16));
         }
@@ -277,8 +281,12 @@ impl Panel {
             self.view = view;
             self.sync_region();
             self.dirty = true;
-            // The held frame, re-mapped onto the new shape (the notch grows without a new capture).
-            self.on_frame();
+            // Re-map onto the cached capture origin without re-uploading BGRA or rebuilding the blur chain.
+            if let Some(origin) = self.frame_origin {
+                self.inner = shape_in_frame(self.pos, self.scale, self.shape(), origin);
+            } else if self.live.is_some() {
+                self.on_frame();
+            }
         }
     }
 
@@ -305,9 +313,11 @@ impl Panel {
             // anti-aliased rim (2 px left pixel steps on the corners).
             let g = (6.0 * s).ceil() as i32;
             let rgn = CreateRoundRectRgn(pad.0 - g, pad.1 - g, pad.0 + w + 1 + g, pad.1 + h + 1 + g, d + 2 * g, d + 2 * g);
-            // The window owns the region from here on; freed here only when Windows refuses it.
-            if SetWindowRgn(self.hwnd, Some(rgn), true) == 0 {
-                let _ = DeleteObject(rgn.into());
+            if !rgn.is_invalid() {
+                // The window owns the region from here on; freed here only when Windows refuses it.
+                if SetWindowRgn(self.hwnd, Some(rgn), false) == 0 {
+                    let _ = DeleteObject(rgn.into());
+                }
             }
         }
     }
@@ -375,6 +385,11 @@ impl Panel {
     pub fn window_event(&mut self, event: &WindowEvent, key: Option<KeyIn>) -> bool {
         let s = self.scale as f32;
         match event {
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.scale = *scale_factor;
+                self.place(self.pos);
+                true
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 self.input.cursor = (position.x as f32 / s, position.y as f32 / s);
                 true

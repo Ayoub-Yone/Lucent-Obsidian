@@ -6,7 +6,7 @@
 // switch to `Search.CollatorDSO` over OLE DB if people ask for whole-disk or content search.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -29,23 +29,43 @@ struct Entry {
 struct Index {
     built: Option<Instant>,
     building: bool,
-    entries: Vec<Entry>,
+    entries: Option<Arc<Vec<Entry>>>,
 }
 
-static INDEX: Mutex<Index> = Mutex::new(Index { built: None, building: false, entries: Vec::new() });
+static INDEX: Mutex<Index> = Mutex::new(Index { built: None, building: false, entries: None });
 
 const MAX_ENTRIES: usize = 200_000;
 const MAX_DEPTH: usize = 8;
 const FRESH: Duration = Duration::from_secs(600);
 
+fn known_dir(id: &windows::core::GUID) -> Option<PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    unsafe {
+        let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const core::ffi::c_void));
+        s.map(PathBuf::from).filter(|p| p.is_dir())
+    }
+}
+
 fn roots() -> Vec<PathBuf> {
-    let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) else { return Vec::new() };
+    use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_PublicDesktop};
     let mut out = Vec::new();
-    for base in [home.clone(), home.join("OneDrive")] {
-        for d in ["Desktop", "Documents", "Downloads", "Pictures", "Videos", "Music", "Bureau", "Images", "Vidéos", "Musique"] {
-            let p = base.join(d);
-            if p.is_dir() && !out.contains(&p) {
-                out.push(p);
+    let mut push_unique = |p: PathBuf| {
+        if p.is_dir() && !out.iter().any(|existing: &PathBuf| existing.to_string_lossy().eq_ignore_ascii_case(&p.to_string_lossy())) {
+            out.push(p);
+        }
+    };
+    for id in [&FOLDERID_Desktop, &FOLDERID_PublicDesktop, &FOLDERID_Downloads, &FOLDERID_Documents] {
+        if let Some(p) = known_dir(id) {
+            push_unique(p);
+        }
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+        for base in [home.clone(), home.join("OneDrive")] {
+            for d in ["Desktop", "Documents", "Downloads", "Pictures", "Videos", "Music", "Bureau", "Images", "Vidéos", "Musique"] {
+                push_unique(base.join(d));
             }
         }
     }
@@ -54,7 +74,10 @@ fn roots() -> Vec<PathBuf> {
 
 /// Folders never worth listing: dependencies, build output, VCS and caches.
 fn skipped(name: &str) -> bool {
-    name.starts_with('.') || matches!(name, "node_modules" | "target" | "__pycache__" | "venv" | ".venv" | "dist" | "build" | "obj" | "bin" | "$RECYCLE.BIN")
+    name.starts_with('.')
+        || ["node_modules", "target", "__pycache__", "venv", ".venv", "dist", "build", "obj", "bin", "$recycle.bin"]
+            .iter()
+            .any(|s| name.eq_ignore_ascii_case(s))
 }
 
 fn walk(dir: &Path, depth: usize, out: &mut Vec<Entry>) {
@@ -85,12 +108,21 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<Entry>) {
 }
 
 fn build() {
+    struct ClearBuilding;
+    impl Drop for ClearBuilding {
+        fn drop(&mut self) {
+            if let Ok(mut i) = INDEX.lock() {
+                i.building = false;
+            }
+        }
+    }
+    let _guard = ClearBuilding;
     let mut entries = Vec::new();
     for r in roots() {
         walk(&r, 0, &mut entries);
     }
     if let Ok(mut i) = INDEX.lock() {
-        i.entries = entries;
+        i.entries = Some(Arc::new(entries));
         i.built = Some(Instant::now());
         i.building = false;
     }
@@ -98,25 +130,62 @@ fn build() {
 
 /// Rank: whole name, then name start, then a word start, then anywhere; shorter names first within a rank.
 fn rank(name: &str, q: &str) -> Option<(u8, usize)> {
+    let pos = name.find(q)?;
     let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
     let r = if stem == q || name == q {
         0
-    } else if name.starts_with(q) {
+    } else if pos == 0 {
         1
-    } else if name.match_indices(q).any(|(i, _)| i > 0 && !name.as_bytes()[i - 1].is_ascii_alphanumeric()) {
+    } else if !name.as_bytes()[pos - 1].is_ascii_alphanumeric()
+        || name[pos + 1..].match_indices(q).any(|(i, _)| !name.as_bytes()[pos + i].is_ascii_alphanumeric())
+    {
         2
-    } else if name.contains(q) {
-        3
     } else {
-        return None;
+        3
     };
     Some((r, name.len()))
 }
 
 fn best(entries: &[Entry], q: &str, limit: usize) -> Vec<FileHit> {
+    if limit == 0 {
+        return Vec::new();
+    }
     let mut hits: Vec<((u8, usize), &FileHit)> = entries.iter().filter_map(|e| rank(&e.folded, q).map(|k| (k, &e.hit))).collect();
+    if hits.len() > limit {
+        hits.select_nth_unstable_by_key(limit, |(k, _)| *k);
+        hits.truncate(limit);
+    }
     hits.sort_by_key(|(k, _)| *k);
-    hits.into_iter().take(limit).map(|(_, h)| h.clone()).collect()
+    hits.into_iter().map(|(_, h)| h.clone()).collect()
+}
+
+fn best_exes(entries: &[Entry], q: &str, limit: usize) -> Vec<FileHit> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let allow_uninst = q.starts_with("unins");
+    let mut hits: Vec<((u8, usize), &FileHit)> = entries
+        .iter()
+        .filter(|e| !e.hit.is_dir && e.folded.ends_with(".exe") && (allow_uninst || !e.folded.contains("unins")))
+        .filter_map(|e| rank(&e.folded, q).map(|k| (k, &e.hit)))
+        .collect();
+    if hits.len() > limit {
+        hits.select_nth_unstable_by_key(limit, |(k, _)| *k);
+        hits.truncate(limit);
+    }
+    hits.sort_by_key(|(k, _)| *k);
+    hits.into_iter().map(|(_, h)| h.clone()).collect()
+}
+
+fn snapshot() -> Option<Arc<Vec<Entry>>> {
+    let Ok(mut i) = INDEX.lock() else { return None };
+    if !i.building && i.built.is_none_or(|t| t.elapsed() > FRESH) {
+        i.building = true;
+        if std::thread::Builder::new().name("lucent-files".into()).spawn(build).is_err() {
+            i.building = false;
+        }
+    }
+    i.entries.clone()
 }
 
 /// The best `limit` files and folders whose name contains the query (3 letters at least). Empty while the first
@@ -126,12 +195,18 @@ pub fn search(query: &str, limit: usize) -> Vec<FileHit> {
     if q.chars().count() < 3 {
         return Vec::new();
     }
-    let Ok(mut i) = INDEX.lock() else { return Vec::new() };
-    if !i.building && i.built.is_none_or(|t| t.elapsed() > FRESH) {
-        i.building = true;
-        let _ = std::thread::Builder::new().name("lucent-files".into()).spawn(build);
+    let Some(entries) = snapshot() else { return Vec::new() };
+    best(&entries, &q, limit)
+}
+
+/// The best `limit` `.exe` files in user folders (from 2 letters on), without other file types crowding them out.
+pub fn search_exes(query: &str, limit: usize) -> Vec<FileHit> {
+    let q = fold(query.trim());
+    if q.chars().count() < 2 {
+        return Vec::new();
     }
-    best(&i.entries, &q, limit)
+    let Some(entries) = snapshot() else { return Vec::new() };
+    best_exes(&entries, &q, limit)
 }
 
 #[cfg(test)]
@@ -149,6 +224,20 @@ mod tests {
         assert_eq!(names, ["holiday.png", "Holiday 2025.mp4", "old holiday notes.txt", "myholidays.zip"]);
         assert!(skipped("node_modules") && skipped(".git") && !skipped("Photos"));
     }
+
+    #[test]
+    fn exe_search_filters_and_ranks_executables() {
+        let entries = vec![
+            e("reclass.txt"),
+            e("reclass.zip"),
+            e("ReClass.NET.exe"),
+            e("reclass.exe"),
+            e("unins_reclass.exe"),
+            Entry { folded: fold("reclass"), hit: FileHit { name: "reclass".into(), path: r"C:\reclass".into(), is_dir: true } },
+        ];
+        let names: Vec<String> = best_exes(&entries, "reclass", 5).into_iter().map(|h| h.name).collect();
+        assert_eq!(names, ["reclass.exe", "ReClass.NET.exe"]);
+    }
 }
 
 #[cfg(test)]
@@ -162,7 +251,7 @@ mod live {
         while super::INDEX.lock().unwrap().built.is_none() {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        println!("built in {:?}, {} entries", t.elapsed(), super::INDEX.lock().unwrap().entries.len());
+        println!("built in {:?}, {} entries", t.elapsed(), super::INDEX.lock().unwrap().entries.as_ref().map_or(0, |e| e.len()));
         for h in super::search("ssstik", 5) {
             println!("{}", h.path);
         }

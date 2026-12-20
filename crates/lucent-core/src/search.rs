@@ -117,8 +117,9 @@ fn distance(a: &str, b: &str, max: usize) -> usize {
         return max + 1;
     }
     let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut row = vec![0usize; b.len() + 1];
     for i in 1..=a.len() {
-        let mut row = vec![i; b.len() + 1];
+        row[0] = i;
         let mut best = i;
         for j in 1..=b.len() {
             row[j] = (prev[j] + 1).min(row[j - 1] + 1).min(prev[j - 1] + usize::from(a[i - 1] != b[j - 1]));
@@ -127,7 +128,7 @@ fn distance(a: &str, b: &str, max: usize) -> usize {
         if best > max {
             return max + 1;
         }
-        prev = row;
+        std::mem::swap(&mut prev, &mut row);
     }
     prev[b.len()]
 }
@@ -147,20 +148,19 @@ fn group_of(q: &str) -> Option<&'static [&'static str]> {
 }
 
 /// How well one query word matches one text word: 3 exact, 2 prefix / synonym, 1 typo, 0 none.
-fn word_score(q: &str, w: &str) -> u32 {
-    let n = q.chars().count();
-    if q == w || stem(q) == stem(w) {
+fn word_score(q: &str, q_len: usize, q_stem: &str, q_group: Option<&[&str]>, w: &str) -> u32 {
+    if q == w || q_stem == stem(w) {
         return 3;
     }
     // Non-Latin scripts: CJK labels have no spaces, a query word may sit inside one.
-    if (n >= 3 && w.starts_with(q)) || (!q.is_ascii() && w.contains(q)) {
+    if (q_len >= 3 && w.starts_with(q)) || (!q.is_ascii() && w.contains(q)) {
         return 2;
     }
-    if group_of(q).is_some_and(|g| g.contains(&w) || g.contains(&stem(w))) {
+    if q_group.is_some_and(|g| g.contains(&w) || g.contains(&stem(w))) {
         return 2;
     }
-    let max = if n >= 7 { 2 } else { 1 };
-    if n >= 4 && distance(q, w, max) <= max {
+    let max = if q_len >= 7 { 2 } else { 1 };
+    if q_len >= 4 && distance(q, w, max) <= max {
         return 1;
     }
     0
@@ -178,7 +178,10 @@ pub fn score(query: &str, texts: &[&str]) -> u32 {
     ws.dedup();
     let mut total = 0;
     for q in &qs {
-        let best = ws.iter().map(|w| word_score(q, w)).max().unwrap_or(0);
+        let q_len = q.chars().count();
+        let q_stem = stem(q);
+        let q_group = group_of(q);
+        let best = ws.iter().map(|w| word_score(q, q_len, q_stem, q_group, w)).max().unwrap_or(0);
         if best == 0 {
             return 0;
         }

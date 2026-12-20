@@ -262,8 +262,10 @@ pub struct Pinned {
     typing: bool,
     /// The closed pill's track buttons (window CSS px): the cursor there keeps it closed, so they can be clicked.
     keys: [f32; 4],
-    /// The track lyrics were last asked for (`lyrics_key`), and whether the closed pill shows a line (wider).
+    /// The track lyrics were last asked for (`lyrics_key`), cached parsed lines, and monotonic position state.
     lyrics_asked: String,
+    lyrics_cache: (String, usize, Vec<(i64, String)>),
+    lyric_pos: (String, i64),
     sings: bool,
     /// The line on screen, the one before it and when it changed: the new one comes down from the top.
     lyric_on: String,
@@ -273,6 +275,9 @@ pub struct Pinned {
     /// it turned, so the notch stays a pill until the cursor leaves or clicks.
     vol: widgets::media::Media,
     quiet: bool,
+    /// Closed notch mini equalizer beat state.
+    beat: f32,
+    beat_phase: f32,
 }
 
 /// The notch's battery chip (glyph + percent), CSS px wide.
@@ -359,7 +364,7 @@ impl Pinned {
         }
         let pages = saved.pages.iter().filter_map(|it| Some((it.clone(), widgets::make(&it.widget)?))).collect();
         let pc_battery = lucent_core::win32::power::has_battery();
-        let mut p = Pinned { panel, item: saved.item.clone(), widget, press: None, save_at: None, wake: None, cover: None, big: false, notch: false, desk: saved.desk, hover: false, clicked: false, grow: 0.0, step_at: Instant::now(), rest: (0.0, 0.0), pages, pc_battery, locked: saved.locked, padlock: None, tab: 0, shelf: widgets::make("shelf").expect("the shelf widget exists"), slots: Vec::new(), tile: (0.0, 0.0), slot_ws: Vec::new(), slot_h: SLOT_H, drag_page: None, keys_page: None, typing: false, keys: [0.0; 4], lyrics_asked: String::new(), sings: false, lyric_on: String::new(), lyric_prev: String::new(), lyric_at: None, vol: Default::default(), quiet: false };
+        let mut p = Pinned { panel, item: saved.item.clone(), widget, press: None, save_at: None, wake: None, cover: None, big: false, notch: false, desk: saved.desk, hover: false, clicked: false, grow: 0.0, step_at: Instant::now(), rest: (0.0, 0.0), pages, pc_battery, locked: saved.locked, padlock: None, tab: 0, shelf: widgets::make("shelf").expect("the shelf widget exists"), slots: Vec::new(), tile: (0.0, 0.0), slot_ws: Vec::new(), slot_h: SLOT_H, drag_page: None, keys_page: None, typing: false, keys: [0.0; 4], lyrics_asked: String::new(), lyrics_cache: Default::default(), lyric_pos: Default::default(), sings: false, lyric_on: String::new(), lyric_prev: String::new(), lyric_at: None, vol: Default::default(), quiet: false, beat: 0.0, beat_phase: 0.0 };
         if saved.desk {
             p.save_at = Some(Instant::now() + Duration::from_millis(80));
         }
@@ -594,8 +599,11 @@ impl Pinned {
                 if self.over_game() {
                     return Out::None;
                 }
-                // The open notch: the page under the cursor is the one that leaves.
-                if self.notch && self.tab == 0 {
+                // Open notch: right-click ejects the hovered page (ignored on the File Shelf tab).
+                if self.notch {
+                    if self.tab != 0 {
+                        return Out::None;
+                    }
                     let c = self.panel.input.cursor;
                     if let Some(i) = self.slots.iter().position(|s| crate::widgets::ui::inside(*s, c)) {
                         for _ in 0..i {
@@ -744,7 +752,7 @@ impl Pinned {
     /// or the file shelf on the second tab.
     fn draw_notch(&mut self, style: &Style, data: &Data) -> Frame {
         use crate::ui::paint::Align;
-        use crate::widgets::data::{list, text};
+        use crate::widgets::data::{flag, list, text};
         use crate::widgets::ui::glyph;
         // Again at each frame: winit rewrites the styles from its own flags. Nothing is written when it is already so.
         if self.locked && self.padlock.is_none() {
@@ -772,22 +780,30 @@ impl Pinned {
         let m = data.get("media:state");
         let mut ask = None;
         let mut line: Option<(String, f32, f32, Option<i64>)> = None;
+        let playing_now = text(m, "status") == "Playing";
         if style.settings.show_lyrics && !text(m, "title").is_empty() {
             let key = crate::widgets::act::lyrics_key(text(m, "artist"), text(m, "title"));
             if key != self.lyrics_asked {
                 self.lyrics_asked = key.clone();
+                self.lyric_pos = (key.clone(), 0);
                 let dur_ms = crate::widgets::data::num(m, "durationMs").unwrap_or(0.0).round() as i64;
                 ask = Some(Act::Lyrics(text(m, "artist").into(), text(m, "title").into(), text(m, "album").into(), dur_ms, text(m, "sourceApp").into()));
             }
             let ly = data.get("lyrics");
             if ly.get("key").and_then(Value::as_str) == Some(key.as_str()) {
-                let lines: Vec<(i64, String)> = ly.get("lines").and_then(|l| serde_json::from_value(l.clone()).ok()).unwrap_or_default();
+                let raw_len = ly.get("lines").and_then(Value::as_array).map_or(0, Vec::len);
+                if self.lyrics_cache.0 != key || self.lyrics_cache.1 != raw_len {
+                    let parsed: Vec<(i64, String)> = ly.get("lines").and_then(|l| serde_json::from_value(l.clone()).ok()).unwrap_or_default();
+                    self.lyrics_cache = (key.clone(), raw_len, parsed);
+                }
+                let lines = &self.lyrics_cache.2;
                 if !lines.is_empty() {
                     use lucent_core::providers::lyrics::{current, progress, sung};
-                    let pos = crate::widgets::media::live_position(m, crate::widgets::media::now_ms());
-                    let i = current(&lines, pos);
+                    let raw_pos = crate::widgets::media::live_position(m, crate::widgets::media::now_ms());
+                    let pos = crate::widgets::media::stabilize_lyric_pos(&mut self.lyric_pos, &key, raw_pos, playing_now, false);
+                    let i = current(lines, pos);
                     let next = lines.get(i.map_or(0, |i| i + 1)).map(|n| n.0 - pos);
-                    line = Some(match i.map(|i| (lines[i].1.clone(), sung(&lines, i, pos), progress(&lines, i, pos))) {
+                    line = Some(match i.map(|i| (lines[i].1.clone(), sung(lines, i, pos), progress(lines, i, pos))) {
                         Some((l, t, p)) if !l.is_empty() => (l, t, p, next),
                         _ => ("♪".into(), 1.0, 1.0, next),
                     });
@@ -826,8 +842,18 @@ impl Pinned {
         let mut slots: Vec<[f32; 4]> = Vec::new();
         let mut keys = [0.0; 4];
         let mut skips = [[0.0; 4]; 3];
-        // Once shown the track buttons stay: between two tracks the player is empty for a moment, and the notch opened under the click.
-        let has_media = !text(m, "title").is_empty() || !thumb.is_empty() || self.keys[2] > 0.0;
+        // Keep the track buttons across brief track switches, but clear them once no SMTC session exists.
+        let has_media = flag(m, "available") && (!text(m, "title").is_empty() || !thumb.is_empty() || self.keys[2] > 0.0);
+        if playing && g < 0.2 && !crate::motion::reduced() {
+            let src = lucent_core::win32::meter::exe_key(text(m, "sourceApp"));
+            let target = (lucent_core::win32::meter::level(&src).sqrt() * 1.8).clamp(0.0, 2.0);
+            let rate = if target > self.beat { 0.55 } else { 0.22 };
+            self.beat += (target - self.beat) * rate;
+            self.beat_phase = (self.beat_phase + dt * (5.2 + self.beat * 3.5)) % std::f32::consts::TAU;
+        } else if !playing {
+            self.beat = 0.0;
+        }
+        let (beat, beat_phase) = (self.beat, self.beat_phase);
         let (mut lock_hit, mut tab_hit, mut settings) = (false, None, false);
         let mut frame = self.panel.draw(style, data, |ui, r| {
             // The top TUCK px are above the screen.
@@ -876,10 +902,21 @@ impl Pinned {
                         ui.act(Act::Media(MediaCommand::TogglePlayPause));
                     }
                     if playing {
-                        // Three still bars: the track plays (no animation: the notch never redraws on its own).
-                        for (i, h) in [7.0f32, 11.0, 8.0].into_iter().enumerate() {
+                        // Three equalizer bars driven by the audio meter.
+                        let energy = if beat > 0.02 { (beat / 1.4).clamp(0.15, 1.0) } else { 0.45 };
+                        let phases = [0.0f32, 2.1, 4.2];
+                        for (i, ph) in phases.into_iter().enumerate() {
+                            let wave = if crate::motion::reduced() {
+                                [0.45, 0.85, 0.6][i]
+                            } else {
+                                0.5 + 0.5 * (beat_phase * (1.0 + i as f32 * 0.23) + ph).sin()
+                            };
+                            let h = 4.0 + (11.0 * energy * (0.25 + 0.75 * wave));
                             let bx = ui.at(r, 82.0 + i as f32 * 4.0, 2.5);
                             ui.quad(Quad::new(bx, cy - h / 2.0, 2.5, h, cx.theme.accent).radius(1.25));
+                        }
+                        if !crate::motion::reduced() {
+                            ui.wake_in(1.0 / 24.0);
                         }
                     }
                 }

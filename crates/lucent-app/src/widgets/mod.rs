@@ -341,6 +341,17 @@ pub fn option_choice(ui: &mut Ui, r: [f32; 4], y: f32, key: &'static str, title:
     56.0
 }
 
+/// Mouse cursor requested by the dock or an interactive flyout edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum CursorKind {
+    #[default]
+    Default,
+    EwResize,
+    NsResize,
+    NwseResize,
+    NeswResize,
+}
+
 /// One widget kind on the dock.
 pub trait DockWidget {
     /// The large card a widget pulled off the bar switches to on a click (the media player); false = none.
@@ -357,6 +368,47 @@ pub trait DockWidget {
     /// Width of its flyout, when it has one.
     fn flyout_width(&self, _cx: &Cx) -> Option<f32> {
         None
+    }
+
+    /// Tallest this flyout may grow (CSS px); clamped to the monitor's available room.
+    fn flyout_max_height(&self, _cx: &Cx) -> f32 {
+        FLYOUT_MAX_H
+    }
+    /// Called immediately before `flyout_width` and `flyout` so live resize drags and smooth size animations
+    /// update width and height on the exact same frame with zero 1-frame desync.
+    #[allow(clippy::too_many_arguments)]
+    fn flyout_step(
+        &mut self,
+        _cx: &Cx,
+        _input: &mut Input,
+        _id_base: u64,
+        _anchor: [f32; 4],
+        _window: (f32, f32),
+        _max_h: f32,
+        _scale: f32,
+        _below: bool,
+        _card: [f32; 4],
+        _enabled: bool,
+        _closing: bool,
+        _acts: &mut Vec<Act>,
+    ) -> bool {
+        false
+    }
+    /// Optional horizontal center override (window CSS px) instead of centering over the anchor tile.
+    fn flyout_center_x(&self, _cx: &Cx, _window_w: f32) -> Option<f32> {
+        None
+    }
+    /// Destination `(width, height)` to reserve for window room and live glass capture while smoothly expanding or resizing.
+    fn flyout_reserve(&self, _cx: &Cx) -> Option<(f32, f32)> {
+        None
+    }
+    /// Extra outer hit padding `[left, top, right, bottom]` around the flyout card for resizable borders.
+    fn flyout_hit_pad(&self, _below: bool) -> [f32; 4] {
+        [0.0; 4]
+    }
+    /// Resize cursor for pointer `p` over (or dragging) this flyout's `card` rect.
+    fn flyout_cursor(&self, _card: [f32; 4], _p: (f32, f32), _below: bool) -> CursorKind {
+        CursorKind::Default
     }
     /// Paint the flyout content in `r` (`[x, top, w, max height]`); returns the height used.
     fn flyout(&mut self, _ui: &mut Ui, _r: [f32; 4]) -> f32 {
@@ -426,13 +478,20 @@ pub const FLYOUT_PAD: f32 = 12.0;
 /// A flyout never grows taller than this (its content scrolls).
 pub const FLYOUT_MAX_H: f32 = 620.0;
 
-/// `Popover` placement: centred over its tile, clamped inside the window with `EDGE` px to spare (the window spans
-/// the monitor's work area, so this is the work-area clamp in both reading directions).
-pub fn place_flyout(anchor: [f32; 4], w: f32, h: f32, window_w: f32, below: bool) -> [f32; 4] {
-    let x = (anchor[0] + anchor[2] / 2.0 - w / 2.0).clamp(EDGE, (window_w - w - EDGE).max(EDGE));
+/// `Popover` placement: centred over its tile (or over `center_x` when overridden), clamped inside the window with `EDGE`
+/// px to spare (the window spans the monitor's work area, so this is the work-area clamp in both reading directions).
+pub fn place_flyout_at(anchor: [f32; 4], center_x: Option<f32>, w: f32, h: f32, window_w: f32, below: bool) -> [f32; 4] {
+    let cx = center_x.unwrap_or_else(|| anchor[0] + anchor[2] / 2.0);
+    let x = (cx - w / 2.0).clamp(EDGE, (window_w - w - EDGE).max(EDGE));
     // A top dock opens its flyouts under the tile.
     let y = if below { anchor[1] + anchor[3] + FLYOUT_GAP } else { anchor[1] - FLYOUT_GAP - h };
     [x, y, w, h]
+}
+
+/// `Popover` placement centred over its anchor tile.
+#[cfg(test)]
+pub fn place_flyout(anchor: [f32; 4], w: f32, h: f32, window_w: f32, below: bool) -> [f32; 4] {
+    place_flyout_at(anchor, None, w, h, window_w, below)
 }
 
 pub struct Flyout {
@@ -483,6 +542,10 @@ pub struct Widgets {
     /// The live glass behind the open card (set by main.rs), and that card as drawn last frame (rect, opacity).
     pub glass: ui::CardGlass,
     pub card: Option<([f32; 4], f32)>,
+    /// Target bounds of a growing / resizing flyout so capture covers the destination area without flickering.
+    pub card_reserve: Option<[f32; 4]>,
+    /// Max height the dock window can grow to on this monitor (CSS px).
+    pub max_window_h: Option<f32>,
 }
 
 /// The Start menu: the last instance of every dock, never on the strip; its anchor is the Start button.
@@ -493,7 +556,7 @@ impl Widgets {
         let (mut items, mut inst): (Vec<Item>, Vec<Box<dyn DockWidget>>) = items.into_iter().filter(|i| i.widget != "apps").filter_map(|i| make(&i.widget).map(|w| (i, w))).unzip();
         items.push(Item { instance: MENU.into(), widget: MENU.into(), span: Span::Auto });
         inst.push(start::make());
-        Widgets { tile_clip: None, widths: vec![0.0; items.len()], tiles: vec![[0.0; 4]; items.len()], items, inst, data: Data::default(), input: Input::default(), flyout: None, want_icons: Vec::new(), want_pictures: Vec::new(), side: false, glass: ui::CardGlass::default(), card: None, pending: Vec::new() }
+        Widgets { tile_clip: None, widths: vec![0.0; items.len()], tiles: vec![[0.0; 4]; items.len()], items, inst, data: Data::default(), input: Input::default(), flyout: None, want_icons: Vec::new(), want_pictures: Vec::new(), side: false, glass: ui::CardGlass::default(), card: None, card_reserve: None, max_window_h: None, pending: Vec::new() }
     }
 
     /// A new layout from the picker: instances that stay are kept (a running Pomodoro keeps running), the others
@@ -749,6 +812,7 @@ impl Widgets {
 
     fn paint_flyout(&mut self, out: &mut Frame, cx: &CxParts, m: &mut dyn Measure, window: (f32, f32), dt: f32) {
         self.card = None;
+        self.card_reserve = None;
         let Some(f) = &mut self.flyout else { return };
         let i = f.index;
         let rate = if f.closing { FLYOUT_OUT } else { FLYOUT_IN };
@@ -773,54 +837,90 @@ impl Widgets {
         }
         let slide = f.slide;
         let (old, alpha, closing, options) = (f.rect, f.alpha, f.closing, f.options);
-        let c = cx.cx(&self.data, &self.items[i].instance);
-        let Some(w) = (if options { Some(OPTIONS_W) } else { self.inst[i].flyout_width(&c) }) else {
-            self.flyout = None;
-            return;
-        };
         let anchor = self.tiles[i];
         // Laid out where it was last frame (input hits what the user sees), then moved to its new place.
         // A left bar is laid out as a top strip (ui/fold.rs): its flyouts open "below" it too.
         let below = cx.settings.top() || cx.settings.position == "left";
+        let s = out.painter.s;
+        let c = cx.cx(&self.data, &self.items[i].instance);
+        let max_cap = if options { FLYOUT_MAX_H } else { self.inst[i].flyout_max_height(&c) };
+        let max_h = match (cx.settings.side(), self.max_window_h) {
+            (false, Some(max_win_h)) => {
+                // Keep 1 CSS px of rounding headroom so full-height flyouts never trip `!fits` on fractional DPI scales.
+                let avail = if below {
+                    max_win_h - (anchor[1] + anchor[3]) - FLYOUT_GAP - EDGE - 1.0
+                } else {
+                    max_win_h - (window.1 - anchor[1]) - FLYOUT_GAP - EDGE - 1.0
+                };
+                avail.clamp(120.0, max_cap)
+            }
+            // On a side bar `window.0` is the monitor's CSS height; clamp to it so tall flyouts never clip off-screen.
+            (true, _) => max_cap.min((window.0 - 2.0 * EDGE).clamp(240.0, 940.0)),
+            (false, None) => max_cap.min(window.1.max(940.0)),
+        };
+        let input_ok = !closing && alpha > 0.5;
+        let center_x = (!options && !cx.settings.side()).then(|| self.inst[i].flyout_center_x(&c, window.0)).flatten();
+        let eff_anchor = match center_x {
+            Some(x) => [x, anchor[1], 0.0, anchor[3]],
+            None => anchor,
+        };
+        if !options {
+            let id_base = i as u64 * 1_000_003 + 500_000;
+            let mut sink = Vec::new();
+            let acts = if input_ok { &mut out.acts } else { &mut sink };
+            if self.inst[i].flyout_step(&c, &mut self.input, id_base, eff_anchor, window, max_h, s, below, old, input_ok, closing, acts) {
+                out.moving = true;
+            }
+        }
+        let Some(w) = (if options { Some(OPTIONS_W) } else { self.inst[i].flyout_width(&c) }) else {
+            self.flyout = None;
+            return;
+        };
+        // On a side bar `window.0` is the monitor height, not the 760 px overlay width.
+        let max_w = if cx.settings.side() { 680.0 } else { (window.0 - 2.0 * EDGE).max(200.0) };
+        let w = w.min(max_w);
+        let origin_x = center_x.map_or(anchor[0], |x| (x - w / 2.0).clamp(EDGE, (window.0 - w - EDGE).max(EDGE)));
         let origin = if old[3] > 0.0 {
             [old[0], old[1]]
         } else if below {
-            [anchor[0], anchor[1] + anchor[3] + FLYOUT_GAP]
+            [origin_x, anchor[1] + anchor[3] + FLYOUT_GAP]
         } else {
-            [anchor[0], anchor[1] - FLYOUT_GAP - 200.0]
+            [origin_x, anchor[1] - FLYOUT_GAP - 200.0]
         };
-        let s = out.painter.s;
         let mut sub = crate::ui::paint::Painter::new(s, window);
-        let input_ok = !closing && alpha > 0.5;
-        let used = {
+        // Defer window-edge clamping until after shifting from `origin` to `card`.
+        sub.window = [-1.0e6, -1.0e6, 1.0e6, 1.0e6];
+        let (used, reserve) = {
             let mut sink = Vec::new();
             let acts = if input_ok { &mut out.acts } else { &mut sink };
-            let content = [origin[0] + FLYOUT_PAD, origin[1] + FLYOUT_PAD, w - 2.0 * FLYOUT_PAD, FLYOUT_MAX_H - 2.0 * FLYOUT_PAD];
+            let content = [origin[0] + FLYOUT_PAD, origin[1] + FLYOUT_PAD, w - 2.0 * FLYOUT_PAD, max_h - 2.0 * FLYOUT_PAD];
             let inst = &mut self.inst[i];
             let input = &mut self.input;
             let want = &mut self.want_icons;
             let want_pics = &mut self.want_pictures;
-            let (h, moving, close, wake) = sub.clipped([origin[0], origin[1], w, FLYOUT_MAX_H], |p| {
+            let (h, moving, close, wake) = sub.clipped([origin[0], origin[1], w, max_h], |p| {
                 // While sliding, the new content fades in over the first 60 %.
                 let fade = slide.map_or(1.0, |(_, t)| (t / 0.6).min(1.0));
                 let mut ui = Ui::new(p, m, input, acts, &c, alpha * fade);
                 ui.id_base = i as u64 * 1_000_003 + 500_000;
                 ui.enabled = input_ok;
                 ui.open = true;
+                ui.window_w = window.0;
                 let h = if options { inst.options(&mut ui, content) } else { inst.flyout(&mut ui, content) };
                 want.append(&mut ui.icons);
                 want_pics.append(&mut ui.pictures);
                 (h, ui.moving, ui.close_flyout, ui.wake)
             });
+            let reserve = (!options && !closing && !close).then(|| inst.flyout_reserve(&c)).flatten();
             out.moving |= moving;
             out.wake_at(wake);
             if close {
                 self.close();
             }
-            h
+            (h, reserve)
         };
-        let h = (used + 2.0 * FLYOUT_PAD).min(FLYOUT_MAX_H);
-        let placed = place_flyout(anchor, w, h, window.0, below);
+        let h = (used + 2.0 * FLYOUT_PAD).min(max_h);
+        let placed = place_flyout_at(anchor, center_x, w, h, window.0, below);
         let rise = (1.0 - alpha) * if below { -6.0 } else { 6.0 };
         // The card: its own place, or on its way there from the neighbour's card (ease-out cubic, size morphs too).
         let card = match slide {
@@ -833,6 +933,7 @@ impl Widgets {
         // The content rides centred in the card, cut to it while the card is narrower.
         let cx0 = card[0] + (card[2] - w) / 2.0;
         let (dx, dy) = ((cx0 - origin[0]) * s, (card[1] - origin[1]) * s);
+        let win = [0.0, 0.0, window.0 * s, window.1 * s];
         let cut = [card[0] * s, card[1] * s, (card[0] + card[2]) * s, (card[1] + card[3]) * s];
         let clip = |r: &mut [f32; 4]| {
             if slide.is_some() {
@@ -841,6 +942,10 @@ impl Widgets {
                 r[2] = r[2].min(cut[2]);
                 r[3] = r[3].min(cut[3]);
             }
+            r[0] = r[0].max(win[0]);
+            r[1] = r[1].max(win[1]);
+            r[2] = r[2].min(win[2]);
+            r[3] = r[3].min(win[3]);
         };
         let shift = |r: &mut [f32; 4]| {
             r[0] += dx;
@@ -866,25 +971,64 @@ impl Widgets {
         self.card = Some((card, alpha));
         out.painter.quads.append(&mut sub.quads);
         out.painter.texts.append(&mut sub.texts);
+        let reserve = reserve.map(|(rw, rh)| {
+            let rw = rw.min((window.0 - 2.0 * EDGE).max(200.0));
+            let rh = rh.min(max_h);
+            place_flyout_at(anchor, center_x, rw, rh, window.0, below)
+        });
+        self.card_reserve = reserve;
         if let Some(f) = &mut self.flyout {
             if f.rect != placed {
                 out.moving = true;
             }
             f.rect = placed;
             // A side bar's flyout goes beside the column (ui/fold.rs): the strip's window never has to grow for it.
-            (f.fits, f.need) = if cx.settings.side() {
-                (true, 0.0)
-            } else if below {
-                (placed[1] + h <= window.1 - EDGE + 0.5, (placed[1] + h + EDGE - window.1).max(0.0))
-            } else {
-                (placed[1] >= EDGE - 0.5, (EDGE - placed[1]).max(0.0))
+            let need_for = |rect: [f32; 4]| -> f32 {
+                if cx.settings.side() {
+                    0.0
+                } else if below {
+                    (rect[1] + rect[3] + EDGE - window.1).max(0.0)
+                } else {
+                    (EDGE - rect[1]).max(0.0)
+                }
             };
+            let fits = if cx.settings.side() {
+                true
+            } else if below {
+                placed[1] + h <= window.1 - EDGE + 1.5
+            } else {
+                placed[1] >= EDGE - 1.5
+            };
+            let need = need_for(placed).max(reserve.map_or(0.0, need_for));
+            (f.fits, f.need) = (fits, need);
         }
     }
 
-    /// The open flyout's card (hit test, window shape, growth).
+    /// The open flyout's card (visual rect, fold, window shape).
     pub fn flyout_rect(&self) -> Option<[f32; 4]> {
         self.flyout.as_ref().filter(|f| f.rect[3] > 0.0).map(|f| f.rect)
+    }
+
+    /// Interactive hit rect for the open flyout, including any outer resize-border rim.
+    pub fn flyout_hit_rect(&self, below: bool) -> Option<[f32; 4]> {
+        let f = self.flyout.as_ref().filter(|f| f.rect[3] > 0.0)?;
+        let mut r = f.rect;
+        if !f.options && !f.closing {
+            let [l, t, ri, b] = self.inst[f.index].flyout_hit_pad(below);
+            r[0] -= l;
+            r[1] -= t;
+            r[2] += l + ri;
+            r[3] += t + b;
+        }
+        Some(r)
+    }
+
+    /// Cursor icon requested by the open flyout (e.g. resize arrows on Start menu edges/corners).
+    pub fn flyout_cursor(&self, p: (f32, f32), below: bool) -> CursorKind {
+        let Some(f) = self.flyout.as_ref().filter(|f| !f.closing && !f.options && f.rect[3] > 0.0) else {
+            return CursorKind::Default;
+        };
+        self.inst[f.index].flyout_cursor(f.rect, p, below)
     }
 
     /// Extra window height the open flyout needs above the dock's usual room (CSS px).
@@ -898,11 +1042,20 @@ impl Widgets {
     }
 }
 
+/// One lyric line handed to the dock to draw outside the bar.
+#[derive(Clone, Debug)]
+pub struct DockLyric {
+    pub center: f32,
+    pub text: String,
+    pub progress: f32,
+    pub playing: bool,
+}
+
 /// What a frame of widgets writes into.
 pub struct Frame<'p> {
     pub painter: &'p mut crate::ui::paint::Painter,
     pub acts: Vec<Act>,
-    pub lyric: Option<(f32, String)>,
+    pub lyric: Option<DockLyric>,
     pub moving: bool,
     pub wake: Option<f32>,
 }

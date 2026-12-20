@@ -16,7 +16,7 @@ use serde_json::Value;
 use super::data::{flag, list, text};
 use super::search::{self, Search};
 use super::caret::Caret;
-use super::ui::{KeyIn, RED, Ui, glyph, inside};
+use super::ui::{KeyIn, RED, Ui, glyph, inside, mix_rgba};
 use super::{Act, Cx, DockWidget, Need, Span};
 use crate::dock::Button;
 use crate::ui::paint::Align;
@@ -27,8 +27,22 @@ pub fn make() -> Box<dyn DockWidget> {
 }
 
 const WIDTH: f32 = 600.0;
+const EXPANDED_WIDTH: f32 = 820.0;
+const UNBOUNDED_MAX: f32 = 16384.0;
 const COLS: usize = 6;
 const ROWS: usize = 3;
+const EXPANDED_ROWS: usize = 5;
+/// Approximate non-grid vertical chrome inside the Start menu (search bar, header, options, footer band).
+const CHROME_H: f32 = 350.0;
+/// Outer and inner grab bands (CSS px) around the Start menu card borders for drag resizing.
+const RESIZE_OUT: f32 = 5.0;
+const RESIZE_IN: f32 = 10.0;
+const RESIZE_CORNER: f32 = 22.0;
+/// Active-pointer id while dragging a Start menu resize edge (keeps `holds_pointer` true).
+const RESIZE_ACTIVE_ID: u64 = 0x57A8_7E51;
+/// Exponential damping rates (1/s): smooth glide on expand/collapse & row snap, crisp follow during drag.
+const SIZE_RATE: f32 = 16.0;
+const DRAG_RATE: f32 = 42.0;
 /// The open folder's card: three columns, like Windows.
 const CARD_COLS: usize = 3;
 const CELL_H: f32 = 86.0;
@@ -258,6 +272,31 @@ impl LetterWater {
     }
 }
 
+/// Active edge/corner resize drag on the Start menu flyout.
+#[derive(Clone, Copy)]
+struct MenuResize {
+    /// Bitmask: 1 = vertical (top/bottom edge), 2 = right edge, 4 = left edge.
+    edge: u8,
+    start_cursor: (f32, f32),
+    start_h: f32,
+    start_left: f32,
+    start_right: f32,
+    anchor_cx: f32,
+    window_w: f32,
+    cur_w: f32,
+    cur_h: f32,
+}
+
+/// Optimistic Start menu size held briefly until `Settings` reflects the committed action.
+#[derive(Clone, Copy)]
+struct PendingSize {
+    expanded: bool,
+    width: f64,
+    height: f64,
+    rows: u32,
+    at: Instant,
+}
+
 #[derive(Default)]
 struct StartMenu {
     groups: Vec<Group>,
@@ -317,6 +356,153 @@ struct StartMenu {
     held: [Option<(bool, Instant)>; 2],
     /// The Wi-Fi (0) or Bluetooth (1) list open under the radio pills.
     radio_list: Option<usize>,
+    /// Live edge-drag resize state; committed to Settings on release.
+    resizing: Option<MenuResize>,
+    /// Smoothly animated card width and middle-section height (CSS px); 0 until first layout.
+    anim_w: f32,
+    anim_h: f32,
+    anim_at: Option<Instant>,
+    /// Target size held immediately after toggle/release until Settings propagates.
+    pending_size: Option<PendingSize>,
+    /// Most recent effective column / row counts after screen-height clamping.
+    eff_cols: usize,
+    eff_rows: usize,
+    /// Measured non-grid vertical chrome height from the last frame (keeps footer unclipped at full height).
+    chrome_h: f32,
+    /// Last painted content height (used for reserve calculations before the next frame).
+    last_h: f32,
+}
+
+/// Screen-space cursor in CSS pixels (invariant when a horizontal dock grows upward during resize).
+fn resize_cursor(scale: f32, side: bool, fallback: (f32, f32)) -> (f32, f32) {
+    if side {
+        return fallback;
+    }
+    #[cfg(test)]
+    {
+        let _ = scale;
+        return fallback;
+    }
+    #[cfg(not(test))]
+    {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+            (pt.x as f32 / scale.max(0.5), pt.y as f32 / scale.max(0.5))
+        } else {
+            fallback
+        }
+    }
+}
+
+/// True while the primary mouse button is physically held (catches releases outside the dock window).
+fn primary_mouse_down(fallback: bool) -> bool {
+    #[cfg(test)]
+    {
+        return fallback;
+    }
+    #[cfg(not(test))]
+    {
+        let _ = fallback;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+        let vk = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0 { VK_RBUTTON.0 } else { VK_LBUTTON.0 } as i32;
+        unsafe { GetAsyncKeyState(vk) < 0 }
+    }
+}
+
+/// Resizable border bitmask for pointer `p` against flyout `card` (`1` = vertical, `2` = right, `4` = left).
+fn resize_edge_for_card(card: [f32; 4], p: (f32, f32), below: bool) -> u8 {
+    let min_x = card[0] - RESIZE_OUT;
+    let max_x = card[0] + card[2] + RESIZE_OUT;
+    let min_y = card[1] - if below { 0.0 } else { RESIZE_OUT };
+    let max_y = card[1] + card[3] + if below { RESIZE_OUT } else { 0.0 };
+    if p.0 < min_x || p.0 > max_x || p.1 < min_y || p.1 > max_y {
+        return 0;
+    }
+    let near_left = p.0 <= card[0] + RESIZE_IN;
+    let near_right = p.0 >= card[0] + card[2] - RESIZE_IN;
+    let near_vert = if below { p.1 >= card[1] + card[3] - RESIZE_IN } else { p.1 <= card[1] + RESIZE_IN };
+    let in_left_corner = p.0 <= card[0] + RESIZE_CORNER;
+    let in_right_corner = p.0 >= card[0] + card[2] - RESIZE_CORNER;
+    let in_vert_corner = if below { p.1 >= card[1] + card[3] - RESIZE_CORNER } else { p.1 <= card[1] + RESIZE_CORNER };
+    let mut mask = 0u8;
+    if near_vert {
+        mask |= 1;
+        if in_right_corner {
+            mask |= 2;
+        } else if in_left_corner {
+            mask |= 4;
+        }
+    }
+    if near_right {
+        mask |= 2;
+        if in_vert_corner {
+            mask |= 1;
+        }
+    } else if near_left {
+        mask |= 4;
+        if in_vert_corner {
+            mask |= 1;
+        }
+    }
+    mask
+}
+
+fn cursor_for_edge(edge: u8, below: bool) -> super::CursorKind {
+    use super::CursorKind;
+    match edge {
+        1 => CursorKind::NsResize,
+        2 | 4 => CursorKind::EwResize,
+        3 => if below { CursorKind::NwseResize } else { CursorKind::NeswResize },
+        5 => if below { CursorKind::NeswResize } else { CursorKind::NwseResize },
+        _ => CursorKind::Default,
+    }
+}
+
+/// Exact closed-form inverse of `place_flyout` so the dragged edge stays glued to the cursor at any width up to `max_w`.
+fn drag_width(edge: u8, start_left: f32, start_right: f32, anchor_cx: f32, window_w: f32, max_w: f32, dx: f32) -> f32 {
+    let start_w = (start_right - start_left).max(WIDTH);
+    let max_w = max_w.max(WIDTH);
+    let w = if (edge & 2) != 0 {
+        let want_right = start_right + dx;
+        if window_w > 0.0 && start_right >= window_w - super::EDGE - 1.5 && anchor_cx >= window_w - super::EDGE - WIDTH * 0.5 {
+            start_w + dx
+        } else {
+            ((want_right - anchor_cx) * 2.0).min(want_right - super::EDGE)
+        }
+    } else if (edge & 4) != 0 {
+        let want_left = start_left + dx;
+        if start_left <= super::EDGE + 1.5 && anchor_cx <= super::EDGE + WIDTH * 0.5 {
+            start_w - dx
+        } else {
+            let centered = (anchor_cx - want_left) * 2.0;
+            if window_w > 0.0 {
+                centered.min((window_w - super::EDGE) - want_left)
+            } else {
+                centered
+            }
+        }
+    } else {
+        start_w
+    };
+    w.clamp(WIDTH, max_w)
+}
+
+/// Exponentially damp `cur` toward `target`; returns `(next, still_moving)`.
+fn step_smooth(cur: f32, target: f32, dt: f32, rate: f32, reduced: bool) -> (f32, bool) {
+    if reduced || (target - cur).abs() < 0.4 {
+        (target, false)
+    } else {
+        let k = 1.0 - (-dt * rate).exp();
+        let next = cur + (target - cur) * k;
+        if (target - next).abs() < 0.4 {
+            (target, false)
+        } else {
+            (next, true)
+        }
+    }
 }
 
 fn pins(cx: &Cx) -> Vec<App> {
@@ -363,8 +549,9 @@ fn default_pick(q: &str, fresh: bool, cmds: &[search::Item], apps: &[Item]) -> O
         return None;
     }
     let what = super::say::subject(q).map_or_else(|| fold(q.trim()), |(s, _)| fold(&s));
+    let what_stem = what.strip_suffix(".exe").unwrap_or(&what);
     let q = fold(q.trim());
-    let named = matches!(apps.first(), Some(Item::App(a, _)) if fold(&a.name).starts_with(&what));
+    let named = matches!(apps.first(), Some(Item::App(a, _)) if fold(&a.name).starts_with(what_stem));
     let said = cmds.iter().position(|c| search::said(c, &q));
     match said {
         Some(i) if !named => Some(i),
@@ -373,14 +560,98 @@ fn default_pick(q: &str, fresh: bool, cmds: &[search::Item], apps: &[Item]) -> O
     }
 }
 
+fn cols_for_content(content_w: f32) -> usize {
+    ((content_w + 4.0) / 96.0).floor().max(COLS as f32) as usize
+}
+
+#[cfg(test)]
+fn fit_rows_for_height(desired: usize, content_max_h: f32) -> usize {
+    let max_fit = (((content_max_h - CHROME_H) / CELL_H).floor() as isize).max(ROWS as isize) as usize;
+    desired.max(ROWS).min(max_fit)
+}
+
 impl StartMenu {
+    fn effective_size_setting(&self, cx: &Cx) -> (bool, f64, f64, u32) {
+        if let Some(p) = self.pending_size.filter(|p| p.at.elapsed().as_secs() < 2) {
+            return (p.expanded, p.width, p.height, p.rows);
+        }
+        (cx.settings.start_menu_expanded, cx.settings.start_menu_width, cx.settings.start_menu_height, cx.settings.start_menu_rows)
+    }
+
+    fn measured_chrome(&self) -> f32 {
+        if self.chrome_h >= 240.0 { self.chrome_h } else { CHROME_H }
+    }
+
+    fn target_width(&self, cx: &Cx, max_w: f32) -> f32 {
+        let max_w = max_w.max(WIDTH);
+        if let Some(rs) = self.resizing {
+            return rs.cur_w.clamp(WIDTH, max_w);
+        }
+        let (expanded, saved, _, _) = self.effective_size_setting(cx);
+        if expanded {
+            let saved = saved as f32;
+            if saved >= WIDTH { saved.clamp(WIDTH, max_w) } else { EXPANDED_WIDTH.min(max_w) }
+        } else {
+            WIDTH
+        }
+    }
+
+    fn target_area_h(&self, cx: &Cx, max_area_h: f32) -> f32 {
+        let min_h = if self.all_apps && self.query.trim().is_empty() { LIST_H } else { ROWS as f32 * CELL_H };
+        let max_h = max_area_h.max(min_h);
+        if let Some(rs) = self.resizing {
+            return rs.cur_h.clamp(min_h, max_h);
+        }
+        let (expanded, _, saved_h, saved_rows) = self.effective_size_setting(cx);
+        if !expanded {
+            return min_h;
+        }
+        let h = if saved_h >= LIST_H as f64 {
+            saved_h as f32
+        } else if saved_rows >= ROWS as u32 {
+            saved_rows as f32 * CELL_H
+        } else {
+            EXPANDED_ROWS as f32 * CELL_H
+        };
+        h.clamp(min_h, max_h)
+    }
+
+    fn target_rows(&self, cx: &Cx) -> usize {
+        let (expanded, _, saved_h, saved_rows) = self.effective_size_setting(cx);
+        if !expanded {
+            return ROWS;
+        }
+        if saved_h >= LIST_H as f64 {
+            (((saved_h as f32) / CELL_H).round() as usize).max(ROWS)
+        } else if saved_rows >= ROWS as u32 {
+            saved_rows as usize
+        } else {
+            EXPANDED_ROWS
+        }
+    }
+
+    fn active_width(&self, cx: &Cx) -> f32 {
+        if self.anim_w > 0.0 {
+            self.anim_w.max(WIDTH)
+        } else {
+            self.target_width(cx, UNBOUNDED_MAX)
+        }
+    }
+
+    fn grid_dims(&self, cx: &Cx) -> (usize, usize) {
+        let cols = if self.eff_cols >= COLS { self.eff_cols } else { cols_for_content(self.active_width(cx) - 2.0 * super::FLYOUT_PAD) };
+        let rows = if self.eff_rows >= ROWS { self.eff_rows } else { self.target_rows(cx) };
+        (cols, rows)
+    }
+
     /// The app results for the current query arrived.
     fn fresh(&self, cx: &Cx) -> bool {
         text(cx.data.get("search"), "query") == self.query
     }
 
-    /// The command rows and the grid under them, cut to the menu's fixed height, and whether a search is on.
+    /// The command rows and the grid under them, cut to the menu's height, and whether a search is on.
     fn results(&self, cx: &Cx) -> (Vec<search::Item>, Vec<Item>, bool) {
+        let (cols, rows) = self.grid_dims(cx);
         let (mut grid, searching) = self.grid(cx);
         if !searching {
             return (Vec::new(), grid, false);
@@ -396,8 +667,8 @@ impl StartMenu {
             search::Item::Url(_) | search::Item::Web(_) => 3,
             _ => 0,
         });
-        cmds.truncate(if alone { 2 * ROWS } else { 2 * (ROWS - 1) });
-        grid.truncate(COLS * (ROWS - cmds.len().div_ceil(2)));
+        cmds.truncate(if alone { 2 * rows } else { 2 * (rows - 1) });
+        grid.truncate(cols * rows.saturating_sub(cmds.len().div_ceil(2)));
         (cmds, grid, true)
     }
 
@@ -424,16 +695,17 @@ impl StartMenu {
     /// The grid: the search results for the current query (once they arrive), else the folders then the pins that
     /// sit in none of them.
     fn grid(&self, cx: &Cx) -> (Vec<Item>, bool) {
+        let (cols, rows) = self.grid_dims(cx);
         if self.query.trim().is_empty() {
             let inside = |p: &App| self.groups.iter().any(|g| g.apps.iter().any(|a| a.target.eq_ignore_ascii_case(&p.target)));
             let items = (0..self.groups.len()).map(Item::Folder).chain(pins(cx).into_iter().filter(|p| !inside(p)).map(|p| Item::App(p, None)));
             let items = ordered(items.collect(), &self.order, &self.groups);
-            return (items.into_iter().take(COLS * ROWS).collect(), false);
+            return (items.into_iter().take(cols * rows).collect(), false);
         }
         let r = cx.data.get("search");
         // Typed paths answer with paths: the launcher widget opens those, the menu lists apps only.
         let fresh = text(r, "query") == self.query && !flag(r, "paths");
-        let hits = if fresh { list(r, "hits").iter().map(|h| Item::App(hit(h), None)).take(COLS * ROWS).collect() } else { Vec::new() };
+        let hits = if fresh { list(r, "hits").iter().map(|h| Item::App(hit(h), None)).take(cols * rows).collect() } else { Vec::new() };
         (hits, true)
     }
 
@@ -609,6 +881,7 @@ impl StartMenu {
                     _ => {}
                 }
             }
+            let (cols, _) = self.grid_dims(cx);
             let (cmds, grid, _) = self.results(cx);
             let (m, n) = (cmds.len(), grid.len());
             let pick = self.pick(cx, &cmds, &grid);
@@ -633,14 +906,14 @@ impl StartMenu {
                     }
                 }
                 KeyIn::Down if m + n > 0 => self.select(match (cell, pick) {
-                    (Some(c), Some(_)) => m + (c + COLS).min(n - 1),
+                    (Some(c), Some(_)) => m + (c + cols).min(n - 1),
                     (_, Some(i)) => (i + 1).min(m + n - 1),
                     (_, None) => 0,
                 }),
                 KeyIn::Up if m + n > 0 => self.select(match (cell, pick) {
-                    (Some(c), Some(_)) if c >= COLS => m + c - COLS,
+                    (Some(c), Some(_)) if c >= cols => m + c - cols,
                     // The grid's first line: up to the last command.
-                    (Some(c), Some(_)) => if m > 0 { m - 1 } else { c.saturating_sub(COLS) },
+                    (Some(c), Some(_)) => if m > 0 { m - 1 } else { c.saturating_sub(cols) },
                     (_, i) => i.unwrap_or(0).saturating_sub(1),
                 }),
                 KeyIn::AdminEnter => {
@@ -708,8 +981,7 @@ impl StartMenu {
             };
             let s = super::folder::s;
             let end = if cx.rtl { r[0] + 28.0 } else { r[0] + r[2] - 28.0 };
-            let (del, delete) = ui.pill_button(end, cy, s(cx.lang, "Supprimer", "Delete"), 12.0, !cx.rtl);
-            ui.quad(lucent_render::Quad::new(del[0], del[1], del[2], del[3], [0.0; 4]).radius(6.0).border(1.0, with_alpha(RED, 0.8)));
+            let (del, delete) = ui.pill_button_ring(end, cy, s(cx.lang, "Supprimer", "Delete"), 12.0, !cx.rtl, Some(with_alpha(RED, 0.8)));
             let next = if cx.rtl { del[0] + del[2] + 8.0 } else { del[0] - 8.0 };
             let (ren, rename) = ui.pill_button(next, cy, s(cx.lang, "Renommer", "Rename"), 12.0, !cx.rtl);
             let name_w = r[2] - del[2] - ren[2] - 56.0;
@@ -765,14 +1037,12 @@ impl StartMenu {
             let (mut x, mut ly) = (0.0_f32, cy + row_h);
             let mut hit = None;
             for (a, label) in &acts {
-                let w = ui.measure(label, 12.0, 600) + 16.0;
+                let w = ui.pill_button_width(label, 12.0);
                 if x > 0.0 && x + w > r[2] {
                     (x, ly) = (0.0, ly + row_h);
                 }
-                let (pb, go) = ui.pill_button(ui.at(r, x, w.min(r[2])), ly, label, 12.0, false);
-                if *a == A::Uninstall {
-                    ui.quad(lucent_render::Quad::new(pb[0], pb[1], pb[2], pb[3], [0.0; 4]).radius(6.0).border(1.0, with_alpha(RED, if self.uninstall_armed { 0.9 } else { 0.5 })));
-                }
+                let ring = (*a == A::Uninstall).then(|| with_alpha(RED, if self.uninstall_armed { 0.9 } else { 0.5 }));
+                let (_, go) = ui.pill_button_ring(ui.at(r, x, w.min(r[2])), ly, label, 12.0, false, ring);
                 if go {
                     hit = Some(a);
                 }
@@ -922,9 +1192,11 @@ impl StartMenu {
                 if let Some(c) = pin_color(cx, &app.target).as_deref().and_then(crate::ui::theme::hex) {
                     ui.quad(lucent_render::Quad::new(b[0] + 4.0, b[1] + 4.0, b[2] - 8.0, b[3] - 8.0, with_alpha(c, 0.55)).radius(12.0));
                 }
-                // Pressed: the icon sinks a little.
-                let s = if ui.held(b) && !dragging { ICON - 3.0 } else { ICON };
-                ui.app_icon(&app.icon, [b[0] + (b[2] - s) / 2.0, b[1] + 12.0 + (ICON - s) / 2.0, s, s]);
+                // Smooth hover lift + swell and tactile press cushion.
+                let (hov, prs) = if dragging { (0.0, 0.0) } else { ui.hover_press(b, 0x4150_5000) };
+                let s = ICON + 3.5 * hov - 4.5 * prs;
+                let lift = -1.5 * hov + 1.5 * prs;
+                ui.app_icon(&app.icon, [b[0] + (b[2] - s) / 2.0, b[1] + 12.0 + (ICON - s) / 2.0 + lift, s, s]);
                 ui.label(&app.name, 11.5, 500, b[0] + 6.0, b[2] - 12.0, b[1] + 66.0, Align::Center, cx.theme.text);
             }
             Item::Folder(i) => {
@@ -936,10 +1208,12 @@ impl StartMenu {
                     self.pin_bar = None;
                     self.folder_bar = Some((*i, b));
                 }
-                // A drag hovering the folder swells it, like it is about to take the app.
-                let over = dragging && ui.hovered(b);
-                let s = if over { ICON + 6.0 } else if ui.held(b) && !dragging { ICON - 3.0 } else { ICON };
-                let f = [b[0] + (b[2] - s) / 2.0, b[1] + 12.0 + (ICON - s) / 2.0, s, s];
+                // Smooth swell on hover or drag-over, tactile cushion on press.
+                let over_t = ui.ease_id(0x464F_4C44 ^ g.id, if dragging && ui.hovered(b) { 1.0 } else { 0.0 }, 20.0);
+                let (hov, prs) = if dragging { (0.0, 0.0) } else { ui.hover_press(b, 0x464F_4C00 ^ g.id) };
+                let s = ICON + 6.0 * over_t + 3.0 * hov * (1.0 - over_t) - 4.0 * prs;
+                let lift = -1.5 * hov * (1.0 - over_t) + 1.5 * prs;
+                let f = [b[0] + (b[2] - s) / 2.0, b[1] + 12.0 + (ICON - s) / 2.0 + lift, s, s];
                 folder_icon(ui, &g, f);
                 ui.label(&g.name, 11.5, 500, b[0] + 6.0, b[2] - 12.0, b[1] + 66.0, Align::Center, cx.theme.text);
             }
@@ -1057,8 +1331,7 @@ impl StartMenu {
         if let Some(name) = self.profile_bar.clone() {
             let end = if cx.rtl { r[0] + 28.0 } else { r[0] + r[2] - 28.0 };
             let del_label = if self.profile_del_armed { s(cx.lang, "Oui, supprimer", "Yes, delete") } else { s(cx.lang, "Supprimer", "Delete") };
-            let (del, delete) = ui.pill_button(end, cy, del_label, 12.0, !cx.rtl);
-            ui.quad(lucent_render::Quad::new(del[0], del[1], del[2], del[3], [0.0; 4]).radius(6.0).border(1.0, with_alpha(RED, if self.profile_del_armed { 0.9 } else { 0.5 })));
+            let (del, delete) = ui.pill_button_ring(end, cy, del_label, 12.0, !cx.rtl, Some(with_alpha(RED, if self.profile_del_armed { 0.9 } else { 0.5 })));
             let next = if cx.rtl { del[0] + del[2] + 8.0 } else { del[0] - 8.0 };
             let (ren, rename) = ui.pill_button(next, cy, s(cx.lang, "Renommer", "Rename"), 12.0, !cx.rtl);
             let nw = r[2] - del[2] - ren[2] - 56.0;
@@ -1082,22 +1355,20 @@ impl StartMenu {
         // Pills from the reading start, wrapping to a new line when full.
         let mut x = if cx.rtl { r[0] + r[2] } else { r[0] };
         let mut line = 0.0;
-        let mut place = |ui: &mut Ui, text: &str, line: &mut f32| -> ([f32; 4], bool) {
-            let w = ui.measure(text, 12.0, 500) + 24.0;
+        let mut place = |ui: &mut Ui, text: &str, ring: Option<lucent_render::Rgba>, line: &mut f32| -> ([f32; 4], bool) {
+            let w = ui.pill_button_width(text, 12.0) + 4.0;
             let room = if cx.rtl { x - r[0] } else { r[0] + r[2] - x };
             if w > room && room < r[2] {
                 *line += 34.0;
                 x = if cx.rtl { r[0] + r[2] } else { r[0] };
             }
-            let out = ui.pill_button(x, cy + *line, text, 12.0, cx.rtl);
+            let out = ui.pill_button_ring(x, cy + *line, text, 12.0, cx.rtl, ring);
             x = if cx.rtl { out.0[0] - 6.0 } else { out.0[0] + out.0[2] + 6.0 };
             out
         };
         for name in &names {
-            let (b, go) = place(ui, name, &mut line);
-            if active.as_deref() == Some(name.as_str()) {
-                ui.quad(lucent_render::Quad::new(b[0], b[1], b[2], b[3], [0.0; 4]).radius(6.0).border(1.5, cx.theme.accent));
-            }
+            let ring = (active.as_deref() == Some(name.as_str())).then_some(cx.theme.accent);
+            let (b, go) = place(ui, name, ring, &mut line);
             if go && active.as_deref() != Some(name.as_str()) {
                 ui.act(Act::Profile(ProfileOp::Switch(name.clone())));
             }
@@ -1107,7 +1378,7 @@ impl StartMenu {
             }
         }
         let add = if names.is_empty() { s(cx.lang, "+ Enregistrer ce profil", "+ Save this setup") } else { "+" };
-        if place(ui, add, &mut line).1 {
+        if place(ui, add, None, &mut line).1 {
             ui.act(Act::Profile(ProfileOp::New));
         }
         y + 40.0 + line
@@ -1232,8 +1503,9 @@ impl StartMenu {
             let grid_target = panel_w * 0.92;
             let gap_x = (panel_w * 0.012).clamp(4.0, 10.0).min(grid_target / 14.0);
             let gap_y = (panel_w * 0.016).clamp(6.0, 10.0);
-            let cell_w = ((grid_target - 6.0 * gap_x) / 7.0).max(0.0);
-            let cell_h = (cell_w / 1.20).min((height - 28.0 - 3.0 * gap_y) / 4.0);
+            let max_cell_h = ((height - 28.0 - 3.0 * gap_y) / 4.0).max(0.0);
+            let cell_w = ((grid_target - 6.0 * gap_x) / 7.0).min(max_cell_h * 1.35).max(0.0);
+            let cell_h = (cell_w / 1.20).min(max_cell_h);
             if cell_w < 2.0 || cell_h < 2.0 { return height; }
             let grid_w = 7.0 * cell_w + 6.0 * gap_x;
             let grid_h = 4.0 * cell_h + 3.0 * gap_y;
@@ -1459,10 +1731,9 @@ impl StartMenu {
             let used = ui.wrapped(ask, 12.0, 400, r[0] + 4.0, r[2] - 8.0, y + 4.0, 16.0, cx.theme.text);
             y += used + 10.0;
             let end = if cx.rtl { r[0] } else { r[0] + r[2] };
-            let (b, go) = ui.pill_button(end, y + 12.0, cx.t(label), 12.0, !cx.rtl);
+            let (b, go) = ui.pill_button_ring(end, y + 12.0, cx.t(label), 12.0, !cx.rtl, Some(with_alpha(RED, 0.8)));
             let cancel_at = if cx.rtl { b[0] + b[2] + 8.0 } else { b[0] - 8.0 };
             let (_, cancel) = ui.pill_button(cancel_at, y + 12.0, cx.t("sysmenu.cancel"), 12.0, !cx.rtl);
-            ui.quad(lucent_render::Quad::new(b[0], b[1], b[2], b[3], [0.0; 4]).radius(6.0).border(1.0, with_alpha(RED, 0.8)));
             if go {
                 ui.act(Act::Power(a));
                 self.armed = None;
@@ -1517,16 +1788,33 @@ impl StartMenu {
                 Opt::Flag(_, v) => v,
                 Opt::Link(_) => false,
             };
-            let fill = if ui.hovered(b) { cx.theme.card_hover } else { cx.theme.card };
-            ui.quad(lucent_render::Quad::new(b[0], b[1], b[2], b[3], fill).radius(cx.card_radius.min(12.0)).border(1.0, cx.theme.border));
-            ui.glyph(g, 14.0, ui.at(b, 12.0, 16.0) + 8.0, cy, if on { cx.theme.accent } else { cx.theme.muted });
+            let base_id = 0x534D_4F50 + (k as u64) * 16;
+            let hov = ui.ease_id(base_id, if ui.hovered(b) { 1.0 } else { 0.0 }, 18.0);
+            let prs = ui.ease_id(base_id + 1, if ui.held(b) { 1.0 } else { 0.0 }, 28.0);
+            let on_t = ui.ease_id(base_id + 2, if on { 1.0 } else { 0.0 }, 14.0);
+            let base_fill = mix_rgba(cx.theme.card, cx.theme.card_hover, hov);
+            let fill = mix_rgba(base_fill, with_alpha(cx.theme.accent, 0.10 + 0.04 * hov), on_t * 0.45);
+            let border = mix_rgba(
+                cx.theme.border,
+                if on_t > 0.05 { with_alpha(cx.theme.accent, 0.42) } else { with_alpha(cx.theme.text, 0.22) },
+                (hov * 0.75 + on_t * 0.35).min(1.0),
+            );
+            let rad = cx.card_radius.min(14.0);
+            let scale = 1.0 - 0.018 * prs;
+            ui.quad(lucent_render::Quad::new(b[0], b[1], b[2], b[3], fill).radius(rad).border(1.0, border).scaled(scale));
+            let glyph_c = mix_rgba(mix_rgba(cx.theme.muted, cx.theme.text, hov * 0.7), cx.theme.accent, on_t);
+            ui.glyph(g, 14.0 + 0.9 * hov - 0.8 * prs, ui.at(b, 12.0, 16.0) + 8.0, cy, glyph_c);
             let more = matches!(opt, Opt::Radio(_));
             let tw = w - 40.0 - 48.0 - if more { 26.0 } else { 0.0 };
             ui.label(cx.t(key), 12.0, 500, ui.at(b, 36.0, tw), tw, cy, Align::Start, cx.theme.text);
             let end = ui.at(b, w - 48.0, 36.0);
             let mut hit = false;
             match opt {
-                Opt::Link(_) => ui.glyph(if cx.rtl { glyph::CHEVRON_LEFT } else { glyph::CHEVRON_RIGHT }, 11.0, end + 26.0, cy, cx.theme.muted),
+                Opt::Link(_) => {
+                    let nudge = if cx.rtl { -2.5 * hov } else { 2.5 * hov };
+                    let chev_c = mix_rgba(cx.theme.muted, cx.theme.text, hov * 0.85);
+                    ui.glyph(if cx.rtl { glyph::CHEVRON_LEFT } else { glyph::CHEVRON_RIGHT }, 11.0, end + 26.0 + nudge, cy, chev_c);
+                }
                 _ => hit = ui.glass_toggle(end, cy, on),
             }
             if let Opt::Radio(i) = opt {
@@ -1563,14 +1851,16 @@ impl StartMenu {
         let user = std::env::var("USERNAME").unwrap_or_default();
         let aw = (ui.measure(&user, 13.0, 500) + 52.0).min(r[2] / 2.0);
         let acc = [ui.at(r, 0.0, aw), cy - crate::widgets::ls(18.0), aw, 36.0];
-        ui.row(acc);
-        if ui.clicked(acc) {
+        let acc_hov = ui.ease_id(0x534D_4143, if ui.hovered(acc) { 1.0 } else { 0.0 }, 18.0);
+        let acc_prs = ui.ease_id(0x534D_4144, if ui.held(acc) { 1.0 } else { 0.0 }, 28.0);
+        if ui.row(acc) {
             ui.act(Act::Open("ms-settings:yourinfo".into()));
             ui.close_flyout = true;
         }
         let ax = ui.at(acc, 6.0, 28.0);
-        ui.quad(lucent_render::Quad::new(ax, cy - crate::widgets::ls(14.0), 28.0, 28.0, cx.theme.track).radius(14.0));
-        ui.glyph('', 13.0, ax + 14.0, cy, cx.theme.text);
+        let av_bg = mix_rgba(cx.theme.track, cx.theme.card_hover, acc_hov);
+        ui.quad(lucent_render::Quad::new(ax, cy - crate::widgets::ls(14.0), 28.0, 28.0, av_bg).radius(14.0).scaled(1.0 + 0.04 * acc_hov - 0.06 * acc_prs));
+        ui.glyph('', 13.0 * (1.0 + 0.05 * acc_hov - 0.06 * acc_prs), ax + 14.0, cy, cx.theme.text);
         ui.label(&user, 13.0, 500, ui.at(acc, 42.0, aw - 48.0), aw - 48.0, cy, Align::Start, cx.theme.text);
         let p = [ui.at(r, r[2] - QUICK, QUICK), cy - QUICK / 2.0, QUICK, QUICK];
         let lit = (self.power_open || self.armed.is_some()).then_some(cx.theme.card_hover);
@@ -1587,21 +1877,21 @@ impl StartMenu {
         }
         // Discord: the Lucent server (every wallpaper from the video).
         let d = [ui.at(r, r[2] - 3.0 * QUICK - 8.0, QUICK), cy - QUICK / 2.0, QUICK, QUICK];
+        let d_hov = ui.ease_id(0x534D_4449, if ui.hovered(d) { 1.0 } else { 0.0 }, 18.0);
+        let d_prs = ui.ease_id(0x534D_444A, if ui.held(d) { 1.0 } else { 0.0 }, 28.0);
         if ui.icon_button(d, ' ', 1.0, cx.theme.text, None) {
             ui.act(Act::Open(crate::settings::DISCORD_URL.into()));
             ui.close_flyout = true;
         }
-        let k = 18.0;
+        let k = 18.0 * (1.0 + 0.08 * d_hov - 0.09 * d_prs);
         ui.app_icon(crate::settings::DISCORD_ICON, [d[0] + (d[2] - k) / 2.0, d[1] + (d[3] - k) / 2.0, k, k]);
         let s = d;
         // The active profile (or « Profils »): opens the profiles row above the options.
         let label = cx.data.get("profiles").get("active").and_then(Value::as_str).map(str::to_string);
         let label = label.unwrap_or_else(|| super::folder::s(cx.lang, "Profils", "Profiles").to_string());
         let end = if cx.rtl { s[0] + s[2] + 6.0 } else { s[0] - 6.0 };
-        let (pb, go) = ui.pill_button(end, cy, &label, 12.0, !cx.rtl);
-        if self.profiles_open {
-            ui.quad(lucent_render::Quad::new(pb[0], pb[1], pb[2], pb[3], [0.0; 4]).radius(6.0).border(1.0, with_alpha(cx.theme.accent, 0.8)));
-        }
+        let prof_ring = self.profiles_open.then(|| with_alpha(cx.theme.accent, 0.85));
+        let (pb, go) = ui.pill_button_ring(end, cy, &label, 12.0, !cx.rtl, prof_ring);
         if go {
             self.profiles_open = !self.profiles_open;
             self.profile_bar = None;
@@ -1612,8 +1902,7 @@ impl StartMenu {
         if matches!(text(cx.data.get("update"), "state"), "available" | "failed") {
             let end = if cx.rtl { pb[0] + pb[2] + 6.0 } else { pb[0] - 6.0 };
             let label = tr(cx.lang, Text::UpdateInstall);
-            let (ub, go) = ui.pill_button(end, cy, label, 11.0, !cx.rtl);
-            ui.quad(lucent_render::Quad::new(ub[0], ub[1], ub[2], ub[3], [0.0; 4]).radius(6.0).border(1.0, [0.2, 0.78, 0.35, 0.9]));
+            let (_, go) = ui.pill_button_ring(end, cy, label, 11.0, !cx.rtl, Some([0.2, 0.78, 0.35, 0.9]));
             if go {
                 ui.act(Act::UpdateNow);
                 ui.close_flyout = true;
@@ -1654,12 +1943,186 @@ impl DockWidget for StartMenu {
 
     fn tile(&mut self, _ui: &mut Ui, _r: [f32; 4], _span: Span) {}
 
-    fn flyout_width(&self, _cx: &Cx) -> Option<f32> {
-        Some(WIDTH)
+    fn flyout_width(&self, cx: &Cx) -> Option<f32> {
+        Some(self.active_width(cx))
+    }
+
+    fn flyout_max_height(&self, _cx: &Cx) -> f32 {
+        // No artificial height cap: `widgets/mod.rs` clamps solely to the monitor's available work area.
+        UNBOUNDED_MAX
+    }
+
+    fn flyout_center_x(&self, cx: &Cx, window_w: f32) -> Option<f32> {
+        (cx.settings.start_menu_centered && !cx.settings.side()).then_some(window_w * 0.5)
+    }
+
+    fn flyout_step(
+        &mut self,
+        cx: &Cx,
+        input: &mut super::ui::Input,
+        id_base: u64,
+        anchor: [f32; 4],
+        window: (f32, f32),
+        max_h: f32,
+        scale: f32,
+        below: bool,
+        card: [f32; 4],
+        enabled: bool,
+        closing: bool,
+        acts: &mut Vec<Act>,
+    ) -> bool {
+        let active_id = id_base + RESIZE_ACTIVE_ID;
+        if closing {
+            if self.resizing.take().is_some() && input.active == Some(active_id) {
+                input.active = None;
+            }
+            return false;
+        }
+        if let Some(p) = self.pending_size {
+            let synced = cx.settings.start_menu_expanded == p.expanded
+                && (cx.settings.start_menu_width - p.width).abs() < 1.0
+                && (cx.settings.start_menu_height - p.height).abs() < 1.0
+                && cx.settings.start_menu_rows == p.rows;
+            if synced || p.at.elapsed().as_secs() >= 2 {
+                self.pending_size = None;
+            }
+        }
+        let max_w = (window.0 - 2.0 * super::EDGE).max(WIDTH);
+        let content_max_h = (max_h - 2.0 * super::FLYOUT_PAD).max(ROWS as f32 * CELL_H + 240.0);
+        let min_area_h = if self.all_apps && self.query.trim().is_empty() { LIST_H } else { ROWS as f32 * CELL_H };
+        let max_area_h = (content_max_h - self.measured_chrome()).max(min_area_h);
+        if self.anim_w <= 0.0 {
+            self.anim_w = self.target_width(cx, max_w);
+        } else {
+            self.anim_w = self.anim_w.clamp(WIDTH, max_w);
+        }
+        if self.anim_h <= 0.0 {
+            self.anim_h = self.target_area_h(cx, max_area_h);
+        } else {
+            self.anim_h = self.anim_h.clamp(min_area_h, max_area_h);
+        }
+        let mut moving = false;
+        let side = cx.settings.side();
+        // Initiate edge/corner drag resize before `flyout_width` so width & height react on the exact same frame.
+        if self.resizing.is_none() && enabled && self.drag.is_none() && card[3] > 0.0 {
+            if let Some((px, py, Button::Left)) = input.press {
+                let edge = resize_edge_for_card(card, (px, py), below);
+                if edge != 0 {
+                    let start_w = self.anim_w.clamp(WIDTH, max_w);
+                    let start_h = self.anim_h.clamp(min_area_h, max_area_h);
+                    let start_cursor = resize_cursor(scale, side, (px, py));
+                    self.resizing = Some(MenuResize {
+                        edge,
+                        start_cursor,
+                        start_h,
+                        start_left: card[0],
+                        start_right: card[0] + card[2],
+                        anchor_cx: anchor[0] + anchor[2] * 0.5,
+                        window_w: window.0,
+                        cur_w: start_w,
+                        cur_h: start_h,
+                    });
+                    input.active = Some(active_id);
+                    input.press = None;
+                    moving = true;
+                }
+            }
+        }
+        if let Some(mut rs) = self.resizing {
+            let (cx_, cy_) = resize_cursor(scale, side, input.cursor);
+            if (rs.edge & 1) != 0 {
+                let dy = if below { cy_ - rs.start_cursor.1 } else { rs.start_cursor.1 - cy_ };
+                rs.cur_h = (rs.start_h + dy).clamp(min_area_h, max_area_h);
+            }
+            if (rs.edge & 6) != 0 {
+                rs.cur_w = drag_width(rs.edge, rs.start_left, rs.start_right, rs.anchor_cx, rs.window_w, max_w, cx_ - rs.start_cursor.0);
+            }
+            if input.down && primary_mouse_down(input.down) {
+                self.resizing = Some(rs);
+                input.active = Some(active_id);
+                moving = true;
+            } else {
+                self.resizing = None;
+                input.down = false;
+                if input.active == Some(active_id) {
+                    input.active = None;
+                }
+                input.release = None;
+                input.press_at = None;
+                let final_w = rs.cur_w.round().clamp(WIDTH, max_w);
+                let final_h = rs.cur_h.round().clamp(min_area_h, max_area_h);
+                let expanded = final_w > WIDTH + 8.0 || final_h > ROWS as f32 * CELL_H + 8.0;
+                let (width, height, rows) = if expanded {
+                    (final_w as f64, final_h as f64, ((final_h / CELL_H).round().max(ROWS as f32)) as u32)
+                } else {
+                    (0.0, 0.0, 0)
+                };
+                self.pending_size = Some(PendingSize { expanded, width, height, rows, at: Instant::now() });
+                acts.push(Act::StartMenuSize { expanded, width, height, rows });
+                moving = true;
+            }
+        }
+        // Smoothly damp width & height together in lockstep (crisp during drag, silky glide on expand/collapse).
+        let now = Instant::now();
+        let dt = self.anim_at.map_or(1.0 / 60.0, |t| {
+            let elapsed = now.duration_since(t).as_secs_f32();
+            if elapsed > 0.06 { 1.0 / 60.0 } else { elapsed.clamp(0.0, 0.05) }
+        });
+        self.anim_at = Some(now);
+        let reduced = crate::motion::reduced();
+        let goal_w = self.target_width(cx, max_w);
+        let goal_h = self.target_area_h(cx, max_area_h);
+        let rate = if self.resizing.is_some() { DRAG_RATE } else { SIZE_RATE };
+        let (next_w, move_w) = step_smooth(self.anim_w, goal_w, dt, rate, reduced);
+        let (next_h, move_h) = step_smooth(self.anim_h, goal_h, dt, rate, reduced);
+        self.anim_w = next_w;
+        self.anim_h = next_h;
+        moving || move_w || move_h
+    }
+
+    fn flyout_reserve(&self, cx: &Cx) -> Option<(f32, f32)> {
+        if let Some(rs) = self.resizing {
+            let rw = if (rs.edge & 6) != 0 { UNBOUNDED_MAX } else { self.anim_w.max(rs.cur_w).max(WIDTH) };
+            let rh = if (rs.edge & 1) != 0 {
+                UNBOUNDED_MAX
+            } else if self.last_h > 0.0 {
+                self.last_h + 2.0 * super::FLYOUT_PAD
+            } else {
+                self.anim_h + self.measured_chrome() + 2.0 * super::FLYOUT_PAD
+            };
+            return Some((rw, rh));
+        }
+        let tw = self.target_width(cx, UNBOUNDED_MAX);
+        let th = self.target_area_h(cx, UNBOUNDED_MAX);
+        if (self.anim_w > 0.0 && tw > self.anim_w + 0.5) || (self.anim_h > 0.0 && th > self.anim_h + 0.5) {
+            return Some((tw.max(self.anim_w), th + self.measured_chrome() + 2.0 * super::FLYOUT_PAD));
+        }
+        None
+    }
+
+    fn flyout_hit_pad(&self, below: bool) -> [f32; 4] {
+        if below {
+            [RESIZE_OUT, 0.0, RESIZE_OUT, RESIZE_OUT]
+        } else {
+            [RESIZE_OUT, RESIZE_OUT, RESIZE_OUT, 0.0]
+        }
+    }
+
+    fn flyout_cursor(&self, card: [f32; 4], p: (f32, f32), below: bool) -> super::CursorKind {
+        let edge = self.resizing.map_or_else(|| resize_edge_for_card(card, p, below), |rs| rs.edge);
+        cursor_for_edge(edge, below)
     }
 
     fn opened(&mut self, acts: &mut Vec<Act>) {
-        *self = StartMenu { held: self.held, groups: std::mem::take(&mut self.groups), raw: self.raw.take(), order: std::mem::take(&mut self.order), order_raw: self.order_raw.take(), ..StartMenu::default() };
+        *self = StartMenu {
+            held: self.held,
+            pruned: self.pruned,
+            groups: std::mem::take(&mut self.groups),
+            raw: self.raw.take(),
+            order: std::mem::take(&mut self.order),
+            order_raw: self.order_raw.take(),
+            ..StartMenu::default()
+        };
         acts.push(Act::AllApps);
         acts.push(Act::LoadNote(NOTE.into()));
         acts.push(Act::LoadNote(ORDER_NOTE.into()));
@@ -1669,13 +2132,71 @@ impl DockWidget for StartMenu {
     fn flyout(&mut self, ui: &mut Ui, r: [f32; 4]) -> f32 {
         self.sync(ui.cx);
         self.prune(ui);
+        let below = ui.cx.settings.top() || ui.cx.settings.position == "left";
+        let min_area_h = if self.all_apps && self.query.trim().is_empty() { LIST_H } else { ROWS as f32 * CELL_H };
+        let max_area_h = (r[3] - self.measured_chrome()).max(min_area_h);
+        if self.anim_w <= 0.0 {
+            let max_w = if ui.window_w > 0.0 { (ui.window_w - 2.0 * super::EDGE).max(WIDTH) } else { UNBOUNDED_MAX };
+            self.anim_w = self.target_width(ui.cx, max_w);
+        }
+        if self.anim_h <= 0.0 {
+            self.anim_h = self.target_area_h(ui.cx, max_area_h);
+        }
+        let cols = cols_for_content(r[2]);
+        let max_fit_rows = (((max_area_h + 10.0) / CELL_H).floor().max(ROWS as f32)) as usize;
+        let rows = (((self.anim_h - 0.5) / CELL_H).ceil().max(ROWS as f32) as usize).clamp(ROWS, max_fit_rows.max(ROWS));
+        self.eff_cols = cols;
+        self.eff_rows = rows;
+        let saved_enabled = ui.enabled;
+        if self.resizing.is_some() {
+            ui.enabled = false;
+        }
         self.keys(ui);
         let cx = ui.cx;
         let mut y = r[1];
-        // Search: a pill with its magnifier, no focus ring (the menu always has the keyboard).
-        ui.quad(lucent_render::Quad::new(r[0], y, r[2], SEARCH_H, cx.theme.track).radius(SEARCH_H / 2.0));
-        ui.glyph(glyph::SEARCH, 14.0, ui.at(r, 18.0, 14.0) + 7.0, y + SEARCH_H / 2.0, cx.theme.muted);
-        ui.edit_line([ui.at(r, 42.0, r[2] - 60.0), y, r[2] - 60.0, SEARCH_H], &self.query, cx.t("sysmenu.searchPlaceholder"), if self.renaming.is_none() { Some(&mut self.caret) } else { None }, 14.0);
+        // Search pill + smoothly animated expand/collapse circular button on its trailing side.
+        let exp_w = 36.0;
+        let exp_gap = 8.0;
+        let search_w = (r[2] - exp_w - exp_gap).max(120.0);
+        let search_x = ui.at(r, 0.0, search_w);
+        let sr = [search_x, y, search_w, SEARCH_H];
+        let sr_hov = ui.ease_id(0x534D_5352, if ui.hovered(sr) || !self.query.is_empty() { 1.0 } else { 0.0 }, 16.0);
+        let sr_border = mix_rgba(cx.theme.border, with_alpha(cx.theme.text, 0.24), sr_hov * 0.65);
+        ui.quad(lucent_render::Quad::new(sr[0], sr[1], sr[2], sr[3], cx.theme.track).radius(SEARCH_H / 2.0).border(1.0, sr_border));
+        ui.glyph(glyph::SEARCH, 14.0, ui.at(sr, 18.0, 14.0) + 7.0, y + SEARCH_H / 2.0, mix_rgba(cx.theme.muted, cx.theme.text, sr_hov * 0.45));
+        ui.edit_line([ui.at(sr, 42.0, sr[2] - 54.0), y, sr[2] - 54.0, SEARCH_H], &self.query, cx.t("sysmenu.searchPlaceholder"), if self.renaming.is_none() { Some(&mut self.caret) } else { None }, 14.0);
+        let (expanded, saved_w, saved_h, saved_rows) = self.effective_size_setting(cx);
+        let exp_btn = [ui.at(r, r[2] - exp_w, exp_w), y + (SEARCH_H - exp_w) / 2.0, exp_w, exp_w];
+        let exp_hov = ui.ease_id(0x534D_4550, if ui.hovered(exp_btn) { 1.0 } else { 0.0 }, 18.0);
+        let exp_prs = ui.ease_id(0x534D_4551, if ui.held(exp_btn) { 1.0 } else { 0.0 }, 30.0);
+        let exp_on = ui.ease_id(0x534D_4552, if expanded { 1.0 } else { 0.0 }, 14.0);
+        let exp_scale = 1.0 + 0.05 * exp_hov - 0.10 * exp_prs;
+        if exp_on > 0.02 || exp_hov > 0.02 {
+            let halo = mix_rgba(with_alpha(cx.theme.text, 0.10 * exp_hov), with_alpha(cx.theme.accent, 0.28 * (0.65 + 0.35 * exp_hov)), exp_on);
+            ui.quad(lucent_render::Quad::new(exp_btn[0], exp_btn[1] + 1.0, exp_btn[2], exp_btn[3], with_alpha(halo, halo[3] * (1.0 - exp_prs))).radius(exp_w / 2.0).soft(5.0).scaled(exp_scale));
+        }
+        let exp_bg = mix_rgba(mix_rgba(cx.theme.track, cx.theme.card_hover, exp_hov), with_alpha(cx.theme.accent, 0.18 + 0.08 * exp_hov), exp_on * 0.65);
+        let exp_edge = mix_rgba(cx.theme.border, with_alpha(cx.theme.accent, 0.55), (exp_on * 0.8 + exp_hov * 0.25).min(1.0));
+        ui.quad(lucent_render::Quad::new(exp_btn[0], exp_btn[1], exp_btn[2], exp_btn[3], exp_bg).radius(exp_w / 2.0).border(1.0, exp_edge).scaled(exp_scale));
+        let exp_ink = mix_rgba(mix_rgba(cx.theme.muted, cx.theme.text, exp_hov), cx.theme.accent, exp_on);
+        ui.glyph(
+            if expanded { glyph::COLLAPSE } else { glyph::EXPAND },
+            13.0 * (1.0 + 0.08 * exp_hov - 0.10 * exp_prs),
+            exp_btn[0] + exp_btn[2] / 2.0,
+            exp_btn[1] + exp_btn[3] / 2.0,
+            exp_ink,
+        );
+        if ui.clicked(exp_btn) {
+            let next_expanded = !expanded;
+            self.pending_size = Some(PendingSize { expanded: next_expanded, width: saved_w, height: saved_h, rows: saved_rows, at: Instant::now() });
+            ui.act(Act::StartMenuSize {
+                expanded: next_expanded,
+                width: saved_w,
+                height: saved_h,
+                rows: saved_rows,
+            });
+            ui.moving = true;
+        }
         y += SEARCH_H + 16.0;
         let (cmds, grid, searching) = self.results(cx);
         let selected = self.pick(cx, &cmds, &grid).and_then(|i| i.checked_sub(cmds.len())).and_then(|i| grid.get(i));
@@ -1685,8 +2206,9 @@ impl DockWidget for StartMenu {
         // list under it, not off the account row.
         let taller = (head - 28.0).max(0.0);
         y += head + 6.0;
+        let middle_start = y;
         if self.all_apps && !searching {
-            y += self.all_list(ui, r, y, LIST_H - taller);
+            y += self.all_list(ui, r, y, (self.anim_h - taller).max(LIST_ROW));
         } else {
             let pick = self.pick(cx, &cmds, &grid);
             let mut clicked = None;
@@ -1702,8 +2224,8 @@ impl DockWidget for StartMenu {
             // The commands take whole lines of the grid: the menu keeps its height.
             let taken = cmds.len().div_ceil(2) as f32 * CELL_H;
             y += taken;
-            let area = ROWS as f32 * CELL_H - taken;
-            let area = area - taller.min((area - grid.len().div_ceil(COLS) as f32 * CELL_H).max(0.0));
+            let base_area = (self.anim_h - taken).max(0.0);
+            let area = base_area - taller.min((base_area - grid.len().div_ceil(cols) as f32 * CELL_H).max(0.0));
             if grid.is_empty() && cmds.is_empty() {
                 let msg = if !searching {
                     cx.t("sysmenu.noPins")
@@ -1715,8 +2237,8 @@ impl DockWidget for StartMenu {
                 ui.wrapped(msg, 12.0, 400, r[0] + 40.0, r[2] - 80.0, y + area / 2.0 - 16.0, 16.0, cx.theme.muted);
             }
             let cell = pick.and_then(|i| i.checked_sub(cmds.len()));
-            let cw = r[2] / COLS as f32;
-            let slot = |ui: &Ui, k: usize| [ui.at(r, (k % COLS) as f32 * cw, cw), y + (k / COLS) as f32 * CELL_H, cw - 4.0, CELL_H - 4.0];
+            let cw = r[2] / cols as f32;
+            let slot = |ui: &Ui, k: usize| [ui.at(r, (k % cols) as f32 * cw, cw), y + (k / cols) as f32 * CELL_H, cw - 4.0, CELL_H - 4.0];
             // Folder open / close progress.
             if self.fold.is_some() {
                 let now = Instant::now();
@@ -1754,7 +2276,7 @@ impl DockWidget for StartMenu {
                             None => d.item.clone(),
                         };
                         v.insert(i.min(v.len()), it);
-                        v.truncate(COLS * ROWS);
+                        v.truncate(cols * rows);
                         v
                     }
                     None if live => base.clone(),
@@ -1826,7 +2348,8 @@ impl DockWidget for StartMenu {
             let merge_rect = self.drag.as_ref().and_then(|d| d.merge.as_ref()).and_then(|m| grid.iter().position(|it| it == m)).map(|k| rects[k]);
             // The grid stays drawn under an open folder (Windows keeps the rest of Start visible). Only the cells
             // the card lies on are skipped: labels draw over quads, so they would bleed through the card.
-            {
+            // Clipped to `area` so partially revealed rows glide cleanly into view during smooth resize.
+            ui.clipped([r[0], y, r[2], area], |ui| {
                 let saved = ui.alpha;
                 let enabled = ui.enabled;
                 let card = self.folder_card([r[0], y, r[2], area]);
@@ -1852,7 +2375,7 @@ impl DockWidget for StartMenu {
                 }
                 ui.alpha = saved;
                 ui.enabled = enabled;
-            }
+            });
             let panel = self.folder_panel(ui, [r[0], y, r[2], area], t);
             // Dragging an app out of the open folder closes it, so the grid shows again.
             if live && self.fold_open && panel.is_some_and(|p| !inside(p, ui.input.cursor)) {
@@ -1861,9 +2384,61 @@ impl DockWidget for StartMenu {
             self.drag_step(ui, &shown, panel);
             y += area;
         }
+        let middle_used = (y - middle_start).max(0.0);
         y += 14.0;
         y += self.footer(ui, r, y);
-        y - r[1]
+        ui.enabled = saved_enabled;
+        let used = y - r[1];
+        // Subtract `taller` (which already came out of `middle_used`) so right-click action bars never double-shrink `max_area_h`.
+        self.chrome_h = (used - (middle_used + taller)).clamp(240.0, 900.0);
+        self.last_h = used;
+        // Paint smoothly animated edge resize pills using this frame's exact `used` height (zero 1-frame lag).
+        let card_h = used.min(r[3]);
+        let card = [
+            r[0] - super::FLYOUT_PAD,
+            r[1] - super::FLYOUT_PAD,
+            r[2] + 2.0 * super::FLYOUT_PAD,
+            card_h + 2.0 * super::FLYOUT_PAD,
+        ];
+        let hot_edge = self.resizing.map_or_else(|| resize_edge_for_card(card, ui.input.cursor, below), |rs| rs.edge);
+        let dragging_edge = self.resizing.map_or(0, |rs| rs.edge);
+        let vert_h = ui.ease_id(0x534D_5201, if (hot_edge & 1) != 0 { 1.0 } else { 0.0 }, 16.0);
+        let vert_d = ui.ease_id(0x534D_5202, if (dragging_edge & 1) != 0 { 1.0 } else { 0.0 }, 22.0);
+        let grip_w = 42.0 + 26.0 * vert_h;
+        let grip_h = 3.0 + 1.0 * vert_h;
+        let grip_y = if below { r[1] + card_h + 5.0 - 0.5 * vert_h } else { r[1] - 8.0 - 0.5 * vert_h };
+        let grip_c = mix_rgba(with_alpha(cx.theme.text, 0.18 + 0.40 * vert_h), with_alpha(cx.theme.accent, 0.92), vert_d);
+        if vert_h > 0.02 || vert_d > 0.02 {
+            let glow_c = mix_rgba(with_alpha(cx.theme.text, 0.16 * vert_h), with_alpha(cx.theme.accent, 0.42), vert_d);
+            ui.quad(lucent_render::Quad::new(r[0] + (r[2] - grip_w) / 2.0, grip_y, grip_w, grip_h, glow_c).radius(grip_h / 2.0).soft(4.0));
+        }
+        ui.quad(lucent_render::Quad::new(r[0] + (r[2] - grip_w) / 2.0, grip_y, grip_w, grip_h, grip_c).radius(grip_h / 2.0));
+        for (idx, (bit, sx_base)) in [(4u8, r[0] - 8.0), (2u8, r[0] + r[2] + 5.5)].into_iter().enumerate() {
+            let id_off = (idx as u64) * 4;
+            let sh_t = ui.ease_id(0x534D_5210 + id_off, if (hot_edge & bit) != 0 { 1.0 } else { 0.0 }, 16.0);
+            let sd_t = ui.ease_id(0x534D_5211 + id_off, if (dragging_edge & bit) != 0 { 1.0 } else { 0.0 }, 22.0);
+            let sh = 28.0 + 26.0 * sh_t;
+            let sw = 2.5 + 1.3 * sh_t;
+            let sx = sx_base - 0.5 * (sw - 2.5);
+            let sc = mix_rgba(with_alpha(cx.theme.text, 0.09 + 0.48 * sh_t), with_alpha(cx.theme.accent, 0.92), sd_t);
+            if sh_t > 0.02 || sd_t > 0.02 {
+                let glow_c = mix_rgba(with_alpha(cx.theme.text, 0.14 * sh_t), with_alpha(cx.theme.accent, 0.42), sd_t);
+                ui.quad(lucent_render::Quad::new(sx, r[1] + (card_h - sh) / 2.0, sw, sh, glow_c).radius(sw / 2.0).soft(4.0));
+            }
+            ui.quad(lucent_render::Quad::new(sx, r[1] + (card_h - sh) / 2.0, sw, sh, sc).radius(sw / 2.0));
+        }
+        let dot_y = if below { r[1] + card_h + 3.0 } else { r[1] - 8.5 };
+        for (idx, (bit, dx)) in [(5u8, r[0] - 8.5), (3u8, r[0] + r[2] + 3.0)].into_iter().enumerate() {
+            let id_off = (idx as u64) * 4;
+            let ch_t = ui.ease_id(0x534D_5220 + id_off, if (hot_edge & bit) == bit { 1.0 } else { 0.0 }, 18.0);
+            let cd_t = ui.ease_id(0x534D_5221 + id_off, if (dragging_edge & bit) == bit { 1.0 } else { 0.0 }, 22.0);
+            if ch_t > 0.01 || cd_t > 0.01 {
+                let s = 4.5 + 1.5 * ch_t;
+                let cc = mix_rgba(with_alpha(cx.theme.text, 0.65 * ch_t), with_alpha(cx.theme.accent, 0.95), cd_t);
+                ui.quad(lucent_render::Quad::new(dx, dot_y, s, s, cc).radius(s / 2.0).soft(2.0));
+            }
+        }
+        used
     }
 
     fn needs(&self, open: bool) -> Vec<Need> {
@@ -1963,6 +2538,81 @@ mod tests {
         assert_eq!(ordered(vec![a("a"), a("b"), a("c")], &order, &[]), [a("c"), a("a"), a("b")]);
         let old = vec!["app:x".to_string(), "app:a".to_string()];
         assert_eq!(new_order(&["app:a".into(), "app:b".into()], &old), ["app:a", "app:b", "app:x"]);
+    }
+
+    #[test]
+    fn expanded_menu_scales_columns_rows_and_clamps_to_available_height() {
+        assert_eq!(cols_for_content(WIDTH - 24.0), 6);
+        assert_eq!(cols_for_content(EXPANDED_WIDTH - 24.0), 8);
+        // No artificial upper cap on columns or rows: scales freely on wide/tall displays.
+        assert_eq!(cols_for_content(1904.0 - 24.0), 19);
+        assert_eq!(cols_for_content(2544.0 - 24.0), 26);
+        // Short viewport clamps rows down to minimum 3 so the footer never clips.
+        assert_eq!(fit_rows_for_height(7, 560.0), 3);
+        // Tall 1080p / 1440p / 4K viewports allow arbitrary row counts that fit the screen.
+        assert_eq!(fit_rows_for_height(5, 860.0), 5);
+        assert_eq!(fit_rows_for_height(11, 1320.0), 11);
+        // Typing an .exe extension still matches the app stem on Enter.
+        let app = Item::App(App { name: "ReClass".into(), target: r"C:\Tools\ReClass.exe".into(), icon: String::new() }, None);
+        assert_eq!(default_pick("reclass.exe", true, &[], &[app]), Some(0));
+    }
+
+    #[test]
+    fn start_menu_resize_edges_cursors_drag_width_and_smooth_step() {
+        use super::super::{CursorKind, place_flyout};
+        let card = [200.0, 100.0, 600.0, 520.0];
+        // Bottom dock (below = false): top edge, side edges, top corners, and interior.
+        assert_eq!(cursor_for_edge(resize_edge_for_card(card, (500.0, 100.0), false), false), CursorKind::NsResize);
+        assert_eq!(cursor_for_edge(resize_edge_for_card(card, (500.0, 96.0), false), false), CursorKind::NsResize);
+        assert_eq!(cursor_for_edge(resize_edge_for_card(card, (200.0, 300.0), false), false), CursorKind::EwResize);
+        assert_eq!(cursor_for_edge(resize_edge_for_card(card, (803.0, 300.0), false), false), CursorKind::EwResize);
+        assert_eq!(cursor_for_edge(resize_edge_for_card(card, (202.0, 102.0), false), false), CursorKind::NwseResize);
+        assert_eq!(cursor_for_edge(resize_edge_for_card(card, (798.0, 102.0), false), false), CursorKind::NeswResize);
+        // Inside the search pill / content area: normal cursor (no stolen clicks).
+        assert_eq!(cursor_for_edge(resize_edge_for_card(card, (500.0, 125.0), false), false), CursorKind::Default);
+        // Bottom edge on a bottom dock is anchored to the bar, not resizable.
+        assert_eq!(cursor_for_edge(resize_edge_for_card(card, (500.0, 620.0), false), false), CursorKind::Default);
+
+        // Top dock (below = true): bottom edge and bottom corners mirror cleanly.
+        assert_eq!(cursor_for_edge(resize_edge_for_card(card, (500.0, 620.0), true), true), CursorKind::NsResize);
+        assert_eq!(cursor_for_edge(resize_edge_for_card(card, (798.0, 618.0), true), true), CursorKind::NwseResize);
+        assert_eq!(cursor_for_edge(resize_edge_for_card(card, (202.0, 618.0), true), true), CursorKind::NeswResize);
+        assert_eq!(cursor_for_edge(resize_edge_for_card(card, (500.0, 100.0), true), true), CursorKind::Default);
+
+        // Exact inverse of `place_flyout` across centered, left-clamped, right-clamped, and full-width drags.
+        let win_w = 1920.0;
+        let max_w = win_w - 2.0 * super::super::EDGE;
+        assert!((drag_width(2, 660.0, 1260.0, 960.0, win_w, max_w, 50.0) - 700.0).abs() < 0.01);
+        assert!((drag_width(4, 660.0, 1260.0, 960.0, win_w, max_w, -50.0) - 700.0).abs() < 0.01);
+        // Dragging right edge all the way across a 1920 px display reaches full monitor width without hitting 1040 px.
+        let full_w = drag_width(2, 8.0, 608.0, 320.0, win_w, max_w, 1304.0);
+        assert!((full_w - max_w).abs() < 0.01);
+        // Shrinking from a left-clamped wide card back into centered range tracks the right edge 1:1.
+        let shrunk_w = drag_width(2, 8.0, 1608.0, 700.0, win_w, max_w, -408.0);
+        let placed = place_flyout([680.0, 1000.0, 40.0, 40.0], shrunk_w, 500.0, win_w, false);
+        assert!((placed[0] + placed[2] - 1200.0).abs() < 0.01, "expected right edge 1200, got {:?}", placed);
+        // Windows 11 centered Start menu places horizontally on screen center regardless of Start button X.
+        let centered_card = super::super::place_flyout_at([40.0, 1000.0, 40.0, 40.0], Some(win_w * 0.5), 600.0, 500.0, win_w, false);
+        assert!((centered_card[0] - 660.0).abs() < 0.01 && (centered_card[2] - 600.0).abs() < 0.01);
+        // Dragging either side of a centered Start menu expands symmetrically from screen center.
+        let sym_w = drag_width(2, 660.0, 1260.0, win_w * 0.5, win_w, max_w, 100.0);
+        assert!((sym_w - 800.0).abs() < 0.01);
+
+        // Smooth step converges monotonically without overshoot and snaps immediately under reduced motion.
+        let mut v = WIDTH;
+        let mut steps = 0;
+        loop {
+            let (next, moving) = step_smooth(v, EXPANDED_WIDTH, 1.0 / 60.0, SIZE_RATE, false);
+            assert!(next >= v && next <= EXPANDED_WIDTH);
+            v = next;
+            steps += 1;
+            if !moving || steps > 120 {
+                break;
+            }
+        }
+        assert_eq!(v, EXPANDED_WIDTH);
+        assert!(steps > 5 && steps < 60, "expected smooth multi-frame ease, got {steps} steps");
+        assert_eq!(step_smooth(WIDTH, EXPANDED_WIDTH, 1.0 / 60.0, SIZE_RATE, true), (EXPANDED_WIDTH, false));
     }
 }
 

@@ -183,3 +183,44 @@ fn tray_order_survives_settings_reload_and_never_appears_in_start() {
     assert_eq!(d.apps.iter().map(|app| app.id.as_str()).collect::<Vec<_>>(), [ID, "tray-item:chat|notify-8", "a", "b", "c"]);
     assert_eq!(d.start_pin_values().len(), 3);
 }
+
+#[test]
+fn right_click_on_flyout_and_pinned_tray_icons_survives_a_frame_between_press_and_release() {
+    // Regression: Input::end_frame() used to clear `press_at` on `!down`, wiping right/middle clicks on the frame
+    // drawn right after MouseInput(Pressed).
+    let (mut d, start, _) = tray_dock("bottom", Lang::En);
+    d.pointer_move(start);
+    d.pointer_down(Button::Right, start, None);
+    // Simulate main.rs redrawing immediately on MouseInput(Pressed) before MouseInput(Released).
+    d.frame(0.016, &mut Fixed, 1.0);
+    d.pointer_up(Button::Right, start, &mut Fixed, 1.0);
+    let frame = d.frame(0.016, &mut Fixed, 1.0);
+    assert!(
+        frame.acts.iter().any(|a| matches!(a, Act::Tray(id, TrayAction::Menu) if id == "notify-7")),
+        "plain right-click on a live flyout icon must open the app's native tray menu: {:?}",
+        frame.acts
+    );
+
+    // Pinned tray icon next to the chevron on the bar.
+    let mut d = dock(Lang::En);
+    d.apply_settings(Settings { position: "bottom".into(), tray_pinned: vec!["chat".into()], ..d.settings.clone() }, Lang::En);
+    d.set_window(1920.0, 960.0);
+    d.set_layout(["apps", "hidden-tray"].map(|widget| Item { instance: widget.into(), widget: widget.into(), span: Span::Auto }).into());
+    d.widgets.data.apply("tray", serde_json::json!([
+        {"id":"notify-7","name":"Chat","exe":"C:\\Chat.exe","hasMenu":true}
+    ]));
+    for _ in 0..5 { d.frame(1.0, &mut Fixed, 1.0); }
+    let tile = d.widgets.tiles[0];
+    let pinned_pt = (tile[0] + 10.0, tile[1] + tile[3] / 2.0);
+    d.pointer_move(pinned_pt);
+    d.pointer_down(Button::Right, pinned_pt, None);
+    d.frame(0.016, &mut Fixed, 1.0);
+    d.pointer_up(Button::Right, pinned_pt, &mut Fixed, 1.0);
+    let frame = d.frame(0.016, &mut Fixed, 1.0);
+    assert!(
+        frame.acts.iter().any(|a| matches!(a, Act::Tray(id, TrayAction::Menu) if id == "notify-7")),
+        "right-click on a bar-pinned tray icon must open its native menu: {:?}",
+        frame.acts
+    );
+    assert!(d.menu.is_none(), "must not fall through to Lucent's widget menu");
+}

@@ -872,10 +872,18 @@ fn next_vblank(lead: Duration) -> Option<Instant> {
     }
     let ready = now + (lead.as_nanos() as i128 * freq as i128 / 1_000_000_000) as i64;
     let mut vblank = info.qpcVBlank as i64;
-    while vblank <= ready {
-        vblank += period;
+    if vblank <= 0 {
+        return None;
     }
-    Some(Instant::now() + Duration::from_nanos(((vblank - now) as i128 * 1_000_000_000 / freq as i128) as u64))
+    if vblank <= ready {
+        let steps = (ready - vblank) / period + 1;
+        vblank = vblank.saturating_add(steps.saturating_mul(period));
+    }
+    let delta = vblank.saturating_sub(now);
+    if delta <= 0 {
+        return None;
+    }
+    Some(Instant::now() + Duration::from_nanos((delta as i128 * 1_000_000_000 / freq as i128) as u64))
 }
 
 impl Drop for Overlay {

@@ -391,15 +391,17 @@ impl Menu {
 
     /// `below`: a top dock opens its menu under the cursor. `title`: the app header, None on the bar's own menus.
     pub fn placed(target: Target, entries: Vec<Entry>, label_w: f32, anchor: (f32, f32), bounds: (f32, f32), rtl: bool, below: bool, title: Option<Title>) -> Menu {
-        let w = (2.0 * ROW_INSET + LABEL_X + label_w + 8.0).max(MIN_W).min(bounds.0 - 16.0);
+        let max_w = (bounds.0 - 16.0).max(1.0);
+        let w = (2.0 * ROW_INSET + LABEL_X + label_w + 8.0).max(MIN_W.min(max_w)).min(max_w);
         // The edge choices share one row of four cells (icons only).
         let joined = |i: usize| i > 0 && entries[i].action.is_edge() && entries[i - 1].action.is_edge();
         // The header sits under the top padding, with its own rule below it.
         let head = if title.is_some() { TITLE_H + SEP_H } else { 0.0 };
         let h = 2.0 * PAD_Y + head + entries.iter().enumerate().filter(|&(i, _)| !joined(i)).map(|(_, e)| ROW_H + if e.separator_before { SEP_H } else { 0.0 }).sum::<f32>();
         let x = if rtl { anchor.0 - w } else { anchor.0 };
-        let left = x.min(bounds.0 - w - 8.0).max(8.0);
-        let top = if below { (anchor.1 + 4.0).min(bounds.1 - h - 8.0).max(8.0) } else { (anchor.1 - h - 4.0).max(8.0) };
+        let left = x.min((bounds.0 - w - 8.0).max(8.0)).max(8.0);
+        let max_top = (bounds.1 - h - 8.0).max(8.0);
+        let top = if below { (anchor.1 + 4.0).min(max_top).max(8.0) } else { (anchor.1 - h - 4.0).min(max_top).max(8.0) };
         let (mut rows, mut seps) = (Vec::new(), Vec::new());
         let mut y = top + PAD_Y + head;
         let title_rect = if title.is_some() {

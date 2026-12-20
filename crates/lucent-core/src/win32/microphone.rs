@@ -10,8 +10,8 @@
 
 use serde::Serialize;
 use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
-use windows::Win32::Media::Audio::{IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eCommunications};
-use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
+use windows::Win32::Media::Audio::{IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eCommunications, eConsole};
+use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, RRF_RT_REG_QWORD, RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
 };
@@ -122,11 +122,29 @@ fn apps_in_use() -> Vec<String> {
 // WASAPI: default capture device
 // ---------------------------------------------------------------------------------------------
 
+struct ComGuard(bool);
+
+impl ComGuard {
+    fn enter() -> Self {
+        Self(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
 fn default_mic() -> Option<IMMDevice> {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-        enumerator.GetDefaultAudioEndpoint(eCapture, eCommunications).ok()
+        enumerator
+            .GetDefaultAudioEndpoint(eCapture, eCommunications)
+            .or_else(|_| enumerator.GetDefaultAudioEndpoint(eCapture, eConsole))
+            .ok()
     }
 }
 
@@ -147,6 +165,7 @@ fn read(device: &IMMDevice) -> MicState {
 
 /// Polled by the widget while the dock is visible.
 pub fn state() -> MicState {
+    let _com = ComGuard::enter();
     match default_mic() {
         Some(device) => read(&device),
         None => MicState { in_use: apps_in_use(), ..Default::default() },
@@ -154,6 +173,7 @@ pub fn state() -> MicState {
 }
 
 pub fn set_mute(muted: bool) -> Result<MicState, String> {
+    let _com = ComGuard::enter();
     let device = default_mic().ok_or("no microphone found")?;
     unsafe {
         let endpoint: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).map_err(|e| e.to_string())?;

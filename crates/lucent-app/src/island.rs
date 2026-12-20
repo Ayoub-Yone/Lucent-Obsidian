@@ -41,8 +41,8 @@ const ART: f32 = H - 2.0 * INSET;
 const BTN: f32 = 24.0;
 /// Controls block width from the end edge: three buttons, two gaps, the end margin.
 const CONTROLS: f32 = 3.0 * BTN + 2.0 * 2.0 + 8.0;
-/// Redraw rate while a long lyrics line slides.
-const FPS: f32 = 240.0;
+/// Redraw rate while a long lyrics line slides or transitions.
+const FPS: f32 = 60.0;
 /// Redraw rate while the karaoke fill runs: ~100 px/s of type, so 1.6 px a frame.
 const FILL_FPS: f32 = 60.0;
 /// Extra card height for the lyrics line.
@@ -128,6 +128,9 @@ pub struct Island {
     line_at: Option<Instant>,
     lyrics_pause: PauseFade,
     lyrics: Vec<(i64, String)>,
+    lyric_pos: (String, i64),
+    /// Hold the lyric band height briefly across track fetches so the island window doesn't resize-flash twice.
+    lyric_hold_until: Option<Instant>,
 }
 
 /// The saved position (`{"x":…,"y":…}`, the card's top-left in screen px) if it still lands on a monitor.
@@ -158,7 +161,7 @@ impl Island {
         panel.sync_capture();
         // The music player stays over every other app.
         crate::overlay::keep_on_top(panel.hwnd, true);
-        Ok(Island { panel, data: Data::default(), grip: [0.0; 4], dragged: false, save_at: None, asked: String::new(), lyrics: Vec::new(), line_on: None, line_prev: String::new(), line_at: None, lyrics_pause: Default::default(), vol: Default::default(), hold: None, moved: false, big: false, shown: Value::Null, leaving: None, swap_at: None, dir: 1.0, waiting: None })
+        Ok(Island { panel, data: Data::default(), grip: [0.0; 4], dragged: false, save_at: None, asked: String::new(), lyrics: Vec::new(), lyric_pos: Default::default(), lyric_hold_until: None, line_on: None, line_prev: String::new(), line_at: None, lyrics_pause: Default::default(), vol: Default::default(), hold: None, moved: false, big: false, shown: Value::Null, leaving: None, swap_at: None, dir: 1.0, waiting: None })
     }
 
     fn media(&self) -> &Value {
@@ -201,6 +204,7 @@ impl Island {
         if topic == "lyrics" {
             if v.get("key").and_then(Value::as_str) == Some(self.asked.as_str()) {
                 self.lyrics = v.get("lines").and_then(|l| serde_json::from_value(l.clone()).ok()).unwrap_or_default();
+                self.lyric_hold_until = None;
                 self.panel.redraw();
             }
             return;
@@ -240,7 +244,16 @@ impl Island {
         if let Some((start, from)) = self.hold {
             match event {
                 WindowEvent::CursorMoved { .. } => {
-                    if let Some(c) = crate::overlay::cursor() {
+                    // A release outside the window misses MouseInput::Released; check the physical button.
+                    let held = unsafe {
+                        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+                        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+                        let vk = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON.0 } else { VK_LBUTTON.0 };
+                        (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0
+                    };
+                    if !held {
+                        self.hold = None;
+                    } else if let Some(c) = crate::overlay::cursor() {
                         let to = (from.0 + c.0 - start.0, from.1 + c.1 - start.1);
                         if to != self.panel.pos {
                             self.dragged = true;
@@ -283,6 +296,13 @@ impl Island {
     /// Some(s): look again in that long (a new track still loading).
     fn commit(&mut self) -> Option<f32> {
         let l = self.media().clone();
+        if !flag(&l, "available") {
+            self.shown = Value::Null;
+            self.leaving = None;
+            self.swap_at = None;
+            self.waiting = None;
+            return None;
+        }
         let (nt, st) = (text(&l, "title").to_string(), text(&self.shown, "title").to_string());
         if st.is_empty() || (nt == st && text(&l, "artist") == text(&self.shown, "artist")) {
             if !nt.is_empty() || st.is_empty() {
@@ -331,8 +351,12 @@ impl Island {
         let show = style.settings.show_lyrics;
         let key = lyrics_key(text(&m, "artist"), text(&m, "title"));
         if show && !text(&m, "title").is_empty() && key != self.asked {
+            if !self.lyrics.is_empty() {
+                self.lyric_hold_until = Some(Instant::now() + std::time::Duration::from_millis(1500));
+            }
             self.asked = key.clone();
             self.lyrics.clear();
+            self.lyric_pos = (key.clone(), 0);
             let dur_ms = num(&m, "durationMs").unwrap_or(0.0).round() as i64;
             ask = Some(Act::Lyrics(text(&m, "artist").into(), text(&m, "title").into(), text(&m, "album").into(), dur_ms, text(&m, "sourceApp").into()));
         }
@@ -341,12 +365,25 @@ impl Island {
             self.lyrics_pause = Default::default();
             (0.0, None)
         } else {
+            self.lyric_hold_until = None;
             self.lyrics_pause.sample(text(&m, "status") == "Paused", chrono::Utc::now().timestamp_millis(), crate::motion::reduced())
         };
         let has_lyrics = lyric_alpha > 0.0;
-        let recheck = recheck.into_iter().chain(lyric_wake.filter(|_| self.panel.shown)).reduce(f32::min);
-        self.panel.resize(if self.big { (BIG.0, if has_lyrics { BIG.1 + LYRIC_BIG } else { BIG.1 }) } else { (W, if has_lyrics { H + LYRIC_H } else { H }) });
-        let pos = Self::position(&m);
+        let hold_rem = if show && !text(&m, "title").is_empty() {
+            self.lyric_hold_until.and_then(|until| until.checked_duration_since(Instant::now())).map(|d| d.as_secs_f32())
+        } else {
+            self.lyric_hold_until = None;
+            None
+        };
+        if hold_rem.is_none() {
+            self.lyric_hold_until = None;
+        }
+        let reserve_lyrics = has_lyrics || hold_rem.is_some();
+        let recheck = recheck.into_iter().chain(lyric_wake.filter(|_| self.panel.shown)).chain(hold_rem.filter(|_| self.panel.shown)).reduce(f32::min);
+        self.panel.resize(if self.big { (BIG.0, if reserve_lyrics { BIG.1 + LYRIC_BIG } else { BIG.1 }) } else { (W, if reserve_lyrics { H + LYRIC_H } else { H }) });
+        let raw_pos = Self::position(&m);
+        let playing_now = self.playing();
+        let pos = crate::widgets::media::stabilize_lyric_pos(&mut self.lyric_pos, &key, raw_pos, playing_now, false);
         let line = lucent_core::providers::lyrics::current(lyrics, pos);
         let next_at = lyrics.get(line.map_or(0, |i| i + 1)).map(|l| l.0);
         // The current line lit whole once it starts (`sung`); a line wider than the card scrolls over its time.
@@ -464,11 +501,11 @@ impl Island {
                 // A matte, faded fill in the cover's colours, left to right (opaque: no glass shows through).
                 let c = |c: [f32; 3], _: f32| [c[0] * 0.55 + 0.06, c[1] * 0.55 + 0.06, c[2] * 0.55 + 0.06, 1.0];
                 let ends = if rtl { [c(p[2], 0.5), c(p[1], 0.42), c(p[0], 0.5)] } else { [c(p[0], 0.5), c(p[1], 0.42), c(p[2], 0.5)] };
-                ui.quad(Quad::new(r[0], r[1], r[2], if has_lyrics { H } else { r[3] }, [0.0; 4]).radius(RADIUS).ramp(1.0, [0.0, 0.5, 1.0], ends));
+                ui.quad(Quad::new(r[0], r[1], r[2], if reserve_lyrics { H } else { r[3] }, [0.0; 4]).radius(RADIUS).ramp(1.0, [0.0, 0.5, 1.0], ends));
             }
             // Liner's backdrop: the cover itself, cropped to the player, heavily blurred and darkened (the matte fill above stays while it loads).
             let cover = text(&m, "thumbnail");
-            let top = [r[0], r[1], r[2], if has_lyrics { H } else { r[3] }];
+            let top = [r[0], r[1], r[2], if reserve_lyrics { H } else { r[3] }];
             if !live && !cover.is_empty() && ui.picture_blurred(&cover_key(cover), cover, top, RADIUS, 4.0) {
                 ui.quad(Quad::new(top[0], top[1], top[2], top[3], [0.0, 0.0, 0.0, 0.42]).radius(RADIUS));
                 // Glass sheen: light from the top, fading out by the middle.
@@ -480,7 +517,7 @@ impl Island {
                 ui.quad(Quad::new(r[0], r[1], r[2], r[3], [0.0; 4]).radius(RADIUS).border(1.5, [0.0, 0.0, 0.0, edge]));
             }
             // Right after a wheel notch: the volume on the background, under the content.
-            vol.backdrop(ui, [r[0], r[1], r[2], if has_lyrics { H } else { r[3] }], RADIUS);
+            vol.backdrop(ui, [r[0], r[1], r[2], if reserve_lyrics { H } else { r[3] }], RADIUS);
             let cy = r[1] + H / 2.0;
             let tx = INSET + ART + 12.0;
             let tw = r[2] - tx - CONTROLS - 8.0;
@@ -490,7 +527,7 @@ impl Island {
                 let art = [ui.at(rr, INSET, ART), r[1] + INSET, ART, ART];
                 let thumb = text(t, "thumbnail");
                 ui.quad(Quad::new(art[0], art[1], art[2], art[3], with_alpha(cx.theme.card_hover, a)).radius(RADIUS - INSET));
-                if thumb.is_empty() || !ui.picture(&cover_key(thumb), thumb, art, true, RADIUS - INSET) {
+                if thumb.is_empty() || !ui.picture_alpha(&cover_key(thumb), thumb, art, true, RADIUS - INSET, a) {
                     ui.music_note(art, with_alpha(cx.theme.text, a));
                 }
                 // Title and artist first: the controls' panel then covers the end of a long title (Liner).
@@ -501,8 +538,9 @@ impl Island {
                 ui.label(title, 13.0, 700, x0, tw, ty, Align::Start, with_alpha(white, a));
                 ui.label(artist, 11.0, 400, x0, tw, cy + 9.0, Align::Start, with_alpha(muted, a));
             };
-            // Clipped short of the controls: the leaving track slides out under them, the new one in.
-            let band = [r[0], r[1], r[2] - CONTROLS - 4.0, H];
+            // Clipped short of the controls (in both LTR and RTL): the leaving track slides out under them, the new one in.
+            let band_w = (r[2] - CONTROLS - 4.0).max(0.0);
+            let band = [ui.at(r, 0.0, band_w), r[1], band_w, H];
             let flip = if rtl { -1.0 } else { 1.0 };
             ui.clipped(band, |ui| {
                 if let Some(old) = &leaving {
@@ -515,14 +553,14 @@ impl Island {
             if swap < 1.0 {
                 ui.moving = true;
             }
-            // Transport, plain white.
-            let mut x = r[2] - CONTROLS;
+            // Transport: always Prev / Play / Next left-to-right, placed as one group at the reading end.
+            let mut bx = ui.at(r, r[2] - CONTROLS, CONTROLS);
             for (cmd, g, can) in [
                 (MediaCommand::Previous, glyph::PREV, flag(&m, "canPrevious")),
                 (MediaCommand::TogglePlayPause, if playing { glyph::PAUSE } else { glyph::PLAY }, true),
                 (MediaCommand::Next, glyph::NEXT, flag(&m, "canNext")),
             ] {
-                let b = [ui.at(r, x, BTN), cy - BTN / 2.0, BTN, BTN];
+                let b = [bx, cy - BTN / 2.0, BTN, BTN];
                 let size = if cmd == MediaCommand::TogglePlayPause { 16.0 } else { 13.0 };
                 if ui.icon_button(b, g, size, if can { ui.media_ink(white) } else { muted }, None) && can {
                     match cmd {
@@ -532,7 +570,7 @@ impl Island {
                     }
                     ui.act(Act::Media(cmd));
                 }
-                x += BTN + 2.0;
+                bx += BTN + 2.0;
             }
             // Corner: open the app that plays, ending where the Next button starts (#159).
             crate::widgets::media::open_source(ui, [ui.at(r, r[2] - 17.0, 15.0), r[1] + 1.0, 15.0, 11.0], &m, muted);
@@ -544,7 +582,7 @@ impl Island {
                 let lw = r[2] - 2.0 * (INSET + 2.0);
                 // Display face (Segoe UI Variable), Liner's look; the marker is stripped by the renderer.
                 let shown = if line_text.is_empty() { "\u{266A}".to_string() } else { format!("{}{line_text}", lucent_render::DISPLAY) };
-                let ly = r[1] + H + LYRIC_H / 2.0 - 6.0;
+                let ly = r[1] + H + LYRIC_H / 2.0 - 1.0;
                 let full = ui.measure(&shown, 14.0, 700);
                 let lx = ui.at(r, INSET + 2.0, lw);
                 // A line wider than the card slides from right to left as it is sung, held still at both ends.

@@ -85,7 +85,7 @@ pub struct TextDraw {
     pub clip: [f32; 4],
 }
 
-const TEXT_LIMIT: usize = 256;
+const TEXT_LIMIT: usize = 512;
 
 // Hash the borrowed and owned keys identically. A hit never has to copy the string.
 #[derive(PartialEq, Eq, Hash)]
@@ -125,13 +125,100 @@ fn make_room<V>(buffers: &mut Buffers<V>, draws: &[TextDraw]) {
         return;
     }
     fn key(d: &TextDraw) -> Key<&str> { Key::of(&d.text, d.style) }
-    // Repeated labels and already-shaped strings consume no extra slots.
+    // Repeated labels (e.g. fade_ends slices) and already-shaped strings consume no extra slots.
     let available = TEXT_LIMIT.saturating_sub(buffers.len());
-    if buffers.len() <= TEXT_LIMIT && draws.iter().filter(|d| !buffers.contains_key(&key(d))).nth(available).is_none() {
+    let mut overflow = buffers.len() > TEXT_LIMIT;
+    if !overflow {
+        let mut missing = HashSet::new();
+        for d in draws {
+            let k = key(d);
+            if !buffers.contains_key(&k) && missing.insert(k) && missing.len() > available {
+                overflow = true;
+                break;
+            }
+        }
+    }
+    if !overflow {
         return;
     }
     let needed: HashSet<_> = draws.iter().map(key).collect();
     buffers.retain(|k, _| needed.contains(&k.borrowed()));
+}
+
+fn evict_half<V>(buffers: &mut Buffers<(V, [f32; 2], u64)>) {
+    if buffers.len() < 2 {
+        return;
+    }
+    let mut ticks: Vec<u64> = buffers.values().map(|(_, _, t)| *t).collect();
+    let mid = ticks.len() / 2;
+    let (_, cutoff, _) = ticks.select_nth_unstable(mid);
+    let cutoff = *cutoff;
+    let before = buffers.len();
+    buffers.retain(|_, (_, _, t)| *t > cutoff);
+    // All entries tied at `cutoff`: drop half deterministically instead of clearing everything.
+    if buffers.is_empty() || buffers.len() == before {
+        let mut dropped = 0usize;
+        let target_drop = before / 2;
+        buffers.retain(|_, _| {
+            if dropped < target_drop {
+                dropped += 1;
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
+
+fn prefix_width_from_buffer(clean: &str, byte_end: usize, buffer: &Buffer, full_width: f32) -> f32 {
+    if byte_end == 0 || clean.is_empty() {
+        return 0.0;
+    }
+    if byte_end >= clean.len() {
+        return full_width;
+    }
+    let Some(run) = buffer.layout_runs().next() else {
+        return 0.0;
+    };
+    if run.glyphs.is_empty() {
+        return 0.0;
+    }
+    let cluster_frac = |start: usize, end: usize| -> f32 {
+        if clean.is_char_boundary(start) && clean.is_char_boundary(end) && clean.is_char_boundary(byte_end) {
+            let total_c = clean[start..end].chars().count().max(1);
+            let sub_c = clean[start..byte_end].chars().count();
+            sub_c as f32 / total_c as f32
+        } else {
+            (byte_end.saturating_sub(start)) as f32 / (end.saturating_sub(start)).max(1) as f32
+        }
+    };
+    if run.rtl {
+        let right_edge = run.glyphs.iter().map(|g| g.x + g.w).fold(run.line_w, f32::max);
+        let mut min_x = right_edge;
+        let mut found = false;
+        for g in run.glyphs {
+            if g.end <= byte_end {
+                min_x = min_x.min(g.x);
+                found = true;
+            } else if g.start < byte_end && byte_end < g.end {
+                let frac = cluster_frac(g.start, g.end);
+                min_x = min_x.min(g.x + g.w * (1.0 - frac));
+                found = true;
+            }
+        }
+        if found { (right_edge - min_x).clamp(0.0, full_width) } else { 0.0 }
+    } else {
+        let mut best = 0.0f32;
+        for g in run.glyphs {
+            if g.end <= byte_end {
+                best = best.max(g.x + g.w);
+            } else if g.start < byte_end && byte_end < g.end {
+                let frac = cluster_frac(g.start, g.end);
+                best = best.max(g.x + g.w * frac);
+            }
+        }
+        best.clamp(0.0, full_width)
+    }
 }
 
 pub struct Text {
@@ -141,8 +228,9 @@ pub struct Text {
     /// One per layer (`GlassRenderer::render`): the strings under the menu, then its own.
     renderers: [TextRenderer; 2],
     viewport: Viewport,
-    /// Shaped buffers by string + style, with their measured `[width, line height]`.
-    buffers: Buffers<(Buffer, [f32; 2])>,
+    /// Shaped buffers by string + style, with their measured `[width, line height]` and last-use tick.
+    buffers: Buffers<(Buffer, [f32; 2], u64)>,
+    use_tick: u64,
     /// A frame's strings are being shaped: the cache must not be cleared under them.
     preparing: bool,
     icon_family: Option<String>,
@@ -213,7 +301,7 @@ impl Text {
         let mut atlas = TextAtlas::with_color_mode(device, queue, cache, format, ColorMode::Web);
         let renderers = std::array::from_fn(|_| TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None));
         let viewport = Viewport::new(device, cache);
-        Text { fonts, swash: SwashCache::new(), atlas, renderers, viewport, buffers: Buffers::default(), preparing: false, icon_family, family, han: han_family(locale), prepared: [false; 2] }
+        Text { fonts, swash: SwashCache::new(), atlas, renderers, viewport, buffers: Buffers::default(), use_tick: 0, preparing: false, icon_family, family, han: han_family(locale), prepared: [false; 2] }
     }
 
     /// Whether menu glyphs can be drawn (an icon font is installed).
@@ -221,23 +309,24 @@ impl Text {
         self.icon_family.is_some()
     }
 
-    fn shaped(&mut self, text: &str, style: TextStyle) -> &(Buffer, [f32; 2]) {
+    fn shaped(&mut self, text: &str, style: TextStyle) -> &(Buffer, [f32; 2], u64) {
+        self.use_tick = self.use_tick.wrapping_add(1);
+        let tick = self.use_tick;
         let key = Key::of(text, style);
-        if !self.buffers.contains_key(&key) {
-            // Bounded: the dock shows a handful of strings; a language or DPI change starts over. Never while a
+        if let Some(entry) = self.buffers.get_mut(&key) {
+            entry.2 = tick;
+        } else {
+            // Evict the oldest half instead of wiping active dock strings mid-song. Never while a
             // frame is being prepared: its strings shaped a moment ago would be gone (that panicked the app).
             if self.buffers.len() >= TEXT_LIMIT && !self.preparing {
-                self.buffers.clear();
+                evict_half(&mut self.buffers);
             }
-            let line = (style.size * 1.3).ceil();
-            let mut buffer = Buffer::new(&mut self.fonts, Metrics::new(style.size, line));
-            let (text, display) = match text.strip_prefix(DISPLAY) {
-                Some(t) => (t, true),
-                None => (text, false),
-            };
+            let font_size = if style.size.is_finite() { style.size.max(1.0) } else { 1.0 };
+            let line = (font_size * 1.3).ceil().max(1.0);
+            let mut buffer = Buffer::new(&mut self.fonts, Metrics::new(font_size, line));
+            let text = text.strip_prefix(DISPLAY).unwrap_or(text);
             let family = match (&self.icon_family, style.icons) {
                 (Some(name), true) => Family::Name(name),
-                _ if display => Family::Name(self.family),
                 _ if has_han(text) => Family::Name(self.han),
                 _ => Family::Name(self.family),
             };
@@ -248,14 +337,14 @@ impl Text {
             buffer.set_size(None, None);
             buffer.set_text(text, &attrs, Shaping::Advanced, None);
             buffer.shape_until_scroll(&mut self.fonts, false);
-            let width = buffer.layout_runs().map(|r| r.line_w).fold(0.0f32, f32::max).ceil();
+            let width = buffer.layout_runs().next().map_or(0.0, |r| r.line_w).ceil();
             // Sized to the text: a right-to-left line is aligned to the buffer's right edge, and only the first line
             // shows. One left-to-right line already sits at 0.
             if buffer.layout_runs().enumerate().any(|(i, r)| i > 0 || r.rtl) {
                 buffer.set_size(Some(width + 1.0), Some(line));
                 buffer.shape_until_scroll(&mut self.fonts, false);
             }
-            self.buffers.insert(key.owned(), (buffer, [width, line]));
+            self.buffers.insert(key.owned(), (buffer, [width, line], tick));
         }
         self.buffers.get(&key).expect("shaped above")
     }
@@ -263,6 +352,23 @@ impl Text {
     /// `[width, line height]` of `text`, px.
     pub fn measure(&mut self, text: &str, style: TextStyle) -> [f32; 2] {
         self.shaped(text, style).1
+    }
+
+    /// Width of the first `char_end` characters of `text` in px, read directly from `text`'s single shaped buffer
+    /// so karaoke word/syllable queries never allocate prefix buffers or thrash the shaping cache.
+    pub fn measure_prefix(&mut self, text: &str, char_end: usize, style: TextStyle) -> f32 {
+        if char_end == 0 || text.is_empty() {
+            return 0.0;
+        }
+        let has_display = text.starts_with(DISPLAY);
+        let clean = if has_display { &text[DISPLAY.len_utf8()..] } else { text };
+        let clean_chars = if has_display { char_end.saturating_sub(1) } else { char_end };
+        if clean_chars == 0 || clean.is_empty() {
+            return 0.0;
+        }
+        let byte_end = clean.char_indices().nth(clean_chars).map_or(clean.len(), |(i, _)| i);
+        let (buffer, size, _) = self.shaped(text, style);
+        prefix_width_from_buffer(clean, byte_end, buffer, size[0])
     }
 
     /// Shape and upload this frame's strings; those from `over` on are the top layer.
@@ -274,22 +380,51 @@ impl Text {
         }
         self.preparing = false;
         self.viewport.update(queue, Resolution { width: size[0], height: size[1] });
-        let (under, top) = draws.split_at(over);
-        for (n, layer) in [under, top].into_iter().enumerate() {
-            let areas = layer.iter().filter_map(|d| {
-                let (buffer, _) = self.buffers.get(&Key::of(&d.text, d.style))?;
-                let c = d.color.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
-                Some(TextArea {
-                    buffer,
-                    left: d.x,
-                    top: d.y,
-                    scale: 1.0,
-                    bounds: TextBounds { left: d.clip[0].floor() as i32, top: d.clip[1].floor() as i32, right: d.clip[2].ceil() as i32, bottom: d.clip[3].ceil() as i32 },
-                    default_color: Color::rgba(c[0], c[1], c[2], c[3]),
-                    custom_glyphs: &[],
-                })
-            });
-            self.prepared[n] = self.renderers[n].prepare(device, queue, &mut self.fonts, &mut self.atlas, &self.viewport, areas, &mut self.swash).is_ok() && !layer.is_empty();
+        let (under, top) = draws.split_at(over.min(draws.len()));
+        let buffers = &self.buffers;
+        let layers = [under, top];
+        let mut attempt = 0;
+        loop {
+            let mut full = false;
+            for (n, layer) in layers.into_iter().enumerate() {
+                let areas = layer.iter().filter_map(|d| {
+                    if d.clip[2] <= d.clip[0] || d.clip[3] <= d.clip[1] {
+                        return None;
+                    }
+                    let left = d.clip[0].round() as i32;
+                    let top = d.clip[1].round() as i32;
+                    let right = d.clip[2].round() as i32;
+                    let bottom = d.clip[3].round() as i32;
+                    if left >= right || top >= bottom {
+                        return None;
+                    }
+                    let (buffer, _, _) = buffers.get(&Key::of(&d.text, d.style))?;
+                    let c = d.color.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+                    Some(TextArea {
+                        buffer,
+                        left: d.x,
+                        top: d.y,
+                        scale: 1.0,
+                        bounds: TextBounds { left, top, right, bottom },
+                        default_color: Color::rgba(c[0], c[1], c[2], c[3]),
+                        custom_glyphs: &[],
+                    })
+                });
+                let res = self.renderers[n].prepare(device, queue, &mut self.fonts, &mut self.atlas, &self.viewport, areas, &mut self.swash);
+                if matches!(res, Err(glyphon::PrepareError::AtlasFull)) && attempt == 0 {
+                    full = true;
+                    break;
+                }
+                self.prepared[n] = res.is_ok() && !layer.is_empty();
+            }
+            if full {
+                // Trim and re-prepare both layers together so layer 0's glyphs stay pinned in the atlas.
+                self.atlas.trim();
+                self.prepared = [false; 2];
+                attempt += 1;
+            } else {
+                break;
+            }
         }
     }
 
@@ -339,6 +474,42 @@ mod tests {
         assert_eq!(buffers.len(), TEXT_LIMIT - 1);
         assert_eq!(buffers.get(&Key::of("Row 1", style)), Some(&1));
         assert!(!buffers.contains_key(&Key::of("Row 0", style)));
+    }
+
+    #[test]
+    fn evict_half_keeps_most_recently_used_entries() {
+        let mut buffers: Buffers<(usize, [f32; 2], u64)> = Buffers::default();
+        let style = TextStyle { size: 14.0, weight: 600, icons: false };
+        for i in 0..10u64 {
+            buffers.insert(Key::of(&format!("Line {i}"), style).owned(), (i as usize, [50.0, 18.0], i + 1));
+        }
+        evict_half(&mut buffers);
+        assert!(buffers.len() >= 4 && buffers.len() <= 6, "got {}", buffers.len());
+        assert!(buffers.contains_key(&Key::of("Line 9", style)));
+        assert!(!buffers.contains_key(&Key::of("Line 0", style)));
+    }
+
+    #[test]
+    fn prefix_width_from_buffer_is_monotonic_and_proportional() {
+        let (db, _) = load_font_db();
+        let mut fonts = FontSystem::new_with_locale_and_db("en".to_string(), db);
+        let text = "iii WWW Turn every situation";
+        let mut b = Buffer::new(&mut fonts, Metrics::new(16.0, 21.0));
+        b.set_text(text, &Attrs::new().family(Family::Name(INTER)).weight(Weight(600)), Shaping::Advanced, None);
+        b.shape_until_scroll(&mut fonts, false);
+        let full = b.layout_runs().next().map_or(0.0, |r| r.line_w).ceil();
+        let mut prev = 0.0f32;
+        for (idx, (byte_pos, _)) in text.char_indices().enumerate() {
+            let w = prefix_width_from_buffer(text, byte_pos, &b, full);
+            assert!(w >= prev - 0.01, "non-monotonic at char {idx}: {w} < {prev}");
+            prev = w;
+        }
+        assert_eq!(prefix_width_from_buffer(text, 0, &b, full), 0.0);
+        assert_eq!(prefix_width_from_buffer(text, text.len(), &b, full), full);
+        let w_iii = prefix_width_from_buffer(text, 3, &b, full);
+        let w_space = prefix_width_from_buffer(text, 4, &b, full);
+        let w_www = prefix_width_from_buffer(text, 7, &b, full) - w_space;
+        assert!(w_www > w_iii * 1.8, "expected WWW ({w_www}) >> iii ({w_iii})");
     }
 
     #[test]

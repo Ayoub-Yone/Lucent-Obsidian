@@ -26,7 +26,7 @@ pub fn set_quiet(on: bool) {
         let me = GetCurrentProcess();
         let throttle = PROCESS_POWER_THROTTLING_STATE {
             Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            ControlMask: if on { PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 },
             StateMask: if on { PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 },
         };
         let _ = SetProcessInformation(me, ProcessPowerThrottling, &throttle as *const _ as *const _, std::mem::size_of_val(&throttle) as u32);
@@ -95,17 +95,23 @@ pub fn trim_child_working_sets() -> usize {
 /// would stutter while its pages fault back). Pages go to the standby list, so nothing is lost.
 /// Returns the physical memory freed in bytes.
 pub fn trim_all_working_sets() -> u64 {
+    use windows::Win32::Foundation::HWND;
     use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, IsWindow};
     let avail = || {
         let mut m = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
         unsafe { GlobalMemoryStatusEx(&mut m) }.map(|_| m.ullAvailPhys).unwrap_or(0)
     };
     let before = avail();
+    let me = unsafe { GetCurrentProcessId() };
     let mut foreground = 0u32;
-    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut foreground)) };
+    unsafe {
+        let ext = HWND(super::last_external_foreground() as *mut core::ffi::c_void);
+        let target = if !ext.is_invalid() && IsWindow(Some(ext)).as_bool() { ext } else { GetForegroundWindow() };
+        GetWindowThreadProcessId(target, Some(&mut foreground));
+    }
     for (pid, _) in process_table() {
-        if pid <= 4 || pid == foreground {
+        if pid <= 4 || pid == foreground || pid == me {
             continue;
         }
         unsafe {

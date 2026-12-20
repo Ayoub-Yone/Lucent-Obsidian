@@ -82,10 +82,10 @@ pub struct GenieSurface {
     gpu: Gpu,
     pipeline: wgpu::RenderPipeline,
     indices: wgpu::Buffer,
-    surface: wgpu::Surface<'static>,
+    surface: Option<wgpu::Surface<'static>>,
     config: wgpu::SurfaceConfiguration,
-    uniforms: wgpu::Buffer,
-    group: wgpu::BindGroup,
+    uniforms: Option<wgpu::Buffer>,
+    group: Option<wgpu::BindGroup>,
 }
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
@@ -174,6 +174,10 @@ impl GeniePipeline {
         surface.configure(&gpu.device, &config);
 
         let (w0, h0, _) = *levels.first().ok_or("genie: empty snapshot")?;
+        let max_dim = gpu.device.limits().max_texture_dimension_2d;
+        if w0 == 0 || h0 == 0 || w0 > max_dim || h0 > max_dim {
+            return Err(format!("genie: snapshot {w0}x{h0} exceeds GPU limit {max_dim}"));
+        }
         let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("genie snapshot"),
             size: wgpu::Extent3d { width: w0, height: h0, depth_or_array_layers: 1 },
@@ -213,7 +217,8 @@ impl GeniePipeline {
                 wgpu::BindGroupEntry { binding: 2, resource: uniforms.as_entire_binding() },
             ],
         });
-        Ok(GenieSurface { gpu: gpu.clone(), pipeline: self.pipeline.clone(), indices: self.indices.clone(), surface, config, uniforms, group })
+        let gpu = gpu.clone();
+        Ok(GenieSurface { gpu, pipeline: self.pipeline.clone(), indices: self.indices.clone(), surface: Some(surface), config, uniforms: Some(uniforms), group: Some(group) })
     }
 }
 
@@ -222,17 +227,27 @@ impl GenieSurface {
     /// (window still hidden, lost). `wait`: block until the GPU finished it (the first frame, before the real
     /// window is hidden under it).
     pub fn draw(&self, rows: &[Row; GRID], alpha: f32, wait: bool) -> bool {
+        if crate::device_lost() {
+            return false;
+        }
+        let (Some(surface), Some(uniforms), Some(group)) = (&self.surface, &self.uniforms, &self.group) else {
+            return false;
+        };
         let started = Instant::now();
-        let frame = match self.surface.get_current_texture() {
+        let frame = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface.configure(&self.gpu.device, &self.config);
+                surface.configure(&self.gpu.device, &self.config);
+                let _ = self.gpu.device.poll(wgpu::PollType::Poll);
                 return false;
             }
-            _ => return false,
+            _ => {
+                let _ = self.gpu.device.poll(wgpu::PollType::Poll);
+                return false;
+            }
         };
         let u = GenieU { size_alpha: [self.config.width as f32, self.config.height as f32, alpha.clamp(0.0, 1.0), 0.0], rows: *rows };
-        self.gpu.queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&u));
+        self.gpu.queue.write_buffer(uniforms, 0, bytemuck::bytes_of(&u));
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("genie") });
         {
@@ -247,7 +262,7 @@ impl GenieSurface {
                 ..Default::default()
             });
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.group, &[]);
+            pass.set_bind_group(0, group, &[]);
             pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint16);
             pass.draw_indexed(0..((GRID - 1) * (GRID - 1) * 6) as u32, 0, 0..1);
         }
@@ -258,9 +273,21 @@ impl GenieSurface {
         let presented = started.elapsed().as_secs_f32() * 1e3;
         if wait {
             let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        } else {
+            let _ = self.gpu.device.poll(wgpu::PollType::Poll);
         }
         perf(&format!("genie gpu acquire={submitted:.2}ms submit={:.2}ms present={:.2}ms wait={}", before_present - submitted, presented - before_present, wait));
         true
+    }
+}
+
+impl Drop for GenieSurface {
+    fn drop(&mut self) {
+        // Release GPU resources and swapchain before polling so VRAM actually frees and DestroyWindow never races DXGI.
+        self.group.take();
+        self.uniforms.take();
+        self.surface.take();
+        let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
     }
 }
 

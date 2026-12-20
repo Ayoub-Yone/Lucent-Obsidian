@@ -41,29 +41,39 @@ impl Droplet {
         let k = 1.0 - (-dt * SPRING).exp();
         let target = if inside { 1.0 } else { 0.0 };
         let radius_target = strip_radius.unwrap_or(pill_h * 0.6);
+        let lift_dir = -1.0;
+        let half = (pill_h / 2.0).max(1.0);
+        let gy = (((cursor.1 - half) / half) * lift_dir).clamp(-1.0, 1.0);
         // Entering from rest: start under the cursor instead of sweeping in from afar. (magnify.ts tests this after
         // the envelope grew, so at 60 Hz it never fired; checked before, as its comment intends.)
         let from_rest = self.glass < 0.02 && target > 0.0;
         self.glass += (target - self.glass) * k;
+        if self.glass < 0.003 && target == 0.0 {
+            self.glass = 0.0;
+            self.x = cursor.0;
+            self.vel = 0.0;
+            self.y = gy;
+            self.radius = radius_target;
+            return false;
+        }
         self.radius += (radius_target - self.radius) * k;
         let mut moving = (target - self.glass).abs() > 0.003 || (radius_target - self.radius).abs() > 0.05;
-        // Entering from rest, or fully off: sit under the cursor (an invisible spring chase would keep redrawing).
-        if from_rest || (self.glass < 0.003 && target == 0.0) {
-            (self.x, self.vel) = (cursor.0, 0.0);
+        if from_rest {
+            (self.x, self.vel, self.y) = (cursor.0, 0.0, gy);
         } else {
             (self.x, self.vel) = spring_step(self.x, self.vel, cursor.0, GLASS_OMEGA, dt);
+            self.y += (gy - self.y) * k;
         }
-        moving |= self.vel.abs() > 2.0;
-        let lift_dir = -1.0;
-        let half = (pill_h / 2.0).max(1.0);
-        let gy = (((cursor.1 - half) / half) * lift_dir).clamp(-1.0, 1.0);
-        self.y += (gy - self.y) * k;
+        moving |= self.vel.abs() > 2.0 || (inside && (cursor.0 - self.x).abs() > 0.25);
         moving |= (gy - self.y).abs() > 0.003;
         moving
     }
 
     pub fn hover(&self) -> Hover {
-        Hover { active: if self.glass < 0.003 { 0.0 } else { self.glass }, x: self.x, vel: self.vel, y: self.y, radius: self.radius, ..Hover::default() }
+        if self.glass < 0.003 {
+            return Hover::default();
+        }
+        Hover { active: self.glass, x: self.x, vel: self.vel, y: self.y, radius: self.radius, ..Hover::default() }
     }
 }
 

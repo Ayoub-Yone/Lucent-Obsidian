@@ -208,9 +208,13 @@ impl Toasts {
             return Ok(());
         }
         let x = anchor.center_x - (W as f64 * anchor.scale / 2.0).round() as i32;
-        let panel = Panel::new(event_loop, gpus, (x, anchor.edge_y), (W, spec.height()), RADIUS, lang, "LucentObsidianToast", exclude)?;
         let dir = if anchor.up { 1.0 } else { -1.0 };
-        self.live.push(Live { spec, panel, remaining, since: Some(Instant::now()), leaving: false, y: RISE * dir, vy: 0.0, show: 0.0, slot: (x, anchor.edge_y), last: Instant::now() });
+        let mut heights: Vec<f32> = vec![spec.height()];
+        heights.extend(self.live.iter().rev().map(|l| l.panel.card.1));
+        let initial_top = stack(anchor, &heights).first().copied().unwrap_or(anchor.edge_y);
+        let initial_y = initial_top + (RISE * dir * anchor.scale as f32).round() as i32;
+        let panel = Panel::new(event_loop, gpus, (x, initial_y), (W, spec.height()), RADIUS, lang, "LucentObsidianToast", exclude)?;
+        self.live.push(Live { spec, panel, remaining, since: Some(Instant::now()), leaving: false, y: RISE * dir, vy: 0.0, show: 0.0, slot: (x, initial_top), last: Instant::now() });
         // The oldest beyond three leave.
         let shown: Vec<usize> = (0..self.live.len()).filter(|i| !self.live[*i].leaving).collect();
         for i in shown.iter().take(shown.len().saturating_sub(MAX_VISIBLE)) {
@@ -333,7 +337,7 @@ impl Toasts {
             let mut end_room = 30.0;
             let mut acted = None;
             if let (Some(label), None) = (&spec.action_label, &spec.secondary_label) {
-                let w = ui.measure(label, 12.0, 600) + 16.0;
+                let w = ui.pill_button_width(label, 12.0);
                 let x = if rtl { r[0] + 36.0 } else { r[0] + r[2] - 36.0 };
                 if ui.pill_button(x, r[1] + body_h / 2.0, label, 12.0, !rtl).1 {
                     acted = Some(spec.action.clone());

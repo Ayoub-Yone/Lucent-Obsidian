@@ -167,6 +167,9 @@ impl TextRenderer {
                         .max(y_min),
                 },
             };
+            if bounds.x.min >= bounds.x.max || bounds.y.min >= bounds.y.max {
+                continue;
+            }
 
             for glyph in text_area.custom_glyphs.iter() {
                 let x = text_area.left + (glyph.left * text_area.scale);
@@ -259,7 +262,17 @@ impl TextRenderer {
                 .take_while(is_run_visible);
 
             for run in layout_runs {
+                let x_pad = (run.line_height * text_area.scale).ceil().max(16.0) as i32;
                 for glyph in run.glyphs.iter() {
+                    let gx0 = text_area.left + glyph.x * text_area.scale;
+                    let gx1 = gx0 + glyph.w * text_area.scale;
+                    let (gx_min, gx_max) = (gx0.min(gx1).floor() as i32, gx0.max(gx1).ceil() as i32);
+                    if gx_min.saturating_sub(x_pad) > bounds.x.max
+                        || gx_max.saturating_add(x_pad) < bounds.x.min
+                    {
+                        continue;
+                    }
+
                     let physical_glyph =
                         glyph.physical((text_area.left, text_area.top), text_area.scale);
 
@@ -563,9 +576,10 @@ where
                 })
         };
 
-    let mut x = metadata.x + details.left as i32;
-    let mut y =
-        (metadata.line_y * metadata.scale_factor).round() as i32 + metadata.y - details.top as i32;
+    let mut x = metadata.x.saturating_add(details.left as i32);
+    let mut y = ((metadata.line_y * metadata.scale_factor).round() as i32)
+        .saturating_add(metadata.y)
+        .saturating_sub(details.top as i32);
 
     let (mut atlas_x, mut atlas_y, content_type) = match details.gpu_cache {
         GpuCacheStatus::InAtlas { x, y, content_type } => (x, y, content_type),
@@ -575,15 +589,15 @@ where
     let mut width = details.width as i32;
     let mut height = details.height as i32;
 
-    // Starts beyond right edge or ends beyond left edge
-    let max_x = x + width;
-    if x > bounds.x.max || max_x < bounds.x.min {
+    // Starts at/beyond right edge or ends at/beyond left edge (drop 0-area boundary quads too).
+    let max_x = x.saturating_add(width);
+    if x >= bounds.x.max || max_x <= bounds.x.min {
         return Ok(None);
     }
 
-    // Starts beyond bottom edge or ends beyond top edge
-    let max_y = y + height;
-    if y > bounds.y.max || max_y < bounds.y.min {
+    // Starts at/beyond bottom edge or ends at/beyond top edge.
+    let max_y = y.saturating_add(height);
+    if y >= bounds.y.max || max_y <= bounds.y.min {
         return Ok(None);
     }
 

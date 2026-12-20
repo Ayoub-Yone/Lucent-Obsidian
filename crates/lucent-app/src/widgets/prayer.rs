@@ -151,16 +151,7 @@ impl DockWidget for Prayer {
         let cx = ui.cx;
         let v = view(cx, "prayer");
         let Some(d) = v.data else {
-            if v.status == "unconfigured" {
-                ui.card(r, false);
-                let cy = r[1] + r[3] / 2.0;
-                ui.glyph(glyph::MOON, 18.0, ui.at(r, 10.0, 18.0) + 9.0, cy, cx.theme.text);
-                let w = r[2] - 44.0;
-                ui.label(cx.t("prayer.name"), cx.size.font, 600, ui.at(r, 36.0, w), w, cy - crate::widgets::ls(7.0), Align::Start, cx.theme.text);
-                ui.label(cx.t("prayer.setup"), cx.size.small, 400, ui.at(r, 36.0, w), w, cy + crate::widgets::ls(8.0), Align::Start, cx.theme.muted);
-            } else {
-                state_tile(ui, r, span, "prayer", Mark::Glyph(glyph::MOON), cx.t("prayer.name"), &v);
-            }
+            state_tile(ui, r, span, "prayer", Mark::Glyph(glyph::MOON), cx.t("prayer.name"), &v);
             return;
         };
         if ui.card(r, true) {
@@ -321,7 +312,10 @@ impl DockWidget for Prayer {
         ui.hairline(r[0], y, r[2]);
         y += 10.0;
         // Reminder lead time: Off / 5 / 10 / 15 min.
-        let reminder = self.reminder.filter(|m| *m != cx.settings.prayer.reminder_minutes).unwrap_or(cx.settings.prayer.reminder_minutes);
+        if self.reminder == Some(cx.settings.prayer.reminder_minutes) {
+            self.reminder = None;
+        }
+        let reminder = self.reminder.unwrap_or(cx.settings.prayer.reminder_minutes);
         let opts = [0u32, 5, 10, 15];
         let labels: Vec<String> = opts.iter().map(|m| if *m == 0 { cx.t("prayer.off").to_string() } else { cx.tf("prayer.minutesShort", &[("minutes", &m.to_string())]) }).collect();
         let widths: Vec<f32> = labels.iter().map(|l| ui.measure(l, 11.5, 600) + 16.0).collect();

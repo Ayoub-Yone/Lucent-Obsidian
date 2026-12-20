@@ -46,6 +46,9 @@ pub enum Act {
     AppMute(u32, bool),
     Media(MediaCommand),
     Seek(i64),
+    SelectMediaSession(Option<String>),
+    /// Persist Start menu expanded flag and custom width / middle height / grid rows.
+    StartMenuSize { expanded: bool, width: f64, height: f64, rows: u32 },
     Brightness(String, u32),
     /// Every display: a level, or (true) a step up or down.
     BrightnessAll(i32, bool),
@@ -615,16 +618,23 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
         },
         Act::Media(c) => report("media", media_smtc::send(c)),
         Act::Seek(ms) => report("seek", media_smtc::seek(ms)),
+        Act::SelectMediaSession(aumid) => report("media session", media_smtc::select_session(aumid)),
         Act::Brightness(id, p) => {
-            report("brightness", brightness::set(&id, p).map(drop));
-            poller.now(Need::Brightness);
+            let poller = poller.clone();
+            slow("brightness", move || {
+                report("brightness", brightness::set(&id, p).map(drop));
+                poller.now(Need::Brightness);
+            });
         }
         Act::BrightnessAll(v, step) => {
-            for d in brightness::list() {
-                let p = if step { d.percent as i32 + v } else { v };
-                report("brightness", brightness::set(&d.id, p.clamp(0, 100) as u32).map(drop));
-            }
-            poller.now(Need::Brightness);
+            let poller = poller.clone();
+            slow("brightness-all", move || {
+                for d in brightness::list() {
+                    let p = if step { d.percent as i32 + v } else { v };
+                    report("brightness", brightness::set(&d.id, p.clamp(0, 100) as u32).map(drop));
+                }
+                poller.now(Need::Brightness);
+            });
         }
         Act::MicMute(m) => match microphone::set_mute(m) {
             Ok(s) => emit("mic", value(&s)),
@@ -636,6 +646,9 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
         Act::ClipDelete(id) => emit("clipboard:changed", value(&clipboard::delete(id))),
         Act::ClipClear => emit("clipboard:changed", value(&clipboard::clear())),
         Act::Lyrics(artist, title, album, dur_ms, source) => {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static LYRICS_GEN: AtomicU64 = AtomicU64::new(0);
+            let seq = LYRICS_GEN.fetch_add(1, Ordering::SeqCst) + 1;
             let key = lyrics_key(&artist, &title);
             if let Some(lines) = LYRICS.lock().ok().and_then(|c| c.get(&key).cloned()) {
                 emit("lyrics", serde_json::json!({ "key": key, "lines": lines }));
@@ -663,7 +676,10 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
                         c.insert(key.clone(), lines.clone());
                     }
                 }
-                host.emit("lyrics", serde_json::json!({ "key": key, "lines": lines }));
+                // Drop stale responses from an earlier track so they never hide or replace the current track's lyrics.
+                if LYRICS_GEN.load(Ordering::SeqCst) == seq {
+                    host.emit("lyrics", serde_json::json!({ "key": key, "lines": lines }));
+                }
             });
         }
         Act::CopyText(t) => report("copy", clipboard::copy_text(&t)),
@@ -701,27 +717,52 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
             });
         }
         Act::Search(q) => {
-            let (hits, files) = if app_search::looks_like_path(&q) {
-                (value(&app_search::complete_path(&q)), Value::Array(Vec::new()))
-            } else {
-                let mut hits = app_search::search(&q);
-                let own = games_app(host);
-                if means_games(&q, &own.name) {
-                    hits.insert(0, own);
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SEARCH_GEN: AtomicU64 = AtomicU64::new(0);
+            let seq = SEARCH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+            let host = host.clone();
+            let exes_first = host.settings().search_exes_first;
+            // Offload search off the action thread so heavy file_search scans never stall volume/media/clicks.
+            slow("search", move || {
+                if SEARCH_GEN.load(Ordering::SeqCst) != seq {
+                    return;
                 }
-                let mut files = lucent_core::win32::file_search::search(&q, 5);
-                // « ouvre spotify stp »: what the sentence is about, after what matches it whole.
-                if let Some((what, _)) = super::say::subject(&q) {
-                    hits.extend(app_search::search(&what));
-                    files.extend(lucent_core::win32::file_search::search(&what, 5));
-                    let mut seen = std::collections::HashSet::new();
-                    hits.retain(|h| seen.insert(h.path.clone()));
-                    files.retain(|f| seen.insert(f.path.clone()));
-                    files.truncate(5);
+                let (hits, files) = if app_search::looks_like_path(&q) {
+                    (value(&app_search::complete_path(&q)), Value::Array(Vec::new()))
+                } else {
+                    let mut hits = app_search::search_with_limit(&q, 32, exes_first);
+                    if SEARCH_GEN.load(Ordering::SeqCst) != seq {
+                        return;
+                    }
+                    let mut files = lucent_core::win32::file_search::search(&q, 12);
+                    let mut exes = if exes_first { lucent_core::win32::file_search::search_exes(&q, 16) } else { Vec::new() };
+                    // « ouvre spotify stp »: what the sentence is about, after what matches it whole.
+                    if let Some((what, _)) = super::say::subject(&q) {
+                        hits.extend(app_search::search_with_limit(&what, 32, exes_first));
+                        files.extend(lucent_core::win32::file_search::search(&what, 12));
+                        if exes_first {
+                            exes.extend(lucent_core::win32::file_search::search_exes(&what, 16));
+                        }
+                        let mut seen = std::collections::HashSet::new();
+                        hits.retain(|h| seen.insert(h.path.to_ascii_lowercase()));
+                        files.retain(|f| seen.insert(f.path.to_ascii_lowercase()));
+                        files.truncate(12);
+                    }
+                    if exes_first && !exes.is_empty() {
+                        hits = app_search::merge_exe_hits(&q, hits, &exes, 32);
+                        let promoted: std::collections::HashSet<String> = hits.iter().map(|h| h.path.to_ascii_lowercase()).collect();
+                        files.retain(|f| !promoted.contains(&f.path.to_ascii_lowercase()));
+                    }
+                    let own = games_app(&host);
+                    if means_games(&q, &own.name) {
+                        hits.insert(0, own);
+                    }
+                    (value(&hits), value(&files))
+                };
+                if SEARCH_GEN.load(Ordering::SeqCst) == seq {
+                    host.emit("search", serde_json::json!({ "query": q, "hits": hits, "files": files, "paths": app_search::looks_like_path(&q) }));
                 }
-                (value(&hits), value(&files))
-            };
-            emit("search", serde_json::json!({ "query": q, "hits": hits, "files": files, "paths": app_search::looks_like_path(&q) }));
+            });
         }
         Act::LoadTodos(list) => todos(host, &list, Ok(())),
         Act::TodoAdd(list, text) => {
@@ -1080,6 +1121,12 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
             slow("diagnostics", move || report("diagnostics export", crate::diag::export(&host, owner, lang)));
         }
         Act::Dnd(on) => edit_settings(host, |s| s.do_not_disturb = on),
+        Act::StartMenuSize { expanded, width, height, rows } => edit_settings(host, |s| {
+            s.start_menu_expanded = expanded;
+            s.start_menu_width = width;
+            s.start_menu_height = height;
+            s.start_menu_rows = rows;
+        }),
         Act::Flag(name, on) => edit_settings(host, |s| match name {
             "clear" => s.clear_mode = on,
             "ambiance" => s.music_ambiance = on,

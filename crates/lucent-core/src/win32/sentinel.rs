@@ -8,7 +8,7 @@
 //! * opt-in Alt+Space search hotkey (`searchHotkey`), registered and released on this thread
 //! * the work-area appbars of « Réserver l'espace » (appbar.rs), which need a thread that pumps messages
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, Ordering};
 
 use once_cell::sync::OnceCell;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
@@ -211,6 +211,41 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     }
 }
 
+thread_local! {
+    /// Foreground-scoped EVENT_OBJECT_LOCATIONCHANGE hook (sentinel thread only) so cursor moves
+    /// (OBJID_CURSOR at 1000-4000 Hz) and background windows never flood our message queue.
+    static FG_LOC_HOOK: std::cell::Cell<HWINEVENTHOOK> = const { std::cell::Cell::new(HWINEVENTHOOK(std::ptr::null_mut())) };
+}
+
+unsafe fn rehook_foreground_location(hwnd: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    FG_LOC_HOOK.with(|slot| {
+        let old = slot.replace(HWINEVENTHOOK(std::ptr::null_mut()));
+        if !old.is_invalid() {
+            let _ = unsafe { UnhookWinEvent(old) };
+        }
+        if hwnd.is_invalid() {
+            return;
+        }
+        let mut pid = 0u32;
+        let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid != 0 && tid != 0 {
+            let hook = unsafe {
+                SetWinEventHook(
+                    EVENT_OBJECT_LOCATIONCHANGE,
+                    EVENT_OBJECT_LOCATIONCHANGE,
+                    None,
+                    Some(window_state_hook),
+                    pid,
+                    tid,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                )
+            };
+            slot.set(hook);
+        }
+    });
+}
+
 unsafe extern "system" fn foreground_hook(
     _hook: HWINEVENTHOOK,
     _event: u32,
@@ -222,6 +257,7 @@ unsafe extern "system" fn foreground_hook(
 ) {
     // OBJID_WINDOW == 0; WINEVENT_SKIPOWNPROCESS already filters lucent's own windows.
     if id_object == 0 && !hwnd.is_invalid() {
+        unsafe { rehook_foreground_location(hwnd) };
         super::set_last_external_foreground(hwnd.0 as isize);
         dispatch(SentinelEvent::ForegroundChanged(hwnd.0 as isize));
     }
@@ -239,7 +275,7 @@ unsafe extern "system" fn window_state_hook(
 ) {
     static LAST_HWND: AtomicIsize = AtomicIsize::new(0);
     static LAST_ZOOMED: AtomicBool = AtomicBool::new(false);
-    static LAST_POKE_MS: AtomicU64 = AtomicU64::new(0);
+    static LAST_POKE_MS: AtomicU32 = AtomicU32::new(0);
 
     if id_object != 0 || id_child != 0 || hwnd.is_invalid() {
         return;
@@ -253,12 +289,11 @@ unsafe extern "system" fn window_state_hook(
         let prev_hwnd = LAST_HWND.swap(raw, Ordering::Relaxed);
         let prev_zoomed = LAST_ZOOMED.swap(zoomed, Ordering::Relaxed);
         let state_flipped = prev_hwnd != raw || prev_zoomed != zoomed;
-        let now_ms = u64::from(time);
         let prev_ms = LAST_POKE_MS.load(Ordering::Relaxed);
-        if !state_flipped && now_ms.wrapping_sub(prev_ms) < 50 {
+        if !state_flipped && time.wrapping_sub(prev_ms) < 50 {
             return;
         }
-        LAST_POKE_MS.store(now_ms, Ordering::Relaxed);
+        LAST_POKE_MS.store(time, Ordering::Relaxed);
     }
     dispatch(SentinelEvent::WindowStateChanged);
 }
@@ -365,16 +400,8 @@ pub fn start(callback: Callback) {
                     0,
                     WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
                 ),
-                SetWinEventHook(
-                    EVENT_OBJECT_LOCATIONCHANGE,
-                    EVENT_OBJECT_LOCATIONCHANGE,
-                    None,
-                    Some(window_state_hook),
-                    0,
-                    0,
-                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-                ),
             ];
+            rehook_foreground_location(GetForegroundWindow());
             THREAD_ID.store(GetCurrentThreadId(), Ordering::SeqCst);
             HWND_SENTINEL.store(hwnd.0 as isize, Ordering::SeqCst);
             // Whatever was asked before this thread ran: Alt+Space and the reserved bands.
@@ -392,6 +419,7 @@ pub fn start(callback: Callback) {
             if let Some(note) = brightness_note {
                 let _ = UnregisterPowerSettingNotification(note);
             }
+            rehook_foreground_location(HWND(std::ptr::null_mut()));
             for hook in hooks {
                 if !hook.is_invalid() {
                     let _ = UnhookWinEvent(hook);

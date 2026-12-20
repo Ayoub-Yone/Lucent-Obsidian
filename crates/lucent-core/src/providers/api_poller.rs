@@ -456,7 +456,8 @@ async fn fetch_cli_json(ctx: &Ctx, p: &'static accounts::AiProvider, args: &'sta
     let Some(exe) = accounts::find_cli(p.id) else {
         return Ok(Outcome::Unconfigured(format!("Install the official {} CLI and sign in with it", p.name)));
     };
-    let (ok, out) = tokio::task::spawn_blocking(move || accounts::run_cli(&exe, args, Duration::from_secs(90)))
+    // Keep inner CLI timeout inside refresh_impl's 45 s timeout so slow CLIs are killed instead of leaked.
+    let (ok, out) = tokio::task::spawn_blocking(move || accounts::run_cli(&exe, args, Duration::from_secs(40)))
         .await
         .map_err(|e| e.to_string())??;
     let json: Option<Value> = serde_json::from_slice(&out).ok();
@@ -662,7 +663,7 @@ async fn fetch_datafast(ctx: &Ctx) -> R<Outcome> {
         let Some(ts) = row.get("timestamp").and_then(|t| t.as_str()) else { continue };
         let day = DateTime::parse_from_rfc3339(ts)
             .map(|d| d.date_naive())
-            .or_else(|_| NaiveDate::parse_from_str(&ts[..10.min(ts.len())], "%Y-%m-%d"));
+            .or_else(|_| NaiveDate::parse_from_str(ts.get(..10).unwrap_or(ts), "%Y-%m-%d"));
         if let Ok(day) = day {
             let age = (today - day).num_days();
             if (0..60).contains(&age) {
@@ -972,7 +973,10 @@ async fn fetch_api_counter(ctx: &Ctx) -> R<Outcome> {
     if url.is_empty() {
         return Ok(Outcome::Unconfigured("Set a JSON endpoint URL for the API counter".into()));
     }
-    if !url.starts_with("https://") && !url.starts_with("http://localhost") && !url.starts_with("http://127.0.0.1") {
+    let parsed = reqwest::Url::parse(&url).map_err(|_| "invalid API counter URL".to_string())?;
+    let host_ok = parsed.scheme() == "https"
+        || (parsed.scheme() == "http" && matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")));
+    if !host_ok {
         return Err("the API counter URL must be https:// (or localhost)".into());
     }
     let mut req = CLIENT.get(&url);
@@ -1389,12 +1393,10 @@ async fn refresh_impl(app: &HostRef, id: &str, manual: bool) -> ProviderResult {
         }
     } else {
         let ctx = Ctx { app: app.clone(), settings };
-        let fetched = if ai {
-            tokio::time::timeout(Duration::from_secs(45), fetch_one(&ctx, id))
-                .await.unwrap_or_else(|_| Err("quota timeout".into()))
-        } else {
-            fetch_one(&ctx, id).await
-        };
+        let timeout_secs = if ai { 45 } else { 60 };
+        let fetched = tokio::time::timeout(Duration::from_secs(timeout_secs), fetch_one(&ctx, id))
+            .await
+            .unwrap_or_else(|_| Err(if ai { "quota timeout".into() } else { "request timeout".into() }));
         match fetched {
             Ok(Outcome::Data(data)) => ProviderResult::new(id, "ok", Some(data), None),
             Ok(Outcome::Unconfigured(hint)) => ProviderResult::new(id, "unconfigured", None, Some(hint)),
@@ -1429,22 +1431,24 @@ pub async fn refresh_all(app: &HostRef) {
 /// The poll loop: every provider now, then each `pollMinutes` (weather every 30 min). Runs forever on the caller's
 /// Tokio runtime (Tauri's async runtime, or the native app's own).
 pub async fn run(app: HostRef) {
-    {
-        let mut minute: u64 = 0;
-        refresh_all(&app).await;
-        loop {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            minute += 1;
-            let (poll, simulation) = {
-                let s = app.settings();
-                (s.providers.poll_minutes.max(1) as u64, s.simulation)
-            };
-            // Simulation refreshes every minute so drifting values exercise the automations.
-            if simulation || minute % poll == 0 {
-                refresh_all(&app).await;
-            } else if minute % 30 == 0 {
-                refresh(&app, "weather").await;
-            }
+    let mut last_all = chrono::Utc::now();
+    let mut last_weather = last_all;
+    refresh_all(&app).await;
+    loop {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let now = chrono::Utc::now();
+        let (poll, simulation) = {
+            let s = app.settings();
+            (s.providers.poll_minutes.max(1) as i64, s.simulation)
+        };
+        // Wall-clock elapsed time so waking from a multi-hour sleep refreshes immediately instead of staying stale.
+        if simulation || now.signed_duration_since(last_all).num_minutes() >= poll {
+            last_all = now;
+            last_weather = now;
+            refresh_all(&app).await;
+        } else if now.signed_duration_since(last_weather).num_minutes() >= 30 {
+            last_weather = now;
+            refresh(&app, "weather").await;
         }
     }
 }

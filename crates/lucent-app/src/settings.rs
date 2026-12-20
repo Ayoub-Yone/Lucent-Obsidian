@@ -1279,9 +1279,12 @@ fn build() -> Table {
     );
     b.row(K("settings.altTab"), Some("settings.altTabHint"), toggle!(alt_tab));
     b.row(K("settings.altTabHover"), None, toggle!(alt_tab_hover)).show = |s| s.alt_tab;
-    b.row(K("settings.adminKeys"), Some("settings.adminKeysHint"), toggle!(admin_keys)).show = |s| s.alt_tab || s.win_key_menu;
+    b.row(K("settings.adminKeys"), Some("settings.adminKeysHint"), toggle!(admin_keys)).show = |s| s.alt_tab || s.win_key_menu || s.win_key_search;
     b.row(K("settings.searchHotkey"), Some("settings.searchHotkeyHint"), toggle!(search_hotkey));
     b.row(K("settings.winKeyOpensSearch"), Some("settings.winKeyOpensSearchHint"), toggle!(win_key_opens_search));
+    b.row(K("settings.startMenuExpanded"), Some("settings.startMenuExpandedHint"), toggle!(start_menu_expanded));
+    b.row(K("settings.startMenuCentered"), Some("settings.startMenuCenteredHint"), toggle!(start_menu_centered));
+    b.row(K("settings.searchExesFirst"), Some("settings.searchExesFirstHint"), toggle!(search_exes_first));
 
     // ------------------------------------------------ Appearance
     b.tab = Tab::Appearance;
@@ -2054,11 +2057,12 @@ impl SettingsPanel {
         frame.acts.append(&mut p.acts);
         let title = lucent_core::i18n::ui_dyn(lang, "settings.title").unwrap_or("Lucent");
         self.access.update(title, &frame.a11y, self.panel.scale, self.panel.input.kb_focus);
-        if frame.moving || p.changed {
+        if frame.moving || p.changed || frame.wake.is_some_and(|w| w <= 0.0) {
             self.panel.redraw();
         }
         let ai_poll = self.st.ai_poll.filter(|_| self.st.tab == Tab::AiChat);
-        self.wake = [self.st.place_due, self.st.flash.map(|(_, at)| at + FLASH), ai_poll].into_iter().flatten().min();
+        let frame_wake = frame.wake.filter(|&w| w > 0.0).map(|s| Instant::now() + std::time::Duration::from_secs_f32(s));
+        self.wake = [self.st.place_due, self.st.flash.map(|(_, at)| at + FLASH), ai_poll, frame_wake].into_iter().flatten().min();
         Out { frame, changed: p.changed.then_some(s), close: p.close, cmds: p.cmds }
     }
 }

@@ -102,7 +102,7 @@ static APP: OnceCell<HostRef> = OnceCell::new();
 static LISTENER: AtomicIsize = AtomicIsize::new(0);
 /// Sequence number of our own last write: the listener ignores that change.
 static OWN_SEQ: AtomicU32 = AtomicU32::new(0);
-static STARTED: OnceCell<Result<(), String>> = OnceCell::new();
+static STARTED: Lazy<Mutex<bool>> = Lazy::new(|| Mutex::new(false));
 
 // ---------------------------------------------------------------------------------------------
 // Pure list logic (unit tested)
@@ -168,18 +168,23 @@ pub fn list() -> Vec<ClipView> {
 
 /// Start the listener once (blocks until its window exists). Loads the pinned items first.
 pub fn ensure_started(app: &HostRef) -> Result<(), String> {
-    STARTED
-        .get_or_init(|| {
-            let _ = APP.set(app.clone());
-            load_pins(app);
-            let (tx, rx) = mpsc::channel();
-            std::thread::Builder::new()
-                .name("lucent-clipboard".into())
-                .spawn(move || run(tx))
-                .map_err(|e| e.to_string())?;
-            rx.recv_timeout(Duration::from_secs(5)).map_err(|_| "clipboard listener did not start".to_string())?
-        })
-        .clone()
+    let mut started = STARTED.lock();
+    if *started {
+        return Ok(());
+    }
+    if APP.set(app.clone()).is_ok() {
+        load_pins(app);
+    }
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("lucent-clipboard".into())
+        .spawn(move || run(tx))
+        .map_err(|e| e.to_string())?;
+    let res = rx.recv_timeout(Duration::from_secs(5)).map_err(|_| "clipboard listener did not start".to_string())?;
+    if res.is_ok() {
+        *started = true;
+    }
+    res
 }
 
 pub fn set_pinned(id: u64, pinned: bool) -> Vec<ClipView> {
@@ -222,6 +227,10 @@ pub fn paste(id: u64) -> Result<&'static str, String> {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
             super::apps_enum::focus(target);
             std::thread::sleep(Duration::from_millis(80));
+        }
+        // Never inject Ctrl+V into an unrelated or Lucent window if focus did not land on `target`.
+        if GetForegroundWindow() != target {
+            return Ok("copied");
         }
     }
     send_ctrl_v()?;
@@ -326,13 +335,14 @@ fn run(ready: mpsc::Sender<Result<(), String>>) {
             }
         };
         if let Err(err) = AddClipboardFormatListener(hwnd) {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
             let _ = ready.send(Err(format!("clipboard listener failed: {err}")));
             return;
         }
         LISTENER.store(hwnd.0 as isize, Ordering::SeqCst);
-        // What is on the clipboard right now is the first item.
-        capture(hwnd);
         let _ = ready.send(Ok(()));
+        // Trigger the initial clipboard capture after signalling readiness so a slow image never times out startup.
+        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(hwnd), WM_CLIPBOARDUPDATE, WPARAM(0), LPARAM(0));
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -380,14 +390,17 @@ fn available(format: u32) -> bool {
     format != 0 && unsafe { IsClipboardFormatAvailable(format) }.is_ok()
 }
 
-/// Bytes of a clipboard format (clipboard must be open).
-fn read_bytes(format: u32) -> Option<Vec<u8>> {
+/// Bytes of a clipboard format up to `max_bytes` (clipboard must be open).
+fn read_bytes(format: u32, max_bytes: usize) -> Option<Vec<u8>> {
     unsafe {
         let handle = GetClipboardData(format).ok()?;
         let global = HGLOBAL(handle.0);
         let size = GlobalSize(global);
+        if size == 0 || size > max_bytes {
+            return None;
+        }
         let ptr = GlobalLock(global) as *const u8;
-        if ptr.is_null() || size == 0 {
+        if ptr.is_null() {
             return None;
         }
         let bytes = std::slice::from_raw_parts(ptr, size).to_vec();
@@ -402,7 +415,7 @@ fn is_private() -> bool {
         return true;
     }
     let history = format_id(w!("CanIncludeInClipboardHistory"));
-    available(history) && read_bytes(history).is_some_and(|b| b.len() >= 4 && u32::from_le_bytes([b[0], b[1], b[2], b[3]]) == 0)
+    available(history) && read_bytes(history, 64).is_some_and(|b| b.len() >= 4 && u32::from_le_bytes([b[0], b[1], b[2], b[3]]) == 0)
 }
 
 fn capture(owner: HWND) {
@@ -425,7 +438,7 @@ fn capture(owner: HWND) {
 
 fn read_content() -> Option<Content> {
     if available(u32::from(CF_UNICODETEXT.0)) {
-        let bytes = read_bytes(u32::from(CF_UNICODETEXT.0))?;
+        let bytes = read_bytes(u32::from(CF_UNICODETEXT.0), (MAX_TEXT_UNITS + 1) * 2)?;
         let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
         if units.len() > MAX_TEXT_UNITS {
             return None;
@@ -434,10 +447,12 @@ fn read_content() -> Option<Content> {
         return (!text.trim().is_empty()).then_some(Content::Text(text));
     }
     let png_format = format_id(w!("PNG"));
+    let max_dib = (MAX_IMAGE_PIXELS as usize).saturating_mul(4).saturating_add(65_536);
+    let max_png = 64 * 1024 * 1024;
     let rgba = if available(png_format) {
-        read_bytes(png_format).and_then(|b| image::load_from_memory_with_format(&b, image::ImageFormat::Png).ok())
+        read_bytes(png_format, max_png).and_then(|b| image::load_from_memory_with_format(&b, image::ImageFormat::Png).ok())
     } else if available(u32::from(CF_DIB.0)) {
-        read_bytes(u32::from(CF_DIB.0)).and_then(|dib| decode_dib(&dib))
+        read_bytes(u32::from(CF_DIB.0), max_dib).and_then(|dib| decode_dib(&dib))
     } else {
         None
     }?;
@@ -452,13 +467,24 @@ fn decode_dib(dib: &[u8]) -> Option<image::DynamicImage> {
     }
     let u32_at = |o: usize| u32::from_le_bytes([dib[o], dib[o + 1], dib[o + 2], dib[o + 3]]);
     let header_size = u32_at(0) as usize;
+    if header_size < 40 || header_size > dib.len() {
+        return None;
+    }
+    let w = i32::from_le_bytes([dib[4], dib[5], dib[6], dib[7]]).unsigned_abs() as u64;
+    let h = i32::from_le_bytes([dib[8], dib[9], dib[10], dib[11]]).unsigned_abs() as u64;
+    if w == 0 || h == 0 || w.saturating_mul(h) > MAX_IMAGE_PIXELS {
+        return None;
+    }
     let bit_count = u16::from_le_bytes([dib[14], dib[15]]);
     let compression = u32_at(16);
     let colors_used = u32_at(32) as usize;
     // BI_BITFIELDS with a plain BITMAPINFOHEADER: three DWORD masks follow the header.
     let masks = if header_size == 40 && compression == 3 { 12 } else { 0 };
-    let palette = if colors_used > 0 { colors_used } else if bit_count <= 8 { 1 << bit_count } else { 0 } * 4;
-    let offset = 14 + header_size + masks + palette;
+    let palette = if colors_used > 0 { colors_used } else if bit_count <= 8 { 1usize << bit_count } else { 0 }.saturating_mul(4);
+    let offset = 14usize.saturating_add(header_size).saturating_add(masks).saturating_add(palette);
+    if offset > 14 + dib.len() {
+        return None;
+    }
     let mut bmp = Vec::with_capacity(14 + dib.len());
     bmp.extend_from_slice(b"BM");
     bmp.extend_from_slice(&((14 + dib.len()) as u32).to_le_bytes());
@@ -560,8 +586,8 @@ fn write_clipboard(content: &Content) -> Result<(), String> {
             let _ = set_data(format_id(w!("PNG")), png);
         }
     }
-    drop(guard);
     OWN_SEQ.store(unsafe { GetClipboardSequenceNumber() }, Ordering::SeqCst);
+    drop(guard);
     Ok(())
 }
 
@@ -585,21 +611,23 @@ pub fn copy_files(paths: &[String]) -> Result<(), String> {
     let guard = open_clipboard(owner)?;
     unsafe { EmptyClipboard() }.map_err(|e| e.to_string())?;
     set_data(CF_HDROP, &hdrop_bytes(paths))?;
-    drop(guard);
     OWN_SEQ.store(unsafe { GetClipboardSequenceNumber() }, Ordering::SeqCst);
+    drop(guard);
     Ok(())
 }
 
 /// A text of the shelf: its file, and the text itself for apps that paste text.
 pub fn copy_file_and_text(path: &str, text: &str) -> Result<(), String> {
+    const CF_HDROP: u32 = 15;
     const CF_UNICODETEXT: u32 = 13;
-    copy_files(&[path.to_string()])?;
     let owner = HWND(LISTENER.load(Ordering::SeqCst) as *mut core::ffi::c_void);
     let guard = open_clipboard(owner)?;
+    unsafe { EmptyClipboard() }.map_err(|e| e.to_string())?;
+    set_data(CF_HDROP, &hdrop_bytes(&[path.to_string()]))?;
     let bytes: Vec<u8> = text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
     set_data(CF_UNICODETEXT, &bytes)?;
-    drop(guard);
     OWN_SEQ.store(unsafe { GetClipboardSequenceNumber() }, Ordering::SeqCst);
+    drop(guard);
     Ok(())
 }
 
@@ -611,8 +639,8 @@ pub fn copy_text(text: &str) -> Result<(), String> {
     unsafe { EmptyClipboard() }.map_err(|e| e.to_string())?;
     let bytes: Vec<u8> = text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
     set_data(CF_UNICODETEXT, &bytes)?;
-    drop(guard);
     OWN_SEQ.store(unsafe { GetClipboardSequenceNumber() }, Ordering::SeqCst);
+    drop(guard);
     Ok(())
 }
 

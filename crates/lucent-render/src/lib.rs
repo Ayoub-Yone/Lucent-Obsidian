@@ -381,7 +381,9 @@ impl Gpu {
             for limits in [reduced, adapter.limits()] {
                 match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("lucent"), required_limits: limits, memory_hints: wgpu::MemoryHints::MemoryUsage, ..Default::default() })) {
                     Ok((device, queue)) => {
-                        watch_errors(&device);
+                        device.on_uncaptured_error(std::sync::Arc::new(|e: wgpu::Error| {
+                            eprintln!("lucent-obsidian: GPU probe error: {e}");
+                        }));
                         let ui = ui::Shared::new(&device, wgpu::TextureFormat::Bgra8Unorm);
                         let software = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
                         // Some old cards take every command and draw nothing: a bar with no icon on it, or no bar at all
@@ -405,6 +407,7 @@ impl Gpu {
         let Some((adapter, device, queue, ui)) = found.or(blank) else {
             return Err(if errors.is_empty() { "no DX12 adapter can draw on this screen".into() } else { format!("request_device: {}", errors.join("; ")) });
         };
+        watch_errors(&device);
         if !errors.is_empty() {
             eprintln!("lucent-obsidian: GPU fallback to {} after: {}", adapter.get_info().name, errors.join("; "));
         }
@@ -620,6 +623,8 @@ impl GlassRenderer {
             self.queue.submit(std::iter::empty());
             self.staged = 0;
         }
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        self.text.trim();
     }
 
     /// Fill icon layer `layer` (see `ui::UiPipeline::set_icon`).
@@ -751,11 +756,10 @@ impl GlassRenderer {
     }
 
     /// Where `glass` is drawn in the target and its uniforms.
-    fn uniforms(&self, glass: &GlassDraw) -> ([f32; 4], CompU) {
+    fn uniforms(&self, glass: &GlassDraw, tw: f32, th: f32) -> ([f32; 4], CompU) {
         let (look, hover) = (&glass.look, &glass.hover);
         let source = self.source.as_ref().expect("source texture");
         // The composite covers the capsule's viewport only; the rest of the (large) window stays cleared.
-        let (tw, th) = (self.config.width as f32, self.config.height as f32);
         let [vx0, vy0, vw0, vh0] = glass.viewport;
         let [vx, vy] = [vx0.clamp(0.0, tw - 1.0), vy0.clamp(0.0, th - 1.0)];
         // Clipped to the window (a full-width bar's pad, a drop near the edge): the pill keeps its centre.
@@ -779,8 +783,8 @@ impl GlassRenderer {
             p2: [(hover.x + look.pad) * dpr, hover.y, hover.vel, hover.radius * dpr],
             p3: [look.edge_dir, look.ambient_mix, look.tint_fill, hover.wave],
             geo: [
-                vw0 / 2.0 - look.pad * dpr,
-                vh0 / 2.0 - (look.pad + look.reach) * dpr,
+                (vw0 / 2.0 - look.pad * dpr).max(0.5),
+                (vh0 / 2.0 - (look.pad + look.reach) * dpr).max(0.5),
                 (vx0 + vw0 / 2.0) - (vx + w / 2.0),
                 (vy + h / 2.0) - (vy0 + vh0 / 2.0),
             ],
@@ -801,30 +805,46 @@ impl GlassRenderer {
         if self.source.is_none() {
             return false;
         }
-        let frame = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+        let (frame, suboptimal) = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(f) => (f, false),
+            wgpu::CurrentSurfaceTexture::Suboptimal(f) => (f, true),
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 self.surface.configure(&self.device, &self.config);
+                let _ = self.device.poll(wgpu::PollType::Poll);
                 return false;
             }
-            _ => return false,
+            _ => {
+                let _ = self.device.poll(wgpu::PollType::Poll);
+                return false;
+            }
         };
+        let (fw, fh) = (frame.texture.width().max(1), frame.texture.height().max(1));
+        let (tw, th) = (fw as f32, fh as f32);
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("glass") });
-        self.encode_blur(0, &mut encoder, &glass.look.frost);
-        let cards = &cards[..cards.len().min(MAX_GLASS - 1)];
-        match cards.first() {
-            Some(c) => self.encode_blur(1, &mut encoder, &c.look.frost),
-            None if self.blurs[1].levels != 0 => self.blurs[1].clear(),
-            None => {}
+        let need_blur = |g: &GlassDraw| !g.look.hollow && g.look.frost.pure < 1.0 && g.look.opacity > 0.0;
+        if need_blur(glass) {
+            self.encode_blur(0, &mut encoder, &glass.look.frost);
+        } else {
+            self.ensure_chain(0, glass.look.frost.levels.clamp(2, 6));
         }
-        let (tw, th) = (self.config.width as f32, self.config.height as f32);
+        let cards = &cards[..cards.len().min(MAX_GLASS - 1)];
+        let share_card_blur = cards.first().is_some_and(|c| need_blur(glass) && c.look.frost == glass.look.frost);
+        if let Some(c) = cards.first() {
+            if !share_card_blur {
+                if need_blur(c) {
+                    self.encode_blur(1, &mut encoder, &c.look.frost);
+                } else {
+                    self.ensure_chain(1, c.look.frost.levels.clamp(2, 6));
+                }
+            }
+        }
         let mut slots = [0u8; SLOT as usize * MAX_GLASS];
         let views: Vec<[f32; 4]> = std::iter::once(glass)
             .chain(cards)
             .enumerate()
             .map(|(i, g)| {
-                let (view, u) = self.uniforms(g);
+                let (view, u) = self.uniforms(g, tw, th);
                 let at = i * SLOT as usize;
                 slots[at..at + std::mem::size_of::<CompU>()].copy_from_slice(bytemuck::bytes_of(&u));
                 view
@@ -832,7 +852,7 @@ impl GlassRenderer {
             .collect();
         self.queue.write_buffer(&self.comp_uniforms, 0, &slots);
         self.ui.prepare(&self.device, &self.queue, [tw, th], quads);
-        self.text.prepare(&self.device, &self.queue, [self.config.width, self.config.height], texts, over.1);
+        self.text.prepare(&self.device, &self.queue, [fw, fh], texts, over.1);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("composite"),
@@ -846,12 +866,14 @@ impl GlassRenderer {
             });
             pass.set_pipeline(&self.comp);
             for (i, [x, y, w, h]) in views.into_iter().enumerate() {
+                let blur_idx = if i == 0 || share_card_blur { 0 } else { 1 };
                 pass.set_viewport(x, y, w, h, 0.0, 1.0);
-                pass.set_bind_group(0, self.blurs[i.min(1)].comp_group.as_ref(), &[(i as u64 * SLOT) as u32]);
+                pass.set_bind_group(0, self.blurs[blur_idx].comp_group.as_ref(), &[(i as u64 * SLOT) as u32]);
                 pass.draw(0..3, 0..1);
             }
             pass.set_viewport(0.0, 0.0, tw, th, 0.0, 1.0);
-            let (split, end) = (over.0 as u32, quads.len() as u32);
+            let end = quads.len() as u32;
+            let split = (over.0 as u32).min(end);
             for (layer, range) in [0..split, split..end].into_iter().enumerate() {
                 self.ui.draw(&mut pass, range);
                 self.text.draw(&mut pass, layer);
@@ -860,6 +882,9 @@ impl GlassRenderer {
         self.queue.submit([encoder.finish()]);
         self.staged = 0;
         self.queue.present(frame);
+        if suboptimal {
+            self.surface.configure(&self.device, &self.config);
+        }
         let _ = self.device.poll(wgpu::PollType::Poll);
         self.text.trim();
         true

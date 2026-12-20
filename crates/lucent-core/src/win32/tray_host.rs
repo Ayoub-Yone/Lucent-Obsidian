@@ -25,11 +25,11 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows,
-    FindWindowW, GetCursorPos, GetMessageW, GetWindowRect, HICON, HWND_TOPMOST, InSendMessage, IsWindow, MSG, MSGFLT_ALLOW, PostMessageW,
+    ASFW_ANY, AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows,
+    FindWindowW, GetClassNameW, GetCursorPos, GetMessageW, GetWindowRect, HICON, HWND_TOPMOST, InSendMessage, IsWindow, MSG, MSGFLT_ALLOW, PostMessageW,
     RegisterClassW, RegisterWindowMessageW, SC_TASKLIST, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SendMessageTimeoutW, SendNotifyMessageW,
     SetTimer, SetWindowPos, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCOMMAND, WM_TIMER, WM_USER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCOMMAND, WM_TIMER, WM_USER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{BOOL, w};
@@ -150,6 +150,22 @@ static LIVE: Lazy<Mutex<Vec<Live>>> = Lazy::new(|| Mutex::new(Vec::new()));
 static APP: std::sync::OnceLock<HostRef> = std::sync::OnceLock::new();
 static HOST: AtomicIsize = AtomicIsize::new(0);
 
+/// Offloads `sharpest()` from `WM_COPYDATA` so `Shell_NotifyIconW` callers never time out.
+static ICON_ANNOUNCE: std::sync::OnceLock<std::sync::mpsc::Sender<(String, String, String, bool)>> = std::sync::OnceLock::new();
+
+fn enqueue_announce(id: String, exe: String, png: String, repainted: bool) {
+    let tx = ICON_ANNOUNCE.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<(String, String, String, bool)>();
+        let _ = std::thread::Builder::new().name("lucent-tray-icons".into()).spawn(move || {
+            for (id, exe, png, repainted) in rx {
+                announce_change(&id, Some(super::tray_icons::sharpest(png, &exe, repainted)));
+            }
+        });
+        tx
+    });
+    let _ = tx.send((id, exe, png, repainted));
+}
+
 /// One notification per icon. The executable alone cannot identify sibling icons.
 fn announce_change(id: &str, png: Option<String>) {
     if let Some(app) = APP.get() {
@@ -237,7 +253,7 @@ fn record(n: &Notify) {
         }
     };
     if let Some((id, exe, png, repainted)) = event {
-        announce_change(&id, Some(super::tray_icons::sharpest(png, &exe, repainted)));
+        enqueue_announce(id, exe, png, repainted);
     }
 }
 
@@ -262,10 +278,10 @@ pub fn clickable_id(id: &str) -> bool {
     LIVE.lock().iter().find(|l| l.id == id && !l.hidden).is_some_and(|l| l.callback != 0)
 }
 
-/// The icon an app shows: the one it changed last when it has several.
+/// The icon an app shows: prefers an icon with a registered callback, then the one changed last.
 fn with_icon<T>(exe_lower: &str, f: impl FnOnce(&Live) -> T) -> Option<T> {
     let live = LIVE.lock();
-    live.iter().filter(|l| l.exe == exe_lower && !l.hidden).max_by_key(|l| l.changed).map(f)
+    live.iter().filter(|l| l.exe == exe_lower && !l.hidden).max_by_key(|l| (l.callback != 0, l.changed)).map(f)
 }
 
 /// Executables (lower case) that show a tray icon now, as the apps told the host.
@@ -325,19 +341,45 @@ pub fn click_params(version: u32, uid: u32, click: Click, x: i32, y: i32) -> Vec
         .collect()
 }
 
+/// Frameworks that always use `NOTIFYICON_VERSION_4` even if we missed their initial `NIM_SETVERSION`
+/// (e.g. app was already running before Lucent started and only sent `NIM_MODIFY`).
+fn is_v4_host_window(hwnd: HWND) -> bool {
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) }.max(0) as usize;
+    let class = from_wide(&buf[..len]);
+    class == "QTrayIconMessageWindowClass"
+        || (class.starts_with("Qt") && class.ends_with("TrayIconMessageWindowClass"))
+        || class == "WalkNotifyIconSink"
+        || class.starts_with("H.NotifyIcon_")
+}
+
 /// Shared helper forwarding mouse/context messages to an icon's owner HWND at the cursor.
 fn send_click(hwnd: isize, pid: u32, callback: u32, version: u32, uid: u32, click: Click) -> bool {
     if callback == 0 {
         return false;
     }
     let target = HWND(hwnd as *mut c_void);
+    if !unsafe { IsWindow(Some(target)) }.as_bool() {
+        return false;
+    }
     let mut cursor = POINT::default();
+    // The dock is WS_EX_NOACTIVATE, so grant foreground permission before handing it to the target app
+    // (otherwise TrackPopupMenu and window restoration stay blocked or behind the dock).
+    super::win_key::may_take_foreground();
     unsafe {
         let _ = GetCursorPos(&mut cursor);
-        // The click on the dock was ours: pass the right to come to the front (a menu that cannot never closes).
         let _ = AllowSetForegroundWindow(pid);
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
     }
-    click_params(version, uid, click, cursor.x, cursor.y)
+    let eff_ver = if version == 0 && is_v4_host_window(target) { 4 } else { version };
+    // Send WM_MOUSEMOVE first like Explorer does so hover-dependent tray handlers (Qt/Electron/CEF) see cursor pos.
+    let (move_w, move_l) = if eff_ver >= 4 {
+        (((cursor.y as u16 as usize) << 16) | cursor.x as u16 as usize, (((uid as u16 as u32) << 16) | WM_MOUSEMOVE) as isize)
+    } else {
+        (uid as usize, WM_MOUSEMOVE as isize)
+    };
+    let _ = unsafe { PostMessageW(Some(target), callback, WPARAM(move_w), LPARAM(move_l)) };
+    click_params(eff_ver, uid, click, cursor.x, cursor.y)
         .into_iter()
         .all(|(w, l)| unsafe { PostMessageW(Some(target), callback, WPARAM(w), LPARAM(l)) }.is_ok())
 }
@@ -552,17 +594,34 @@ static BYPASS: AtomicU32 = AtomicU32::new(0);
 /// Temporarily place the tray host below Explorer's `Shell_TrayWnd` so `SHAppBarMessage` inside this process
 /// reaches Explorer directly instead of hitting our own `Shell_TrayWnd` proxy.
 pub(crate) fn bypass_for_shell<T>(f: impl FnOnce() -> T) -> T {
-    use windows::Win32::UI::WindowsAndMessaging::{HWND_BOTTOM, SWP_NOMOVE, SWP_NOSIZE};
+    use windows::Win32::UI::WindowsAndMessaging::{HWND_BOTTOM, SWP_ASYNCWINDOWPOS, SWP_NOMOVE, SWP_NOSIZE};
+    struct BypassGuard {
+        host: HWND,
+        real: Option<HWND>,
+        lowered: bool,
+    }
+    impl Drop for BypassGuard {
+        fn drop(&mut self) {
+            // Not while the taskbar is being given back or unwinding a panic: Explorer's own stays in front then.
+            if BYPASS.fetch_sub(1, Ordering::SeqCst) == 1 && self.lowered && taskbar::replaced() && !taskbar::quitting() && !std::thread::panicking() {
+                if let Some(real) = self.real {
+                    raise(self.host, real);
+                }
+            }
+        }
+    }
     BYPASS.fetch_add(1, Ordering::SeqCst);
     let host = HWND(HOST.load(Ordering::SeqCst) as *mut c_void);
     let real = taskbar::primary();
+    let async_flag = if taskbar::quitting() || std::thread::panicking() { SWP_ASYNCWINDOWPOS } else { windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS(0) };
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | async_flag;
     let lowered = if !host.is_invalid() && unsafe { IsWindow(Some(host)) }.as_bool() {
         if let Some(real) = real {
             unsafe {
-                let _ = SetWindowPos(host, Some(real), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                let _ = SetWindowPos(host, Some(real), 0, 0, 0, 0, flags);
                 // Behind a taskbar that is not topmost, a topmost host can still be found first.
                 if FindWindowW(w!("Shell_TrayWnd"), None).ok() == Some(host) {
-                    let _ = SetWindowPos(host, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    let _ = SetWindowPos(host, Some(HWND_BOTTOM), 0, 0, 0, 0, flags);
                 }
             }
             true
@@ -572,14 +631,8 @@ pub(crate) fn bypass_for_shell<T>(f: impl FnOnce() -> T) -> T {
     } else {
         false
     };
-    let out = f();
-    // Not while the taskbar is being given back: Explorer's own stays in front then.
-    if BYPASS.fetch_sub(1, Ordering::SeqCst) == 1 && lowered && taskbar::replaced() {
-        if let Some(real) = real {
-            raise(host, real);
-        }
-    }
-    out
+    let _guard = BypassGuard { host, real, lowered };
+    f()
 }
 
 fn tick() {

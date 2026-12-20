@@ -285,9 +285,14 @@ impl DockWidget for Tray {
             let iy = (r[1] + (r[3] - icon_w) / 2.0).round();
             draw_icon(ui, icon, [ix, iy, icon_w, icon_w]);
             let id = text(icon, "id").to_string();
-            if flag(icon, "hasMenu") {
-                self.own_menu.push(b);
-                if ui.clicked_with(b, Button::Right) {
+            // Pinned tray icons always own their right-click so right-clicking them never opens the widget menu.
+            self.own_menu.push(b);
+            if ui.clicked_with(b, Button::Right) {
+                let shift = unsafe { (windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x10) as u16 & 0x8000) != 0 };
+                if shift {
+                    let pin = pin_name(icon);
+                    ui.act(Act::TrayMenu(id.clone(), pin, true, flag(icon, "hasMenu")));
+                } else {
                     ui.act(Act::Tray(id.clone(), Action::Menu));
                 }
             }
@@ -365,10 +370,17 @@ impl DockWidget for Tray {
                     ui.close_flyout = true;
                 }
             } else if ui.clicked_with(b, Button::Right) {
-                // The dock's glass menu, at the cursor, over this card (Pin · App menu · Open · Settings · Quit).
-                let pin = pin_name(icon);
-                let on = cx.settings.tray_pinned.contains(&pin);
-                ui.act(Act::TrayMenu(id, pin, on, flag(icon, "hasMenu")));
+                let shift = unsafe { (windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x10) as u16 & 0x8000) != 0 };
+                if !shift && flag(icon, "hasMenu") {
+                    // Match Windows: plain right-click opens the app's own native tray menu directly.
+                    ui.act(Act::Tray(id, Action::Menu));
+                    ui.close_flyout = true;
+                } else {
+                    // Shift+right-click (or apps with no registered callback): Lucent's glass menu (Pin / Open / Quit).
+                    let pin = pin_name(icon);
+                    let on = cx.settings.tray_pinned.contains(&pin);
+                    ui.act(Act::TrayMenu(id, pin, on, flag(icon, "hasMenu")));
+                }
             } else if ui.clicked_with(b, Button::Middle) {
                 // Middle click: quit the app (its windows closed, leftovers ended), like the menu's « Quitter ».
                 ui.act(Act::Tray(id, Action::Quit));

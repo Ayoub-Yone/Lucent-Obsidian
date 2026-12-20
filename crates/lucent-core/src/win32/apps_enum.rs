@@ -263,7 +263,7 @@ pub fn target_alive(target: &str) -> bool {
         }
     }
     let name = format!("{APPS_FOLDER_PREFIX}{aumid}");
-    let alive = with_com(move || unsafe {
+    let Some(alive) = with_com(move || unsafe {
         let wname = wide(&name);
         let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
         let found = SHParseDisplayName(PCWSTR(wname.as_ptr()), None, &mut pidl, 0, None).is_ok();
@@ -271,8 +271,10 @@ pub fn target_alive(target: &str) -> bool {
             ILFree(Some(pidl as *const ITEMIDLIST));
         }
         found
-    })
-    .unwrap_or(false);
+    }) else {
+        // STA timed out: do not poison the 30 s cache with a false negative.
+        return true;
+    };
     SEEN.lock().insert(aumid.to_string(), (alive, now));
     alive
 }
@@ -321,7 +323,9 @@ static STA: Lazy<Mutex<Option<std::sync::mpsc::Sender<StaJob>>>> = Lazy::new(|| 
                 eprintln!("[lucent] shell STA init failed: {hr:?}");
             }
             for job in rx {
-                job();
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+                    super::exit_log("[lucent] shell STA job panicked (recovered)");
+                }
             }
             unsafe { CoUninitialize() };
         });
@@ -451,7 +455,7 @@ fn resolve_uwp_pid(hwnd: HWND, host_pid: u32) -> Option<u32> {
 }
 
 /// Application User Model ID of a packaged process (None for classic desktop apps). Windows 8+.
-fn process_aumid(pid: u32) -> Option<String> {
+pub(crate) fn process_aumid(pid: u32) -> Option<String> {
     use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
     use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
     unsafe {
@@ -985,11 +989,17 @@ struct DibCanvas {
 
 impl DibCanvas {
     unsafe fn new(width: i32, height: i32) -> Option<DibCanvas> {
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        let len = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
         unsafe {
-            let len = (width * height * 4) as usize;
             let screen = GetDC(None);
             let dc = CreateCompatibleDC(Some(screen));
             ReleaseDC(None, screen);
+            if dc.is_invalid() {
+                return None;
+            }
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -1010,6 +1020,11 @@ impl DibCanvas {
                     return None;
                 }
             };
+            if bits.is_null() {
+                let _ = DeleteObject(bitmap.into());
+                let _ = DeleteDC(dc);
+                return None;
+            }
             let old = SelectObject(dc, bitmap.into());
             std::ptr::write_bytes(bits as *mut u8, 0, len);
             Some(DibCanvas { dc, bitmap, old, bits: bits as *mut u8, len })
@@ -1490,8 +1505,11 @@ pub fn toggle_window(hwnd_raw: i64) -> Result<(), String> {
 /// Minimize any window. `ShowWindow` is access-denied on an elevated window (Task Manager), but its
 /// own system command still goes through (WM_SYSCOMMAND passes the UIPI filter).
 pub fn minimize_window(hwnd: HWND) {
-    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SC_MINIMIZE, SW_MINIMIZE, WM_SYSCOMMAND};
+    use windows::Win32::UI::WindowsAndMessaging::{IsHungAppWindow, PostMessageW, SC_MINIMIZE, SW_MINIMIZE, WM_SYSCOMMAND};
     unsafe {
+        if IsHungAppWindow(hwnd).as_bool() {
+            return;
+        }
         let _ = ShowWindow(hwnd, SW_MINIMIZE);
         if !IsIconic(hwnd).as_bool() {
             let _ = PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0));
@@ -1502,7 +1520,11 @@ pub fn minimize_window(hwnd: HWND) {
 /// Restore any window. On an elevated window `ShowWindow` is access-denied; `SwitchToThisWindow`
 /// (the Alt+Tab path) is allowed and restores it.
 pub fn restore_window(hwnd: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::IsHungAppWindow;
     unsafe {
+        if IsHungAppWindow(hwnd).as_bool() {
+            return;
+        }
         let _ = ShowWindow(hwnd, SW_RESTORE);
         if IsIconic(hwnd).as_bool() {
             SwitchToThisWindow(hwnd, true);
@@ -1511,8 +1533,26 @@ pub fn restore_window(hwnd: HWND) {
 }
 
 /// Only windows the dock lists as app windows can be focused / closed from the dock.
+/// O(1) single-HWND predicate matching `enum_windows_proc` without enumerating all windows or COM.
 pub fn listed(hwnd: i64) -> bool {
-    list_apps().iter().any(|a| a.windows.iter().any(|w| w.hwnd == hwnd))
+    use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+    if hwnd == 0 {
+        return false;
+    }
+    let h = HWND(hwnd as isize as *mut core::ffi::c_void);
+    if !unsafe { IsWindow(Some(h)).as_bool() } || !is_taskbar_window(h) {
+        return false;
+    }
+    let pid = window_pid(h);
+    if pid == 0 || pid == unsafe { GetCurrentProcessId() } {
+        return false;
+    }
+    if let Some(exe) = process_image_path(pid) {
+        if exe.to_ascii_lowercase().ends_with("applicationframehost.exe") && cloak(h) != 0 {
+            return false;
+        }
+    }
+    true
 }
 
 /// Ask the window to close (the app may still prompt to save, or hide to the tray).
@@ -1529,15 +1569,21 @@ pub fn close_window(hwnd: i64) -> Result<(), String> {
 
 /// Brings `hwnd` in front of every other app. Windows often refuses SetForegroundWindow from the dock (the click's
 /// foreground right is spent, or the genie restores on its own thread) and only flashes the button: then we share the
-/// foreground thread's input state, and if Windows still says no, lift the window above every non-topmost one anyway.
+/// foreground thread's input state, and if Windows still says no, fall back to SwitchToThisWindow / async lift.
 pub fn focus(hwnd: HWND) {
     use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HWND_NOTOPMOST, IsHungAppWindow, HWND_TOPMOST, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, WS_EX_TOPMOST,
+        BringWindowToTop, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HWND_NOTOPMOST,
+        HWND_TOPMOST, IsHungAppWindow, IsWindow, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+        WS_EX_TOPMOST,
     };
     unsafe {
-        if SetForegroundWindow(hwnd).as_bool() && GetForegroundWindow() == hwnd {
+        if !IsWindow(Some(hwnd)).as_bool() || IsHungAppWindow(hwnd).as_bool() {
+            return;
+        }
+        // SetForegroundWindow updates foreground asynchronously; trust a true return instead of forcing
+        // synchronous AttachThreadInput + SetWindowPos(TOPMOST/NOTOPMOST) on every taskbar click.
+        if SetForegroundWindow(hwnd).as_bool() {
             return;
         }
         let fg = GetForegroundWindow();
@@ -1545,16 +1591,17 @@ pub fn focus(hwnd: HWND) {
         // Never to a frozen app: sharing its input queue would freeze the dock with it.
         let attached = them != 0 && them != me && !IsHungAppWindow(fg).as_bool() && AttachThreadInput(me, them, true).as_bool();
         let _ = BringWindowToTop(hwnd);
-        let _ = SetForegroundWindow(hwnd);
+        let ok = SetForegroundWindow(hwnd).as_bool();
         if attached {
             let _ = AttachThreadInput(me, them, false);
         }
-        if GetForegroundWindow() != hwnd {
-            SwitchToThisWindow(hwnd, true);
+        if ok {
+            return;
         }
-        // Never steals an app's own « always on top »: only a window that was not topmost goes through it.
+        SwitchToThisWindow(hwnd, true);
+        // Last resort only when SwitchToThisWindow did not activate and the window is not already topmost.
         if GetForegroundWindow() != hwnd && GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 == 0 {
-            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
             let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
         }
@@ -1947,7 +1994,7 @@ fn surface_existing(exe: &str) -> bool {
         return false;
     }
     // A web app's window is not its browser's: opening the browser must not just focus the PWA.
-    let Some(window) = enumerate_windows().into_iter().find(|w| w.app_id.is_none() && w.exe.eq_ignore_ascii_case(exe)) else {
+    let Some(window) = enumerate_windows().into_iter().find(|w| w.app_id.is_none() && exe_matches(exe, &w.exe)) else {
         return false;
     };
     unsafe {
@@ -2027,14 +2074,98 @@ pub fn toggle_desktop() -> Result<(), String> {
         .map_err(|_| "desktop thread panicked".to_string())?
 }
 
-/// Folder of an absolute `.exe` path (None for bare names such as `explorer.exe`, URLs, shortcuts).
+/// Executables that expect a normal user working directory (`%USERPROFILE%`) rather than their own install folder
+/// (`System32`, `WindowsApps`, etc.).
+pub fn is_terminal_exe(target: &str) -> bool {
+    let Some(name) = Path::new(target).file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "powershell.exe"
+            | "powershell_ise.exe"
+            | "pwsh.exe"
+            | "cmd.exe"
+            | "wt.exe"
+            | "windowsterminal.exe"
+            | "wsl.exe"
+            | "bash.exe"
+            | "git-bash.exe"
+            | "mintty.exe"
+            | "alacritty.exe"
+            | "wezterm.exe"
+            | "wezterm-gui.exe"
+            | "tabby.exe"
+            | "hyper.exe"
+            | "rio.exe"
+            | "warp.exe"
+            | "conemu.exe"
+            | "conemu64.exe"
+            | "cmder.exe"
+            | "nu.exe"
+            | "fish.exe"
+            | "conhost.exe"
+            | "openconsole.exe"
+    )
+}
+
+/// Normal user home directory (`%USERPROFILE%`, falling back to `%HOMEDRIVE%%HOMEPATH%`).
+pub fn default_user_dir() -> Option<String> {
+    if let Some(p) = std::env::var_os("USERPROFILE").map(PathBuf::from).filter(|p| p.is_dir()) {
+        return Some(p.to_string_lossy().into_owned());
+    }
+    let drive = std::env::var_os("HOMEDRIVE")?;
+    let home = std::env::var_os("HOMEPATH")?;
+    let mut joined = std::ffi::OsString::from(drive);
+    joined.push(home);
+    let p = PathBuf::from(joined);
+    p.is_dir().then(|| p.to_string_lossy().into_owned())
+}
+
+/// True when a `.lnk` shortcut specifies its own non-empty WorkingDirectory. Needs COM on this thread.
+fn shortcut_has_working_dir(path: &Path) -> bool {
+    unsafe {
+        let Ok(link) = CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER) else {
+            return false;
+        };
+        let Ok(persist) = windows::core::Interface::cast::<IPersistFile>(&link) else {
+            return false;
+        };
+        let wpath = wide(&path.to_string_lossy());
+        if persist.Load(PCWSTR(wpath.as_ptr()), STGM_READ).is_err() {
+            return false;
+        }
+        let mut buf = vec![0u16; 1024];
+        if link.GetWorkingDirectory(&mut buf).is_err() {
+            return false;
+        }
+        !from_wide(&buf).trim().is_empty()
+    }
+}
+
+/// Folder of an absolute `.exe` path (user home for terminals; None for bare names such as `explorer.exe`, URLs, shortcuts).
 pub fn working_dir(target: &str) -> Option<String> {
+    if is_terminal_exe(target) {
+        return default_user_dir();
+    }
     let path = Path::new(target);
     let exe = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"));
     if !exe || !path.is_absolute() {
         return None;
     }
     path.parent().filter(|p| !p.as_os_str().is_empty()).map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Fallback working directory when `working_dir` returns None: keeps explicit `.lnk` working directories intact,
+/// while preventing empty-workdir shortcuts (e.g. `Windows PowerShell.lnk`) and bare commands from inheriting Lucent's dir.
+fn fallback_working_dir(target: &str) -> Option<String> {
+    if target.contains("://") || target.starts_with("ms-settings:") || target.to_ascii_lowercase().starts_with("shell:") {
+        return None;
+    }
+    if is_shortcut(target) && shortcut_has_working_dir(Path::new(target)) {
+        return None;
+    }
+    default_user_dir()
 }
 
 // For .lnk files, forcing "open" enumerates shell verbs and can leave dozens
@@ -2048,9 +2179,8 @@ fn shell_exec(verb: &str, target: &str, args: Option<&str>, show: SHOW_WINDOW_CM
     let wverb = explicit_verb(verb, target).map(wide);
     let wtarget = wide(target);
     let wargs = args.map(wide);
-    // Start in the program's own folder, like Explorer does: apps such as G-Helper only open their window when
-    // started from there (otherwise they assume an autostart and stay in the tray). `.lnk` keep their own folder.
-    let wdir = working_dir(target).map(|d| wide(&d));
+    // Start non-terminal exes in their own folder (e.g. G-Helper), terminals and empty-workdir shortcuts in %USERPROFILE%.
+    let wdir = working_dir(target).or_else(|| fallback_working_dir(target)).map(|d| wide(&d));
     // FLAG_NO_UI: a missing target returns an error instead of a modal "Windows cannot find…" box that
     // stays hidden behind the (hidden) taskbar and pins this thread. The UAC prompt still shows.
     let mut info = SHELLEXECUTEINFOW {
@@ -2174,6 +2304,26 @@ mod tests {
         assert_eq!(working_dir("explorer.exe"), None);
         assert_eq!(working_dir(r"C:\Users\me\Desktop\Steam.lnk"), None);
         assert_eq!(working_dir("ms-settings:network-wifi"), None);
+    }
+
+    #[test]
+    fn terminals_start_in_user_home_directory() {
+        let home = default_user_dir().expect("USERPROFILE exists on Windows");
+        for target in [
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            r"C:\Program Files\PowerShell\7\pwsh.exe",
+            r"C:\Windows\System32\cmd.exe",
+            r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\wt.exe",
+            "powershell.exe",
+            "cmd.exe",
+        ] {
+            assert!(is_terminal_exe(target), "{target} should be recognized as terminal");
+            assert_eq!(working_dir(target).as_deref(), Some(home.as_str()), "{target}");
+        }
+        assert!(!is_terminal_exe(r"C:\Tools\GHelper\GHelper.exe"));
+        assert_eq!(fallback_working_dir("https://example.com"), None);
+        assert_eq!(fallback_working_dir("ms-settings:network-wifi"), None);
+        assert_eq!(fallback_working_dir("shell:AppsFolder\\Test!App"), None);
     }
 
     #[test]

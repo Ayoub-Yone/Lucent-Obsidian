@@ -62,7 +62,7 @@ pub fn frost_preset(theme: &str, level: f32) -> Frost {
 
 /// More diffusion over bright backdrops: `bright` 0..1 adds up to 5 source px of blur.
 pub fn bright_diffusion(f: Frost, bright: f32) -> Frost {
-    let b = bright.clamp(0.0, 1.0);
+    let b = if bright.is_finite() { bright.clamp(0.0, 1.0) } else { 0.0 };
     if b == 0.0 {
         return f;
     }

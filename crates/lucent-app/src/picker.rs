@@ -550,8 +550,13 @@ impl Picker {
         self.grip = grip;
         self.previews = previews;
         self.seen = seen;
-        // At least a second apart: a clock preview's minute, a countdown's tick.
-        self.wake = [wake, frame.wake].into_iter().flatten().reduce(f32::min).map(|s| Instant::now() + std::time::Duration::from_secs_f32(s.max(1.0)));
+        // Preview clocks tick at most once per second; immediate UI input wakes (`frame.wake == Some(0.0)`) are never delayed.
+        if frame.moving || frame.wake.is_some_and(|w| w <= 0.0) {
+            self.panel.redraw();
+        }
+        let preview_wake = wake.map(|s| s.max(1.0));
+        let ui_wake = frame.wake.filter(|&w| w > 0.0);
+        self.wake = [preview_wake, ui_wake].into_iter().flatten().reduce(f32::min).map(|s| Instant::now() + std::time::Duration::from_secs_f32(s));
         for (d, span) in adds {
             self.add(d, span);
             changed = true;

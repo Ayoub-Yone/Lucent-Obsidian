@@ -15,7 +15,7 @@ use parking_lot::Mutex;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
-use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, IsIconic, IsWindowVisible, IsZoomed, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT};
+use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT};
 use windows::core::BOOL;
 use winit::event_loop::EventLoopProxy;
 
@@ -37,20 +37,20 @@ const NULL_FG_GRACE: Duration = Duration::from_millis(1000);
 pub enum Event {
     /// Dock `index` is behind a fullscreen app on its monitor (true) or not any more.
     Fullscreen(usize, isize, bool),
-    AutoHide(usize, AutoHideEffect),
+    AutoHide(usize, isize, AutoHideEffect),
     /// Whatever keeps dock `index` open was left behind (`StaleHold`): close it.
-    ReleaseHolds(usize),
+    ReleaseHolds(usize, isize),
     /// Monitors were added, removed or moved, or a work area changed. True when a screen itself changed (not just its
     /// work area).
     Monitors(bool),
     /// Every 500 ms (taskbar re-hide).
     Tick,
     /// A maximized or fullscreen app window is in front on dock `index`'s screen (the adaptive bar stretches).
-    Maximized(usize, bool),
+    Maximized(usize, isize, bool),
     /// « Mode jeu »: a game is in front (every dock steps back, Lucent goes quiet) or not any more.
     Game(bool),
     /// A fullscreen app that is no game (a video) is in front on dock `index`'s screen: the dynamic notch steps back.
-    Video(usize, bool),
+    Video(usize, isize, bool),
 }
 
 /// What the watcher knows of one dock (screen physical px), kept current by the event loop.
@@ -172,6 +172,9 @@ struct PerDock {
     hold: FullscreenHold,
     hold_hwnd: isize,
     unmax_since: Option<Instant>,
+    last_max_scan: Option<Instant>,
+    last_max_front: isize,
+    last_max_scan_hit: bool,
     auto: AutoHide,
     /// Shown over a fullscreen app by the edge (`fullscreen_reveal`).
     peek: bool,
@@ -252,6 +255,12 @@ fn any_maximized_on(monitor: RECT) -> bool {
             if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() || !IsZoomed(hwnd).as_bool() {
                 return BOOL(1);
             }
+            let mut wr = RECT::default();
+            if GetWindowRect(hwnd, &mut wr).is_ok()
+                && (wr.right <= ctx.monitor.left || wr.left >= ctx.monitor.right || wr.bottom <= ctx.monitor.top || wr.top >= ctx.monitor.bottom)
+            {
+                return BOOL(1);
+            }
             let mut cloaked = 0u32;
             let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, std::mem::size_of::<u32>() as u32);
             if cloaked != 0 {
@@ -287,6 +296,12 @@ fn any_snapped_on(monitor: RECT) -> bool {
             }
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
             if ex & (WS_EX_TOOLWINDOW.0 | WS_EX_TRANSPARENT.0) != 0 {
+                return BOOL(1);
+            }
+            let mut wr = RECT::default();
+            if GetWindowRect(hwnd, &mut wr).is_ok()
+                && (wr.right <= ctx.monitor.left || wr.left >= ctx.monitor.right || wr.bottom <= ctx.monitor.top || wr.top >= ctx.monitor.bottom)
+            {
                 return BOOL(1);
             }
             let mut cloaked = 0u32;
@@ -365,7 +380,16 @@ fn elsewhere(fg: Option<&ForegroundInfo>, monitor: RECT) -> bool {
 /// Window `hwnd` still covers `monitor`.
 fn still_covers(hwnd: isize, monitor: RECT) -> bool {
     let h = windows::Win32::Foundation::HWND(hwnd as *mut _);
-    (unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() }) && should_hide_for(foreground_info(h).as_ref(), monitor, true)
+    let visible = unsafe {
+        if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+            false
+        } else {
+            let mut cloaked = 0u32;
+            let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, std::mem::size_of::<u32>() as u32);
+            cloaked == 0
+        }
+    };
+    visible && should_hide_for(foreground_info(h).as_ref(), monitor, true)
 }
 
 fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receiver<()>, proxy: EventLoopProxy<E>) {
@@ -417,10 +441,18 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
                 let transient_focus = fg.as_ref().is_none_or(|f| f.own_process);
                 let raw = if transient_focus {
                     st.maximized
+                } else if front_max {
+                    true
                 } else {
-                    front_max
-                        || (adaptive_keep_stretched && any_maximized_on(d.monitor))
-                        || (adaptive_split_stretch && !desktop_in_front(fg.as_ref()) && any_snapped_on(d.monitor))
+                    let front_raw = front.0 as isize;
+                    let due = st.last_max_front != front_raw || st.last_max_scan.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(250));
+                    if due {
+                        st.last_max_front = front_raw;
+                        st.last_max_scan = Some(now);
+                        st.last_max_scan_hit = (adaptive_keep_stretched && any_maximized_on(d.monitor))
+                            || (adaptive_split_stretch && !desktop_in_front(fg.as_ref()) && any_snapped_on(d.monitor));
+                    }
+                    st.last_max_scan_hit
                 };
                 if raw {
                     st.unmax_since = None;
@@ -440,7 +472,7 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             let video = fullscreen && fg.as_ref().is_some_and(|f| !f.game && !f.own_process);
             if video != st.video {
                 st.video = video;
-                if !send(Event::Video(i, video)) {
+                if !send(Event::Video(i, d.hwnd, video)) {
                     return;
                 }
             }
@@ -483,12 +515,14 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             // over a fullscreen game: aiming low brought the bar up mid-game (#73).
             // No edge reveal over games any more (2026-12-13: nobody used it, and it brought the bar up mid-game): only a
             // screen whose game is not in front (focus on another screen) gets its bar back at the edge.
-            if full && ((reveal && covered_elsewhere) || only_max) {
+            // Keep a peeked dock open while a Lucent flyout holds it or has focus.
+            let keep_peek = st.peek && (d.hold || fg.as_ref().is_some_and(|f| f.own_process));
+            if full && ((reveal && covered_elsewhere) || only_max || keep_peek) {
                 if let Some(c) = cursor {
                     let margin = (AUTO_HIDE_MARGIN * d.scale).round() as i32;
                     let at_edge = d.touches_reveal_edge(c, edge);
                     if st.peek {
-                        st.peek = at_edge || near_any(c, &d.rects, margin) || in_edge_gap(c, &d.rects, d.monitor, edge);
+                        st.peek = keep_peek || at_edge || near_any(c, &d.rects, margin) || in_edge_gap(c, &d.rects, d.monitor, edge);
                     } else {
                         let wait = if only_max { MAXIMIZED_DWELL } else { FULLSCREEN_DWELL };
                         st.peek = st.dwell.step_for(at_edge, buttons_down(), c, now, wait);
@@ -506,7 +540,7 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             }
             if maximized != st.maximized {
                 st.maximized = maximized;
-                if !send(Event::Maximized(i, maximized)) {
+                if !send(Event::Maximized(i, d.hwnd, maximized)) {
                     return;
                 }
             }
@@ -521,7 +555,7 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             // The rules say shown, yet its window is hidden (a theme switch, another program) and no change is left to
             // announce: the pointer at the edge brings it back.
             let lost = !full && !st.auto.is_hidden() && d.hwnd != 0 && cursor.is_some_and(|c| d.touches_reveal_edge(c, edge)) && !crate::overlay::is_visible(HWND(d.hwnd as *mut _));
-            if lost && !send(Event::AutoHide(i, AutoHideEffect::Reveal)) {
+            if lost && !send(Event::AutoHide(i, d.hwnd, AutoHideEffect::Reveal)) {
                 return;
             }
             // Edge hover never reveals over a fullscreen app (aim flicks).
@@ -529,13 +563,13 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             // A menu, card or drag left open with the pointer away, no button down and another app in front.
             let margin = (AUTO_HIDE_MARGIN * d.scale).round() as i32;
             let left_open = (hides || full) && d.hold && !genie && !buttons_down() && fg.as_ref().is_none_or(|f| !f.own_process) && cursor.is_some_and(|c| !near_any(c, &d.rects, margin));
-            if st.stale.step(left_open, now) && !send(Event::ReleaseHolds(i)) {
+            if st.stale.step(left_open, now) && !send(Event::ReleaseHolds(i, d.hwnd)) {
                 return;
             }
             if full || !hides {
                 if !hides && st.auto.is_hidden() {
                     st.auto = AutoHide::default();
-                    if !send(Event::AutoHide(i, AutoHideEffect::Reveal)) {
+                    if !send(Event::AutoHide(i, d.hwnd, AutoHideEffect::Reveal)) {
                         return;
                     }
                 }
@@ -548,7 +582,7 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
                 hold: d.hold || genie,
             };
             if let Some(effect) = st.auto.step(true, sample, now) {
-                if !send(Event::AutoHide(i, effect)) {
+                if !send(Event::AutoHide(i, d.hwnd, effect)) {
                     return;
                 }
             }

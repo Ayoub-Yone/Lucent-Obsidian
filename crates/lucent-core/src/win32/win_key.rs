@@ -333,14 +333,20 @@ pub fn set_enabled(dock: Option<HWND>, win: bool, numbers: bool, alt_tab: bool, 
     start_or_stop(dock);
 }
 
+static HOOK_LIFECYCLE: parking_lot::Mutex<Option<std::thread::JoinHandle<()>>> = parking_lot::Mutex::new(None);
+
 fn start_or_stop(dock: Option<HWND>) {
     use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+    let mut handle_guard = HOOK_LIFECYCLE.lock();
     let Some(dock) = dock else {
         let tid = HOOK_THREAD.swap(0, Ordering::SeqCst);
         if tid != 0 && tid != HOOK_STARTING {
             unsafe {
                 let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
             }
+        }
+        if let Some(h) = handle_guard.take() {
+            let _ = h.join();
         }
         return;
     };
@@ -408,8 +414,11 @@ fn start_or_stop(dock: Option<HWND>) {
         }
         let _ = HOOK_THREAD.compare_exchange(tid, 0, Ordering::SeqCst, Ordering::SeqCst);
     });
-    if spawned.is_err() {
-        HOOK_THREAD.store(0, Ordering::SeqCst);
+    match spawned {
+        Ok(h) => *handle_guard = Some(h),
+        Err(_) => {
+            HOOK_THREAD.store(0, Ordering::SeqCst);
+        }
     }
 }
 
@@ -573,6 +582,14 @@ fn alt_tab(vk: u32, pressed: bool, alt: bool) -> bool {
 unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     use windows::Win32::UI::WindowsAndMessaging::{CallNextHookEx, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_INJECTED, PostThreadMessageW, WM_KEYDOWN, WM_SYSKEYDOWN};
     let keys = KEYS.load(Ordering::SeqCst);
+    // Win+L / UAC / Ctrl+Alt+Del deliver Win key-up on the secure desktop: clear stale state once unheld.
+    let stale_win = WIN_DOWN.load(Ordering::SeqCst);
+    if stale_win != 0 && WIN_CHORD.load(Ordering::SeqCst) && !held(stale_win as u16) {
+        WIN_DOWN.store(0, Ordering::SeqCst);
+        WIN_CHORD.store(false, Ordering::SeqCst);
+        WIN_DIGIT.store(0, Ordering::SeqCst);
+        WIN_USED.store(false, Ordering::SeqCst);
+    }
     if code == HC_ACTION as i32 && keys & KEYS_SCREENSHOT != 0 && matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
         let info = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
         let win_shift_s = info.vkCode == 0x53 && held(0x10) && (held(VK_LWIN as u16) || held(VK_RWIN as u16));
