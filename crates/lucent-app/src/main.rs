@@ -997,6 +997,11 @@ impl Bar {
             pill[3] += dock::WAVE_MAX;
         }
         let mut target = Self::rect_of(self.to_screen(pill));
+        if let Some(line) = self.dock.lyric_bridge {
+            let r = Self::rect_of(self.to_screen(line));
+            target.top = target.top.min(r.top);
+            target.bottom = target.bottom.max(r.bottom);
+        }
         if let Some(c) = self.card_area {
             target = RECT { left: target.left.min(c.left), top: target.top.min(c.top), right: target.right.max(c.right), bottom: target.bottom.max(c.bottom) };
         }
@@ -1095,7 +1100,7 @@ impl Bar {
         } else {
             [0.0, 0.0, self.frame_size.0 as f32, self.frame_size.1 as f32]
         };
-        let glass = GlassDraw {
+        let mut glass = GlassDraw {
             look: self.look(),
             hover: frame.hover,
             viewport: {
@@ -1104,6 +1109,18 @@ impl Bar {
             },
             inner,
         };
+        if let Some([x, y, w, h]) = self.dock.lyric_bridge {
+            // Centre the existing widget drop in the gap. Its ends are buried under the bar and caption.
+            let cx = x + w * 0.5 - (pill[0] + pill[2] * 0.5);
+            let edge = if self.dock.top() { y } else { y + h };
+            let gap = (edge - (pill[1] + pill[3] * 0.5)).abs() - pill[3] * 0.5;
+            let cy = (pill[3] + gap) * 0.5 * if self.dock.top() { 1.0 } else { -1.0 };
+            glass.look.blob = [cx, cy, gap * 0.5 + 6.0, 20.0];
+            let extra = (gap - glass.look.reach).max(0.0);
+            glass.look.reach += extra;
+            glass.viewport[1] -= extra * s;
+            glass.viewport[3] += 2.0 * extra * s;
+        }
         let cards: Vec<GlassDraw> = match self.origin.filter(|_| shown > 0.0 && self.live()) {
             Some(o) => {
                 let look = self.card_look();
