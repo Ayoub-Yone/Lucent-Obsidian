@@ -433,6 +433,8 @@ pub struct Dock {
     best: Option<usize>,
     over_strip: bool,
     droplet: Droplet,
+    /// Window-local CSS bounds of the line actually painted this frame. Never a hit target.
+    pub lyric_bridge: Option<[f32; 4]>,
     /// Â« Onde sonore Â»: the playing app's eased level, 0..1, swelling the glass bulge.
     pub beat: f32,
     /// Whether this dock sits on the monitor currently hosting the active media source.
@@ -617,6 +619,7 @@ impl Dock {
         let side = settings.side();
         let mut dock = Dock {
             droplet: Droplet::new(size.height),
+            lyric_bridge: None,
             beat: 0.0,
             media_active: true,
             beat_avg: 0.0,
@@ -1684,6 +1687,7 @@ impl Dock {
 
     /// Advance the animations by `dt` seconds and build the frame. `s`: CSS -> physical px.
     pub fn frame(&mut self, dt: f32, m: &mut dyn Measure, s: f32) -> Frame {
+        self.lyric_bridge = None;
         // Over the cover backdrop the tiles and the Start button turn see-through (the theme's opaque cards hid it);
         // over bright live glass the bar foreground eases to dark ink while menus/flyouts keep the base theme.
         // The real theme is restored at the end of the frame (and for flyouts/menus inside `frame_inner`).
@@ -2422,7 +2426,7 @@ impl Dock {
     }
 
     // A non-interactive caption in the existing tooltip space. No extra window or hit area.
-    fn paint_lyric(&self, p: &mut Painter, m: &mut dyn Measure, center: f32, line: &str) {
+    fn paint_lyric(&mut self, p: &mut Painter, m: &mut dyn Measure, center: f32, line: &str) {
         let font = self.size.font.clamp(12.0, 18.0);
         let style = TextStyle { size: font * p.s, weight: 600, icons: false };
         let [tw, th] = m.measure(line, style);
@@ -2431,9 +2435,18 @@ impl Dock {
         if w <= 24.0 { return; }
         let x = (center - w / 2.0).clamp(4.0, (self.window.0 - w - 4.0).max(4.0));
         let pill = self.pill();
-        let y = if self.top() { pill[1] + pill[3] + LABEL_GAP } else { pill[1] - LABEL_GAP - h };
+        let dx = x + w * 0.5 - (pill[0] + pill[2] * 0.5);
+        // Keep the drop under the label, away from the rounded ends of the bar.
+        let bridge = self.settings.lyrics_glass_bridge && !self.settings.clear_mode && !self.dropping()
+            && matches!(self.theme.id.as_str(), "liquid-glass" | "matte-glass")
+            && w >= 42.0 && dx.abs() + 24.0 <= pill[2] * 0.5;
+        let gap = if bridge { 26.0 } else { LABEL_GAP };
+        let y = if self.top() { pill[1] + pill[3] + gap } else { pill[1] - gap - h };
         if y < 0.0 || y + h > self.window.1 { return; }
         let t = &self.theme;
+        if bridge {
+            self.lyric_bridge = Some([x, y, w, h]);
+        }
         p.quad(Quad::new(x, y, w, h, t.menu).radius(h / 2.0).border(1.0, t.border));
         p.label(m, line, font, 600, x + 12.0, w - 24.0, y + h / 2.0, crate::ui::paint::Align::Center, t.text);
     }
@@ -3888,6 +3901,44 @@ mod tests {
             }
             assert!(next > 0 && seek > 0, "both still work: {next} {seek}");
             assert_eq!(both, 0, "one press, one command");
+        }
+    }
+
+    #[test]
+    fn lyric_bridge_is_optional_and_yields_to_menus_and_clear_mode() {
+        let (mut settings, _) = Settings::parse("{}");
+        assert!(!settings.lyrics_glass_bridge);
+        settings.lyrics_glass_bridge = true;
+        assert!(Settings::parse(&serde_json::to_string(&settings).unwrap()).0.lyrics_glass_bridge);
+        for edge in ["top", "bottom"] {
+            let mut d = dock(Lang::En);
+            d.apply_settings(Settings {
+                position: edge.into(), theme: "liquid-glass".into(), clear_mode: false, show_lyrics: true,
+                lyrics_placement: "outside".into(), lyrics_glass_bridge: true, ..d.settings.clone()
+            }, Lang::En);
+            d.set_layout(vec![Item { instance: "song".into(), widget: "media".into(), span: Span::Two }]);
+            d.widgets.data.apply("media:state", serde_json::json!({
+                "available":true, "artist":"Artist", "title":"Title", "status":"Playing", "durationMs":10000, "positionMs":1500
+            }));
+            let key = widgets::act::lyrics_key("Artist", "Title");
+            d.widgets.data.apply("lyrics", serde_json::json!({"key":key, "lines":[[1000,"Current"]]}));
+            for _ in 0..5 { d.frame(1.0, &mut Fixed, 1.0); }
+            let [x, y, w, h] = d.lyric_bridge.expect("visible caption");
+            let pill = d.pill();
+            assert!((x + w * 0.5 - pill[0] - pill[2] * 0.5).abs() + 24.0 <= pill[2] * 0.5);
+            let gap = if edge == "top" { y - pill[1] - pill[3] } else { pill[1] - y - h };
+            assert!((gap - 26.0).abs() < 0.1);
+            d.open_menu(None, (450.0, 60.0), &mut Fixed, 1.0);
+            d.frame(1.0, &mut Fixed, 1.0);
+            assert!(d.lyric_bridge.is_none());
+            d.menu = None;
+            d.settings.clear_mode = true;
+            d.frame(1.0, &mut Fixed, 1.0);
+            assert!(d.lyric_bridge.is_none());
+            d.settings.clear_mode = false;
+            d.settings.lyrics_placement = "dock".into();
+            d.frame(1.0, &mut Fixed, 1.0);
+            assert!(d.lyric_bridge.is_none());
         }
     }
 

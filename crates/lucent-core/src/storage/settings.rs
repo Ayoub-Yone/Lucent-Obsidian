@@ -349,6 +349,7 @@ pub struct Settings {
     pub show_lyrics: bool,
     /// Where the dock media tile shows its line. Floating players keep their own layout.
     pub lyrics_placement: String,
+    pub lyrics_glass_bridge: bool,
     /// « Effet de bulle »: the capsule swells under the cursor (shader droplet + icon room).
     pub glass_bulge: bool,
     /// App icons grow and make room under the cursor (macOS magnification). Off: they stay put, the bubble remains.
@@ -519,6 +520,7 @@ impl Default for Settings {
             ambiance_cover: true,
             show_lyrics: false,
             lyrics_placement: "dock".into(),
+            lyrics_glass_bridge: false,
             glass_bulge: true,
             icon_magnify: true,
             icon_magnify_in_place: false,

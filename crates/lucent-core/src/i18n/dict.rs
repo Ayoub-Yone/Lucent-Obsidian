@@ -196,6 +196,7 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ("flyout.wifiNetworks", "Wi-Fi networks", "Réseaux Wi-Fi"),
     ("flyout.bluetoothDevices", "Bluetooth devices", "Appareils Bluetooth"),
     ("flyout.openSettings", "More settings", "Plus de paramètres"),
+    ("settings.lyricsGlassBridge", "Glass bridge for lyrics", "Pont de verre pour les paroles"),
     ("settings.lyricsPlacement", "Lyrics position", "Position des paroles"),
     ("settings.lyricsInDock", "Under the song title", "Sous le titre"),
     ("settings.lyricsOutside", "Outside the dock", "À côté du dock"),

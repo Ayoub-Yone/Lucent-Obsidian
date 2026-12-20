@@ -1253,6 +1253,8 @@ fn build() -> Table {
     b.row(K("settings.ambianceCover"), Some("settings.ambianceCoverHint"), toggle!(ambiance_cover));
     b.row(K("settings.perMonitorMedia"), Some("settings.perMonitorMediaHint"), toggle!(per_monitor_media));
     b.row(K("settings.showLyrics"), Some("settings.showLyricsHint"), toggle!(show_lyrics));
+    b.row(K("settings.lyricsGlassBridge"), None, toggle!(lyrics_glass_bridge)).show = |s| s.show_lyrics && s.lyrics_placement == "outside"
+        && !s.side() && !s.clear_mode && matches!(s.theme.as_str(), "liquid-glass" | "matte-glass");
     b.row(
         K("settings.lyricsPlacement"),
         None,
