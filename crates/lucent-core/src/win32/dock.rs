@@ -11,13 +11,15 @@ use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, M
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::{QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_STYLE, GetClassNameW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsZoomed, WS_CAPTION, WS_THICKFRAME,
+    GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsZoomed, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    WS_THICKFRAME,
 };
 
 use super::from_wide;
 
 /// The docks are hidden behind a fullscreen app (not just slid away by auto-hide): no genie or toast over it.
 static OVERLAYS_HIDDEN: AtomicBool = AtomicBool::new(false);
+static GAMING: AtomicBool = AtomicBool::new(false);
 
 pub fn overlays_hidden() -> bool {
     OVERLAYS_HIDDEN.load(Ordering::SeqCst)
@@ -25,6 +27,16 @@ pub fn overlays_hidden() -> bool {
 
 pub fn set_overlays_hidden(hidden: bool) {
     OVERLAYS_HIDDEN.store(hidden, Ordering::SeqCst);
+}
+
+/// True while « Mode jeu » sees a game in front: background window Z-order raises, appbar re-syncs
+/// and floating/toast raises stay quiet so an exclusive or borderless fullscreen game never loses focus.
+pub fn gaming() -> bool {
+    GAMING.load(Ordering::SeqCst)
+}
+
+pub fn set_gaming(on: bool) {
+    GAMING.store(on, Ordering::SeqCst);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,6 +145,10 @@ pub fn should_hide_for(fg: Option<&ForegroundInfo>, dock_monitor: RECT, d3d_full
     if !covers {
         return false;
     }
+    // A game covering its screen is fullscreen whatever its frame styles (windowed fullscreen that keeps a caption).
+    if fg.game {
+        return true;
+    }
     // With a hidden taskbar a *maximized* app window also covers the whole monitor, even while a
     // game elsewhere keeps SHQueryUserNotificationState at D3D-fullscreen: it keeps its caption or
     // resize frame. A maximized window with neither is a borderless game (Unreal's windowed
@@ -151,6 +167,14 @@ pub fn foreground_info(hwnd: HWND) -> Option<ForegroundInfo> {
         return None;
     }
     unsafe {
+        // A click-through overlay (NVIDIA, Discord) covers the screen without being an app in front.
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex_style & WS_EX_TRANSPARENT.0 != 0)
+            && (ex_style & WS_EX_LAYERED.0 != 0)
+            && (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0)
+        {
+            return None;
+        }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
@@ -190,13 +214,16 @@ const GAME_DIRS: &[&str] = &[
 ];
 
 /// Launchers installed under those folders are not games.
-const NOT_GAMES: &[&str] = &["riotclientservices.exe", "riotclientux.exe", "epicgameslauncher.exe", "battle.net.exe", "eadesktop.exe", "rockstarlauncher.exe", "steam.exe", "steamwebhelper.exe", "galaxyclient.exe", "upc.exe"];
+const NOT_GAMES: &[&str] = &["riotclientservices.exe", "riotclientux.exe", "riot client.exe", "leagueclient.exe", "leagueclientux.exe", "leagueclientuxrender.exe","epicgameslauncher.exe", "battle.net.exe", "eadesktop.exe", "rockstarlauncher.exe", "steam.exe", "steamwebhelper.exe", "galaxyclient.exe", "upc.exe"];
 
 pub fn is_game_path(path: &str) -> bool {
     let p = path.to_lowercase().replace('/', "\\");
     let exe = p.rsplit('\\').next().unwrap_or("");
-    // Wallpaper Engine lives in a Steam library but draws the desktop (and its settings window is no game).
-    GAME_DIRS.iter().any(|d| p.contains(d)) && !NOT_GAMES.contains(&exe) && !p.contains("\\wallpaper_engine\\")
+    // Packaged Unreal games also ship outside a launcher's library.
+    let packaged = exe.ends_with("-win64-shipping.exe") && p.strip_suffix(exe).is_some_and(|dir| dir.ends_with("\\binaries\\win64\\"));
+    exe == "fortniteclient-win64-shipping.exe" || packaged
+        // Wallpaper Engine lives in a Steam library but draws the desktop.
+        || (GAME_DIRS.iter().any(|d| p.contains(d)) && !NOT_GAMES.contains(&exe) && !p.contains("\\wallpaper_engine\\"))
 }
 
 /// Live wallpaper engines: their window fills the screen behind (or, once clicked, in front of) the desktop icons.
@@ -229,6 +256,12 @@ pub fn d3d_fullscreen() -> bool {
         Ok(state) => state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE || state == QUNS_BUSY,
         Err(_) => false,
     }
+}
+
+/// A game holds the screen for itself (exclusive fullscreen): a window put over it makes it minimize. Borderless
+/// games answer QUNS_BUSY instead.
+pub fn exclusive_fullscreen() -> bool {
+    unsafe { SHQueryUserNotificationState() }.is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN)
 }
 
 /// Slide-out animation length before the dock is truly hidden.
@@ -337,6 +370,11 @@ pub struct AutoHide {
 }
 
 impl AutoHide {
+    /// Already slid away (the watcher starting again while the dock is hidden).
+    pub fn hidden() -> AutoHide {
+        AutoHide { phase: AutoHidePhase::Hidden, away_since: None }
+    }
+
     pub fn is_hidden(&self) -> bool {
         self.phase != AutoHidePhase::Shown
     }
@@ -393,6 +431,8 @@ impl AutoHide {
 /// Optional long-dwell peek while a fullscreen app has the dock hidden (`fullscreen_dwell_reveal`).
 // 2026-12-08: 650 ms read as « trop long »; a still cursor with no button down still rules out aim flicks.
 pub const FULLSCREEN_DWELL: Duration = Duration::from_millis(120);
+/// The longer rest at the docked edge that shows a dock a maximized window hid (a quick dip to a scrollbar does not).
+pub const MAXIMIZED_DWELL: Duration = Duration::from_millis(600);
 /// Cursor wobble (physical px) that still counts as resting.
 pub const DWELL_JITTER_PX: i32 = 2;
 
@@ -406,13 +446,18 @@ pub struct EdgeDwell {
 
 impl EdgeDwell {
     pub fn step(&mut self, at_edge: bool, button_down: bool, cursor: POINT, now: Instant) -> bool {
+        self.step_for(at_edge, button_down, cursor, now, FULLSCREEN_DWELL)
+    }
+
+    /// `step` with its own rest time.
+    pub fn step_for(&mut self, at_edge: bool, button_down: bool, cursor: POINT, now: Instant, wait: Duration) -> bool {
         if !at_edge || button_down {
             self.since = None;
             return false;
         }
         match self.since {
             Some((p, t)) if (p.x - cursor.x).abs() <= DWELL_JITTER_PX && (p.y - cursor.y).abs() <= DWELL_JITTER_PX => {
-                now.duration_since(t) >= FULLSCREEN_DWELL
+                now.duration_since(t) >= wait
             }
             _ => {
                 self.since = Some((cursor, now));
@@ -423,6 +468,76 @@ impl EdgeDwell {
 
     pub fn reset(&mut self) {
         self.since = None;
+    }
+}
+
+/// How long another window must stay in front before a dock hidden behind a fullscreen app comes back.
+pub const FULLSCREEN_SETTLE: Duration = Duration::from_millis(250);
+
+/// Pure: once a fullscreen app hid the dock, only a real switch brings it back. No foreground window or a Lucent
+/// window in front (a flicker while a game loads, changes mode or a popup steals focus) keeps it hidden while the game
+/// still covers the screen; another app in front must stay there `FULLSCREEN_SETTLE` (Alt+Tab, Win, a click away).
+#[derive(Debug, Default)]
+pub struct FullscreenHold {
+    hidden: bool,
+    left_at: Option<Instant>,
+}
+
+impl FullscreenHold {
+    /// Starts from what the dock shows now (a dock rebuilt over a game starts hidden).
+    pub fn new(hidden: bool) -> Self {
+        Self { hidden, left_at: None }
+    }
+
+    /// `fullscreen`: the rule says hide now. `switched`: another real window is in front, or the fullscreen one is gone.
+    pub fn step(&mut self, fullscreen: bool, switched: bool, now: Instant) -> bool {
+        if fullscreen || !self.hidden {
+            (self.hidden, self.left_at) = (fullscreen, None);
+        } else if !switched {
+            self.left_at = None;
+        } else if now.duration_since(*self.left_at.get_or_insert(now)) >= FULLSCREEN_SETTLE {
+            (self.hidden, self.left_at) = (false, None);
+        }
+        self.hidden
+    }
+}
+
+#[cfg(test)]
+mod hold_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_real_switch_brings_the_dock_back_over_a_game() {
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        let mut h = FullscreenHold::default();
+        assert!(!h.step(false, true, t), "no game: shown");
+        assert!(h.step(true, false, ms(10)));
+        // No foreground / a Lucent window while the game still covers its screen: stays hidden, however long.
+        assert!(h.step(false, false, ms(20)) && h.step(false, false, ms(5000)));
+        // A popup flashes in front for less than the settle time: still hidden.
+        assert!(h.step(false, true, ms(5010)) && h.step(false, true, ms(5200)));
+        assert!(h.step(true, false, ms(5210)));
+        // Alt+Tab to another app: back once it stays in front.
+        assert!(h.step(false, true, ms(6000)));
+        assert!(!h.step(false, true, ms(6250)));
+        // A dock rebuilt behind a game starts hidden.
+        assert!(FullscreenHold::new(true).step(false, false, t));
+    }
+
+    #[test]
+    fn a_long_rest_at_the_edge_shows_a_dock_a_maximized_window_hid() {
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        let p = POINT { x: 500, y: 1439 };
+        let mut d = EdgeDwell::default();
+        assert!(!d.step_for(true, false, p, t, MAXIMIZED_DWELL));
+        // A quick dip (a scrollbar, the window's bottom row) is not enough.
+        assert!(!d.step_for(true, false, p, ms(300), MAXIMIZED_DWELL));
+        assert!(d.step_for(true, false, p, ms(600), MAXIMIZED_DWELL));
+        // A button down or the cursor leaving the edge starts over.
+        assert!(!d.step_for(true, true, p, ms(700), MAXIMIZED_DWELL));
+        assert!(!d.step_for(true, false, p, ms(800), MAXIMIZED_DWELL));
     }
 }
 
@@ -474,8 +589,14 @@ mod game_tests {
         assert!(super::is_game_path(r"C:\Riot Games\VALORANT\live\ShooterGame\Binaries\Win64\VALORANT-Win64-Shipping.exe"));
         assert!(super::is_game_path(r"C:\XboxGames\Forza Horizon 5\Content\ForzaHorizon5.exe"));
         assert!(!super::is_game_path(r"C:\Riot Games\Riot Client\RiotClientServices.exe"));
+        // League's launcher is a window, not the game (« League of Legends.exe » is).
+        assert!(!super::is_game_path(r"C:\Riot Games\League of Legends\LeagueClientUx.exe"));
+        assert!(!super::is_game_path(r"C:\Riot Games\Riot Client\RiotClientElectron\Riot Client.exe"));
+        assert!(super::is_game_path(r"C:\Riot Games\League of Legends\Game\League of Legends.exe"));
         assert!(!super::is_game_path(r"C:\Program Files (x86)\Steam\steam.exe"));
         assert!(!super::is_game_path(r"C:\Program Files (x86)\Steam\steamapps\common\wallpaper_engine\wallpaper64.exe"));
+        assert!(super::is_game_path(r"D:\Custom\Game\Binaries\Win64\Example-Win64-Shipping.exe"));
+        assert!(!super::is_game_path(r"D:\Custom\Game\Binaries\Win64\CrashReportClient.exe"));
         assert!(!super::is_game_path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"));
     }
 }
@@ -512,5 +633,18 @@ mod fullscreen_tests {
         assert!(!should_hide_for(Some(&win(RECT { left: -8, top: -8, right: 1928, bottom: 1088 }, false, true, true)), m, false));
         // Borderless fullscreen.
         assert!(should_hide_for(Some(&win(m, false, false, false)), m, false));
+        // A game's windowed fullscreen that keeps its caption and frame, maximized or spilling past the edges.
+        let spill = RECT { left: -8, top: -8, right: 1928, bottom: 1088 };
+        for zoomed in [false, true] {
+            let mut g = win(spill, zoomed, true, true);
+            g.game = true;
+            assert!(should_hide_for(Some(&g), m, false));
+            // A game in a smaller window does not.
+            g.rect = RECT { left: 100, top: 100, right: 1280, bottom: 820 };
+            assert!(!should_hide_for(Some(&g), m, true));
+        }
+        // Per-monitor isolation: fullscreen on monitor 1 never hides monitor 2.
+        let m2 = RECT { left: 1920, top: 0, right: 3840, bottom: 1080 };
+        assert!(!should_hide_for(Some(&win(m, false, false, false)), m2, true));
     }
 }

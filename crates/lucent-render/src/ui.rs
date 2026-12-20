@@ -1,14 +1,18 @@
 //! The dock UI drawn over the glass (`ui.wgsl`): one instanced draw of rounded rectangles in submission order.
-//! App icons live in one texture array (64 px layers with a full mip chain, premultiplied RGBA8, filled by the
+//! App icons live in one texture array (128 px layers with a full mip chain, premultiplied RGBA8, filled by the
 //! app's icon cache); the Start button picture in one 2D texture. The UI is rebuilt from scratch by the app each
 //! frame it draws; nothing here keeps per-item state.
 
 /// Edge of one icon layer (px). Icons are resampled to this size and mipmapped on the CPU.
-pub const ICON_SIZE: u32 = 64;
-/// Mip levels of an icon layer: 64 .. 1.
-pub const ICON_MIPS: u32 = 7;
-/// Layers in the icon array (the dock's icon cache never holds more).
+pub const ICON_SIZE: u32 = 128;
+/// Mip levels of an icon layer: 128 .. 1.
+pub const ICON_MIPS: u32 = 8;
+/// Most layers in the icon array (the dock's icon cache never holds more).
 pub const ICON_LAYERS: u32 = 64;
+/// Layers of the first icon array: it doubles when more icons show, so a window with a few icons stays small.
+const ICON_LAYERS_MIN: u32 = 16;
+/// Mip bias of a scaled icon (`Quad::icon`): trilinear filtering alone mixes in the next smaller, blurrier level.
+const ICON_SHARPEN: f32 = 0.4;
 /// Widget pictures (album art, the image frame): square layers with a full mip chain.
 pub const PICTURE_SIZE: u32 = 256;
 pub const PICTURE_MIPS: u32 = 9;
@@ -29,7 +33,7 @@ pub struct Quad {
     pub stops: [f32; 4],
     pub fill: [Rgba; 3],
     pub edge: [Rgba; 3],
-    /// Texture kind (0 none, 1 icon layer, 2 media, 3 picture layer), layer, inset px, unused.
+    /// Texture kind (0 none, 1 icon layer, 2 media, 3 picture layer), layer, inset px, mask.
     pub tex: [f32; 4],
     pub uv: [f32; 4],
     /// Clip rect `[left, top, right, bottom]` px in the target (scrolling lists).
@@ -80,8 +84,29 @@ impl Quad {
         self.fill = colors;
         self
     }
+    /// A soft radial reflection clipped to this rounded quad. The centre is in
+    /// normalized local coordinates; radius is in multiples of the quad height.
+    /// Mode 3 is opt-in; ordinary gradients and textured quads are unchanged.
+    pub fn radial_sheen(mut self, center: [f32; 2], radius: f32) -> Quad {
+        self.stops = [3.0, center[0], center[1], radius.max(0.001)];
+        self
+    }
+    /// Mode 4: a curved-light overlay with a moving face reflection, directional
+    /// inner rim and opposing soft shadow. Uses existing instance fields; no texture
+    /// or pipeline layout changes. Call on an untextured, borderless quad.
+    pub fn liquid_light(mut self, center: [f32; 2], radius: f32, rim: Rgba, shade: Rgba) -> Quad {
+        self.stops = [4.0, center[0], center[1], radius.max(0.001)];
+        self.fill[1] = rim;
+        self.fill[2] = shade;
+        self
+    }
     /// The icon in array `layer`, drawn over the fill.
     pub fn icon(mut self, layer: u32) -> Quad {
+        self.tex = [1.0 + ICON_SHARPEN, layer as f32, 0.0, 0.0];
+        self
+    }
+    /// The same at its own pixel size (a mip level drawn 1:1): no bias, it would mix in a scaled level.
+    pub fn native_icon(mut self, layer: u32) -> Quad {
         self.tex = [1.0, layer as f32, 0.0, 0.0];
         self
     }
@@ -127,9 +152,18 @@ struct Globals {
     _pad: [f32; 2],
 }
 
-pub(crate) struct UiPipeline {
+/// Immutable handles shared by windows on the same device and surface format.
+#[derive(Clone)]
+pub(crate) struct Shared {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    empty: wgpu::Texture,
+    empty_view: wgpu::TextureView,
+}
+
+pub(crate) struct UiPipeline {
+    shared: Shared,
     globals: wgpu::Buffer,
     instances: wgpu::Buffer,
     capacity: usize,
@@ -139,7 +173,6 @@ pub(crate) struct UiPipeline {
     media_view: wgpu::TextureView,
     pictures: wgpu::Texture,
     pictures_view: wgpu::TextureView,
-    sampler: wgpu::Sampler,
     group: wgpu::BindGroup,
     count: u32,
 }
@@ -152,14 +185,14 @@ fn tex2d(device: &wgpu::Device, w: u32, h: u32, layers: u32, mips: u32, label: &
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
         texture_binding_view_dimension: None,
     })
 }
 
-impl UiPipeline {
-    pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> UiPipeline {
+impl Shared {
+    pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("ui.wgsl"), source: wgpu::ShaderSource::Wgsl(include_str!("ui.wgsl").into()) });
         let tex_entry = |binding, view_dimension| wgpu::BindGroupLayoutEntry {
             binding,
@@ -205,6 +238,26 @@ impl UiPipeline {
             multiview_mask: None,
             cache: None,
         });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ui trilinear"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        // A 1-layer D2Array keeps the shader bindings valid until the first upload.
+        let empty = tex2d(device, 1, 1, 1, 1, "empty image array");
+        let empty_view = array_view(&empty);
+        Self { pipeline, layout, sampler, empty, empty_view }
+    }
+}
+
+fn array_view(texture: &wgpu::Texture) -> wgpu::TextureView {
+    texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() })
+}
+
+impl UiPipeline {
+    pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue, shared: &Shared) -> UiPipeline {
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ui globals"),
             size: std::mem::size_of::<Globals>() as u64,
@@ -213,22 +266,27 @@ impl UiPipeline {
         });
         let capacity = 64;
         let instances = Self::instance_buffer(device, capacity);
-        let icons = tex2d(device, ICON_SIZE, ICON_SIZE, ICON_LAYERS, ICON_MIPS, "dock icons");
-        let icons_view = icons.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
         let media = tex2d(device, 1, 1, 1, 1, "start media");
         queue.write_texture(media.as_image_copy(), &[0; 4], wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: None }, wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 });
         let media_view = media.create_view(&wgpu::TextureViewDescriptor::default());
-        let pictures = tex2d(device, PICTURE_SIZE, PICTURE_SIZE, PICTURE_LAYERS, PICTURE_MIPS, "widget pictures");
-        let pictures_view = pictures.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("ui trilinear"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            ..Default::default()
-        });
-        let group = Self::bind_group(device, &layout, &globals, &icons_view, &media_view, &pictures_view, &sampler);
-        UiPipeline { pipeline, layout, globals, instances, capacity, icons, icons_view, media, media_view, pictures, pictures_view, sampler, group, count: 0 }
+        let group = Self::bind_group(device, &shared.layout, &globals, &shared.empty_view, &media_view, &shared.empty_view, &shared.sampler);
+        UiPipeline {
+            shared: shared.clone(), globals, instances, capacity, media, media_view, group, count: 0,
+            icons: shared.empty.clone(), icons_view: shared.empty_view.clone(),
+            pictures: shared.empty.clone(), pictures_view: shared.empty_view.clone(),
+        }
+    }
+
+    fn rebind(&mut self, device: &wgpu::Device) {
+        self.group = Self::bind_group(device, &self.shared.layout, &self.globals, &self.icons_view, &self.media_view, &self.pictures_view, &self.shared.sampler);
+    }
+
+    pub(crate) fn release_transient(&mut self, device: &wgpu::Device) {
+        if self.capacity > 64 {
+            self.capacity = 64;
+            self.instances = Self::instance_buffer(device, self.capacity);
+            self.count = 0;
+        }
     }
 
     fn instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
@@ -255,12 +313,13 @@ impl UiPipeline {
     }
 
     /// One icon layer: `mips[k]` = premultiplied RGBA8 rows of `ICON_SIZE >> k` px.
-    pub(crate) fn set_icon(&self, queue: &wgpu::Queue, layer: u32, mips: &[Vec<u8>]) {
+    pub(crate) fn set_icon(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, layer: u32, mips: &[Vec<u8>]) {
         for (level, pixels) in mips.iter().enumerate().take(ICON_MIPS as usize) {
             let edge = (ICON_SIZE >> level).max(1);
             if pixels.len() != (edge * edge * 4) as usize || layer >= ICON_LAYERS {
                 return;
             }
+            self.grow_icons(device, queue, layer);
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo { texture: &self.icons, mip_level: level as u32, origin: wgpu::Origin3d { x: 0, y: 0, z: layer }, aspect: wgpu::TextureAspect::All },
                 pixels,
@@ -270,12 +329,38 @@ impl UiPipeline {
         }
     }
 
+    /// Room for `layer` in the icon array; the icons already there are copied over.
+    fn grow_icons(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, layer: u32) {
+        let have = if self.icons.width() == 1 { 0 } else { self.icons.depth_or_array_layers() };
+        if layer < have {
+            return;
+        }
+        let grown = tex2d(device, ICON_SIZE, ICON_SIZE, (layer + 1).next_power_of_two().clamp(ICON_LAYERS_MIN, ICON_LAYERS), ICON_MIPS, "dock icons");
+        if have > 0 {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            for mip_level in 0..ICON_MIPS {
+                let edge = ICON_SIZE >> mip_level;
+                let at = |texture| wgpu::TexelCopyTextureInfo { texture, mip_level, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All };
+                encoder.copy_texture_to_texture(at(&self.icons), at(&grown), wgpu::Extent3d { width: edge, height: edge, depth_or_array_layers: have });
+            }
+            queue.submit([encoder.finish()]);
+        }
+        self.icons_view = array_view(&grown);
+        self.icons = grown;
+        self.rebind(device);
+    }
+
     /// One picture layer: `mips[k]` = premultiplied RGBA8 rows of `PICTURE_SIZE >> k` px.
-    pub(crate) fn set_picture(&self, queue: &wgpu::Queue, layer: u32, mips: &[Vec<u8>]) {
+    pub(crate) fn set_picture(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, layer: u32, mips: &[Vec<u8>]) {
         for (level, pixels) in mips.iter().enumerate().take(PICTURE_MIPS as usize) {
             let edge = (PICTURE_SIZE >> level).max(1);
             if pixels.len() != (edge * edge * 4) as usize || layer >= PICTURE_LAYERS {
                 return;
+            }
+            if self.pictures.width() == 1 {
+                self.pictures = tex2d(device, PICTURE_SIZE, PICTURE_SIZE, PICTURE_LAYERS, PICTURE_MIPS, "widget pictures");
+                self.pictures_view = array_view(&self.pictures);
+                self.rebind(device);
             }
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo { texture: &self.pictures, mip_level: level as u32, origin: wgpu::Origin3d { x: 0, y: 0, z: layer }, aspect: wgpu::TextureAspect::All },
@@ -294,7 +379,7 @@ impl UiPipeline {
         if (self.media.width(), self.media.height()) != (w, h) {
             self.media = tex2d(device, w, h, 1, 1, "start media");
             self.media_view = self.media.create_view(&wgpu::TextureViewDescriptor::default());
-            self.group = Self::bind_group(device, &self.layout, &self.globals, &self.icons_view, &self.media_view, &self.pictures_view, &self.sampler);
+            self.rebind(device);
         }
         queue.write_texture(self.media.as_image_copy(), pixels, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) }, wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 });
     }
@@ -316,16 +401,120 @@ impl UiPipeline {
         if range.is_empty() {
             return;
         }
-        pass.set_pipeline(&self.pipeline);
+        pass.set_pipeline(&self.shared.pipeline);
         pass.set_bind_group(0, &self.group, &[]);
         pass.set_vertex_buffer(0, self.instances.slice(..(self.count as u64 * std::mem::size_of::<Quad>() as u64)));
         pass.draw(0..4, range);
     }
 }
 
+/// Does this device draw? One white rectangle on a small off-screen target (`shared`: its BGRA pipeline), read back.
+/// None: no answer in time, or the read failed.
+pub(crate) fn draws(device: &wgpu::Device, queue: &wgpu::Queue, shared: &Shared) -> Option<bool> {
+    const W: u32 = 64; // 256 bytes a row, as a copy to a buffer wants it
+    const H: u32 = 8;
+    let mut ui = UiPipeline::new(device, queue, shared);
+    ui.prepare(device, queue, [W as f32, H as f32], &[Quad::new(0.0, 0.0, W as f32, H as f32, [1.0; 4])]);
+    let size = wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 };
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("draw check"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Bgra8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let read = device.create_buffer(&wgpu::BufferDescriptor { label: Some("draw check"), size: (W * H * 4) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("draw check"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+            })],
+            ..Default::default()
+        });
+        ui.draw(&mut pass, 0..1);
+    }
+    encoder.copy_texture_to_buffer(
+        target.as_image_copy(),
+        wgpu::TexelCopyBufferInfo { buffer: &read, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(W * 4), rows_per_image: None } },
+        size,
+    );
+    let index = queue.submit([encoder.finish()]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    read.map_async(wgpu::MapMode::Read, .., move |r| {
+        let _ = tx.send(r.is_ok());
+    });
+    device.poll(wgpu::PollType::Wait { submission_index: index, timeout: Some(std::time::Duration::from_secs(2)) }).ok()?;
+    if !rx.try_recv().ok()? {
+        return None;
+    }
+    let drawn = read.get_mapped_range(..).ok()?.iter().any(|&b| b != 0);
+    read.unmap();
+    Some(drawn)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a Windows DX12 adapter"]
+    fn every_adapter_of_this_pc_passes_the_draw_check() {
+        let instance = crate::instance();
+        let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12));
+        assert!(!adapters.is_empty());
+        for adapter in adapters {
+            let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+            let shared = Shared::new(&device, wgpu::TextureFormat::Bgra8Unorm);
+            let at = std::time::Instant::now();
+            let drawn = draws(&device, &queue, &shared);
+            println!("{}: {drawn:?} in {:?}", adapter.get_info().name, at.elapsed());
+            assert_eq!(drawn, Some(true), "{}", adapter.get_info().name);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Windows DX12 adapter"]
+    fn image_arrays_allocate_independently_on_the_first_valid_upload() {
+        let instance = crate::instance();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap();
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+        let mut ui = UiPipeline::new(&device, &queue, &Shared::new(&device, wgpu::TextureFormat::Bgra8Unorm));
+        let placeholder = ui.icons.clone();
+        assert_eq!(ui.pictures, placeholder);
+
+        let icons = [vec![255; (ICON_SIZE * ICON_SIZE * 4) as usize]];
+        ui.set_icon(&device, &queue, ICON_LAYERS, &icons);
+        ui.set_icon(&device, &queue, 0, &[vec![255; 4]]);
+        assert_eq!(ui.icons, placeholder);
+
+        ui.set_icon(&device, &queue, 0, &icons);
+        assert_eq!(ui.icons.depth_or_array_layers(), ICON_LAYERS_MIN);
+        ui.set_icon(&device, &queue, ICON_LAYERS - 1, &icons);
+        let icon_array = ui.icons.clone();
+        assert_eq!(icon_array.depth_or_array_layers(), ICON_LAYERS);
+        assert_eq!(icon_array.mip_level_count(), ICON_MIPS);
+        assert_eq!(ui.pictures, placeholder);
+
+        let pictures = [vec![255; (PICTURE_SIZE * PICTURE_SIZE * 4) as usize]];
+        ui.set_picture(&device, &queue, PICTURE_LAYERS - 1, &pictures);
+        assert_eq!(ui.pictures.depth_or_array_layers(), PICTURE_LAYERS);
+        assert_eq!(ui.pictures.mip_level_count(), PICTURE_MIPS);
+        ui.set_icon(&device, &queue, 0, &icons);
+        assert_eq!(ui.icons, icon_array);
+
+        queue.submit([]);
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    }
 
     #[test]
     fn the_ui_shader_validates_and_matches_the_instance_layout() {

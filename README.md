@@ -30,7 +30,9 @@ Press the update button in Lucent's Settings, or run the installer above. Lucent
 
 If you installed Lucent with the `.msi` file, Windows asks for administrator rights to remove it.
 
-Not in Lucent Obsidian yet: tray icons kept on the bar, custom CSS, and recipe import and export. [Lucent 2.1.6](https://github.com/Ayoub-Yone/Lucent/releases/tag/v2.1.6) stays available if you need them.
+**Tray icons.** Drag an icon from Hidden icons to a gap between apps. A check mark shows where you can pin it. Press Esc or release away from the bar to cancel. Right-click a pinned icon to open its menu or remove it. Lucent remembers its position while the app is closed.
+
+For custom CSS and recipe import and export, see [Lucent 2.1.6](https://github.com/Ayoub-Yone/Lucent/releases/tag/v2.1.6).
 
 ## Good to know
 
@@ -39,7 +41,7 @@ Not in Lucent Obsidian yet: tray icons kept on the bar, custom CSS, and recipe i
 - Updates: the app checks this repository's releases and installs one only when you ask for it. Each update is checked against a SHA-256 hash and a signature before it runs.
 - No telemetry. Your data stays in `%APPDATA%\lucent-obsidian`.
 - Lyrics are off by default: turning them on sends the title of the song that plays to [lrclib.net](https://lrclib.net).
-- 14 languages, Arabic and Persian right to left.
+- 17 languages, Arabic, Persian and Hebrew right to left.
 
 ## Verify the download
 

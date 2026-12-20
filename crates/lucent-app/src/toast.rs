@@ -25,7 +25,7 @@ use crate::widgets::ui::{AMBER, glyph, inside};
 
 const MAX_VISIBLE: usize = 3;
 const DEFAULT_MS: u64 = 8000;
-const W: f32 = 360.0;
+pub const W: f32 = 360.0;
 const RADIUS: f32 = 20.0;
 /// Card padding; inner radii are `RADIUS - INSET` (concentric).
 const INSET: f32 = 12.0;
@@ -42,7 +42,7 @@ pub struct Toast {
     pub id: String,
     pub title: String,
     pub subtitle: Option<String>,
-    /// calendar | ai | revenue | renewal | system | prayer, plus success / warning for results and failures.
+    /// calendar | ai | revenue | renewal | system | prayer | track, plus success / warning for results and failures.
     pub kind: Option<String>,
     pub action_label: Option<String>,
     pub action: Option<ToastAction>,
@@ -88,6 +88,7 @@ fn kind_mark(kind: Option<&str>, accent: Rgba) -> (char, Rgba) {
         "ai" => (glyph::PULSE, rgba(0xD9, 0x77, 0x57, 1.0)),
         "revenue" => (glyph::UP, rgba(0x22, 0xC5, 0x5E, 1.0)),
         "renewal" => (glyph::REFRESH, AMBER),
+        "track" => (glyph::MUSIC, accent),
         "prayer" => (glyph::MOON, oklch(0.80, 0.12, 85.0, 1.0)),
         "success" => (glyph::CHECK, rgba(0x22, 0xC5, 0x5E, 1.0)),
         "warning" => (glyph::WARNING, AMBER),
@@ -104,6 +105,12 @@ pub struct Anchor {
     /// Cards stack upward (bottom dock).
     pub up: bool,
     pub scale: f64,
+}
+
+impl Anchor {
+    fn near(self, o: Anchor) -> bool {
+        (self.center_x - o.center_x).abs() <= 1 && (self.edge_y - o.edge_y).abs() <= 1 && (self.up, self.scale) == (o.up, o.scale)
+    }
 }
 
 /// One underdamped spring step (`cubic-bezier(0.2, 0.9, 0.3, 1.1)`'s small overshoot), sub-stepped for stability.
@@ -233,9 +240,10 @@ impl Toasts {
         }
     }
 
-    /// The dock moved (monitor, edge, size): the stack follows.
+    /// The dock moved (monitor, edge, size): the stack follows. Not its width breathing under the cursor, which rounds a
+    /// pixel either way on every frame.
     pub fn set_anchor(&mut self, anchor: Anchor) {
-        if self.anchor != Some(anchor) && !self.live.is_empty() {
+        if !self.anchor.is_some_and(|a| a.near(anchor)) && !self.live.is_empty() {
             self.anchor = Some(anchor);
             self.relayout();
         }
@@ -243,6 +251,12 @@ impl Toasts {
 
     pub fn dismiss_all(&mut self) {
         self.live.iter_mut().for_each(Live::dismiss);
+    }
+
+    pub fn set_excluded(&self, exclude: bool) {
+        for l in &self.live {
+            crate::overlay::set_excluded(l.panel.hwnd, exclude);
+        }
     }
 
     /// Input for a toast's window.
@@ -355,6 +369,7 @@ impl Toasts {
             match acted {
                 Some(Some(ToastAction::Open { target })) => ui.act(Act::OpenTarget(target)),
                 Some(Some(ToastAction::Window { label })) if label == "settings" => ui.act(Act::LucentSettings),
+                Some(Some(ToastAction::Window { label })) if label == "admin-keys" => ui.act(Act::UpdateAdminKeys),
                 _ => {}
             }
             // Any click on the card ends it (the buttons included, once they ran).
@@ -401,6 +416,13 @@ mod tests {
         assert_eq!(up, vec![928, 840]);
         let down = stack(Anchor { center_x: 0, edge_y: 50, up: false, scale: 2.0 }, &[60.0, 80.0]);
         assert_eq!(down, vec![74, 210]);
+    }
+
+    #[test]
+    fn a_pixel_of_rounding_never_moves_the_stack() {
+        let a = Anchor { center_x: 960, edge_y: 1000, up: true, scale: 1.5 };
+        assert!(a.near(Anchor { center_x: 961, ..a }));
+        assert!(!a.near(Anchor { edge_y: 990, ..a }) && !a.near(Anchor { scale: 1.0, ..a }));
     }
 
     #[test]

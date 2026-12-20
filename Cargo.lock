@@ -1495,7 +1495,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "lucent-app"
-version = "3.0.17"
+version = "3.0.22"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -1504,6 +1504,7 @@ dependencies = [
  "chrono-tz",
  "embed-resource",
  "image",
+ "lru",
  "lucent-core",
  "lucent-render",
  "minisign-verify",
@@ -1519,7 +1520,7 @@ dependencies = [
 
 [[package]]
 name = "lucent-core"
-version = "3.0.17"
+version = "3.0.22"
 dependencies = [
  "base64",
  "chrono",
@@ -1528,6 +1529,7 @@ dependencies = [
  "image",
  "once_cell",
  "parking_lot 0.13.0",
+ "pinyin",
  "reqwest",
  "rusqlite",
  "serde",
@@ -1540,10 +1542,11 @@ dependencies = [
 
 [[package]]
 name = "lucent-render"
-version = "3.0.17"
+version = "3.0.22"
 dependencies = [
  "bytemuck",
  "glyphon",
+ "hashbrown 0.16.1",
  "naga",
  "pollster",
  "wgpu",
@@ -2075,6 +2078,12 @@ name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
+
+[[package]]
+name = "pinyin"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e225f595052d9c46045755be4b8d7950b6d9f3c33e0c0b74ba58f11bbfa8c64b"
 
 [[package]]
 name = "pkg-config"

@@ -78,11 +78,22 @@ pub enum Act {
     OpenRecent(String),
     Desktop(usize),
     NewDesktop,
+    /// Windows' Task View, to drag a window to another desktop.
+    TaskView,
     MicMute(bool),
     /// Refetch one provider now.
     Refresh(String),
+    /// A provider's « Set up » tile: open Settings on the row that configures it (answered as `open:setup`).
+    Setup(String),
+    /// Replace the administrator key helper set up by an older Lucent (answered as `admin:update`).
+    UpdateAdminKeys,
     /// Open an AI provider's official CLI sign-in and watch for its credentials (`accounts::start_login`).
     SignIn(&'static str),
+    /// AI chat: which AIs have their CLI installed (answered as `chat:ais`, a list of ids).
+    ChatAis,
+    /// AI chat: one reply (request id, AI id, the conversation as `(who, text)`), answered as `chat:reply`
+    /// `{ id, who, text }` or `{ id, who, error }`.
+    Chat(u64, &'static str, Vec<(String, String)>),
     ClearRam,
     Power(PowerAction),
     /// Windows' battery saver on / off.
@@ -196,6 +207,8 @@ pub enum Act {
     FloatCopy(String),
     /// The desktop widgets menu: show or remove this widget's desktop card (answered as `desk:toggle`).
     DeskWidget(String),
+    /// « Paramètres du widget »: (instance, key, value) saved in `widget_options`.
+    WidgetOption(String, &'static str, String),
     /// Image files dropped on the dock (outside the shelf): each one floats.
     FloatFiles(Vec<String>),
     /// Refetch every configured provider (accounts, places or handles changed).
@@ -218,8 +231,7 @@ fn value<T: Serialize>(v: &T) -> Value {
 fn poll_of(need: Need) -> Option<(&'static str, Option<Duration>)> {
     let s = Duration::from_secs;
     Some(match need {
-        // shortcut: re-listed every 5 s while wanted (the Tauri sentinel's WM_DEVICECHANGE push is not in the native
-        // dock yet); emitted only on change. Move to a device-notification window if this shows in CPU traces.
+        // Re-listed every 5 s while wanted as a backstop; WM_DEVICECHANGE also triggers an immediate refresh.
         Need::Usb => ("usb", Some(s(5))),
         // Fn keys and monitor buttons change it too: re-read now and then (the WebView tile: every 60 s).
         Need::Brightness => ("brightness", Some(s(60))),
@@ -296,6 +308,7 @@ fn fetch(need: Need, host: &HostRef) -> Value {
 enum Msg {
     Demand(Vec<Need>),
     Now(Need),
+    RefreshIfWanted(Need),
 }
 
 /// Reads the polled topics the dock wants, each at its own pace, and emits a topic only when its value changed.
@@ -316,6 +329,11 @@ impl Poller {
 
     pub fn now(&self, need: Need) {
         let _ = self.0.send(Msg::Now(need));
+    }
+
+    /// Refresh `need` immediately only if a visible widget currently demands it (push notifications).
+    pub fn refresh_if_wanted(&self, need: Need) {
+        let _ = self.0.send(Msg::RefreshIfWanted(need));
     }
 }
 
@@ -352,6 +370,12 @@ fn poll_loop(host: HostRef, rx: Receiver<Msg>) {
                     last.remove(topic);
                 }
                 read(n, &mut last);
+            }
+            Ok(Msg::RefreshIfWanted(n)) => {
+                if due.contains_key(&n) {
+                    read(n, &mut last);
+                    due.insert(n, poll_of(n).and_then(|(_, every)| every).map(|d| Instant::now() + d));
+                }
             }
             Err(RecvTimeoutError::Timeout) => {
                 let now = Instant::now();
@@ -428,7 +452,8 @@ fn games_app(host: &HostRef) -> app_search::AppHit {
 /// The apps, « Jeux » at its place.
 fn all_apps(host: &HostRef) -> Vec<app_search::AppHit> {
     let (mut all, own) = (app_search::all(), games_app(host));
-    let at = all.partition_point(|a| app_search::fold(&a.name) < app_search::fold(&own.name));
+    let key = app_search::sort_key(&own.name);
+    let at = all.partition_point(|a| app_search::sort_key(&a.name) < key);
     all.insert(at, own);
     all
 }
@@ -447,7 +472,7 @@ fn boost(host: &HostRef) {
 static FAILURES: OnceLock<HostRef> = OnceLock::new();
 
 /// A failed act: stderr and `act:failed` (a warning toast).
-fn report(what: &str, r: Result<(), String>) {
+pub(crate) fn report(what: &str, r: Result<(), String>) {
     if let Err(e) = r {
         eprintln!("lucent-obsidian: {what} failed: {e}");
         lucent_core::diagnostics::note(what, "error", &e);
@@ -520,14 +545,17 @@ fn start_image(host: &HostRef, owner: isize, title: &str) -> Result<(), String> 
     let Some((ext, bytes)) = pick_bytes(owner, title)? else { return Ok(()) };
     let old = lucent_core::storage::settings::Settings::load(host.db()).start_button_image_path;
     let name = media::save(&ext, &bytes, old.as_deref())?;
-    edit_settings(host, |s| s.start_button_image_path = Some(name));
+    edit_settings(host, |s| {
+        s.start_button_windows_logo = false;
+        s.start_button_image_path = Some(name);
+    });
     Ok(())
 }
 
 fn refresh(host: &HostRef, rt: &tokio::runtime::Handle, id: &str) {
     let (host, id) = (host.clone(), id.to_string());
     rt.spawn(async move {
-        api_poller::refresh(&host, &id).await;
+        api_poller::retry(&host, &id).await;
     });
 }
 
@@ -650,6 +678,9 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
                 },
             })
         }
+        Act::WidgetOption(inst, key, v) => edit_settings(host, |s| {
+            s.widget_options.entry(inst).or_default().insert(key.into(), v);
+        }),
         Act::AddWidget(id) => emit("widget:add", Value::String(id.into())),
         Act::Rates => {
             let host = host.clone();
@@ -746,10 +777,45 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
         Act::OpenLiner => slow("liner", || report("liner", lucent_core::win32::liner::focus_or_launch().map(drop))),
         Act::Poke(n) => poller.now(n),
         Act::Refresh(id) => refresh(host, rt, &id),
+        Act::Setup(id) => emit("open:setup", Value::String(id)),
+        Act::UpdateAdminKeys => emit("admin:update", Value::Null),
         Act::SignIn(id) => match lucent_core::providers::accounts::start_login(host, id) {
             Ok(watch) => drop(rt.spawn(watch)),
             Err(e) => report("sign in", Err(e)),
         },
+        Act::ChatAis => {
+            let host = host.clone();
+            slow("chat-ais", move || {
+                use lucent_core::{providers::chat, storage::secrets};
+                let ids: Vec<&str> = chat::CHAT_AIS.iter().copied().filter(|p| chat::available(p, |n| secrets::get(host.db(), n))).collect();
+                host.emit("chat:ais", serde_json::json!(ids));
+            });
+        }
+        Act::Chat(id, who, turns) if !lucent_core::providers::chat::keys(who).is_empty() => {
+            let host = host.clone();
+            rt.spawn(async move {
+                use lucent_core::{providers::chat, storage::secrets};
+                let turns: Vec<chat::Turn> = turns.into_iter().map(|(who, text)| chat::Turn { who, text }).collect();
+                let answer = match chat::reply_with_key(who, &turns, |n| secrets::get(host.db(), n)).await {
+                    Ok(text) => serde_json::json!({ "id": id, "who": who, "text": text }),
+                    Err(error) => serde_json::json!({ "id": id, "who": who, "error": error }),
+                };
+                host.emit("chat:reply", answer);
+            });
+        }
+        Act::Chat(id, who, turns) => {
+            let host = host.clone();
+            // Up to 4 minutes: its own thread, never the act queue.
+            slow("chat", move || {
+                use lucent_core::providers::chat;
+                let turns: Vec<chat::Turn> = turns.into_iter().map(|(who, text)| chat::Turn { who, text }).collect();
+                let answer = match chat::reply(who, &turns) {
+                    Ok(text) => serde_json::json!({ "id": id, "who": who, "text": text }),
+                    Err(error) => serde_json::json!({ "id": id, "who": who, "error": error }),
+                };
+                host.emit("chat:reply", answer);
+            });
+        }
         // Slow or blocking: shell, devices, radios, the whole process list.
         Act::Radio(kind, on) => slow("radio", move || report("radio", telemetry::set_radio(kind, on))),
         Act::Hotspot(on) => slow("hotspot", move || report("hotspot", telemetry::set_hotspot(on))),
@@ -798,6 +864,7 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
                 Err(e) => report("desktop", Err(e)),
             })
         }
+        Act::TaskView => slow("taskview", move || report("task view", desktops::task_view())),
         Act::NewDesktop => {
             let poller = poller.clone();
             slow("desktop", move || {

@@ -70,7 +70,9 @@ fn fs_gauss(v: VsOut) -> @location(0) vec4f {
     var sum = tap(v.uv);
     var wsum = 1.0;
     let k = -0.5 / (bu.sigma * bu.sigma);
-    for (var i = 1; i <= 12; i++) {
+    // Beyond 3.5 sigma, Gaussian weight is < 0.0022 (< 1/255 in 8-bit colour); skip zero-weight taps.
+    let taps = clamp(i32(ceil(3.5 * bu.sigma)), 1, 12);
+    for (var i = 1; i <= taps; i++) {
         let x = f32(i);
         let w = exp(k * x * x);
         sum += (tap(v.uv + bu.dir * x) + tap(v.uv - bu.dir * x)) * w;
@@ -93,7 +95,7 @@ struct CompU {
     p0: vec4f,    // radius, dpr, refract, clarity
     p1: vec4f,    // rim, vibrancy, lum, hoverActive
     p2: vec4f,    // hoverX, hoverY, hoverVel, hoverRadius
-    p3: vec4f,    // edgeDir, ambientMix, tintFill, music wave amplitude
+    p3: vec4f,    // edgeDir, ambientMix, tintFill, music wave height (CSS px)
     geo: vec4f,   // pill half extents (device px), pill centre minus the clipped viewport's centre (GL px)
     blob: vec4f,  // metaball centre from the pill centre (GL px), radius, smooth-union width; r = 0: none
     fx: vec4f,    // opacity, hollow (1 = hairline only, « Transparent »), drop half-width, music wave phase
@@ -178,11 +180,10 @@ fn wavePx(x: f32, hp: vec2f) -> f32 {
     let w1 = 0.5 + 0.5 * sin(ax / 30.0 - 2.3 * ph);
     let w2 = 0.5 + 0.5 * sin(ax / 62.0 + 1.1 * ph);
     let spikes = 0.6 * w1 * w1 + 0.4 * w2;
-    let env = 0.15 + 0.85 * exp(-pow(abs(x) / (0.38 * hp.x), 2.0));
+    let env = 0.25 + 0.75 * exp(-pow(abs(x) / (0.38 * hp.x), 2.0));
     let ends = smoothstep(hp.x, hp.x - 1.5 * hp.y, abs(x));
-    // Levels off at 18 px: the window has 23 px of room above the glass, and a louder song was cut flat at its top.
-    let raw = amp * 30.0 * spikes * env * ends;
-    return dpr * 18.0 * tanh(clamp(raw / 18.0, 0.0, 8.0));
+    // `amp` is the tallest crest (dock.rs `wave_height` keeps it inside the window).
+    return dpr * amp * spikes * env * ends;
 }
 
 // The capsule deformed by the droplet and the music wave. hp = resting half extents.
@@ -218,6 +219,20 @@ fn sdShape(p: vec2f, hp: vec2f, r: f32) -> f32 {
     return smin(d, drop, cu.blob.w);
 }
 
+// Two-layer drop shadow from the same deformed capsule (light from above), under the music glow: alpha outside it.
+fn outside(p: vec2f, hp: vec2f, r: f32, d: f32, steep: f32) -> f32 {
+    let dpr = u_dpr();
+    let ds = sdShape(p + vec2f(0.0, 2.0 * dpr), hp, r) / steep;
+    let dsw = sdShape(p + vec2f(0.0, 5.0 * dpr), hp, r) / steep;
+    let contact = 0.13 * (1.0 - smoothstep(-1.0 * dpr, 5.0 * dpr, ds));
+    let penumbra = 1.0 - smoothstep(-4.0 * dpr, 16.0 * dpr, dsw);
+    let shadow = contact + 0.1 * penumbra * penumbra - contact * 0.1 * penumbra * penumbra;
+    let glow = musicGlow(d);
+    return shadow + glow - shadow * glow;
+}
+
+fn musicGlow(d: f32) -> f32 { return 0.55 * u_ambientMix() * (1.0 - smoothstep(-6.0 * u_dpr(), 20.0 * u_dpr(), d)); }
+
 @fragment
 fn fs_composite(v: VsOut) -> @location(0) vec4f {
     let uv_gl = vec2f(v.uv.x, 1.0 - v.uv.y);
@@ -227,7 +242,9 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
     let pill_size = hp * 2.0;
     let p = uv_gl * cu.size - half_size - cu.geo.zw;
     let r = min(u_radius(), min(hp.x, hp.y));
-    let d = sdShape(p, hp, r);
+    let d0 = sdShape(p, hp, r);
+    let op = cu.fx.x;
+    let amb = cu.amb0.rgb;
     // Near a widget drop the glass turns thick crystal, like the reference: deep lens, wide prism, bright rim.
     let dd = sdRoundedBox(p - cu.blob.xy, vec2f(cu.blob.z + cu.fx.z, cu.blob.z), cu.blob.z);
     let dropW = step(0.001, cu.blob.z) * (1.0 - smoothstep(0.0, 14.0 * dpr, dd));
@@ -235,7 +252,18 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
     // Outward unit normal from the SDF gradient (follows the droplet's curve).
     let e = vec2f(1.0, 0.0);
     var n = vec2f(sdShape(p + e.xy, hp, r) - sdShape(p - e.xy, hp, r), sdShape(p + e.yx, hp, r) - sdShape(p - e.yx, hp, r));
+    // Tall music crests are steep there: the distance is brought back to pixels, or their edges turn jagged and thin.
+    let steep = max(1.0, 0.5 * length(n));
+    let d = d0 / steep;
     n = normalize(n + vec2f(1e-6));
+
+    // Outside the anti-aliased capsule edge (alpha == 0): only the drop shadow and the music glow, no glass at all.
+    if (d >= 1.0 * dpr) {
+        if (cu.fx.y > 0.5) {
+            return vec4f(0.0);
+        }
+        return op * vec4f(musicGlow(d) * amb, outside(p, hp, r, d, steep));
+    }
 
     let dxc = p.x - cursorX();
     let prox = u_hoverActive() * exp(-0.5 * dxc * dxc / (sigma() * sigma()));
@@ -248,9 +276,9 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
     let bend = pw(rimF, 1.85);
 
     // Rays through the tilted rim bend inward, so the rim shows the desktop further inside.
-    var uv = puv - n * bend * max(u_refract(), 14.0 * dpr * dropW) * (1.0 + 0.35 * prox + 1.6 * dropW) / pill_size;
+    var uv = puv - n * bend * max(u_refract(), 14.0 * dpr * dropW) * (1.0 + 0.35 * prox + 0.5 * dropW) / pill_size;
     let dropC = (cu.blob.xy + hp) / pill_size;
-    uv = dropC + (uv - dropC) * (1.0 - 0.22 * dropW * h);
+    uv = dropC + (uv - dropC) * (1.0 - 0.07 * dropW * h);
 
     // Liquid lens under the cursor: radial magnification toward the droplet centre.
     let lensCenter = vec2f((u_hoverX() - cu.pad.x) / pill_size.x, 0.5);
@@ -260,7 +288,7 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
 
     // Prism rim: R and B pulled apart along the normal, outermost 3px bevel only, none under the droplet.
     let bevel2 = smoothstep(-mix(3.0, 12.0, dropW) * dpr, 0.0, d);
-    let disp = n * mix(0.0018 * (1.0 - prox), 0.009, dropW) * bevel2 * vec2f(1.0, pill_size.x / pill_size.y);
+    let disp = n * mix(0.0018 * (1.0 - prox), 0.0035, dropW) * bevel2 * vec2f(1.0, pill_size.x / pill_size.y);
     let centreSharp = 0.55 * (1.0 - smoothstep(0.4, 0.8, u_lum()));
     let sharpMix = u_clarity() * mix(centreSharp, 1.0, pw(rimF, 0.8));
     var col: vec3f;
@@ -285,7 +313,6 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
     let innerSh = smoothstep(-16.0 * dpr, 0.0, d);
     col *= 1.0 - 0.07 * innerSh * innerSh * (0.55 + 0.45 * clamp(-n.y, 0.0, 1.0));
 
-    let amb = cu.amb0.rgb;
     let hl = mix(vec3f(1.0), amb, 0.62 * u_ambientMix());
     col += amb * pw(rimF, 2.0) * 0.14 * u_ambientMix();
 
@@ -317,20 +344,16 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
 
     col = mix(col, cu.body.rgb, cu.body.w);
     let alpha = 1.0 - smoothstep(-1.0 * dpr, 1.0 * dpr, d);
-    let op = cu.fx.x;
     if (cu.fx.y > 0.5) {
         // « Transparent »: no fill, a 1 px white hairline (brighter on the top lip) and the droplet still bends it.
         let line = smoothstep(-1.25 * dpr, -0.25 * dpr, d) * (1.0 - smoothstep(0.0, 0.75 * dpr, d));
         let a = line * (0.18 + 0.12 * top) * op;
         return vec4f(vec3f(a), a);
     }
-    // Two-layer drop shadow from the same deformed capsule (light from above), premultiplied black.
-    let ds = sdShape(p + vec2f(0.0, 2.0 * dpr), hp, r);
-    let dsw = sdShape(p + vec2f(0.0, 5.0 * dpr), hp, r);
-    let contact = 0.13 * (1.0 - smoothstep(-1.0 * dpr, 5.0 * dpr, ds));
-    let penumbra = 1.0 - smoothstep(-4.0 * dpr, 16.0 * dpr, dsw);
-    let shadow = contact + 0.1 * penumbra * penumbra - contact * 0.1 * penumbra * penumbra;
-    let glow = 0.55 * u_ambientMix() * (1.0 - smoothstep(-6.0 * dpr, 20.0 * dpr, d));
-    let outA = shadow + glow - shadow * glow;
-    return op * vec4f(clamp(col, vec3f(0.0), vec3f(1.0)) * alpha + (1.0 - alpha) * glow * amb, alpha + (1.0 - alpha) * outA);
+    let bodyCol = clamp(col, vec3f(0.0), vec3f(1.0));
+    // Strictly inside the opaque capsule (alpha == 1): skip the two shadow SDF evaluations.
+    if (d <= -1.0 * dpr) {
+        return op * vec4f(bodyCol, 1.0);
+    }
+    return op * vec4f(bodyCol * alpha + (1.0 - alpha) * musicGlow(d) * amb, alpha + (1.0 - alpha) * outside(p, hp, r, d, steep));
 }

@@ -123,6 +123,8 @@ impl DockWidget for Clock {
         let time = format::time(cx.lang, &cx.settings.time_format, &cx.now);
         let today = cx.now.date_naive();
         let date = format::ordered_date(&cx.settings.date_format, today).unwrap_or_else(|| if one { format::numeric_date(cx.lang, today) } else { format::medium_date(cx.lang, today) });
+        // A side bar's tile fits no year.
+        let date = if cx.settings.side() { format::without_year(&date, chrono::Datelike::year(&today)) } else { date };
         let gap = 1.0;
         let top = cy - (big * 1.2 + small * 1.2 + gap) / 2.0;
         ui.label_ltr(&time, big, 600, r[0] + 4.0, r[2] - 8.0, top + big * 0.6, Align::Center, cx.theme.text);
@@ -273,7 +275,8 @@ impl DockWidget for Clock {
             if minutes == 0 {
                 ui.glyph(glyph::TIMER, 13.0, x + bw / 2.0, y + 14.0, ink);
             } else {
-                ui.label_ltr(&format!("{minutes} min"), 12.0, 600, x, bw, y + 14.0, Align::Center, ink);
+                let label = format::minutes_short(cx.lang, minutes as i64);
+                ui.label(&label, 12.0, 600, x, bw, y + 14.0, Align::Center, ink);
             }
             if ui.clicked(b) {
                 self.timer = Some(if minutes == 0 {

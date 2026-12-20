@@ -512,7 +512,7 @@ pub fn set_dock_hidden(hidden: bool) {
 }
 
 pub fn start(sink: Sink) {
-    std::thread::Builder::new()
+    if let Err(err) = std::thread::Builder::new()
         .name("lucent-telemetry".into())
         .spawn(move || {
             let _ = THREAD.set(std::thread::current());
@@ -588,7 +588,9 @@ pub fn start(sink: Sink) {
                 }
             }
         })
-        .expect("spawn telemetry thread");
+    {
+        super::exit_log(&format!("[lucent] spawn telemetry thread failed: {err}"));
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -699,6 +701,24 @@ fn per_core(instances: Vec<(String, f64)>) -> Vec<f64> {
     let mut cores: Vec<(u32, f64)> = instances.into_iter().filter_map(|(n, v)| n.parse().ok().map(|i| (i, v.clamp(0.0, 100.0)))).collect();
     cores.sort_by_key(|c| c.0);
     cores.into_iter().map(|c| c.1).collect()
+}
+
+/// The graphics cards Windows lists now, by LUID: a card that comes back (driver update or reset) has a new one.
+/// Microsoft's own adapters (software renderer, basic display) are left out.
+pub fn graphics_cards() -> Vec<(i32, u32)> {
+    let mut cards = Vec::new();
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return cards };
+        let mut i = 0;
+        while let Ok(adapter) = factory.EnumAdapters1(i) {
+            i += 1;
+            let Ok(desc) = adapter.GetDesc1() else { continue };
+            if desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) == 0 && desc.VendorId != 0x1414 {
+                cards.push((desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart));
+            }
+        }
+    }
+    cards
 }
 
 /// Adapter with the most dedicated memory: (name, bytes). Software adapters skipped.

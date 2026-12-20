@@ -19,6 +19,37 @@ impl Default for PreMeetingRule {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
+pub struct AiResetRule {
+    pub enabled: bool,
+    pub sound: bool,
+    pub claude: bool,
+    pub chatgpt: bool,
+    pub gemini: bool,
+    pub glm: bool,
+    pub antigravity: bool,
+}
+
+impl Default for AiResetRule {
+    fn default() -> Self {
+        Self { enabled: true, sound: false, claude: true, chatgpt: true, gemini: true, antigravity: true, glm: true }
+    }
+}
+
+impl AiResetRule {
+    pub fn allows(&self, id: &str) -> bool {
+        self.enabled && match id {
+            "claude" => self.claude,
+            "chatgpt" => self.chatgpt,
+            "gemini" => self.gemini,
+            "glm" => self.glm,
+            "antigravity" => self.antigravity,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct AiLimitRule {
     pub enabled: bool,
     pub threshold_percent: f64,
@@ -66,8 +97,11 @@ impl Default for RenewalRule {
 pub struct Automations {
     pub pre_meeting_pause: PreMeetingRule,
     pub ai_limit_warning: AiLimitRule,
+    pub ai_reset: AiResetRule,
     pub revenue_milestone: RevenueRule,
     pub renewal_reminder: RenewalRule,
+    /// A notification when the song changes.
+    pub track_toast: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,6 +182,8 @@ pub struct PrayerConfig {
     pub native_toasts: bool,
     /// Official JAKIM zone (« SGR01 »): with method 17, the timetable comes from JAKIM's e-Solat instead of Aladhan.
     pub jakim_zone: String,
+    /// Asr by the Hanafi school (a shadow twice the object's length), later than the others'. For a city's times only.
+    pub asr_hanafi: bool,
 }
 impl Default for PrayerConfig {
     fn default() -> Self {
@@ -164,6 +200,7 @@ impl Default for PrayerConfig {
             chime: true,
             native_toasts: true,
             jakim_zone: String::new(),
+            asr_hanafi: false,
         }
     }
 }
@@ -200,6 +237,15 @@ pub const MIN_BAR_HEIGHT: f64 = 30.0;
 pub const MAX_BAR_HEIGHT: f64 = 96.0;
 /// Room the top rim may add to the bar without growing its content (CSS px).
 pub const MAX_BAR_EXTRA: f64 = 48.0;
+/// Hidden Icons panel icon size range (logical px) for the continuous slider.
+pub const MIN_TRAY_ICON_SIZE: f64 = 14.0;
+pub const MAX_TRAY_ICON_SIZE: f64 = 36.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DockAnchor {
+    pub x: f64,
+    pub y: f64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -207,11 +253,19 @@ pub struct Settings {
     pub theme: String,
     pub size: String,
     pub position: String,
+    pub desktop_double_click_icons: bool,
+    pub dock_snap: bool,
+    pub floating_dock_anchor: Option<DockAnchor>,
+    pub app_attention_flash: bool,
+    /// What the icon does then: « flash » or « bounce ».
+    pub app_attention_style: String,
     pub monitor: Option<String>,
     /// The screen was picked in Settings › Dock: the dock stays there instead of following the cursor to another
     /// screen's edge (auto-hide then reacts on that screen only). Off: it follows, as before.
     pub monitor_pinned: bool,
     pub taskbar_mode: String,
+    /// Playback buttons in app hover previews.
+    pub app_preview_controls: bool,
     pub hide_on_fullscreen: bool,
     /// A maximized app window in front hides the bar on its screen too, like a fullscreen one. Off by default.
     pub hide_on_maximized: bool,
@@ -252,14 +306,18 @@ pub struct Settings {
     pub simulation: bool,
     pub do_not_disturb: bool,
     pub launch_at_login: bool,
-    // A stored document uses LaunchMethod::default() for a missing field, not the fresh-install choice.
+    /// Older profiles without a method keep using HKCU Run.
     #[serde(default)]
     pub launch_method: LaunchMethod,
+    /// Keep the Settings window above other apps after it loses focus.
+    pub settings_always_on_top: bool,
     /// « Mode économie (PC peu puissant) »: live glass at 15 fps, slower hardware sampling. A missing
     /// value (fresh install or an older settings document) starts on when the PC is low-end.
     pub eco_mode: bool,
     pub accent: String,
-    /// UI language: "fr" (default) | "en" | "es" | "de" | "pt" | "it" | "ru" | "tr" | "ar" | "ja" | "ko" | "zh" | "nl" | "fa" | "pl".
+    /// Colour of the text and icons on the bar (`#RRGGBB`); empty: the theme's own, dark over a bright desktop.
+    pub bar_text: String,
+    /// UI language: "fr" (default) | "en" | "es" | "de" | "pt" | "it" | "ru" | "tr" | "ar" | "ja" | "ko" | "zh" | "nl" | "fa" | "pl" | "he".
     pub language: String,
     /// « Clair ↔ Givré »: 0.0 ultra-clear optical glass .. 1.0 deep matte frost (0.2 default).
     pub glass_frost_level: f64,
@@ -271,6 +329,10 @@ pub struct Settings {
     pub sound_wave: bool,
     /// « Encoche dynamique »: a black notch at the top centre of the main screen (a widget dropped there joins it).
     pub dynamic_notch: bool,
+    /// Live glass on the notch over a borderless game too (off: it costs frames, and NVIDIA's recorder stops).
+    pub notch_game_glass: bool,
+    /// The notch's lock: it stays closed and clicks go through it.
+    pub notch_locked: bool,
     /// « Mode Legacy »: the original Lucent look (Segoe UI, clear liquid glass at its first settings, bulge, medium bar).
     pub legacy_mode: bool,
     /// The look Legacy mode replaced, JSON (font, theme, size, glass), put back when it is turned off.
@@ -278,6 +340,9 @@ pub struct Settings {
     /// Quick Toggles: the switches the tile shows, in order (`wifi`, `bluetooth`, `hotspot`, `focus`, `mic`, `saver`,
     /// `dark`).
     pub quick_toggles: Vec<String>,
+    /// « Paramètres du widget »: per widget instance, its own choices (instance -> key -> value). A missing key
+    /// means the widget follows the global setting.
+    pub widget_options: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
     /// « Mode jeu »: a game in front (Steam, Epic, Riot, Xbox… folders), even in a window, hides the dock on its
     /// screen like a fullscreen app. On by default.
     pub game_mode: bool,
@@ -289,13 +354,20 @@ pub struct Settings {
     pub music_bulge: f64,
     /// « Ambiance Musique »: soft glow tinted by the playing track's cover art.
     pub music_ambiance: bool,
+    /// « Ambiance Musique » on a solid theme paints the cover itself behind the bar; off: the theme, tinted with the
+    /// cover's colours.
+    pub ambiance_cover: bool,
     /// « Afficher les paroles »: the floating player shows the current line of the synced lyrics (LRCLIB). Off by
     /// default: it sends the playing track to lrclib.net.
     pub show_lyrics: bool,
+    /// Where the dock media tile shows its line. Floating players keep their own layout.
+    pub lyrics_placement: String,
     /// « Effet de bulle »: the capsule swells under the cursor (shader droplet + icon room).
     pub glass_bulge: bool,
     /// App icons grow and make room under the cursor (macOS magnification). Off: they stay put, the bubble remains.
     pub icon_magnify: bool,
+    /// They grow without pushing their neighbours aside.
+    pub icon_magnify_in_place: bool,
     /// An app whose windows are all minimized has its dock icon faded to `minimized_opacity`.
     pub dim_minimized: bool,
     /// 0.2..=1.0, clamped on load.
@@ -325,6 +397,8 @@ pub struct Settings {
     pub admin_keys: bool,
     /// Hidden icons kept on the bar: exe names without `.exe`, lower case.
     pub tray_pinned: Vec<String>,
+    /// Hidden icons panel size: "small" (16 px) | "medium" (default) | "large" (28 px) | "<14..=36>".
+    pub tray_icon_size: String,
     /// Alt+Space opens Lucent search (off by default: it is Windows' window menu and PowerToys Run's shortcut).
     pub search_hotkey: bool,
     /// "float": windows go under the dock (full-height work area); "reserve": the dock's band is taken off the
@@ -332,12 +406,26 @@ pub struct Settings {
     pub window_overlap: String,
     /// Distance between the dock and its screen edge, logical px (0 .. 48).
     pub dock_offset: f64,
+    /// Extra space between the dock and maximized windows, in logical pixels.
+    pub window_gap: f64,
     /// « Style de la barre : Pleine largeur »: a top / bottom dock spans its whole screen edge, flush with it (no offset),
     /// square corners, like the Windows taskbar. Side docks ignore it.
     pub full_width: bool,
     /// « Adaptative »: a floating capsule over the desktop that stretches to the whole edge while a maximized or
     /// fullscreen window shares its screen (wins over `full_width`).
     pub adaptive_bar: bool,
+    /// Keep the adaptive bar stretched while any visible, uncloaked maximized window exists on the monitor.
+    pub adaptive_keep_stretched: bool,
+    /// Hide the in-bar media widget (width 0) while nothing is playing.
+    pub hide_idle_media: bool,
+    /// Windows key and Start button open the Search widget instead of the Start menu when Search is on the bar.
+    pub win_key_opens_search: bool,
+    /// Dynamically resize the Search widget left of the divider (40..260 px) so both sides stay balanced.
+    pub auto_balance_search: bool,
+    /// Keep the adaptive bar stretched when snapped split-screen windows fill the monitor.
+    pub adaptive_split_stretch: bool,
+    /// Only show sound wave and music ambiance on the monitor hosting the media app window.
+    pub per_monitor_media: bool,
     /// Auto-hide motion: "slide" | "fade" | "scale" (« Moderne »: sinks while it shrinks and fades).
     pub auto_hide_style: String,
     /// « Contour » (every theme): the bar border, its inner lip, the tile rings and the glass rim. Off = no line at all.
@@ -349,6 +437,8 @@ pub struct Settings {
     /// The dock's Start button picture: a `storage::media` file name (GIF / PNG / JPG / WebP in `widget_media`),
     /// `None` = the default mark.
     pub start_button_image_path: Option<String>,
+    /// Use the Windows logo as the Start button's default mark.
+    pub start_button_windows_logo: bool,
     /// Start button width in square tiles (1 .. 4), set by dragging its edge.
     pub start_button_width: f64,
     /// Fully round ends: a circle one tile wide, an oval when wider. Off = the app-icon square.
@@ -388,8 +478,14 @@ impl Default for Settings {
             theme: "beige".into(), // the Lucent icon colour; a new install starts in Lucent, not the WinGlass glass
             size: "medium".into(),
             position: "bottom".into(),
+            desktop_double_click_icons: false,
+            dock_snap: true,
+            floating_dock_anchor: None,
+            app_attention_flash: false,
+            app_attention_style: "flash".into(),
             monitor: None,
             monitor_pinned: false,
+            app_preview_controls: true,
             taskbar_mode: "completely_hidden".into(),
             hide_on_fullscreen: true,
             hide_on_maximized: false,
@@ -413,25 +509,33 @@ impl Default for Settings {
             // « Lancer au démarrage de Windows » is on for a fresh install.
             launch_at_login: true,
             launch_method: LaunchMethod::Registry,
+            settings_always_on_top: false,
             eco_mode: crate::win32::os::low_end_pc(),
             accent: "#0A84FF".into(),
+            bar_text: String::new(),
             language: "fr".into(),
             glass_frost_level: DEFAULT_FROST_LEVEL,
             clear_mode: false,
             accent_controls: false,
             sound_wave: true,
             dynamic_notch: false,
+            notch_game_glass: false,
+            notch_locked: false,
             legacy_mode: false,
             legacy_backup: String::new(),
             app_icons: std::collections::BTreeMap::new(),
             game_mode: true,
             quick_toggles: ["wifi", "bluetooth", "hotspot", "focus"].map(String::from).to_vec(),
+            widget_options: std::collections::BTreeMap::new(),
             volume_step: 2.0,
             music_bulge: 1.0,
             music_ambiance: false,
+            ambiance_cover: true,
             show_lyrics: false,
+            lyrics_placement: "dock".into(),
             glass_bulge: true,
             icon_magnify: true,
+            icon_magnify_in_place: false,
             dim_minimized: true,
             minimized_opacity: DEFAULT_MINIMIZED_OPACITY,
             capture_visible: false,
@@ -446,17 +550,26 @@ impl Default for Settings {
             alt_tab_hover: true,
             admin_keys: false,
             tray_pinned: Vec::new(),
+            tray_icon_size: "medium".into(),
             win_key_menu: true, // on by default (also for WinGlass users, whose settings never had the key)
             search_hotkey: false,
             window_overlap: "float".into(),
             dock_offset: DEFAULT_DOCK_OFFSET,
+            window_gap: 0.0,
             full_width: false,
             adaptive_bar: false,
+            adaptive_keep_stretched: false,
+            hide_idle_media: false,
+            win_key_opens_search: false,
+            auto_balance_search: false,
+            adaptive_split_stretch: false,
+            per_monitor_media: false,
             auto_hide_style: "slide".into(),
             bar_outline: true,
             time_format: "auto".into(),
             date_format: "auto".into(),
             start_button_image_path: None,
+            start_button_windows_logo: false,
             start_button_width: 1.0,
             start_button_round: false,
             start_slot: 0,
@@ -584,7 +697,12 @@ impl Settings {
         settings.glass_refraction = if settings.glass_refraction.is_finite() { settings.glass_refraction.clamp(0.5, 2.0) } else { 1.0 };
         settings.minimized_opacity = if settings.minimized_opacity.is_finite() { settings.minimized_opacity.clamp(0.2, 1.0) } else { DEFAULT_MINIMIZED_OPACITY };
         settings.cap_custom_css();
+        settings.floating_dock_anchor = settings.floating_dock_anchor.filter(|p| p.x.is_finite() && p.y.is_finite()).map(|p| DockAnchor { x: p.x.clamp(0.0, 1.0), y: p.y.clamp(0.0, 1.0) });
+        settings.window_gap = if settings.window_gap.is_finite() { settings.window_gap.clamp(0.0, MAX_DOCK_OFFSET) } else { 0.0 };
         settings.dock_offset = if settings.dock_offset.is_finite() { settings.dock_offset.clamp(0.0, MAX_DRAG_OFFSET) } else { DEFAULT_DOCK_OFFSET };
+        if !matches!(settings.app_volume_step, 1 | 2 | 5) {
+            settings.app_volume_step = 5;
+        }
         if !matches!(settings.time_format.as_str(), "12h" | "24h") {
             settings.time_format = "auto".into();
         }
@@ -594,8 +712,28 @@ impl Settings {
         if !matches!(settings.gpu_preference.as_str(), "integrated" | "discrete") {
             settings.gpu_preference = "auto".into();
         }
+        let valid_tray = matches!(settings.tray_icon_size.as_str(), "small" | "medium" | "large")
+            || settings
+                .tray_icon_size
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .is_some_and(|v| {
+                    let n = v.round().clamp(MIN_TRAY_ICON_SIZE, MAX_TRAY_ICON_SIZE) as u32;
+                    settings.tray_icon_size = n.to_string();
+                    true
+                });
+        if !valid_tray {
+            settings.tray_icon_size = "medium".into();
+        }
+        if settings.app_attention_style != "bounce" {
+            settings.app_attention_style = "flash".into();
+        }
         if !matches!(settings.auto_hide_style.as_str(), "fade" | "scale") {
             settings.auto_hide_style = "slide".into();
+        }
+        if settings.lyrics_placement != "outside" {
+            settings.lyrics_placement = "dock".into();
         }
         if !matches!(settings.position.as_str(), "top" | "left" | "right") {
             settings.position = "bottom".into();
@@ -625,6 +763,13 @@ impl Settings {
         db.kv_set("settings", &json).map_err(|e| e.to_string())
     }
 
+    /// Select a built-in Start icon in place of any custom picture. Returns true if the selection changed.
+    pub fn use_builtin_start_icon(&mut self, windows: bool) -> bool {
+        let had_picture = self.start_button_image_path.take().is_some();
+        let previous_windows = std::mem::replace(&mut self.start_button_windows_logo, windows);
+        had_picture || previous_windows != windows
+    }
+
     /// The liquid-glass backdrop is captured only while the bar itself is drawn: Mode Clear removes it.
     pub fn uses_glass_capture(&self) -> bool {
         matches!(self.theme.as_str(), "liquid-glass" | "matte-glass") && !self.clear_mode
@@ -633,6 +778,11 @@ impl Settings {
     /// The dock's band comes off the work area: « Réserver l'espace » with a dock that stays on screen.
     pub fn reserves_space(&self) -> bool {
         self.window_overlap == "reserve" && !self.auto_hide_dock
+    }
+
+    /// Thickness of the reserved band in logical pixels. Only the outer offset moves the dock.
+    pub fn reserved_thickness(&self) -> f64 {
+        self.dock_height() + self.edge_offset() + self.window_gap
     }
 
     /// A full-width bar: the setting on a top / bottom dock (side docks stay columns).
@@ -714,7 +864,23 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_FROST_LEVEL, DEFAULT_MINIMIZED_OPACITY, MAX_CUSTOM_CSS, Settings};
+    use super::{DEFAULT_FROST_LEVEL, DEFAULT_MINIMIZED_OPACITY, MAX_CUSTOM_CSS, MAX_DOCK_OFFSET, Settings};
+
+    #[test]
+    fn built_in_start_buttons_replace_the_picture_and_reset_the_logo() {
+        let mut settings = Settings {
+            start_button_image_path: Some("frame-17.gif".into()),
+            ..Settings::default()
+        };
+        assert!(settings.use_builtin_start_icon(true));
+        assert!(settings.start_button_windows_logo);
+        assert!(settings.start_button_image_path.is_none());
+        assert!(!settings.use_builtin_start_icon(true));
+
+        assert!(settings.use_builtin_start_icon(false));
+        assert!(!settings.start_button_windows_logo);
+        assert!(!settings.use_builtin_start_icon(false));
+    }
 
     #[test]
     fn the_start_button_picture_is_only_ever_one_of_our_media_files() {
@@ -742,6 +908,25 @@ mod tests {
     }
 
     #[test]
+    fn window_gap_extends_only_the_reserved_band() {
+        let (mut s, _) = Settings::parse(r#"{"schema":9,"dockOffset":7,"size":"64"}"#);
+        assert_eq!(s.window_gap, 0.0);
+        for edge in ["bottom", "top", "left", "right"] {
+            s.position = edge.into();
+            s.window_gap = 11.0;
+            assert_eq!(s.edge_offset(), 7.0);
+            assert_eq!(s.reserved_thickness(), 82.0);
+        }
+        s.position = "bottom".into();
+        s.full_width = true;
+        assert_eq!(s.reserved_thickness(), 75.0);
+        s.adaptive_bar = true;
+        assert_eq!(s.reserved_thickness(), 75.0);
+        assert_eq!(Settings::parse(r#"{"windowGap":-2}"#).0.window_gap, 0.0);
+        assert_eq!(Settings::parse(r#"{"windowGap":90}"#).0.window_gap, MAX_DOCK_OFFSET);
+    }
+
+    #[test]
     fn dock_offset_and_overlap_are_clamped_and_reserve_needs_a_dock_that_stays() {
         let d = Settings::default();
         assert_eq!((d.dock_offset, d.window_overlap.as_str(), d.search_hotkey), (10.0, "float", false));
@@ -761,6 +946,10 @@ mod tests {
         assert_eq!(s.time_format, "24h");
         let (s, _) = Settings::parse(r#"{"schema":8,"timeFormat":"25h"}"#);
         assert_eq!((s.time_format.as_str(), d.time_format.as_str()), ("auto", "auto"));
+        assert_eq!(Settings::parse(r#"{"appVolumeStep":1}"#).0.app_volume_step, 1);
+        assert_eq!(Settings::parse(r#"{"appVolumeStep":2}"#).0.app_volume_step, 2);
+        assert_eq!(Settings::parse(r#"{"appVolumeStep":0}"#).0.app_volume_step, 5);
+        assert_eq!(Settings::parse(r#"{"appVolumeStep":99}"#).0.app_volume_step, 5);
     }
 
     #[test]
@@ -872,6 +1061,15 @@ mod tests {
     }
 
     #[test]
+    fn settings_window_pinning_is_opt_in_and_persists() {
+        let (mut settings, _) = Settings::parse("{}");
+        assert!(!settings.settings_always_on_top);
+        settings.settings_always_on_top = true;
+        let (saved, _) = Settings::parse(&serde_json::to_string(&settings).unwrap());
+        assert!(saved.settings_always_on_top);
+    }
+
+    #[test]
     fn language_round_trips_in_camel_case() {
         let mut s = Settings::default();
         s.language = "en".into();
@@ -943,5 +1141,19 @@ mod tests {
         assert_eq!(Settings::parse(r#"{"schema":11,"gpuPreference":"integrated"}"#).0.gpu_preference, "integrated");
         assert_eq!(Settings::parse(r#"{"schema":11,"gpuPreference":"discrete"}"#).0.gpu_preference, "discrete");
         assert_eq!(Settings::parse(r#"{"schema":11,"gpuPreference":"bogus"}"#).0.gpu_preference, "auto");
+    }
+
+    #[test]
+    fn tray_icon_size_validates_against_small_medium_large() {
+        assert_eq!(Settings::default().tray_icon_size, "medium");
+        assert_eq!(Settings::parse(r#"{"schema":11,"trayIconSize":"small"}"#).0.tray_icon_size, "small");
+        assert_eq!(Settings::parse(r#"{"schema":11,"trayIconSize":"medium"}"#).0.tray_icon_size, "medium");
+        assert_eq!(Settings::parse(r#"{"schema":11,"trayIconSize":"large"}"#).0.tray_icon_size, "large");
+        assert_eq!(Settings::parse(r#"{"schema":11,"trayIconSize":"20"}"#).0.tray_icon_size, "20");
+        assert_eq!(Settings::parse(r#"{"schema":11,"trayIconSize":"24.6"}"#).0.tray_icon_size, "25");
+        assert_eq!(Settings::parse(r#"{"schema":11,"trayIconSize":"99"}"#).0.tray_icon_size, "36");
+        assert_eq!(Settings::parse(r#"{"schema":11,"trayIconSize":"4"}"#).0.tray_icon_size, "14");
+        assert_eq!(Settings::parse(r#"{"schema":11,"trayIconSize":"NaN"}"#).0.tray_icon_size, "medium");
+        assert_eq!(Settings::parse(r#"{"schema":11,"trayIconSize":"huge"}"#).0.tray_icon_size, "medium");
     }
 }
