@@ -550,7 +550,6 @@ struct Bar {
     last_frame: Option<Instant>,
     /// ShowWindow done (a hidden window's swapchain only ever reports Occluded).
     shown: bool,
-    presented: bool,
     /// Hidden behind a fullscreen app on its monitor / slid away by auto-hide.
     full: bool,
     auto_hidden: bool,
@@ -861,12 +860,7 @@ impl Bar {
             self.last_scene = scene;
             self.window.pre_present_notify();
             let started = Instant::now();
-            if self.renderer.render(&glass, &frame.quads, &frame.texts, frame.over) {
-                if index == 0 && !self.presented {
-                    shell::log_first_frame(autostart::selected(&self.dock.settings));
-                }
-                self.presented = true;
-            } else if cfg!(debug_assertions) {
+            if !self.renderer.render(&glass, &frame.quads, &frame.texts, frame.over) && cfg!(debug_assertions) {
                 eprintln!("lucent-obsidian: {} frame not presented", self.label);
             }
             // LUCENT_PERF=1: a dock frame that took long enough to compete with a genie on the same device.
@@ -1552,7 +1546,6 @@ impl App {
             lum_target: 0.0,
             last_frame: None,
             shown: false,
-            presented: false,
             full: false,
             auto_hidden: false,
             peek: false,
@@ -2098,11 +2091,6 @@ impl App {
                     }
                     bar.force();
                 }
-                // Also covers an Explorer that finished before the sentinel heard TaskbarCreated.
-                if let Some(bar) = self.bars.first_mut().filter(|b| b.shown && !b.presented) {
-                    bar.force();
-                }
-                self.try_takeover(event_loop);
                 if let Some(t) = &self.taskbar {
                     t.enforce();
                 }
@@ -2987,7 +2975,7 @@ impl App {
             self.taskbar = None;
             self.taskbar = shell::TaskbarGuard::arm(&new.taskbar_mode);
             if let Some(t) = &mut self.taskbar {
-                t.apply(self.bars.first().is_some_and(|b| b.shown && b.presented));
+                t.apply();
             }
             if let Err(e) = self.sync_bars(event_loop) {
                 self.error = Some(e);
@@ -3333,11 +3321,9 @@ impl App {
 
     /// The dock is on screen: now the taskbar may go (never before: a dock that never came up must not leave a PC
     /// with neither). The docks then move down onto the space it freed.
-    fn try_takeover(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(t) = self.taskbar.as_mut() else { return };
-        if !t.apply(self.bars.first().is_some_and(|b| b.shown && b.presented)) {
-            return;
-        }
+    fn on_first_show(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(t) = self.taskbar.as_mut().filter(|t| !t.applied()) else { return };
+        t.apply();
         if let Err(e) = self.sync_bars(event_loop) {
             self.error = Some(e);
             self.quit(event_loop, concat!("main.rs:", line!()));
@@ -3501,11 +3487,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Shell(shell::Event::TaskbarRecreated) => {
                 if let Some(t) = &self.taskbar {
-                    if t.applied() {
-                        t.explorer_restarted();
-                    } else {
-                        self.try_takeover(event_loop);
-                    }
+                    t.explorer_restarted();
                 }
             }
             UserEvent::Shell(shell::Event::Foreground) => {
@@ -3826,13 +3808,11 @@ impl ApplicationHandler<UserEvent> for App {
                         self.open_settings(event_loop, Some(tab));
                     }
                     self.sync_icon_rects();
+                    // The main dock is on screen (live or not): now the taskbar may go.
                     if i == 0 {
                         self.prepare_switcher(event_loop);
+                        self.on_first_show(event_loop);
                     }
-                }
-                // A playing track can keep the dock animating indefinitely. Only the first present matters here.
-                if i == 0 {
-                    self.try_takeover(event_loop);
                 }
             }
             WindowEvent::Resized(size) => {
