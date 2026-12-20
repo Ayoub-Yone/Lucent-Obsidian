@@ -27,7 +27,7 @@ pub fn make(id: &str) -> Option<Box<dyn DockWidget>> {
 
 /// A local value that wins over the reported one until they agree or `hold` seconds passed.
 #[derive(Clone, Copy)]
-pub(super) struct Pending {
+pub(crate) struct Pending {
     pub value: f64,
     pub at: Instant,
 }
@@ -53,7 +53,7 @@ pub(crate) fn wheel_step(lines: f32, last: &mut Option<Instant>, step: f64) -> i
     if lines > 0.0 { m } else { -m }
 }
 
-fn speaker(volume: f64, muted: bool) -> char {
+pub(crate) fn speaker(volume: f64, muted: bool) -> char {
     if muted || volume <= 0.0 {
         glyph::MUTE
     } else if volume < 34.0 {
@@ -170,21 +170,37 @@ impl DockWidget for Volume {
             ui.label(cx.t("volume.noApps"), small, 400, r[0] + 4.0, r[2] - 8.0, y + 10.0, Align::Start, muted_c);
             y += 22.0;
         }
-        let list_top = y;
-        let row_h = 44.0;
-        let max_h = (r[3] - (y - r[1])).clamp(row_h, 420.0 - (y - r[1]).min(300.0));
-        let view = (apps.len() as f32 * row_h).min(max_h);
-        let mut sends = Vec::new();
-        ui.scroll(2, [r[0], list_top, r[2], view], apps.len() as f32 * row_h, |ui, off| {
+        let max_h = (r[3] - (y - r[1])).clamp(APP_ROW, 420.0 - (y - r[1]).min(300.0));
+        let view = app_rows(ui, [r[0], y, r[2], max_h], apps, &mut self.apps, 2);
+        y + view - r[1]
+    }
+
+    fn needs(&self, open: bool) -> Vec<Need> {
+        if open { vec![Need::Audio, Need::Mixer] } else { vec![Need::Audio] }
+    }
+}
+
+/// One app's row in a mixer list, CSS px.
+pub(crate) const APP_ROW: f32 = 44.0;
+
+/// Every app's own volume (`mixer`) in `r` (its height: the most the list takes), scrolled past that (`scroll` id `n`):
+/// icon, name, percent, mute and slider. `levels` holds the levels asked and not reported yet. Returns the height used.
+pub(crate) fn app_rows(ui: &mut Ui, r: [f32; 4], apps: &[Value], levels: &mut HashMap<u32, Pending>, n: u64) -> f32 {
+    let cx = ui.cx;
+    let (text_c, muted_c, accent, small) = (cx.theme.text, cx.theme.muted, cx.theme.accent, cx.size.small);
+    let (list_top, row_h) = (r[1], APP_ROW);
+    let view = (apps.len() as f32 * row_h).min(r[3]);
+    let mut sends = Vec::new();
+    ui.scroll(n, [r[0], list_top, r[2], view], apps.len() as f32 * row_h, |ui, off| {
             for (k, a) in apps.iter().enumerate() {
                 let ry = list_top + k as f32 * row_h - off;
                 let pid = num(a, "pid").unwrap_or(0.0) as u32;
                 let app_muted = flag(a, "muted");
-                let mut p = self.apps.get(&pid).copied();
+                let mut p = levels.get(&pid).copied();
                 let lvl = resolve(&mut p, num(a, "volume"), 1.5).unwrap_or(0.0);
                 match p {
-                    Some(p) => self.apps.insert(pid, p),
-                    None => self.apps.remove(&pid),
+                    Some(p) => levels.insert(pid, p),
+                    None => levels.remove(&pid),
                 };
                 let shown = if app_muted { 0.0 } else { lvl };
                 let ix = ui.at(r, 4.0, 28.0);
@@ -209,20 +225,15 @@ impl DockWidget for Volume {
                 let sw = inner[2] - 38.0;
                 if let Some(v) = ui.slider(100 + pid as u64, [ui.at(inner, 30.0, sw), by - 2.0, sw, 4.0], shown as f32 / 100.0, accent, cx.rtl, 0.02) {
                     let v = (v * 100.0).round() as f64;
-                    self.apps.insert(pid, Pending { value: v, at: Instant::now() });
+                    levels.insert(pid, Pending { value: v, at: Instant::now() });
                     sends.push(Act::AppVolume(pid, v as u32));
                 }
             }
-        });
-        for a in sends {
-            ui.act(a);
-        }
-        y + view - r[1]
+    });
+    for a in sends {
+        ui.act(a);
     }
-
-    fn needs(&self, open: bool) -> Vec<Need> {
-        if open { vec![Need::Audio, Need::Mixer] } else { vec![Need::Audio] }
-    }
+    view
 }
 
 /// One device section of the flyout from `y`: its caps title, then `rows` in 24 px lines, at most 3 on show and the

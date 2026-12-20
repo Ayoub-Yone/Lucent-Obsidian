@@ -1292,6 +1292,8 @@ struct App {
     /// Settings while it is open; when its last change is written to lucent.db (a slider drag is one write).
     settings_panel: Option<settings::SettingsPanel>,
     settings_save: Option<Instant>,
+    /// Next look at the day / night theme and Windows' accent (`follow_look_now`).
+    look_due: Option<Instant>,
     /// True while Settings › Widgets is live-previewing the real Hidden Icons flyout on the dock.
     tray_preview: bool,
     /// The Setup Wizard while it is open.
@@ -3541,10 +3543,34 @@ impl App {
 
     /// New settings from Settings (`save`: written shortly, a slider drag is one write) or from a widget (saved
     /// already): every dock, panel and service follows at once, nothing restarts.
+    /// `new` with the theme of this part of the day and Windows' accent, when those follow (a `--theme` override wins).
+    fn synced_look(&self, mut new: Settings) -> Settings {
+        let night = if self.options.theme.is_some() { None } else { lucent_core::appearance::night_now(&new) };
+        lucent_core::appearance::sync_day_night(&self.settings, &mut new, night);
+        let accent = new.accent_windows.then(lucent_core::win32::color_mode::accent).flatten();
+        lucent_core::appearance::sync_accent(&self.settings, &mut new, accent);
+        new
+    }
+
+    /// Day turned to night, or Windows' mode or accent changed: the look follows (never in front of a game: the theme
+    /// can restart the glass capture). Not an undo step.
+    fn follow_look_now(&mut self, event_loop: &ActiveEventLoop) {
+        if self.gaming.is_some() || (self.settings.auto_theme == "off" && !self.settings.accent_windows) {
+            return;
+        }
+        let s = self.synced_look(self.settings.clone());
+        if s.theme != self.settings.theme || s.accent != self.settings.accent {
+            self.all_looks_follow(&s);
+            self.apply_settings(event_loop, s, false);
+            self.settings_save = Some(Instant::now() + Duration::from_millis(250));
+        }
+    }
+
     fn apply_settings(&mut self, event_loop: &ActiveEventLoop, new: Settings, save: bool) {
         if save {
             self.remember();
         }
+        let new = self.synced_look(new);
         let old = std::mem::replace(&mut self.settings, new.clone());
         if new.app_order != old.app_order {
             self.sync_tray_entries();
@@ -5068,6 +5094,11 @@ impl ApplicationHandler<UserEvent> for App {
         if self.settings_save.is_some_and(|d| now >= d) {
             self.save_settings();
         }
+        if self.look_due.is_some_and(|d| now >= d) {
+            // shortcut: polled every 30 s (two registry values, or the sun's position) instead of WM_SETTINGCHANGE; a change shows within 30 s.
+            self.look_due = Some(now + Duration::from_secs(30));
+            self.follow_look_now(event_loop);
+        }
         if self.calendar_due.is_some_and(|d| now >= d) {
             self.calendar_due = None;
             self.calendar_alerts(event_loop, None);
@@ -5098,7 +5129,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
         }
         let save = self.island.as_ref().and_then(|is| is.save_at);
-        let next = self.bars.iter().filter_map(|b| b.wake_at).chain(self.media_due).chain(self.anims.values().map(|a| a.2)).chain(self.floaters.iter().filter_map(|f| f.due)).chain(self.pinned.iter().flat_map(|p| [p.wake, p.save_at]).flatten()).chain(self.island_wake).chain(save).chain(self.toast_due).chain(self.prayer_due).chain(self.calendar_due).chain(self.picker.as_ref().and_then(|p| p.wake)).chain(self.settings_panel.as_ref().and_then(|p| p.wake)).chain(self.settings_save).chain(self.switcher.as_ref().and_then(|s| s.due)).min();
+        let next = self.bars.iter().filter_map(|b| b.wake_at).chain(self.media_due).chain(self.anims.values().map(|a| a.2)).chain(self.floaters.iter().filter_map(|f| f.due)).chain(self.pinned.iter().flat_map(|p| [p.wake, p.save_at]).flatten()).chain(self.island_wake).chain(save).chain(self.toast_due).chain(self.prayer_due).chain(self.calendar_due).chain(self.picker.as_ref().and_then(|p| p.wake)).chain(self.settings_panel.as_ref().and_then(|p| p.wake)).chain(self.settings_save).chain(self.look_due.filter(|_| self.settings.auto_theme != "off" || self.settings.accent_windows)).chain(self.switcher.as_ref().and_then(|s| s.due)).min();
         let next = next.into_iter().chain(self.ambiance.due()).chain(self.ambient_cover_due).min();
         event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
@@ -5466,6 +5497,7 @@ fn main() {
         picker: None,
         settings_panel: None,
         settings_save: None,
+        look_due: Some(Instant::now() + Duration::from_secs(2)),
         tray_preview: false,
         wizard: None,
         automations,

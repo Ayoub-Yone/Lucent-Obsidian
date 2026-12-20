@@ -4,6 +4,7 @@
 //! the UI thread); transport and the seek bar keep left-to-right order in Arabic too. The wheel over the tile sets
 //! the playing app's own mixer volume. The tile redraws on its own only while a seek bar is shown and playing.
 
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::time::Instant;
@@ -12,7 +13,7 @@ use lucent_core::win32::media_smtc::MediaCommand;
 use lucent_render::Quad;
 use serde_json::{Value, json};
 
-use super::audio::{Pending, resolve, wheel_step};
+use super::audio::{APP_ROW, Pending, resolve, wheel_step};
 use super::data::{flag, num, text};
 use super::format;
 use super::ui::{Ui, glyph};
@@ -88,6 +89,9 @@ pub(crate) struct Media {
     badge_until: Option<Instant>,
     /// The track lyrics were last asked for (`lyrics_key`).
     asked: String,
+    /// The large player shows every app's own volume instead (its speaker button), and the levels asked there.
+    mixer: bool,
+    levels: HashMap<u32, Pending>,
 }
 
 impl Media {
@@ -136,18 +140,18 @@ impl Media {
     }
 
     /// Wheel over the tile: the source app's own mixer volume, with a short « Spotify 45% » badge.
-    /// The wheel over `r` sets the playing app's own volume (its mixer session).
-    pub(crate) fn wheel(&mut self, ui: &mut Ui, r: [f32; 4], m: &Value) {
+    /// The wheel over `r` sets the playing app's own volume (its mixer session). True: it took a notch.
+    pub(crate) fn wheel(&mut self, ui: &mut Ui, r: [f32; 4], m: &Value) -> bool {
         let lines = ui.wheel(r);
         if lines == 0.0 || !flag(m, "available") {
-            return;
+            return false;
         }
         let key = exe_key(text(m, "sourceApp"));
         let mixer = ui.cx.data.get("mixer");
         let Some(app) = mixer.as_array().into_iter().flatten().find(|a| !flag(a, "isSystem") && same_app(&key, &exe_key(text(a, "exe")))) else {
             // Not read yet (or the player is not in the mixer): ask, the next notch finds it.
             ui.act(Act::Poke(Need::Mixer));
-            return;
+            return true;
         };
         let pid = num(app, "pid").unwrap_or(0.0) as u32;
         let real = num(app, "volume");
@@ -157,6 +161,33 @@ impl Media {
         self.app_volume = Some((pid, Pending { value: v, at: Instant::now() }));
         self.badge_until = Some(Instant::now() + std::time::Duration::from_millis(1200));
         ui.act(Act::AppVolume(pid, v as u32));
+        true
+    }
+
+    /// The level the wheel just asked for, while its badge shows.
+    pub(crate) fn level(&self) -> Option<f64> {
+        self.badge_until.filter(|u| Instant::now() < *u).and(self.app_volume.map(|(_, p)| p.value))
+    }
+
+    /// Every app's own volume in the large player's place; its speaker, lit, goes back to the player.
+    fn mixer_view(&mut self, ui: &mut Ui, r: [f32; 4]) {
+        let cx = ui.cx;
+        let pad = 14.0;
+        let hy = r[1] + pad + 8.0;
+        let w = r[2] - 2.0 * pad - 34.0;
+        ui.label(&cx.t("volume.apps").to_uppercase(), cx.size.small - 1.0, 600, ui.at(r, pad, w), w, hy, Align::Start, cx.theme.faint);
+        if ui.icon_button([ui.at(r, r[2] - pad - 30.0, 30.0), hy - 15.0, 30.0, 30.0], glyph::VOLUME[3], 14.0, cx.theme.text, Some(cx.theme.card_hover)) {
+            self.mixer = false;
+        }
+        let apps = cx.data.get("mixer");
+        let apps = apps.as_array().map_or(&[][..], Vec::as_slice);
+        let top = hy + 18.0;
+        if apps.is_empty() {
+            ui.label(cx.t("volume.noApps"), cx.size.small, 400, ui.at(r, pad, r[2] - 2.0 * pad), r[2] - 2.0 * pad, top + 12.0, Align::Start, cx.theme.muted);
+        }
+        // Whole rows only, the rest scrolls.
+        let rows = ((r[1] + r[3] - top - 4.0) / APP_ROW).floor().max(1.0) * APP_ROW;
+        super::audio::app_rows(ui, [r[0] + pad - 4.0, top, r[2] - 2.0 * pad + 8.0, rows], apps, &mut self.levels, 3);
     }
 
     /// The floating player: right after a wheel notch, the volume fills the card's background from the reading
@@ -263,6 +294,10 @@ impl DockWidget for Media {
     }
 
     fn expanded(&mut self, ui: &mut Ui, r: [f32; 4]) -> bool {
+        if self.mixer {
+            self.mixer_view(ui, r);
+            return true;
+        }
         let cx = ui.cx;
         let m = cx.data.get("media:state");
         let (text_c, muted) = (cx.theme.text, cx.theme.muted);
@@ -313,6 +348,12 @@ impl DockWidget for Media {
         }
         if ui.icon_button([mid + 34.0, ty - 16.0, 32.0, 32.0], glyph::NEXT, 15.0, ink, None) {
             ui.act(Act::Media(MediaCommand::Next));
+            hit = true;
+        }
+        // The speaker at the reading end: every app's own volume, in this card.
+        if ui.icon_button([ui.at(r, r[2] - pad - 30.0, 30.0), ty - 15.0, 30.0, 30.0], glyph::VOLUME[3], 14.0, muted, None) {
+            self.mixer = true;
+            ui.act(Act::Poke(Need::Mixer));
             hit = true;
         }
         self.wheel(ui, r, m);
@@ -554,7 +595,25 @@ impl DockWidget for Media {
         if ui.icon_button([mid + 22.0 + 16.0, cyt - 18.0, 36.0, 36.0], glyph::NEXT, 16.0, if cn { ink } else { faint }, None) && cn {
             ui.act(Act::Media(MediaCommand::Next));
         }
+        // The speaker at the reading end: every app's own volume, under the player.
+        let lit = self.mixer;
+        if ui.icon_button([ui.at(r, r[2] - 30.0, 30.0), cyt - 15.0, 30.0, 30.0], glyph::VOLUME[3], 14.0, if lit { text_c } else { muted_c }, lit.then_some(hover)) {
+            self.mixer = !lit;
+            ui.act(Act::Poke(Need::Mixer));
+        }
         y += 44.0;
+        if self.mixer {
+            let apps = cx.data.get("mixer");
+            let apps = apps.as_array().map_or(&[][..], Vec::as_slice);
+            y += 8.0;
+            ui.label(&cx.t("volume.apps").to_uppercase(), small - 1.0, 600, r[0], r[2], y + 6.0, Align::Start, cx.theme.faint);
+            y += 18.0;
+            if apps.is_empty() {
+                ui.label(cx.t("volume.noApps"), small, 400, r[0], r[2], y + 10.0, Align::Start, muted_c);
+                y += 22.0;
+            }
+            y += super::audio::app_rows(ui, [r[0] - 4.0, y, r[2] + 8.0, 4.0 * APP_ROW], apps, &mut self.levels, 3);
+        }
         if flag(m, "isLiner") {
             y += 12.0;
             let b = [r[0], y, r[2], 32.0];
@@ -569,7 +628,7 @@ impl DockWidget for Media {
     }
 
     fn needs(&self, _open: bool) -> Vec<Need> {
-        vec![Need::Media]
+        if self.mixer { vec![Need::Media, Need::Mixer] } else { vec![Need::Media] }
     }
 
     fn tick(&self, cx: &Cx, open: bool) -> Option<f32> {
@@ -857,6 +916,46 @@ mod tests {
         input.pointer_up(crate::dock::Button::Left, (130.0, 52.0));
         assert!((shown(&mut input) - 130_000).abs() < 50);
         assert!((shown(&mut input) - 130_000).abs() < 50, "and it stays there until the player answers");
+    }
+
+    #[test]
+    fn the_speaker_swaps_the_large_player_for_every_apps_volume() {
+        use crate::widgets::ui::{Input, pointer::with_data};
+        let mut data = crate::widgets::Data::default();
+        data.apply("media:state", json!({ "available": true, "status": "Playing", "title": "Song", "sourceApp": "Spotify.exe" }));
+        data.apply("mixer", json!([{ "pid": 7, "name": "Spotify", "exe": "Spotify.exe", "volume": 40.0, "muted": false }]));
+        let (mut media, mut input, mut acts) = (Media::default(), Input::default(), Vec::new());
+        let r = [0.0, 0.0, 340.0, 150.0];
+        let mut click = |media: &mut Media, at: (f32, f32), acts: &mut Vec<Act>| {
+            input.pointer_down(crate::dock::Button::Left, at);
+            with_data(&mut input, lucent_core::i18n::Lang::En, &data, acts, |ui| media.expanded(ui, r));
+            input.pointer_up(crate::dock::Button::Left, at);
+            with_data(&mut input, lucent_core::i18n::Lang::En, &data, acts, |ui| media.expanded(ui, r));
+        };
+        // The speaker sits at the reading end of the transport row.
+        click(&mut media, (311.0, 124.0), &mut acts);
+        assert!(media.mixer && acts.contains(&Act::Poke(Need::Mixer)) && media.needs(false).contains(&Need::Mixer));
+        // The lit speaker at the top goes back to the player.
+        click(&mut media, (311.0, 22.0), &mut acts);
+        assert!(!media.mixer && !media.needs(false).contains(&Need::Mixer));
+    }
+
+    #[test]
+    fn the_wheel_turns_the_playing_apps_own_volume() {
+        use crate::widgets::ui::{Input, pointer::with_data};
+        let mut data = crate::widgets::Data::default();
+        let m = json!({ "available": true, "status": "Playing", "title": "Song", "sourceApp": "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify" });
+        data.apply("mixer", json!([{ "pid": 3, "exe": "chrome.exe", "volume": 90.0 }, { "pid": 7, "exe": "Spotify.exe", "volume": 40.0 }]));
+        let (mut media, mut input, mut acts) = (Media::default(), Input::default(), Vec::new());
+        let pill = [100.0, 0.0, 230.0, 32.0];
+        input.cursor = (200.0, 16.0);
+        input.wheel = 1.0;
+        assert!(with_data(&mut input, lucent_core::i18n::Lang::En, &data, &mut acts, |ui| media.wheel(ui, pill, &m)));
+        assert_eq!(acts, vec![Act::AppVolume(7, 42)], "Spotify's own session, one 2 % notch");
+        assert_eq!(media.level(), Some(42.0));
+        input.cursor = (50.0, 16.0);
+        input.wheel = 1.0;
+        assert!(!with_data(&mut input, lucent_core::i18n::Lang::En, &data, &mut acts, |ui| media.wheel(ui, pill, &m)), "off the pill");
     }
 
     #[test]

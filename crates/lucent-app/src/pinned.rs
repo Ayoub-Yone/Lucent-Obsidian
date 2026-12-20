@@ -49,7 +49,7 @@ pub struct Saved {
 }
 
 /// The widgets the desktop menu offers, in its order.
-pub const DESK: &[&str] = &["weather", "calendar", "clock", "media", "media-frame", "prayer", "todos", "notes"];
+pub const DESK: &[&str] = &["weather", "calendar", "clock", "media", "media-frame", "prayer", "todos", "notes", "ai-chat"];
 /// Inner margin of a desktop card around the flyout view, CSS px.
 const DESK_PAD: f32 = 14.0;
 /// The photo card (the Image widget's picture), CSS px.
@@ -269,6 +269,10 @@ pub struct Pinned {
     lyric_on: String,
     lyric_prev: String,
     lyric_at: Option<Instant>,
+    /// The wheel on the pill or the open notch's header: the playing app's own volume (the media tile's wheel). `quiet`:
+    /// it turned, so the notch stays a pill until the cursor leaves or clicks.
+    vol: widgets::media::Media,
+    quiet: bool,
 }
 
 /// The notch's battery chip (glyph + percent), CSS px wide.
@@ -355,7 +359,7 @@ impl Pinned {
         }
         let pages = saved.pages.iter().filter_map(|it| Some((it.clone(), widgets::make(&it.widget)?))).collect();
         let pc_battery = lucent_core::win32::power::has_battery();
-        let mut p = Pinned { panel, item: saved.item.clone(), widget, press: None, save_at: None, wake: None, cover: None, big: false, notch: false, desk: saved.desk, hover: false, clicked: false, grow: 0.0, step_at: Instant::now(), rest: (0.0, 0.0), pages, pc_battery, locked: saved.locked, padlock: None, tab: 0, shelf: widgets::make("shelf").expect("the shelf widget exists"), slots: Vec::new(), tile: (0.0, 0.0), slot_ws: Vec::new(), slot_h: SLOT_H, drag_page: None, keys_page: None, typing: false, keys: [0.0; 4], lyrics_asked: String::new(), sings: false, lyric_on: String::new(), lyric_prev: String::new(), lyric_at: None };
+        let mut p = Pinned { panel, item: saved.item.clone(), widget, press: None, save_at: None, wake: None, cover: None, big: false, notch: false, desk: saved.desk, hover: false, clicked: false, grow: 0.0, step_at: Instant::now(), rest: (0.0, 0.0), pages, pc_battery, locked: saved.locked, padlock: None, tab: 0, shelf: widgets::make("shelf").expect("the shelf widget exists"), slots: Vec::new(), tile: (0.0, 0.0), slot_ws: Vec::new(), slot_h: SLOT_H, drag_page: None, keys_page: None, typing: false, keys: [0.0; 4], lyrics_asked: String::new(), sings: false, lyric_on: String::new(), lyric_prev: String::new(), lyric_at: None, vol: Default::default(), quiet: false };
         if saved.desk {
             p.save_at = Some(Instant::now() + Duration::from_millis(80));
         }
@@ -566,14 +570,15 @@ impl Pinned {
     }
 
     pub fn event(&mut self, event: &WindowEvent) -> Out {
-        // Locked, a left click on the padlock or a music button is all there is: no page taken off, no notch carried away.
+        // Locked, a left click on the padlock or a music button is all there is, and the wheel there (the music's volume): no
+        // page taken off, no notch carried away.
         if self.notch && self.locked && matches!(event, WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } | WindowEvent::CursorMoved { .. } | WindowEvent::CursorLeft { .. }) {
             // The move that brought the cursor here may have gone through the window: a click reads where it really is.
             if let (WindowEvent::MouseInput { .. }, Some(p), Some(r)) = (event, crate::overlay::cursor(), crate::overlay::actual_rect(self.panel.hwnd)) {
                 let s = self.panel.scale as f32;
                 self.panel.input.cursor = ((p.0 - r.left) as f32 / s, (p.1 - r.top) as f32 / s);
             }
-            if !matches!(event, WindowEvent::MouseInput { button: MouseButton::Right, .. } | WindowEvent::MouseWheel { .. }) && self.panel.window_event(event, None) {
+            if !matches!(event, WindowEvent::MouseInput { button: MouseButton::Right, .. }) && self.panel.window_event(event, None) {
                 self.panel.redraw();
             }
             return Out::None;
@@ -603,6 +608,7 @@ impl Pinned {
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
                 self.press = (*state == ElementState::Pressed).then_some(self.panel.input.cursor);
                 if let Some(c) = self.press {
+                    self.quiet = false;
                     self.clicked |= !crate::widgets::ui::inside(self.keys, c);
                     let in_page = |s: &[f32; 4]| crate::widgets::ui::inside(*s, c);
                     self.keys_page = if self.desk { Some(0) } else { self.slots.iter().position(in_page).filter(|_| self.notch) };
@@ -651,7 +657,7 @@ impl Pinned {
                 self.panel.redraw();
                 return Out::None;
             }
-            WindowEvent::CursorLeft { .. } => (self.hover, self.clicked) = (false, false),
+            WindowEvent::CursorLeft { .. } => (self.hover, self.clicked, self.quiet) = (false, false, false),
             WindowEvent::Focused(false) => {
                 self.keys_page = None;
                 self.panel.input.keys.clear();
@@ -755,7 +761,7 @@ impl Pinned {
         let dt = now.duration_since(self.step_at).as_secs_f32().min(0.05);
         self.step_at = now;
         let on_keys = self.grow == 0.0 && crate::widgets::ui::inside(self.keys, self.panel.input.cursor);
-        let target = if self.drag_page.is_some() || self.typing || (notch_opens(self.hover, self.clicked, self.over_game()) && !self.locked && !on_keys) { 1.0 } else { 0.0 };
+        let target = if self.drag_page.is_some() || self.typing || (notch_opens(self.hover, self.clicked, self.over_game()) && !self.locked && !on_keys && !self.quiet) { 1.0 } else { 0.0 };
         let opening = self.grow == 0.0 && target == 1.0;
         self.grow = if crate::motion::reduced() { target } else { self.grow + (target - self.grow) * (1.0 - (-dt * 18.0).exp()) };
         if (self.grow - target).abs() < 0.01 {
@@ -815,7 +821,8 @@ impl Pinned {
         let tile_h = crate::widgets::tile_height(style.size);
         let span = self.item.span;
         let spans: Vec<crate::widgets::Span> = std::iter::once(span).chain(self.pages.iter().map(|p| p.0.span)).collect();
-        let (widget, pages, shelf) = (&mut self.widget, &mut self.pages, &mut self.shelf);
+        let (widget, pages, shelf, vol) = (&mut self.widget, &mut self.pages, &mut self.shelf, &mut self.vol);
+        let mut scrolled = false;
         let mut slots: Vec<[f32; 4]> = Vec::new();
         let mut keys = [0.0; 4];
         let mut skips = [[0.0; 4]; 3];
@@ -826,6 +833,9 @@ impl Pinned {
             // The top TUCK px are above the screen.
             let r = [r[0], r[1] + TUCK, r[2], r[3] - TUCK];
             let cx = ui.cx;
+            // The wheel on the pill, or on the open notch's header (its pages keep theirs), turns the music.
+            let band = if g < 0.85 { r } else { [r[0], r[1], r[2], HEAD_H] };
+            scrolled = has_media && vol.wheel(ui, band, m);
             slot_ws = std::iter::once(&**widget).chain(pages.iter().map(|p| &*p.1)).enumerate().map(|(i, w)| slot_w(&names[i], w, cx)).collect();
             // The bar's ink: white on dark bars, near black on Frost White.
             let white = cx.theme.text;
@@ -877,7 +887,20 @@ impl Pinned {
                 let lyric_end = end - if charge.is_some() { BATT_W } else { 0.0 } - if unread > 0 { 34.0 } else { 0.0 } - 8.0;
                 // The padlock takes the sung line's place under the cursor.
                 let padlock = locked && (over != AWAY || line.is_none());
-                if let Some((l, t, p, next)) = line.as_ref().filter(|_| !padlock) {
+                if let Some(v) = vol.level().filter(|_| !padlock) {
+                    // Just turned: the music's level in the line's place, its speaker, a bar and the percent.
+                    let x = if playing { 100.0 } else { 84.0 };
+                    let w = (lyric_end - x).max(60.0);
+                    let x0 = ui.at(r, x, w);
+                    let pct = format!("{}%", v.round());
+                    let pw = 34.0;
+                    ui.glyph(crate::widgets::audio::speaker(v, false), 12.0, x0 + 7.0, cy, white);
+                    let bar = [x0 + 20.0, cy - 2.0, w - 20.0 - pw - 4.0, 4.0];
+                    ui.quad(Quad::new(bar[0], bar[1], bar[2], bar[3], tint(0.18)).radius(2.0));
+                    ui.quad(Quad::new(bar[0], bar[1], bar[2] * (v as f32 / 100.0).clamp(0.0, 1.0), bar[3], cx.theme.accent).radius(2.0));
+                    ui.label_ltr(&pct, 11.0, 600, x0 + w - pw, pw, cy, Align::End, white);
+                    ui.wake_in(0.1);
+                } else if let Some((l, t, p, next)) = line.as_ref().filter(|_| !padlock) {
                     // The sung line, lit as it is sung; too long, it slides across its time (the media tile's way).
                     let x = if playing { 100.0 } else { 84.0 };
                     let w = (lyric_end - x).max(20.0);
@@ -999,6 +1022,7 @@ impl Pinned {
         });
         self.slots = slots;
         self.keys = keys;
+        self.quiet |= scrolled;
         if let Some(l) = &self.padlock {
             let (r, s) = (self.panel.card_rect(), self.panel.scale as f32);
             let (top, h) = (r[1] + TUCK, r[3] - TUCK);

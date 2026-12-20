@@ -16,6 +16,19 @@ pub fn dark() -> Option<bool> {
     r.is_ok().then_some(v == 0)
 }
 
+/// Windows' accent colour as `#RRGGBB` (`DWM\AccentColor`, which also follows « pick from my background »).
+pub fn accent() -> Option<String> {
+    let mut v = 0u32;
+    let mut size = 4u32;
+    let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, w!(r"Software\Microsoft\Windows\DWM"), w!("AccentColor"), RRF_RT_REG_DWORD, None, Some(&mut v as *mut u32 as *mut _), Some(&mut size)) };
+    r.is_ok().then(|| abgr_hex(v))
+}
+
+/// The registry's 0xAABBGGRR as `#RRGGBB`. Pure.
+fn abgr_hex(v: u32) -> String {
+    format!("#{:02X}{:02X}{:02X}", v & 0xFF, (v >> 8) & 0xFF, (v >> 16) & 0xFF)
+}
+
 /// Apps and the system (taskbar, Start) dark or light, like Settings' « Choose your mode ».
 pub fn set_dark(on: bool) -> Result<(), String> {
     let light: u32 = u32::from(!on);
@@ -30,4 +43,13 @@ pub fn set_dark(on: bool) -> Result<(), String> {
         let _ = SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, WPARAM(0), LPARAM(topic.as_ptr() as isize), SMTO_ABORTIFHUNG, 200, None);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn accent_is_read_as_abgr() {
+        // Windows' default blue is stored as 0xFFD77800.
+        assert_eq!(super::abgr_hex(0xFFD7_7800), "#0078D7");
+    }
 }

@@ -71,6 +71,8 @@ pub enum Tab {
     Widgets,
     Modules,
     Calendar,
+    /// Every AI of the chat widget in one place: sign-ins, free keys, local models (Ollama).
+    AiChat,
     Accounts,
     Integrations,
     Automations,
@@ -83,13 +85,13 @@ const NAV: [(&str, &[Tab]); 5] = [
     ("settings.group.general", &[Tab::General]),
     ("settings.group.appearance", &[Tab::Appearance, Tab::Music, Tab::Gaming]),
     ("settings.group.widgets", &[Tab::Widgets, Tab::Modules, Tab::Calendar]),
-    ("settings.group.integrations", &[Tab::Accounts, Tab::Integrations]),
+    ("settings.group.integrations", &[Tab::AiChat, Tab::Accounts, Tab::Integrations]),
     ("settings.group.system", &[Tab::Automations, Tab::Advanced, Tab::About]),
 ];
 
 /// The tab's icon (`assets/settings/<tab>.png`, cut from the user's render by scripts/gen_settings_icons.py), by
 /// its icon-array key.
-const NAV_ICONS: [(Tab, &str, &[u8]); 12] = [
+const NAV_ICONS: [(Tab, &str, &[u8]); 13] = [
     (Tab::General, "settings:general", include_bytes!("../assets/settings/general.png")),
     (Tab::Appearance, "settings:appearance", include_bytes!("../assets/settings/appearance.png")),
     (Tab::Music, "settings:music", include_bytes!("../assets/settings/music.png")),
@@ -97,6 +99,7 @@ const NAV_ICONS: [(Tab, &str, &[u8]); 12] = [
     (Tab::Widgets, "settings:widgets", include_bytes!("../assets/settings/widgets.png")),
     (Tab::Modules, "settings:modules", include_bytes!("../assets/settings/modules.png")),
     (Tab::Calendar, "settings:calendar", include_bytes!("../assets/settings/calendar.png")),
+    (Tab::AiChat, "settings:ai-chat", include_bytes!("../assets/settings/ai-chat.png")),
     (Tab::Accounts, "settings:accounts", include_bytes!("../assets/settings/accounts.png")),
     (Tab::Integrations, "settings:integrations", include_bytes!("../assets/settings/integrations.png")),
     (Tab::Automations, "settings:automations", include_bytes!("../assets/settings/automations.png")),
@@ -126,6 +129,7 @@ fn nav_tint(tab: Tab) -> [f32; 4] {
         Tab::Widgets => (0x0A, 0x84, 0xFF),
         Tab::Modules => (0xAF, 0x52, 0xDE),
         Tab::Calendar => (0xFF, 0x45, 0x3A),
+        Tab::AiChat => (0x1E, 0x9B, 0xD7),
         Tab::Accounts => (0xFF, 0x9F, 0x0A),
         Tab::Integrations => (0x30, 0xB0, 0x50),
         Tab::Automations => (0xFF, 0x6B, 0x22),
@@ -146,6 +150,7 @@ impl Tab {
             "widgets" => Tab::Widgets,
             "modules" => Tab::Modules,
             "calendar" => Tab::Calendar,
+            "ai-chat" | "chat" => Tab::AiChat,
             "accounts" => Tab::Accounts,
             "integrations" => Tab::Integrations,
             "automations" => Tab::Automations,
@@ -166,6 +171,7 @@ pub fn tab_label(lang: Lang, tab: Tab) -> &'static str {
         Tab::Widgets => "settings.tab.widgets",
         Tab::Modules => "settings.tab.modules",
         Tab::Calendar => "settings.tab.calendar",
+        Tab::AiChat => "settings.tab.aiChat",
         Tab::Accounts => "settings.tab.accounts",
         Tab::Integrations => "settings.tab.integrations",
         Tab::Automations => "settings.tab.automations",
@@ -336,6 +342,10 @@ enum Custom {
     Screens,
     /// Continuous pixel slider for Hidden Icons size (opens the live flyout on the dock).
     TraySize,
+    /// Settings › AI Chat: each AI of the chat, its state and its one action.
+    AiAccounts,
+    /// Settings › AI Chat: Ollama and its models.
+    LocalAi,
 }
 
 #[derive(Clone, Copy)]
@@ -413,6 +423,7 @@ pub fn setup_row(provider: &str) -> Option<usize> {
         "github" => ("github_token", ""),
         "calendar" => ("ics_urls", ""),
         "antigravity" => ("", "Antigravity"),
+        "ai-chat" => ("", "aichat.cloud"),
         "tiktok" => ("", "settings.tiktokHandle"),
         "leetcode" => ("", "settings.leetcodeUser"),
         "api_counter" => ("", "settings.endpointUrl"),
@@ -435,6 +446,107 @@ pub fn setup_row(provider: &str) -> Option<usize> {
         return t.rows.iter().position(|r| r.sec == sec);
     }
     None
+}
+
+/// Settings › AI Chat: the pages where Gemini and OpenRouter hand out free keys.
+pub(crate) const GEMINI_KEY_URL: &str = "https://aistudio.google.com/apikey";
+pub(crate) const OPENROUTER_KEY_URL: &str = "https://openrouter.ai/keys";
+/// One AI's line in Settings › AI Chat.
+const AI_ROW: f32 = 46.0;
+/// The line above them that says where the order comes from.
+const AI_NOTE: f32 = 26.0;
+
+/// The lines of the local-models block, from the `local-ai` status. Pure.
+#[derive(Clone, Debug, PartialEq)]
+enum LocalItem {
+    Status,
+    Job,
+    /// What the scan found on this PC, and how to read the colours.
+    Pc,
+    Head(&'static str),
+    Model(String, u64),
+    Suggest(usize),
+    Custom,
+}
+
+impl LocalItem {
+    fn h(&self) -> f32 {
+        match self {
+            LocalItem::Status => 40.0,
+            LocalItem::Job => 38.0,
+            LocalItem::Pc => 46.0,
+            LocalItem::Head(_) => 30.0,
+            LocalItem::Model(..) | LocalItem::Suggest(_) => 42.0,
+            LocalItem::Custom => FIELD_H + 12.0,
+        }
+    }
+}
+
+fn local_items(v: &serde_json::Value) -> Vec<LocalItem> {
+    use lucent_core::providers::local_ai::SUGGESTED;
+    let mut out = vec![LocalItem::Status];
+    let job = &v["job"];
+    if job["running"].as_bool() == Some(true) || job["error"].is_string() {
+        out.push(LocalItem::Job);
+    }
+    if v["pc"].is_object() {
+        out.push(LocalItem::Pc);
+    }
+    // Before Ollama runs the suggestions still show, coloured: what this PC can run is worth knowing before installing.
+    let running = v["running"].as_bool() == Some(true);
+    if !running && !v["pc"].is_object() {
+        return out;
+    }
+    let models: Vec<(String, u64)> = v["models"].as_array().into_iter().flatten().filter_map(|m| Some((m["name"].as_str()?.to_string(), m["size"].as_u64().unwrap_or(0)))).collect();
+    if !models.is_empty() {
+        out.push(LocalItem::Head("local.installed"));
+        out.extend(models.iter().map(|(n, s)| LocalItem::Model(n.clone(), *s)));
+    }
+    out.push(LocalItem::Head(if running { "local.suggested" } else { "local.canRun" }));
+    // `gemma3:1b` is listed by Ollama as `gemma3:1b`; a bare name means `:latest`.
+    out.extend((0..SUGGESTED.len()).filter(|&i| !models.iter().any(|(n, _)| n == SUGGESTED[i].0)).map(LocalItem::Suggest));
+    if running {
+        out.push(LocalItem::Custom);
+    }
+    out
+}
+
+/// A model's verdict on this PC, from the `speed` of `local-ai`: text and colour.
+fn verdict(lang: Lang, v: &serde_json::Value, name: &str) -> Option<(String, Rgba)> {
+    use crate::widgets::ui::{AMBER, GREEN, RED};
+    let s = &v["speed"][name];
+    let tps = s["tps"].as_f64()?;
+    let n = format::decimal(lang, tps, if tps < 10.0 { 1 } else { 0 });
+    Some(match s["fit"].as_str()? {
+        "too-big" => (tr(lang, "local.tooBig").to_string(), RED),
+        _ if tps < 3.0 => (ui_fill(lang, "local.tooSlow", &[("n", &n)]), RED),
+        _ if tps < 10.0 => (ui_fill(lang, "local.slow", &[("n", &n)]), AMBER),
+        _ => (ui_fill(lang, "local.fast", &[("n", &n)]), GREEN),
+    })
+}
+
+/// One model line of Settings › AI Chat: colour dot, name, `sub` below, the verdict and a button at the end. True
+/// when the button was clicked.
+fn model_row(ui: &mut Ui, r: [f32; 4], cy: f32, name: &str, sub: &str, verdict: Option<(String, Rgba)>, button: Option<&str>) -> bool {
+    let t = ui.t().clone();
+    let aw = button.map_or(0.0, |b| ui.measure(b, 12.0, 600) + 16.0);
+    let vw = verdict.as_ref().map_or(0.0, |(v, _)| ui.measure(v, 11.5, 600) + 12.0);
+    let tw = (r[2] - 16.0 - aw - vw - 12.0).max(0.0);
+    if let Some((_, c)) = &verdict {
+        ui.quad(Quad::new(ui.at(r, 0.0, 8.0), cy - 11.0, 8.0, 8.0, *c).radius(4.0));
+    }
+    ui.label(name, 12.5, 600, ui.at(r, 16.0, tw), tw, cy - 7.0, Align::Start, t.text);
+    ui.label(sub, 11.5, 400, ui.at(r, 16.0, tw), tw, cy + 9.0, Align::Start, t.muted);
+    if let Some((text, c)) = &verdict {
+        let w = vw - 12.0;
+        ui.label(text, 11.5, 600, ui.at(r, r[2] - aw - 12.0 - w, w), w, cy, Align::End, *c);
+    }
+    button.is_some_and(|b| ui.pill_button(ui.at(r, r[2] - aw, aw), cy, b, 12.0, false).1)
+}
+
+/// Bytes as « 806 MB » / « 2.5 GB » in the reader's decimal mark.
+fn size_text(lang: Lang, bytes: f64) -> String {
+    if bytes >= 1e9 { format!("{} GB", format::decimal(lang, bytes / 1e9, 1)) } else { format!("{} MB", format::decimal(lang, bytes / 1e6, 0)) }
 }
 
 /// The tab a row of the table lives on.
@@ -576,6 +688,22 @@ const TINTS: [&str; 8] = ["clear", "azure", "violet", "mint", "smoke", "rose", "
 /// shortcut: a few system accent swatches instead of the WebView's free colour input; a custom colour saved by the
 /// Tauri app is kept (no swatch selected) until one is picked.
 const ACCENTS: [&str; 8] = ["#0A84FF", "#5E5CE6", "#BF5AF2", "#FF375F", "#FF9F0A", "#FFD60A", "#30D158", "#64D2FF"];
+
+/// « Thème jour et nuit »: off, Windows' light / dark mode, sunrise and sunset.
+const DAY_NIGHT: [&str; 3] = ["off", "windows", "sun"];
+
+fn day_night_key(v: &str) -> &'static str {
+    match v {
+        "windows" => "settings.dayNightWindows",
+        "sun" => "settings.dayNightSun",
+        _ => "settings.dayNightOff",
+    }
+}
+
+fn theme_dot(v: &str) -> Rgba {
+    let c = theme::theme(v, "#0A84FF").surface;
+    [c[0], c[1], c[2], 1.0]
+}
 
 /// Text colours of the bar; the first is the theme's own.
 const BAR_TEXTS: [&str; 8] = ["", "#FFFFFF", "#111113", "#FFD60A", "#FF9F0A", "#FF6482", "#64D2FF", "#66D4A0"];
@@ -1175,6 +1303,12 @@ fn build() -> Table {
             }),
         },
     );
+    // « Thème jour et nuit »: two themes, switched with Windows' mode or the sun (`appearance` keeps them in step).
+    b.row(K("settings.dayNight"), Some("settings.dayNightHint"), seg(&DAY_NIGHT, |s| s.auto_theme.clone(), |s, v| s.auto_theme = v.into(), |l, v| tr(l, day_night_key(v)).into()));
+    b.row(K("settings.dayTheme"), None, Ctl::Seg { values: &THEMES, get: |s| s.day_theme.clone(), set: |s, v| s.day_theme = v.into(), name: |l, v| dk(l, &format!("theme.{v}.name"), v), dot: Some(theme_dot) })
+        .show = |s| s.auto_theme != "off";
+    b.row(K("settings.nightTheme"), None, Ctl::Seg { values: &THEMES, get: |s| s.night_theme.clone(), set: |s, v| s.night_theme = v.into(), name: |l, v| dk(l, &format!("theme.{v}.name"), v), dot: Some(theme_dot) })
+        .show = |s| s.auto_theme != "off";
     b.row(
         K("settings.oldThemes"),
         Some("settings.oldThemesHint"),
@@ -1204,6 +1338,7 @@ fn build() -> Table {
     );
     // The whole spectrum under the swatches: a rainbow track, any hue.
     b.row(Label::None, None, Ctl::Slider { get: accent_hue, set: |s, v| s.accent = hue_hex(v), min: 0.0, max: 359.0, step: 1.0, fmt: deg });
+    b.row(K("settings.accentWindows"), Some("settings.accentWindowsHint"), toggle!(accent_windows));
     b.row(
         K("settings.barText"),
         None,
@@ -1402,6 +1537,16 @@ fn build() -> Table {
     b.row(K("settings.saveFeeds"), Some("settings.icsStored"), Ctl::Secret("ics_urls"));
     b.row(Label::None, None, Ctl::Info(calendar_status, Some((K("settings.removeFeeds"), Cmd::Forget("ics_urls")))));
     b.row(K("settings.simulationMode"), None, toggle!(simulation));
+
+    // ------------------------------------------------ AI Chat
+    b.tab = Tab::AiChat;
+    b.sec(K("aichat.cloud"), Some("aichat.cloudDesc"));
+    b.row(Label::None, None, Ctl::Custom(Custom::AiAccounts));
+    b.sec(K("aichat.keys"), None);
+    b.row(K("account.gemini.chatKey"), None, Ctl::Secret("gemini_api_key"));
+    b.row(K("account.deepseek.openrouter"), None, Ctl::Secret("openrouter_api_key"));
+    b.sec(K("local.title"), Some("local.desc"));
+    b.row(Label::None, None, Ctl::Custom(Custom::LocalAi));
 
     // ------------------------------------------------ Accounts & keys
     b.tab = Tab::Accounts;
@@ -1662,6 +1807,8 @@ enum Focus {
     Place(Custom),
     Modules,
     Launcher,
+    /// Settings › AI Chat: the name of a model to download.
+    LocalModel,
 }
 
 /// A city or mosque found by the place search.
@@ -1703,6 +1850,12 @@ struct State {
     place: String,
     place_due: Option<Instant>,
     modules: String,
+    /// Settings › AI Chat: the model name typed, the model whose « Remove » waits for its second click, when the tab
+    /// asks for the local status again, and how many times it asked (the AIs' own state is asked every 5th time).
+    local_model: String,
+    local_remove: Option<String>,
+    ai_poll: Option<Instant>,
+    ai_ticks: u32,
     /// Gaming: the « Launcher » sub-tab shows; the app looked for there, and the last one asked.
     launcher: bool,
     app: String,
@@ -1761,6 +1914,10 @@ impl SettingsPanel {
             place: String::new(),
             place_due: None,
             modules: String::new(),
+            local_model: String::new(),
+            local_remove: None,
+            ai_poll: None,
+            ai_ticks: 0,
             launcher: true,
             app: String::new(),
             app_asked: String::new(),
@@ -1895,7 +2052,8 @@ impl SettingsPanel {
         if frame.moving || p.changed {
             self.panel.redraw();
         }
-        self.wake = [self.st.place_due, self.st.flash.map(|(_, at)| at + FLASH)].into_iter().flatten().min();
+        let ai_poll = self.st.ai_poll.filter(|_| self.st.tab == Tab::AiChat);
+        self.wake = [self.st.place_due, self.st.flash.map(|(_, at)| at + FLASH), ai_poll].into_iter().flatten().min();
         Out { frame, changed: p.changed.then_some(s), close: p.close, cmds: p.cmds }
     }
 }
@@ -2052,6 +2210,9 @@ impl State {
             Ctl::Secret(name) => {
                 if !v.trim().is_empty() {
                     p.acts.push(Act::Secret(name, v));
+                    if self.tab == Tab::AiChat {
+                        p.acts.push(Act::ChatAis);
+                    }
                 }
                 return;
             }
@@ -2123,6 +2284,7 @@ impl State {
                         }
                         Focus::Preset => self.save_preset(s, p),
                         Focus::Place(_) => self.place_due = Some(Instant::now()),
+                        Focus::LocalModel => self.pull_local(p),
                         _ => {}
                     }
                     return;
@@ -2132,6 +2294,7 @@ impl State {
                     Focus::Preset => &mut self.preset_name,
                     Focus::Place(_) => &mut self.place,
                     Focus::Launcher => &mut self.app,
+                    Focus::LocalModel => &mut self.local_model,
                     _ => &mut self.modules,
                 };
                 match k {
@@ -2424,6 +2587,8 @@ impl State {
             Custom::Diagnostics => crate::diag::summary(s, c.lang).len() as f32 * 22.0 + 10.0 + PILL_H,
             Custom::Screens => if s.bars_per_screen && self.screens > 1 { PILL_H } else { 0.0 },
             Custom::TraySize => 28.0,
+            Custom::AiAccounts => AI_NOTE + lucent_core::providers::chat::CHAT_AIS.len() as f32 * AI_ROW,
+            Custom::LocalAi => local_items(c.data.get("local-ai")).iter().map(LocalItem::h).sum(),
             Custom::Weather | Custom::Prayer => {
                 let mut h = 22.0 + FIELD_H;
                 if self.focus == Some(Focus::Place(k)) {
@@ -2522,7 +2687,19 @@ impl State {
                 p.acts.push(Act::Poke(Need::Games));
                 p.acts.push(Act::GameHidden);
             }
+            self.ai_poll = None;
+            self.ai_ticks = 0;
             ui.input.scroll.remove(&id);
+        }
+        // AI Chat asks at once, then every 3 s while it shows (a download also reports by itself).
+        if self.tab == Tab::AiChat && self.ai_poll.is_none_or(|t| Instant::now() >= t) {
+            p.acts.push(Act::LocalStatus);
+            // The AIs' state runs each CLI's own check: less often.
+            if self.ai_ticks % 5 == 0 {
+                p.acts.push(Act::ChatAis);
+            }
+            self.ai_ticks += 1;
+            self.ai_poll = Some(Instant::now() + Duration::from_secs(3));
         }
         let card_x = ui.at(area, 0.0, cw);
         // The scroll thumb's strip at the reading end.
@@ -2920,6 +3097,162 @@ impl State {
 
     /// Settings › About › Updates: the version, the state of the last check / download (`update` topic), the release
     /// notes, the download bar and the one action that fits the state.
+    /// Settings › AI Chat: one line per AI of the chat, its state (from `chat:ais`) and the one thing that connects it.
+    fn ai_accounts_block(&mut self, ui: &mut Ui, r: [f32; 4], c: &Ctx, p: &mut Pending) {
+        use lucent_core::providers::chat;
+        let lang = c.lang;
+        let t = ui.t().clone();
+        let ready: Vec<&str> = c.data.get("chat:ais").as_array().into_iter().flatten().filter_map(|v| v.as_str()).collect();
+        let note = ui_fill(lang, "aichat.ranked", &[("date", chat::ARENA_DATE)]);
+        ui.label(&note, 11.5, 400, ui.at(r, 0.0, r[2]), r[2], r[1] + AI_NOTE / 2.0 - 4.0, Align::Start, t.muted);
+        for (n, id) in chat::CHAT_AIS.iter().enumerate() {
+            let y = r[1] + AI_NOTE + n as f32 * AI_ROW;
+            let cy = y + AI_ROW / 2.0;
+            let on = ready.contains(id);
+            let (action, via) = match *id {
+                "gemini" => (tr(lang, "aichat.getKey"), tr(lang, "aichat.viaGemini")),
+                "deepseek" | "glm" | "gemma" | "nemotron" => (tr(lang, "aichat.getKey"), tr(lang, "aichat.viaOpenRouter")),
+                other => (tr(lang, ["account.signIn.claude", "account.signIn.chatgpt", "account.signIn.antigravity"][["claude", "chatgpt", "antigravity"].iter().position(|a| *a == other).unwrap_or(0)]), tr(lang, "aichat.viaCli")),
+            };
+            // A ready AI needs nothing more: its button goes.
+            let aw = if on { 0.0 } else { ui.measure(action, 12.0, 600) + 16.0 };
+            let tw = r[2] - aw - 12.0;
+            ui.quad(Quad::new(ui.at(r, 0.0, 8.0), cy - 4.0, 8.0, 8.0, if on { crate::widgets::ui::GREEN } else { t.muted }).radius(4.0));
+            ui.label(&format!("{}. {}", n + 1, chat::chat_name(id)), 13.0, 600, ui.at(r, 16.0, tw - 16.0), tw - 16.0, cy - 8.0, Align::Start, t.text);
+            let model = chat::arena(id).map_or(String::new(), |(m, score)| format!(" · {m} · {score}"));
+            let state = format!("{} · {via}{model}", tr(lang, if on { "aichat.ready" } else { "aichat.notReady" }));
+            ui.label(&state, 11.5, 400, ui.at(r, 16.0, tw - 16.0), tw - 16.0, cy + 9.0, Align::Start, t.muted);
+            if !on && ui.pill_button(ui.at(r, r[2] - aw, aw), cy, action, 12.0, false).1 {
+                match *id {
+                    "gemini" => p.acts.push(Act::Open(GEMINI_KEY_URL.into())),
+                    "deepseek" | "glm" | "gemma" | "nemotron" => p.acts.push(Act::Open(OPENROUTER_KEY_URL.into())),
+                    id => p.acts.push(Act::SignIn(id)),
+                }
+            }
+        }
+    }
+
+    /// Settings › AI Chat: Ollama (install, start), the models it has, and the ones it can download.
+    fn local_block(&mut self, ui: &mut Ui, r: [f32; 4], s: &mut Settings, c: &Ctx, p: &mut Pending) {
+        let lang = c.lang;
+        let t = ui.t().clone();
+        let v = c.data.get("local-ai");
+        let job = &v["job"];
+        let busy = job["running"].as_bool() == Some(true);
+        let mut y = r[1];
+        for item in local_items(v) {
+            let h = item.h();
+            let cy = y + h / 2.0;
+            match &item {
+                LocalItem::Status => {
+                    let (state, action) = match (v["installed"].as_bool(), v["running"].as_bool()) {
+                        (_, Some(true)) => ("local.running", None),
+                        (Some(true), _) => ("local.stopped", Some(("local.start", Act::LocalStart))),
+                        (Some(false), _) if text(job, "what") == "ollama" && text(job, "status") == "installer" => ("local.installer", None),
+                        (Some(false), _) => ("local.notInstalled", Some(("local.install", Act::LocalInstall))),
+                        _ => ("local.checking", None),
+                    };
+                    let on = v["running"].as_bool() == Some(true);
+                    let aw = action.as_ref().map_or(0.0, |(k, _)| ui.measure(tr(lang, k), 12.0, 600) + 16.0 + 12.0);
+                    ui.quad(Quad::new(ui.at(r, 0.0, 8.0), cy - 4.0, 8.0, 8.0, if on { crate::widgets::ui::GREEN } else { t.muted }).radius(4.0));
+                    // Sizes of Ollama 0.40.24 (2026-12-19): it is not small, say so before the click.
+                    let line = if state == "local.notInstalled" { format!("{} · {}", tr(lang, state), tr(lang, "local.installSize")) } else { tr(lang, state).to_string() };
+                    ui.label(&line, 12.5, 500, ui.at(r, 16.0, r[2] - 16.0 - aw), r[2] - 16.0 - aw, cy, Align::Start, t.text);
+                    if let Some((k, act)) = action {
+                        let w = aw - 12.0;
+                        if ui.pill_button(ui.at(r, r[2] - w, w), cy, tr(lang, k), 12.0, false).1 && !busy {
+                            p.acts.push(act);
+                            ui.wake_in(0.5);
+                        }
+                    }
+                }
+                LocalItem::Job => {
+                    let what = text(job, "what");
+                    let what = if what == "ollama" { "Ollama" } else { what };
+                    let (done, total) = (num(job, "done").unwrap_or(0.0), num(job, "total").unwrap_or(0.0));
+                    let line = match job["error"].as_str() {
+                        Some(e) => format!("{} · {e}", ui_fill(lang, "local.failed", &[("what", what)])),
+                        None if total > 0.0 => format!("{} · {} / {}", ui_fill(lang, "local.downloading", &[("what", what)]), size_text(lang, done), size_text(lang, total)),
+                        None => ui_fill(lang, "local.downloading", &[("what", what)]),
+                    };
+                    let bad = job["error"].is_string();
+                    ui.label(&line, 11.5, 400, ui.at(r, 0.0, r[2]), r[2], y + 10.0, Align::Start, if bad { crate::widgets::ui::RED } else { t.muted });
+                    if !bad {
+                        ui.progress([r[0], y + 24.0, r[2], 6.0], if total > 0.0 { (done / total) as f32 } else { 0.0 }, t.accent);
+                    }
+                }
+                LocalItem::Pc => {
+                    let pc = &v["pc"];
+                    // Rounded the way the box says it: 32 GB of RAM, a 12 GB card.
+                    let gib = |k: &str| num(pc, k).unwrap_or(0.0) / 1_073_741_824.0;
+                    let mut ram = format!("{} GB", ((gib("ram") / 2.0).ceil() * 2.0) as u32);
+                    if let Some(mts) = pc["ramMts"].as_u64().filter(|m| *m > 0) {
+                        ram = format!("{ram}, {mts} MT/s");
+                    }
+                    let gpu = match pc["gpu"].as_str() {
+                        Some(g) => format!("{g} ({} GB)", gib("vram").round() as u32),
+                        None => tr(lang, "local.noGpu").to_string(),
+                    };
+                    ui.label(&ui_fill(lang, "local.pc", &[("gpu", &gpu), ("ram", &ram)]), 12.0, 600, ui.at(r, 0.0, r[2]), r[2], y + 12.0, Align::Start, t.text);
+                    ui.label(tr(lang, "local.legend"), 11.5, 400, ui.at(r, 0.0, r[2]), r[2], y + 30.0, Align::Start, t.muted);
+                }
+                LocalItem::Head(k) => {
+                    ui.label(tr(lang, k), 11.5, 600, ui.at(r, 0.0, r[2]), r[2], y + 18.0, Align::Start, t.muted);
+                }
+                LocalItem::Model(name, size) => {
+                    // Remove asks for a second click: a model is gigabytes to download again.
+                    let armed = self.local_remove.as_deref() == Some(name.as_str());
+                    let label = tr(lang, if armed { "local.confirmRemove" } else { "local.remove" });
+                    if model_row(ui, r, cy, name, &size_text(lang, *size as f64), verdict(lang, v, name), Some(label)) {
+                        if armed {
+                            p.acts.push(Act::LocalDelete(name.clone()));
+                            self.local_remove = None;
+                        } else {
+                            self.local_remove = Some(name.clone());
+                        }
+                    }
+                }
+                LocalItem::Suggest(i) => {
+                    let (name, size, note, _) = lucent_core::providers::local_ai::SUGGESTED[*i];
+                    let sub = format!("{} · {}", size_text(lang, size), tr(lang, note));
+                    // Downloads need Ollama running, one at a time.
+                    let button = (!busy && v["running"].as_bool() == Some(true)).then(|| tr(lang, "local.download"));
+                    if model_row(ui, r, cy, name, &sub, verdict(lang, v, name), button) {
+                        p.acts.push(Act::LocalPull(name.to_string()));
+                    }
+                }
+                LocalItem::Custom => {
+                    let label = tr(lang, "local.download");
+                    let aw = ui.measure(label, 12.0, 600) + 16.0 + 10.0;
+                    let f = [ui.at(r, 0.0, r[2] - aw), y + 4.0, r[2] - aw, FIELD_H];
+                    let focused = self.focus == Some(Focus::LocalModel);
+                    ui.text_field(f, &self.local_model, tr(lang, "local.custom"), focused.then_some(&mut self.caret), 12.5);
+                    if focused {
+                        self.zone = Some(f);
+                    }
+                    if ui.clicked(f) {
+                        self.focus_on(Focus::LocalModel, String::new(), s, p);
+                    }
+                    let w = aw - 10.0;
+                    if !busy && ui.pill_button(ui.at(r, r[2] - w, w), y + 4.0 + FIELD_H / 2.0, label, 12.0, false).1 {
+                        self.pull_local(p);
+                    }
+                }
+            }
+            y += h;
+        }
+    }
+
+    /// Downloads the model typed in the field (checked again by `local_ai::pull`).
+    fn pull_local(&mut self, p: &mut Pending) {
+        let name = self.local_model.trim().to_string();
+        if lucent_core::providers::local_ai::valid_model(&name) {
+            p.acts.push(Act::LocalPull(name));
+            self.local_model.clear();
+            self.focus = None;
+        }
+    }
+
     fn update_block(&mut self, ui: &mut Ui, r: [f32; 4], c: &Ctx, p: &mut Pending) {
         let lang = c.lang;
         let t = ui.t().clone();
@@ -3025,6 +3358,8 @@ impl State {
             Custom::Update => self.update_block(ui, r, c, p),
             Custom::Launcher => self.launcher_block(ui, r, s, c, p),
             Custom::TraySize => self.tray_size_block(ui, r, s, p),
+            Custom::AiAccounts => self.ai_accounts_block(ui, r, c, p),
+            Custom::LocalAi => self.local_block(ui, r, s, c, p),
             Custom::Screens => {
                 if !s.bars_per_screen || self.screens < 2 {
                     return;

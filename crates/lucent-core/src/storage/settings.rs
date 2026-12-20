@@ -302,6 +302,14 @@ pub struct Settings {
     /// value (fresh install or an older settings document) starts on when the PC is low-end.
     pub eco_mode: bool,
     pub accent: String,
+    /// « Thème jour et nuit »: "off" | "windows" (Windows' light / dark mode) | "sun" (sunrise and sunset at the
+    /// weather location). It writes `day_theme` or `night_theme` into `theme`.
+    pub auto_theme: String,
+    /// The themes it switches between; a theme picked while one is shown becomes that one.
+    pub day_theme: String,
+    pub night_theme: String,
+    /// The accent follows Windows' accent colour.
+    pub accent_windows: bool,
     /// Colour of the text and icons on the bar (`#RRGGBB`); empty: the theme's own, dark over a bright desktop.
     pub bar_text: String,
     /// UI language: "fr" (default) | "en" | "es" | "de" | "pt" | "it" | "ru" | "tr" | "ar" | "ja" | "ko" | "zh" | "nl" | "fa" | "pl" | "he".
@@ -498,6 +506,10 @@ impl Default for Settings {
             settings_always_on_top: false,
             eco_mode: crate::win32::os::low_end_pc(),
             accent: "#0A84FF".into(),
+            auto_theme: "off".into(),
+            day_theme: String::new(),
+            night_theme: String::new(),
+            accent_windows: false,
             bar_text: String::new(),
             language: "fr".into(),
             glass_frost_level: DEFAULT_FROST_LEVEL,
@@ -581,7 +593,8 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load(db: &Db) -> Settings {
-        let Some(json) = db.kv_get("settings") else { return Settings::default() };
+        // A fresh profile speaks Windows' display language (English when Lucent has no dictionary for it).
+        let Some(json) = db.kv_get("settings") else { return Settings { language: crate::i18n::Lang::system().unwrap_or(crate::i18n::Lang::En).code().into(), ..Settings::default() } };
         let (settings, migrated) = Settings::parse(&json);
         if migrated {
             let _ = settings.save(db);
@@ -708,6 +721,9 @@ impl Settings {
         }
         if !matches!(settings.auto_hide_style.as_str(), "fade" | "scale") {
             settings.auto_hide_style = "slide".into();
+        }
+        if !matches!(settings.auto_theme.as_str(), "windows" | "sun") {
+            settings.auto_theme = "off".into();
         }
         if settings.lyrics_placement != "outside" {
             settings.lyrics_placement = "dock".into();

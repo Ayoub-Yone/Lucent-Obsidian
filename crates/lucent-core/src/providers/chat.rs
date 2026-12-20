@@ -15,8 +15,47 @@ use serde_json::Value;
 
 use super::accounts;
 
-/// The AIs the chat can use, in the order of its buttons.
-pub const CHAT_AIS: &[&str] = &["claude", "chatgpt", "gemini", "deepseek", "antigravity"];
+/// The AIs the chat can use, best first (`ARENA`).
+pub const CHAT_AIS: &[&str] = &["antigravity", "gemini", "glm", "chatgpt", "claude", "gemma", "deepseek", "nemotron"];
+
+/// Day the `ARENA` scores were read.
+pub const ARENA_DATE: &str = "2026-12-17";
+
+/// LMArena's text leaderboard (arena.ai/leaderboard/text, read on `ARENA_DATE`): the model each AI answers with here and
+/// its score. The CLIs answer with the account's own model: Claude and ChatGPT are scored on the free plans' chat models.
+// shortcut: a snapshot typed in by hand; read arena.ai's table at run time if the order has to follow it day by day.
+pub const ARENA: &[(&str, &str, u16)] = &[
+    ("antigravity", "Gemini 4 Neon", 1514),
+    ("gemini", "Gemini 3.8 Flash", 1496),
+    ("glm", "GLM-5.3", 1482),
+    ("chatgpt", "GPT-5.5 Instant", 1474),
+    ("claude", "Claude Sonnet 5.5", 1473),
+    ("gemma", "Gemma 4 31B", 1453),
+    ("deepseek", "DeepSeek-V4-Flash", 1436),
+    ("nemotron", "Nemotron 3 Ultra", 1427),
+    ("local:gpt-oss:20b", "gpt-oss-20b", 1317),
+    ("local:gemma3:4b", "Gemma 3 4B", 1303),
+    ("local:llama3.2:3b", "Llama 3.2 3B", 1167),
+];
+
+/// The model an AI answers with and its Arena score, if it is ranked.
+pub fn arena(id: &str) -> Option<(&'static str, u16)> {
+    ARENA.iter().find(|a| a.0 == id).map(|a| (a.1, a.2))
+}
+
+/// Best first; an AI with no score goes after the ranked ones, in the order it came.
+pub fn rank(ids: &mut [String]) {
+    ids.sort_by_key(|id| std::cmp::Reverse(arena(id).map_or(0, |a| a.1)));
+}
+
+/// An AI's name: a provider's, an OpenRouter-only AI's, or a local model's own.
+pub fn chat_name(who: &str) -> &str {
+    match who {
+        "gemma" => "Gemma",
+        "nemotron" => "Nemotron",
+        _ => accounts::ai(who).map_or(who.strip_prefix(super::local_ai::PREFIX).unwrap_or(who), |p| p.name),
+    }
+}
 
 /// A reply that takes longer is given up.
 const TIMEOUT: Duration = Duration::from_secs(240);
@@ -33,7 +72,7 @@ pub struct Turn {
 }
 
 fn name(who: &str) -> &str {
-    if who == "user" { "User" } else { accounts::ai(who).map_or(who, |p| p.name) }
+    if who == "user" { "User" } else { chat_name(who) }
 }
 
 /// The conversation as one prompt, newest turns kept when it is longer than `budget` chars. Pure.
@@ -153,8 +192,9 @@ fn sandbox_dir() -> Result<PathBuf, String> {
 pub fn keys(provider: &str) -> &'static [&'static str] {
     match provider {
         "gemini" => &["gemini_api_key"],
-        // OpenRouter's free DeepSeek models first; a paid DeepSeek key works too.
-        "deepseek" => &["openrouter_api_key", "deepseek_api_key"],
+        // OpenRouter had DeepSeek for free until December 2026: a DeepSeek key first, then OpenRouter in case they come back.
+        "deepseek" => &["deepseek_api_key", "openrouter_api_key"],
+        "glm" | "gemma" | "nemotron" => &["openrouter_api_key"],
         _ => &[],
     }
 }
@@ -170,8 +210,15 @@ pub fn available(provider: &str, secret: impl Fn(&str) -> Option<String>) -> boo
     }
 }
 
-/// OpenRouter's free DeepSeek models, tried in order (free models come and go).
-const OPENROUTER_FREE: [&str; 3] = ["deepseek/deepseek-v4-flash:free", "deepseek/deepseek-chat-v3.1:free", "deepseek/deepseek-r1-0528:free"];
+/// An AI's free OpenRouter models, tried in order (free models come and go; listed on 2026-12-19).
+fn openrouter_free(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "glm" => &["z-ai/glm-5.3:free", "~z-ai/glm-latest:free"],
+        "gemma" => &["google/gemma-4-31b-it:free", "google/gemma-4-26b-a4b-it:free"],
+        "nemotron" => &["nvidia/nemotron-3-ultra-550b-a55b:free", "nvidia/nemotron-3.5-super-vl:free"],
+        _ => &["deepseek/deepseek-v4-flash:free", "deepseek/deepseek-chat-v3.1:free"],
+    }
+}
 
 /// One reply through a stored key (`keys`): the Gemini API or an OpenAI-style chat endpoint.
 pub async fn reply_with_key(provider: &str, turns: &[Turn], secret: impl Fn(&str) -> Option<String>) -> Result<String, String> {
@@ -190,7 +237,7 @@ pub async fn reply_with_key(provider: &str, turns: &[Turn], secret: impl Fn(&str
         "openrouter_api_key" => client
             .post("https://openrouter.ai/api/v1/chat/completions")
             .bearer_auth(key)
-            .json(&serde_json::json!({ "models": OPENROUTER_FREE, "messages": [{ "role": "user", "content": prompt }] })),
+            .json(&serde_json::json!({ "models": openrouter_free(provider), "messages": [{ "role": "user", "content": prompt }] })),
         _ => client
             .post("https://api.deepseek.com/chat/completions")
             .bearer_auth(key)
@@ -270,6 +317,16 @@ mod tests {
     }
 
     #[test]
+    fn ais_are_listed_best_first() {
+        let scores: Vec<u16> = CHAT_AIS.iter().map(|a| arena(a).expect("every chat AI is ranked").1).collect();
+        assert!(scores.windows(2).all(|w| w[0] >= w[1]), "{scores:?}");
+        let mut ids: Vec<String> = ["local:qwen3:4b", "claude", "local:gemma3:4b", "antigravity"].map(String::from).to_vec();
+        rank(&mut ids);
+        assert_eq!(ids, ["antigravity", "claude", "local:gemma3:4b", "local:qwen3:4b"]);
+        assert_eq!((chat_name("gemma"), chat_name("glm"), chat_name("local:qwen3:4b")), ("Gemma", "GLM", "qwen3:4b"));
+    }
+
+    #[test]
     fn transcript_names_each_speaker_and_drops_the_oldest_past_the_budget() {
         let turns = [turn("user", "hi"), turn("antigravity", "Hello!"), turn("user", "who are you?")];
         let t = transcript(&turns, 100_000);
@@ -302,6 +359,7 @@ mod tests {
         assert_eq!(parse_api("gemini_api_key", 400, br#"{"error":{"message":"API key not valid"}}"#), Err("API key not valid (HTTP 400)".into()));
         assert_eq!(parse_api("deepseek_api_key", 502, b"<html>"), Err("HTTP 502".into()));
         assert!(available("gemini", |n| (n == "gemini_api_key").then(|| "k".to_string())) && !available("deepseek", |_| None));
+        assert!(available("gemma", |n| (n == "openrouter_api_key").then(|| "k".to_string())));
         assert_eq!(parse_reply("chatgpt", br#"{"type":"turn.failed","error":{"message":"usage limit reached"}}"#), Err("usage limit reached".into()));
     }
 }

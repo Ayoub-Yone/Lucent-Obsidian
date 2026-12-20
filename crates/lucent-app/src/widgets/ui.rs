@@ -1172,6 +1172,11 @@ pub(crate) mod pointer {
     }
 
     pub(crate) fn with_ui<T>(input: &mut Input, lang: Lang, f: impl FnOnce(&mut Ui) -> T) -> T {
+        with_data(input, lang, &crate::widgets::Data::default(), &mut Vec::new(), f)
+    }
+
+    /// `with_ui` over `data`, keeping what the frame asked for in `acts`.
+    pub(crate) fn with_data<T>(input: &mut Input, lang: Lang, data: &crate::widgets::Data, acts: &mut Vec<Act>, f: impl FnOnce(&mut Ui) -> T) -> T {
         let parts = crate::widgets::CxParts {
             settings: &Default::default(),
             theme: &crate::ui::theme::theme("dark", ""),
@@ -1182,10 +1187,9 @@ pub(crate) mod pointer {
             icons: &Default::default(),
             pictures: &Default::default(),
         };
-        let data = crate::widgets::Data::default();
-        let cx = parts.cx(&data, "media");
+        let cx = parts.cx(data, "media");
         let mut p = Painter::new(1.0, (400.0, 400.0));
-        let out = f(&mut Ui::new(&mut p, &mut Fixed, input, &mut Vec::new(), &cx, 1.0));
+        let out = f(&mut Ui::new(&mut p, &mut Fixed, input, acts, &cx, 1.0));
         input.end_frame();
         out
     }

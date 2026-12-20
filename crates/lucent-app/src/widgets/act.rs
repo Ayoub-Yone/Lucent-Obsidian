@@ -89,11 +89,18 @@ pub enum Act {
     UpdateAdminKeys,
     /// Open an AI provider's official CLI sign-in and watch for its credentials (`accounts::start_login`).
     SignIn(&'static str),
-    /// AI chat: which AIs have their CLI installed (answered as `chat:ais`, a list of ids).
+    /// AI chat: which AIs can answer, the models downloaded through Ollama included as `local:<name>` (answered as
+    /// `chat:ais`, a list of ids).
     ChatAis,
     /// AI chat: one reply (request id, AI id, the conversation as `(who, text)`), answered as `chat:reply`
     /// `{ id, who, text }` or `{ id, who, error }`.
-    Chat(u64, &'static str, Vec<(String, String)>),
+    Chat(u64, String, Vec<(String, String)>),
+    /// Settings › AI Chat, local models (`providers::local_ai`): every one answers `local-ai` with the whole status.
+    LocalStatus,
+    LocalInstall,
+    LocalStart,
+    LocalPull(String),
+    LocalDelete(String),
     ClearRam,
     Power(PowerAction),
     /// Windows' battery saver on / off.
@@ -784,19 +791,72 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
             Err(e) => report("sign in", Err(e)),
         },
         Act::ChatAis => {
-            let host = host.clone();
+            let (host, rt) = (host.clone(), rt.clone());
             slow("chat-ais", move || {
-                use lucent_core::{providers::chat, storage::secrets};
-                let ids: Vec<&str> = chat::CHAT_AIS.iter().copied().filter(|p| chat::available(p, |n| secrets::get(host.db(), n))).collect();
+                use lucent_core::{providers::chat, providers::local_ai, storage::secrets};
+                let mut ids: Vec<String> = chat::CHAT_AIS.iter().filter(|p| chat::available(p, |n| secrets::get(host.db(), n))).map(|p| p.to_string()).collect();
+                ids.extend(rt.block_on(local_ai::chat_ids()));
+                chat::rank(&mut ids);
                 host.emit("chat:ais", serde_json::json!(ids));
             });
         }
-        Act::Chat(id, who, turns) if !lucent_core::providers::chat::keys(who).is_empty() => {
+        Act::Chat(id, who, turns) if who.starts_with(lucent_core::providers::local_ai::PREFIX) => {
+            let host = host.clone();
+            rt.spawn(async move {
+                use lucent_core::providers::{chat, local_ai};
+                let turns: Vec<chat::Turn> = turns.into_iter().map(|(who, text)| chat::Turn { who, text }).collect();
+                let answer = match local_ai::reply(&who[local_ai::PREFIX.len()..], &turns).await {
+                    Ok(text) => serde_json::json!({ "id": id, "who": who, "text": text }),
+                    Err(error) => serde_json::json!({ "id": id, "who": who, "error": error }),
+                };
+                host.emit("chat:reply", answer);
+            });
+        }
+        Act::LocalStatus => {
+            let host = host.clone();
+            rt.spawn(async move { host.emit("local-ai", lucent_core::providers::local_ai::status().await) });
+        }
+        Act::LocalStart => {
+            report("start Ollama", lucent_core::providers::local_ai::start());
+            // Ollama takes a few seconds to answer once started.
+            let host = host.clone();
+            rt.spawn(async move {
+                for _ in 0..10 {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    let s = lucent_core::providers::local_ai::status().await;
+                    let up = s["running"].as_bool() == Some(true);
+                    host.emit("local-ai", s);
+                    if up {
+                        break;
+                    }
+                }
+            });
+        }
+        Act::LocalInstall | Act::LocalPull(_) | Act::LocalDelete(_) => {
+            let host = host.clone();
+            rt.spawn(async move {
+                use lucent_core::providers::local_ai;
+                let tick = |_: &local_ai::Job| {
+                    let host = host.clone();
+                    // The status reads the job the download just stored.
+                    tokio::spawn(async move { host.emit("local-ai", local_ai::status().await) });
+                };
+                let r = match &act {
+                    Act::LocalInstall => local_ai::install(tick).await,
+                    Act::LocalPull(m) => local_ai::pull(m, tick).await,
+                    Act::LocalDelete(m) => local_ai::delete(m).await,
+                    _ => Ok(()),
+                };
+                report("local AI", r);
+                host.emit("local-ai", local_ai::status().await);
+            });
+        }
+        Act::Chat(id, who, turns) if !lucent_core::providers::chat::keys(&who).is_empty() => {
             let host = host.clone();
             rt.spawn(async move {
                 use lucent_core::{providers::chat, storage::secrets};
                 let turns: Vec<chat::Turn> = turns.into_iter().map(|(who, text)| chat::Turn { who, text }).collect();
-                let answer = match chat::reply_with_key(who, &turns, |n| secrets::get(host.db(), n)).await {
+                let answer = match chat::reply_with_key(&who, &turns, |n| secrets::get(host.db(), n)).await {
                     Ok(text) => serde_json::json!({ "id": id, "who": who, "text": text }),
                     Err(error) => serde_json::json!({ "id": id, "who": who, "error": error }),
                 };
@@ -809,7 +869,7 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
             slow("chat", move || {
                 use lucent_core::providers::chat;
                 let turns: Vec<chat::Turn> = turns.into_iter().map(|(who, text)| chat::Turn { who, text }).collect();
-                let answer = match chat::reply(who, &turns) {
+                let answer = match chat::reply(&who, &turns) {
                     Ok(text) => serde_json::json!({ "id": id, "who": who, "text": text }),
                     Err(error) => serde_json::json!({ "id": id, "who": who, "error": error }),
                 };

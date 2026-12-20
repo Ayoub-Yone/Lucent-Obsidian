@@ -1,7 +1,7 @@
 //! SetupWizard: the first-run guide (a fresh profile, `--setup-wizard`, Settings › Avancé › « Relancer le guide »).
-//! One card, five slides: language, Lucent colour, dock and taskbar, starter widgets, window motion. Every pick is
-//! saved at once, so the real dock behind the card previews it. The copy is English until a language is picked, then
-//! that language. « Get Started » saves `has_completed_setup`; closing early (Escape, ✕) brings it back next launch.
+//! One card, six slides: language, Lucent colour, dock and taskbar, starter widgets, window motion, then what is worth
+//! knowing. Every pick is saved at once, so the real dock behind the card previews it. The language starts on the
+//! app's (Windows' display language on a fresh profile). « Get Started » saves `has_completed_setup`; closing early (Escape, ✕) brings it back next launch.
 
 use chrono::Local;
 use lucent_core::i18n::{Lang, ui as tr};
@@ -26,7 +26,7 @@ const RADIUS: f32 = 32.0;
 const PAD: f32 = 32.0;
 /// Choice tiles: concentric with the card (32 − 16 of padding).
 const TILE_R: f32 = 16.0;
-const STEPS: usize = 5;
+const STEPS: usize = 6;
 /// `LANGUAGE_ORDER` in SetupWizard.tsx.
 const LANGS: [Lang; 17] = [Lang::En, Lang::Fr, Lang::Es, Lang::Pt, Lang::De, Lang::Nl, Lang::Pl, Lang::It, Lang::Ru, Lang::Uk, Lang::Tr, Lang::Ar, Lang::Fa, Lang::He, Lang::Ja, Lang::Ko, Lang::Zh];
 /// The Lucent colour themes (`APP_ICON_THEMES` but black).
@@ -46,6 +46,16 @@ const HEADS: [(&str, &str); STEPS] = [
     ("setup.dock.title", "setup.dock.subtitle"),
     ("recipes.title", "recipes.desc"),
     ("setup.motion.title", "setup.motion.subtitle"),
+    ("setup.ready.title", "setup.ready.subtitle"),
+];
+/// The last slide: what new users asked about most (glyph, title key or a literal shortcut, line key).
+const TIPS: [(char, &str, &str); 6] = [
+    (glyph::KEYBOARD, "Ctrl + Alt + Shift + R", "setup.tip.restore"),
+    (glyph::PIN, "setup.tip.pinTitle", "setup.tip.pin"),
+    ('\u{E995}', "setup.tip.volumeTitle", "setup.tip.volume"),
+    (glyph::SETTINGS, "setup.tip.menuTitle", "setup.tip.menu"),
+    ('\u{E90F}', "setup.tip.toolsTitle", "setup.tip.tools"),
+    (glyph::LAYERS, "setup.tip.modulesTitle", "setup.tip.modules"),
 ];
 
 pub struct Out {
@@ -64,7 +74,7 @@ pub struct Wizard {
 
 struct State {
     step: usize,
-    /// The language picked on the first slide (English until then).
+    /// The language of the card: the app's, then the one picked on the first slide.
     picked: Option<Lang>,
     /// The starter recipe applied from this run of the guide.
     recipe: Option<usize>,
@@ -79,7 +89,7 @@ impl Wizard {
         let mut panel = Panel::new(event_loop, gpus, pos, (W, H), RADIUS, lang, "LucentObsidianSetup", exclude)?;
         panel.show();
         crate::overlay::set_focusable(panel.hwnd, true);
-        Ok(Wizard { panel, st: State { step: 0, picked: None, recipe: None, grip: [0.0; 4] } })
+        Ok(Wizard { panel, st: State { step: 0, picked: Some(lang), recipe: None, grip: [0.0; 4] } })
     }
 
     pub fn window_event(&mut self, event: &WindowEvent, key: Option<KeyIn>) {
@@ -184,7 +194,8 @@ impl State {
             1 => themes(ui, body, s, lang),
             2 => dock(ui, body, s, lang),
             3 => self.recipes(ui, body, out, lang),
-            _ => motion(ui, body, s, lang),
+            4 => motion(ui, body, s, lang),
+            _ => ready(ui, body, lang),
         }
 
         // Footer: Back at the reading start, the primary action at the reading end.
@@ -329,6 +340,11 @@ fn themes(ui: &mut Ui, r: [f32; 4], s: &mut Settings, lang: Lang) {
         let lw = w - 72.0;
         ui.label(name, 13.0, 600, ui.at(b, 60.0, lw), lw, y + h / 2.0, Align::Start, tc.text);
     }
+    // Day and night themes with Windows' mode; Settings › Appearance picks the two themes and the sun instead.
+    let y = r[1] + (THEMES.len() / cols + 1) as f32 * (h + gap) + 4.0;
+    if let (_, Some(v)) = switch_row(ui, r[0], y, r[2], tr(lang, "settings.dayNight"), tr(lang, "setup.dayNight.hint"), s.auto_theme != "off") {
+        s.auto_theme = if v { "windows" } else { "off" }.into();
+    }
 }
 
 /// `text` wrapped to `w`, at most `max` lines: the last one keeps the rest, which its label ends with « … ».
@@ -436,6 +452,34 @@ fn motion(ui: &mut Ui, r: [f32; 4], s: &mut Settings, lang: Lang) {
     }
 }
 
+/// The last slide: six tiles, two per row, each a glyph, a short title and what to do.
+fn ready(ui: &mut Ui, r: [f32; 4], lang: Lang) {
+    let t = ui.t().clone();
+    let (cols, gap) = (2usize, 10.0);
+    let w = (r[2] - gap) / cols as f32;
+    let h = ((r[3] - 2.0 * gap) / 3.0).min(112.0);
+    for (n, (g, title, line)) in TIPS.iter().enumerate() {
+        let y = r[1] + (n / cols) as f32 * (h + gap);
+        let b = [ui.at(r, (n % cols) as f32 * (w + gap), w), y, w, h];
+        ui.quad(Quad::new(b[0], b[1], b[2], b[3], with_alpha(t.text, 0.06)).radius(TILE_R).border(1.0, with_alpha(t.text, 0.12)));
+        let d = 34.0;
+        let gx = ui.at(b, 14.0, d);
+        ui.quad(Quad::new(gx, y + 14.0, d, d, with_alpha(t.text, 0.1)).radius(d / 2.0));
+        ui.glyph(*g, 15.0, gx + d / 2.0, y + 14.0 + d / 2.0, t.text);
+        let tw = w - 14.0 - d - 12.0 - 14.0;
+        let tx = ui.at(b, 14.0 + d + 12.0, tw);
+        // The shortcut is the same in every language and reads left to right.
+        if title.contains('.') {
+            ui.label(tr(lang, title), 13.5, 600, tx, tw, y + 24.0, Align::Start, t.text);
+        } else {
+            ui.label_ltr(title, 13.5, 600, tx, tw, y + 24.0, Align::Start, t.text);
+        }
+        for (k, l) in wrapped(ui, tr(lang, line), 11.5, tw, 4).iter().enumerate() {
+            ui.label(l, 11.5, 400, tx, tw, y + 44.0 + 15.0 * k as f32, Align::Start, t.muted);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -448,6 +492,8 @@ mod tests {
         keys.extend(THEMES.iter().map(|id| format!("theme.{id}.name")));
         keys.extend(SIZES.iter().map(|id| format!("size.{id}")));
         keys.extend(MOTIONS.iter().flat_map(|id| [format!("anim.{id}"), format!("anim.{id}.desc")]));
+        keys.extend(TIPS.iter().flat_map(|(_, a, b)| [a.to_string(), b.to_string()]).filter(|k| k.contains('.')));
+        keys.extend(["settings.dayNight", "setup.dayNight.hint"].map(String::from));
         keys.extend(["setup.back", "setup.next", "setup.finish", "setup.lang.note", "setup.fullscreen.label", "setup.fullscreen.hint", "settings.winKeyMenu", "settings.winKeyMenuHint", "settings.taskbar", "settings.dockHeight", "setup.motion.toggle", "setup.motion.hint"].map(String::from));
         for k in &keys {
             for l in LANGS {

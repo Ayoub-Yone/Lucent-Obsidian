@@ -32,6 +32,35 @@ impl Lang {
     pub fn parse(code: &str) -> Lang {
         CODES.iter().position(|c| c.eq_ignore_ascii_case(code)).map_or(Lang::Fr, |i| LANGS[i])
     }
+
+    /// Windows' display language, for a fresh profile: None when Lucent does not speak it.
+    pub fn system() -> Option<Lang> {
+        Lang::from_langid(unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() })
+    }
+
+    /// A Windows LANGID by its primary language (all its regions: pt-BR and pt-PT, zh-CN and zh-TW). Pure.
+    fn from_langid(id: u16) -> Option<Lang> {
+        Some(match id & 0x3FF {
+            0x0C => Lang::Fr,
+            0x09 => Lang::En,
+            0x0A => Lang::Es,
+            0x07 => Lang::De,
+            0x1F => Lang::Tr,
+            0x01 => Lang::Ar,
+            0x11 => Lang::Ja,
+            0x16 => Lang::Pt,
+            0x10 => Lang::It,
+            0x19 => Lang::Ru,
+            0x12 => Lang::Ko,
+            0x04 => Lang::Zh,
+            0x13 => Lang::Nl,
+            0x29 => Lang::Fa,
+            0x22 => Lang::Uk,
+            0x15 => Lang::Pl,
+            0x0D => Lang::He,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -924,6 +953,13 @@ pub use dict::{bi, ui, ui_dyn, ui_fill};
 mod tests {
     use super::*;
     use super::dict::pairs;
+
+    #[test]
+    fn windows_display_languages_map_to_ours() {
+        // de-DE, pt-BR, zh-TW, he-IL, fa-IR, en-GB; Swedish has no dictionary.
+        let got: Vec<Option<&str>> = [0x0407u16, 0x0416, 0x0404, 0x040D, 0x0429, 0x0809, 0x041D].iter().map(|&id| Lang::from_langid(id).map(Lang::code)).collect();
+        assert_eq!(got, [Some("de"), Some("pt"), Some("zh"), Some("he"), Some("fa"), Some("en"), None]);
+    }
 
     const TEXTS: [Text; 29] = [
         Text::UpdatesTitle,
