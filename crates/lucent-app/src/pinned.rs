@@ -180,15 +180,15 @@ const ON_BUTTON: u8 = 2;
 /// A window the mouse goes through hears nothing of it: a thread watches the cursor while the notch is locked, and
 /// takes the clicks back over the padlock and the music buttons only. It ends with the last `Arc` (unlocked, or the notch gone).
 struct Padlock {
-    /// The closed notch, then its padlock and its back / play-pause (the cover) / forward buttons, physical px from the
-    /// window's corner.
-    rects: parking_lot::Mutex<[[f32; 4]; 5]>,
+    /// The closed notch, then its padlock, its back / play-pause (the cover) / forward buttons and the call chip, physical
+    /// px from the window's corner.
+    rects: parking_lot::Mutex<[[f32; 4]; 6]>,
     over: AtomicU8,
 }
 
 impl Padlock {
     fn watch(panel: &Panel) -> Arc<Padlock> {
-        let lock = Arc::new(Padlock { rects: parking_lot::Mutex::new([[0.0; 4]; 5]), over: AtomicU8::new(AWAY) });
+        let lock = Arc::new(Padlock { rects: parking_lot::Mutex::new([[0.0; 4]; 6]), over: AtomicU8::new(AWAY) });
         let (weak, window, hwnd): (Weak<Padlock>, _, _) = (Arc::downgrade(&lock), Arc::downgrade(&panel.window), panel.hwnd.0 as isize);
         let _ = std::thread::Builder::new().name("lucent-padlock".into()).spawn(move || {
             let hwnd = windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void);
@@ -210,7 +210,7 @@ impl Padlock {
     }
 }
 
-fn zone(rects: &[[f32; 4]; 5], p: (f32, f32)) -> u8 {
+fn zone(rects: &[[f32; 4]; 6], p: (f32, f32)) -> u8 {
     let on = |r: &[f32; 4]| crate::widgets::ui::inside(*r, p);
     if rects[1..].iter().any(on) { ON_BUTTON } else if on(&rects[0]) { ON_NOTCH } else { AWAY }
 }
@@ -244,8 +244,10 @@ pub struct Pinned {
     /// The notch's lock (`Settings::notch_locked`): it stays closed and the mouse goes through it, but for the padlock and the music buttons.
     pub locked: bool,
     padlock: Option<Arc<Padlock>>,
-    /// The open notch's tab: 0 the pages, 1 the file shelf.
+    /// The open notch's tab: 0 the pages, 1 the file shelf, 2 every app's own volume.
     tab: usize,
+    /// App volumes asked and not reported yet (the mixer tab).
+    levels: std::collections::HashMap<u32, crate::widgets::audio::Pending>,
     shelf: Box<dyn DockWidget>,
     /// The open notch's page slots (CSS px), in page order: a right-click there takes that page off.
     slots: Vec<[f32; 4]>,
@@ -365,7 +367,7 @@ impl Pinned {
         }
         let pages = saved.pages.iter().filter_map(|it| Some((it.clone(), widgets::make(&it.widget)?))).collect();
         let pc_battery = lucent_core::win32::power::has_battery();
-        let mut p = Pinned { panel, item: saved.item.clone(), widget, press: None, save_at: None, wake: None, cover: None, big: false, notch: false, desk: saved.desk, hover: false, clicked: false, grow: 0.0, step_at: Instant::now(), rest: (0.0, 0.0), pages, pc_battery, locked: saved.locked, padlock: None, tab: 0, shelf: widgets::make("shelf").expect("the shelf widget exists"), slots: Vec::new(), tile: (0.0, 0.0), slot_ws: Vec::new(), slot_h: SLOT_H, drag_page: None, keys_page: None, typing: false, keys: [0.0; 4], lyrics_asked: String::new(), sings: false, lyric_on: String::new(), lyric_prev: String::new(), lyric_at: None, vol: Default::default(), quiet: false, call: None, call_key: [0.0; 4] };
+        let mut p = Pinned { panel, item: saved.item.clone(), widget, press: None, save_at: None, wake: None, cover: None, big: false, notch: false, desk: saved.desk, hover: false, clicked: false, grow: 0.0, step_at: Instant::now(), rest: (0.0, 0.0), pages, pc_battery, locked: saved.locked, padlock: None, tab: 0, shelf: widgets::make("shelf").expect("the shelf widget exists"), slots: Vec::new(), tile: (0.0, 0.0), slot_ws: Vec::new(), slot_h: SLOT_H, drag_page: None, keys_page: None, typing: false, keys: [0.0; 4], lyrics_asked: String::new(), sings: false, lyric_on: String::new(), lyric_prev: String::new(), lyric_at: None, vol: Default::default(), quiet: false, levels: Default::default(), call: None, call_key: [0.0; 4] };
         if saved.desk {
             p.save_at = Some(Instant::now() + Duration::from_millis(80));
         }
@@ -562,6 +564,9 @@ impl Pinned {
         if self.notch {
             n.push(if self.pc_battery { Need::Telemetry } else { Need::Batteries });
             n.push(Need::Mic);
+            if self.tab == 2 {
+                n.push(Need::Mixer);
+            }
         }
         n
     }
@@ -769,7 +774,7 @@ impl Pinned {
         let now = Instant::now();
         let dt = now.duration_since(self.step_at).as_secs_f32().min(0.05);
         self.step_at = now;
-        let on_keys = self.grow == 0.0 && [self.keys, self.call_key].iter().any(|k| crate::widgets::ui::inside(*k, self.panel.input.cursor));
+        let on_keys = self.grow < 0.2 && [self.keys, self.call_key].iter().any(|k| crate::widgets::ui::inside(*k, self.panel.input.cursor));
         let target = if self.drag_page.is_some() || self.typing || (notch_opens(self.hover, self.clicked, self.over_game()) && !self.locked && !on_keys && !self.quiet) { 1.0 } else { 0.0 };
         let opening = self.grow == 0.0 && target == 1.0;
         self.grow = if crate::motion::reduced() { target } else { self.grow + (target - self.grow) * (1.0 - (-dt * 18.0).exp()) };
@@ -838,7 +843,7 @@ impl Pinned {
         let tile_h = crate::widgets::tile_height(style.size);
         let span = self.item.span;
         let spans: Vec<crate::widgets::Span> = std::iter::once(span).chain(self.pages.iter().map(|p| p.0.span)).collect();
-        let (widget, pages, shelf, vol) = (&mut self.widget, &mut self.pages, &mut self.shelf, &mut self.vol);
+        let (widget, pages, shelf, vol, levels) = (&mut self.widget, &mut self.pages, &mut self.shelf, &mut self.vol, &mut self.levels);
         let mut scrolled = false;
         let mut slots: Vec<[f32; 4]> = Vec::new();
         let mut keys = [0.0; 4];
@@ -962,7 +967,7 @@ impl Pinned {
                 if let Some((secs, muted)) = call {
                     end -= CALL_W;
                     let b = [ui.at(r, end, CALL_W), cy - 11.0, CALL_W, 22.0];
-                    call_key = b;
+                    call_key = [b[0], r[1], CALL_W, r[3]];
                     if ui.hovered(b) {
                         ui.quad(Quad::new(b[0], b[1], b[2], b[3], tint(0.12)).radius(11.0));
                     }
@@ -1008,6 +1013,12 @@ impl Pinned {
                 if ui.icon_button([ui.at(r, end, 24.0), hy - 12.0, 24.0, 24.0], glyph::UNLOCK, 12.0, muted, None) {
                     lock_hit = true;
                 }
+                // The speaker: every app's own volume in place of the pages, lit while shown.
+                end -= 26.0;
+                let on = tab == 2;
+                if ui.icon_button([ui.at(r, end, 24.0), hy - 12.0, 24.0, 24.0], glyph::VOLUME[3], 13.0, if on { white } else { muted }, on.then_some(tint(0.12))) {
+                    tab_hit = Some(if on { 0 } else { 2 });
+                }
                 if charge.is_some() {
                     end -= BATT_W + 4.0;
                     battery(ui, ui.at(r, end, BATT_W), hy);
@@ -1015,6 +1026,18 @@ impl Pinned {
                 let top = r[1] + HEAD_H;
                 if tab == 1 {
                     shelf.flyout(ui, [r[0] + PAD, top, r[2] - 2.0 * PAD, slot_h]);
+                } else if tab == 2 {
+                    let apps = cx.data.get("mixer");
+                    let apps = apps.as_array().map_or(&[][..], Vec::as_slice);
+                    let w = r[2] - 2.0 * PAD;
+                    ui.label(&cx.t("volume.apps").to_uppercase(), cx.size.small - 1.0, 600, ui.at(r, PAD, w), w, top + 6.0, Align::Start, cx.theme.faint);
+                    let list = top + 18.0;
+                    if apps.is_empty() {
+                        ui.label(cx.t("volume.noApps"), cx.size.small, 400, ui.at(r, PAD, w), w, list + 12.0, Align::Start, muted);
+                    }
+                    let rows = crate::widgets::audio::APP_ROW * 6.0;
+                    let h = crate::widgets::audio::app_rows(ui, [r[0] + PAD - 4.0, list, w + 8.0, rows], apps, levels, 7);
+                    used_h = 18.0 + h.max(crate::widgets::audio::APP_ROW) + PAD;
                 } else {
                     // Every page side by side, as large as it goes: its large view, else its flyout view (the row grows to
                     // the tallest, up to `SLOT_MAX_H`), else its tile, centred. A page is dragged along the row.
@@ -1061,11 +1084,11 @@ impl Pinned {
             let (top, h) = (r[1] + TUCK, r[3] - TUCK);
             let lock = [r[0] + (r[2] - PADLOCK) / 2.0, top + (h - PADLOCK) / 2.0, PADLOCK, PADLOCK];
             // Still closing: nothing to click yet.
-            let [lock, back, toggle, fwd] = if g == 0.0 { [lock, skips[0], skips[1], skips[2]] } else { [[0.0; 4]; 4] };
-            *l.rects.lock() = [[r[0], top, r[2], h], lock, back, toggle, fwd].map(|r| r.map(|v| v * s));
+            let [lock, back, toggle, fwd, call] = if g == 0.0 { [lock, skips[0], skips[1], skips[2], call_key] } else { [[0.0; 4]; 5] };
+            *l.rects.lock() = [[r[0], top, r[2], h], lock, back, toggle, fwd, call].map(|r| r.map(|v| v * s));
         }
         // The open notch takes the size its pages asked for (next frame).
-        let used_h = if g > 0.85 && tab == 0 { used_h.clamp(SLOT_H, SLOT_MAX_H).round() } else { self.slot_h };
+        let used_h = if g > 0.85 && tab != 1 { used_h.clamp(if tab == 2 { 0.0 } else { SLOT_H }, SLOT_MAX_H).round() } else { self.slot_h };
         if slot_ws != self.slot_ws || used_h != self.slot_h {
             (self.slot_ws, self.slot_h) = (slot_ws, used_h);
             self.panel.redraw();
@@ -1079,6 +1102,9 @@ impl Pinned {
             self.tab = t;
             if t == 1 {
                 self.shelf.opened(&mut frame.acts);
+            }
+            if t == 2 {
+                frame.acts.push(Act::Poke(Need::Mixer));
             }
             self.panel.redraw();
         }
@@ -1146,7 +1172,7 @@ mod tests {
 
     #[test]
     fn a_locked_notch_takes_the_mouse_on_its_buttons_only() {
-        let rects = [[100.0, 0.0, 230.0, 32.0], [203.0, 4.0, 24.0, 24.0], [104.0, 5.0, 22.0, 22.0], [127.0, 5.0, 22.0, 22.0], [152.0, 5.0, 22.0, 22.0]];
+        let rects = [[100.0, 0.0, 230.0, 32.0], [203.0, 4.0, 24.0, 24.0], [104.0, 5.0, 22.0, 22.0], [127.0, 5.0, 22.0, 22.0], [152.0, 5.0, 22.0, 22.0], [270.0, 0.0, 64.0, 32.0]];
         assert_eq!(zone(&rects, (215.0, 16.0)), ON_BUTTON);
         assert_eq!(zone(&rects, (115.0, 16.0)), ON_BUTTON, "back");
         assert_eq!(zone(&rects, (163.0, 16.0)), ON_BUTTON, "forward");
@@ -1154,7 +1180,8 @@ mod tests {
         assert_eq!(zone(&rects, (190.0, 16.0)), ON_NOTCH, "the sung line");
         assert_eq!(zone(&rects, (215.0, 1.0)), ON_NOTCH, "above the padlock");
         assert_eq!(zone(&rects, (90.0, 16.0)), AWAY);
-        assert_eq!(zone(&[[0.0; 4]; 5], (0.0, 0.0)), AWAY, "not laid out yet");
+        assert_eq!(zone(&rects, (300.0, 16.0)), ON_BUTTON, "the call chip");
+        assert_eq!(zone(&[[0.0; 4]; 6], (0.0, 0.0)), AWAY, "not laid out yet");
     }
 
     #[test]
