@@ -999,7 +999,20 @@ pub(super) fn radio_list(ui: &mut Ui, r: [f32; 4], start: f32, i: usize, on: Opt
                     let row = [r[0], ry, r[2], 34.0];
                     let name = if i == 0 { text(it, "ssid") } else { text(it, "name") };
                     let connected = flag(it, "connected");
-                    if ui.row(row) {
+                    let row_hit = ui.row(row);
+                    let inner = [r[0] + 8.0, ry, r[2] - 16.0, 34.0];
+                    // The network in use gets « Disconnect » at the row's end; the rest of the row still opens Settings.
+                    let mut tw = inner[2] - 24.0;
+                    let mut leave = false;
+                    if i == 0 && connected {
+                        let end = if cx.rtl { inner[0] } else { inner[0] + inner[2] };
+                        let (b, go) = ui.pill_button(end, ry + 17.0, cx.t("net.disconnect"), 11.0, !cx.rtl);
+                        tw -= b[2] + 8.0;
+                        leave = go;
+                    }
+                    if leave {
+                        ui.act(Act::WifiDisconnect);
+                    } else if row_hit {
                         if i == 0 && !connected {
                             ui.act(Act::WifiConnect(name.to_string()));
                         } else {
@@ -1007,11 +1020,9 @@ pub(super) fn radio_list(ui: &mut Ui, r: [f32; 4], start: f32, i: usize, on: Opt
                             ui.close_flyout = true;
                         }
                     }
-                    let inner = [r[0] + 8.0, ry, r[2] - 16.0, 34.0];
                     let g = if i == 0 { glyph::WIFI } else { glyph::BLUETOOTH };
                     ui.glyph(g, 14.0, ui.at(inner, 0.0, 14.0) + 7.0, ry + 17.0, if connected { cx.theme.accent } else { muted });
                     let sub = if connected { cx.t("sysmenu.connected") } else if i == 0 && flag(it, "secured") { cx.t("net.secured") } else { "" };
-                    let tw = inner[2] - 24.0;
                     let tx = ui.at(inner, 24.0, tw);
                     if sub.is_empty() {
                         ui.label(name, T, 600, tx, tw, ry + 17.0, Align::Start, text_c);
