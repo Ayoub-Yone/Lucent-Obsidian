@@ -2867,7 +2867,7 @@ impl App {
         self.picker_bar = self.edit_bar;
         let items = self.edit_stored_layout();
         let (scale, exclude) = (bar.scale, self.panels_excluded());
-        match picker::Picker::new(event_loop, &mut self.gpus, work, scale, items, self.lang, exclude) {
+        match picker::Picker::new(event_loop, &mut self.gpus, work, scale, items, self.lang, self.settings.settings_always_on_top, exclude) {
             Ok(p) => self.picker = Some(p),
             Err(e) => eprintln!("lucent-obsidian: widget picker: {e}"),
         }
@@ -3268,7 +3268,7 @@ impl App {
         }
     }
 
-    fn picker_event(&mut self, event: WindowEvent) {
+    fn picker_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
         let Some(p) = self.picker.as_mut() else { return };
         match &event {
             WindowEvent::CloseRequested => {
@@ -3320,6 +3320,12 @@ impl App {
         if let Some(items) = out.layout {
             self.edit_bar = self.picker_bar;
             self.apply_layout(&items);
+        }
+        // The picker's « Always on top » switch writes Settings' own key, so both windows and the next launch agree.
+        if let Some(topmost) = out.topmost.filter(|&t| t != self.settings.settings_always_on_top) {
+            let mut s = self.settings.clone();
+            s.settings_always_on_top = topmost;
+            self.apply_settings(event_loop, s, true);
         }
         if out.close {
             self.picker = None;
@@ -3846,7 +3852,8 @@ impl App {
         if !same(&new.automations, &old.automations) {
             self.calendar_alerts(event_loop, None);
         }
-        if let Some(p) = &self.picker {
+        if let Some(p) = &mut self.picker {
+            p.panel.set_topmost(new.settings_always_on_top);
             p.panel.redraw();
         }
         if let Some(p) = &mut self.settings_panel {
@@ -4776,7 +4783,7 @@ impl ApplicationHandler<UserEvent> for App {
             return self.switcher_event(event);
         }
         if self.picker.as_ref().is_some_and(|p| p.panel.window.id() == id) {
-            return self.picker_event(event);
+            return self.picker_event(event_loop, event);
         }
         if let Some(k) = self.floaters.iter().position(|f| f.panel.window.id() == id) {
             return self.floater_event(k, event);
