@@ -114,29 +114,16 @@ fn show_seconds(cx: &Cx) -> bool {
 }
 
 impl Clock {
-    fn set_timer(&mut self, ui: &mut Ui, timer: Option<Timer>) {
+    fn set_timer(&mut self, cx: &Cx, acts: &mut Vec<Act>, timer: Option<Timer>) {
         self.timer = timer;
-        self.kept.save(ui, "clock", &timer);
+        self.kept.save(cx, acts, "clock", &timer);
     }
 }
 
 impl DockWidget for Clock {
     fn tile(&mut self, ui: &mut Ui, r: [f32; 4], span: Span) {
         let cx = ui.cx;
-        if let Some(timer) = self.kept.sync(ui, "clock") {
-            self.timer = timer;
-        }
-        // A countdown that ran out ends here, with a toast (also one that ran out while Lucent was closed). Its id is
-        // the countdown's: two docks showing this clock make one toast.
-        if let Some(Timer::Countdown { ends, minutes }) = self.timer {
-            if cx.now.timestamp_millis() >= ends {
-                let title = cx.tf("clock.timerDone", &[("minutes", &minutes.to_string())]);
-                let end = chrono::DateTime::from_timestamp_millis(ends).map_or(cx.now, |t| t.with_timezone(&chrono::Local));
-                let at = super::format::time(cx.lang, &cx.settings.time_format, &end);
-                ui.act(Act::Toast(crate::toast::Toast::new(format!("clock-timer-{ends}"), "system", title, Some(at))));
-                self.set_timer(ui, None);
-            }
-        }
+        self.unseen(cx, ui.acts);
         if ui.card(r, true) {
             ui.toggle_flyout = true;
         }
@@ -292,7 +279,7 @@ impl DockWidget for Clock {
             }
         }
         if self.timer.is_some() && ui.icon_button([ui.at(r, r[2] - 24.0, 24.0), cy - crate::widgets::ls(12.0), 24.0, 24.0], glyph::CLOSE, 12.0, text_c, None) {
-            self.set_timer(ui, None);
+            self.set_timer(ui.cx, ui.acts, None);
         }
         y += 24.0 + 6.0;
         let bw = (r[2] - 6.0 * 3.0) / 4.0;
@@ -317,7 +304,7 @@ impl DockWidget for Clock {
             if ui.clicked(b) {
                 let ms = now.timestamp_millis();
                 let timer = if minutes == 0 { Timer::Stopwatch { started: ms } } else { Timer::Countdown { ends: ms + minutes as i64 * 60_000, minutes } };
-                self.set_timer(ui, Some(timer));
+                self.set_timer(ui.cx, ui.acts, Some(timer));
             }
         }
         y += 28.0;
@@ -336,6 +323,25 @@ impl DockWidget for Clock {
             &[("auto", cx.t("settings.timeAuto")), ("off", cx.t("switch.off")), ("on", cx.t("switch.on"))],
             now,
         )
+    }
+
+    fn unseen(&mut self, cx: &Cx, acts: &mut Vec<Act>) -> Option<f32> {
+        if let Some(timer) = self.kept.sync(cx, acts, "clock") {
+            self.timer = timer;
+        }
+        // A countdown that ran out ends here, with a toast (also one that ran out while Lucent was closed). Its id is
+        // the countdown's: two docks showing this clock make one toast.
+        let Some(Timer::Countdown { ends, minutes }) = self.timer else { return None };
+        let left = ends - cx.now.timestamp_millis();
+        if left > 0 {
+            return Some(left as f32 / 1000.0);
+        }
+        let title = cx.tf("clock.timerDone", &[("minutes", &minutes.to_string())]);
+        let end = chrono::DateTime::from_timestamp_millis(ends).map_or(cx.now, |t| t.with_timezone(&chrono::Local));
+        let at = super::format::time(cx.lang, &cx.settings.time_format, &end);
+        acts.push(Act::Toast(crate::toast::Toast::new(format!("clock-timer-{ends}"), "system", title, Some(at))));
+        self.set_timer(cx, acts, None);
+        None
     }
 
     fn tick(&self, cx: &Cx, open: bool) -> Option<f32> {

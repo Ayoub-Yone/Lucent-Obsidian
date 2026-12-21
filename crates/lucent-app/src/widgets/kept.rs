@@ -5,8 +5,7 @@
 
 use serde::{Serialize, de::DeserializeOwned};
 
-use super::Act;
-use super::ui::Ui;
+use super::{Act, Cx};
 
 /// The link between a widget's state and its note `<kind>:<instance>`.
 #[derive(Default, Debug)]
@@ -18,15 +17,15 @@ pub struct Kept {
 }
 
 impl Kept {
-    /// Once per frame, before the state is used: asks for the note the first time, then gives the stored state each
+    /// Once per frame (or `unseen`), before the state is used: asks for the note the first time, then gives the stored state each
     /// time it changed elsewhere. The answer to a `save` comes frames later: until then the older note is not news.
-    pub fn sync<T: DeserializeOwned + Default>(&mut self, ui: &mut Ui, kind: &str) -> Option<T> {
-        let id = format!("{kind}:{}", ui.cx.instance);
+    pub fn sync<T: DeserializeOwned + Default>(&mut self, cx: &Cx, acts: &mut Vec<Act>, kind: &str) -> Option<T> {
+        let id = format!("{kind}:{}", cx.instance);
         if !self.asked {
             self.asked = true;
-            ui.act(Act::LoadNote(id.clone()));
+            acts.push(Act::LoadNote(id.clone()));
         }
-        let raw = ui.cx.data.get(&format!("note:{id}")).as_str()?;
+        let raw = cx.data.get(&format!("note:{id}")).as_str()?;
         if self.seen.as_deref() == Some(raw) {
             return None;
         }
@@ -39,9 +38,9 @@ impl Kept {
         Some(serde_json::from_str(raw).unwrap_or_default())
     }
 
-    pub fn save<T: Serialize>(&mut self, ui: &mut Ui, kind: &str, state: &T) {
+    pub fn save<T: Serialize>(&mut self, cx: &Cx, acts: &mut Vec<Act>, kind: &str, state: &T) {
         let Ok(raw) = serde_json::to_string(state) else { return };
-        ui.act(Act::NoteSave(format!("{kind}:{}", ui.cx.instance), raw.clone()));
+        acts.push(Act::NoteSave(format!("{kind}:{}", cx.instance), raw.clone()));
         self.own = Some(raw);
     }
 }
@@ -123,6 +122,43 @@ mod tests {
                 assert!(toasts(&frame(w, &mut data, None)).is_empty(), "{id}: said once");
             }
         }
+    }
+
+    /// What the widget does on time with its dock hidden (no tile drawn).
+    fn unseen(w: &mut Box<dyn DockWidget>, data: &Data) -> (Option<f32>, Vec<Act>) {
+        let mut acts = Vec::new();
+        let left = with_data(&mut Input::default(), Lang::En, data, &mut acts, |ui| {
+            let cx = ui.cx;
+            w.unseen(cx, ui.acts)
+        });
+        (left, acts)
+    }
+
+    #[test]
+    fn a_timer_ends_on_time_with_the_bar_hidden() {
+        let now = chrono::Local::now().timestamp_millis();
+        for (id, raw) in [
+            ("clock", format!(r#"{{"kind":"countdown","ends":{},"minutes":1}}"#, now + 30_000)),
+            ("pomodoro", format!(r#"{{"phase":"focus","round":1,"ends":{},"remaining":null}}"#, now + 30_000)),
+        ] {
+            let mut data = Data::default();
+            data.apply(&format!("note:{id}:media"), Value::String(raw));
+            let mut w = make(id).unwrap();
+            // Never drawn: it still reads its note and says when it ends.
+            let (left, acts) = unseen(&mut w, &data);
+            assert!(left.is_some_and(|s| (29.0..=30.0).contains(&s)), "{id}: {left:?}");
+            assert!(toasts(&acts).is_empty(), "{id}");
+            // Its end comes while the bar is still hidden: the toast, and the note says it is over.
+            let ended = format!(r#"{{"kind":"countdown","ends":{},"minutes":1}}"#, now - 1);
+            let ended = if id == "clock" { ended } else { format!(r#"{{"phase":"focus","round":1,"ends":{},"remaining":null}}"#, now - 1) };
+            data.apply(&format!("note:{id}:media"), Value::String(ended));
+            let (left, acts) = unseen(&mut w, &data);
+            assert_eq!((left, toasts(&acts).len(), saves(&acts)), (None, 1, 1), "{id}");
+        }
+        // A stopwatch has no end: nothing to wake for.
+        let mut data = Data::default();
+        data.apply("note:stopwatch:media", Value::String(format!(r#"{{"started":{now},"accumulated":0}}"#)));
+        assert_eq!(unseen(&mut make("stopwatch").unwrap(), &data).0, None);
     }
 
     #[test]

@@ -106,25 +106,17 @@ struct Pomodoro {
 }
 
 impl Pomodoro {
-    fn set(&mut self, ui: &mut Ui, rounds: Rounds) {
+    fn set(&mut self, cx: &Cx, acts: &mut Vec<Act>, rounds: Rounds) {
         self.now = rounds;
-        self.kept.save(ui, "pomodoro", &rounds);
+        self.kept.save(cx, acts, "pomodoro", &rounds);
     }
 }
 
 impl DockWidget for Pomodoro {
     fn tile(&mut self, ui: &mut Ui, r: [f32; 4], span: Span) {
         let cx = ui.cx;
-        if let Some(rounds) = self.kept.sync(ui, "pomodoro") {
-            self.now = rounds;
-        }
+        self.unseen(cx, ui.acts);
         let ms = cx.now.timestamp_millis();
-        if self.now.ends.is_some_and(|e| ms >= e) {
-            let mut next = self.now;
-            let toast = next.finish(cx);
-            ui.act(Act::Toast(toast));
-            self.set(ui, next);
-        }
         ui.card(r, false);
         let state = self.now;
         let running = state.ends.is_some();
@@ -137,13 +129,13 @@ impl DockWidget for Pomodoro {
         let play = [ui.at(r, r[2] - 8.0 - if one { 28.0 } else { 28.0 + 4.0 + 24.0 }, 28.0), cy - crate::widgets::ls(14.0), 28.0, 28.0];
         if ui.icon_button(play, if running { glyph::PAUSE } else { glyph::PLAY }, 12.0, crate::ui::theme::ink_on(color), Some(color)) {
             let (ends, remaining) = if running { (None, Some(left)) } else { (Some(ms + left), state.remaining) };
-            self.set(ui, Rounds { ends, remaining, ..state });
+            self.set(cx, ui.acts, Rounds { ends, remaining, ..state });
         }
         let mut text_w = r[2] - 10.0 - 8.0 - 28.0 - 6.0;
         if !one {
             let reset = [ui.at(r, r[2] - 8.0 - 24.0, 24.0), cy - crate::widgets::ls(12.0), 24.0, 24.0];
             if ui.icon_button(reset, glyph::REFRESH, 12.0, cx.theme.text, None) {
-                self.set(ui, Rounds::default());
+                self.set(cx, ui.acts, Rounds::default());
             }
             text_w -= 28.0;
         }
@@ -157,6 +149,20 @@ impl DockWidget for Pomodoro {
             let frac = 1.0 - left as f32 / total as f32;
             ui.progress([ui.at(r, 10.0, text_w), top + big * 0.75 + 11.0, text_w, 3.0], frac.clamp(0.0, 1.0), color);
         }
+    }
+
+    fn unseen(&mut self, cx: &Cx, acts: &mut Vec<Act>) -> Option<f32> {
+        if let Some(rounds) = self.kept.sync(cx, acts, "pomodoro") {
+            self.now = rounds;
+        }
+        let left = self.now.ends? - cx.now.timestamp_millis();
+        if left > 0 {
+            return Some(left as f32 / 1000.0);
+        }
+        let mut next = self.now;
+        acts.push(Act::Toast(next.finish(cx)));
+        self.set(cx, acts, next);
+        None
     }
 
     fn tick(&self, cx: &Cx, _open: bool) -> Option<f32> {
@@ -191,16 +197,16 @@ struct Stopwatch {
 }
 
 impl Stopwatch {
-    fn set(&mut self, ui: &mut Ui, lap: Lap) {
+    fn set(&mut self, cx: &Cx, acts: &mut Vec<Act>, lap: Lap) {
         self.now = lap;
-        self.kept.save(ui, "stopwatch", &lap);
+        self.kept.save(cx, acts, "stopwatch", &lap);
     }
 }
 
 impl DockWidget for Stopwatch {
     fn tile(&mut self, ui: &mut Ui, r: [f32; 4], span: Span) {
         let cx = ui.cx;
-        if let Some(lap) = self.kept.sync(ui, "stopwatch") {
+        if let Some(lap) = self.kept.sync(cx, ui.acts, "stopwatch") {
             self.now = lap;
         }
         ui.card(r, false);
@@ -212,13 +218,13 @@ impl DockWidget for Stopwatch {
         if show_reset {
             let b = [ui.at(r, end - 24.0, 24.0), cy - crate::widgets::ls(12.0), 24.0, 24.0];
             if ui.icon_button(b, glyph::REFRESH, 11.0, cx.theme.text, None) {
-                self.set(ui, Lap::default());
+                self.set(cx, ui.acts, Lap::default());
             }
             end -= 24.0 + 6.0;
         }
         let b = [ui.at(r, end - 24.0, 24.0), cy - crate::widgets::ls(12.0), 24.0, 24.0];
         if ui.icon_button(b, if running { glyph::PAUSE } else { glyph::PLAY }, 11.0, crate::ui::theme::ink_on(cx.theme.accent), Some(cx.theme.accent)) {
-            self.set(ui, self.now.toggled(ms));
+            self.set(cx, ui.acts, self.now.toggled(ms));
         }
         end -= 24.0 + 6.0;
         let e = Duration::from_millis(self.now.elapsed(ms).max(0) as u64);
