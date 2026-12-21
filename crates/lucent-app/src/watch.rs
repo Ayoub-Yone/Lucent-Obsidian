@@ -176,6 +176,8 @@ struct PerDock {
     /// Shown over a fullscreen app by the edge (`fullscreen_reveal`).
     peek: bool,
     dwell: EdgeDwell,
+    /// A window animation just landed with the cursor at the edge: it must leave the edge before resting there counts.
+    landed: bool,
     stale: StaleHold,
 }
 
@@ -186,6 +188,20 @@ pub fn fullscreen_in_front(monitor: RECT) -> bool {
 }
 
 impl PerDock {
+    /// True while a window animation runs (`genie`): the dock on
+    /// screen stays as it is, so it never blinks away and pops back mid-pour. Once a restored window has landed
+    /// (`landing`) the edge peek ends too, so the bar does not linger over it.
+    fn keep_through_genie(&mut self, genie: bool, landing: bool, fullscreen_app: bool) -> bool {
+        if landing {
+            (self.peek, self.landed) = (false, true);
+        }
+        let keep = genie && !landing && !fullscreen_app && self.full == Some(false);
+        if keep {
+            self.hold = FullscreenHold::default();
+        }
+        keep
+    }
+
     fn visibility_event(&mut self, index: usize, state: bool) -> Option<Event> {
         (self.full.replace(state) != Some(state)).then_some(Event::Fullscreen(index, self.hwnd, state))
     }
@@ -399,6 +415,7 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
         let app_in_front = desktop_only && !desktop_in_front(fg.as_ref());
         // Genie lock: the dock stays put while a window pours into it or back out (its icon is the target).
         let genie = lucent_core::win32::genie::busy();
+        let landing = genie && lucent_core::win32::genie::landing(front);
         let mut fast = false;
         // « Mode jeu »: a game in front steps every dock back, on every screen, even in a window.
         let (gaming, game_fast) = resolve_gaming(was_gaming, game_mode, fg.as_ref(), &mut un_game_since, now);
@@ -456,6 +473,7 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             }
             let (rule, switched) = (full, real || st.hold_hwnd == 0 || !still_covers(st.hold_hwnd, d.monitor));
             full = st.hold.step(rule, switched, now);
+            let keep = st.keep_through_genie(genie, landing && only_max, gaming || (hide_full && fullscreen));
             if !full {
                 st.hold_hwnd = 0;
             }
@@ -483,15 +501,18 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             // over a fullscreen game: aiming low brought the bar up mid-game (#73).
             // No edge reveal over games any more (2026-12-13: nobody used it, and it brought the bar up mid-game): only a
             // screen whose game is not in front (focus on another screen) gets its bar back at the edge.
-            if full && ((reveal && covered_elsewhere) || only_max) {
+            if keep {
+                full = false;
+            } else if full && ((reveal && covered_elsewhere) || only_max) {
                 if let Some(c) = cursor {
                     let margin = (AUTO_HIDE_MARGIN * d.scale).round() as i32;
                     let at_edge = d.touches_reveal_edge(c, edge);
+                    st.landed &= at_edge;
                     if st.peek {
                         st.peek = at_edge || near_any(c, &d.rects, margin) || in_edge_gap(c, &d.rects, d.monitor, edge);
                     } else {
                         let wait = if only_max { MAXIMIZED_DWELL } else { FULLSCREEN_DWELL };
-                        st.peek = st.dwell.step_for(at_edge, buttons_down(), c, now, wait);
+                        st.peek = st.dwell.step_for(at_edge && !st.landed, buttons_down(), c, now, wait);
                     }
                     fast |= at_edge || st.peek;
                 }
@@ -590,6 +611,21 @@ mod tests {
         reconcile_docks(&mut per, &docks);
         assert_eq!(per[1].visibility_event(1, false), None);
         assert_eq!(per[0].visibility_event(0, false), Some(Event::Fullscreen(0, 1, false)));
+    }
+
+    #[test]
+    fn a_window_animation_never_blinks_the_dock() {
+        let shown = || PerDock { full: Some(false), peek: true, hold: FullscreenHold::new(true), ..PerDock::default() };
+        // Minimizing: stays on screen, and the « hidden » hold is dropped so it does not vanish afterwards.
+        let mut st = shown();
+        assert!(st.keep_through_genie(true, false, false) && st.peek);
+        assert!(!st.hold.step(false, true, Instant::now()));
+        // The restored window landed: the peek ends and the edge must be left first.
+        let mut st = shown();
+        assert!(!st.keep_through_genie(true, true, false) && !st.peek && st.landed);
+        // A hidden dock, a fullscreen app or no animation: the usual rules.
+        assert!(!PerDock { full: Some(true), ..PerDock::default() }.keep_through_genie(true, false, false));
+        assert!(!shown().keep_through_genie(true, false, true) && !shown().keep_through_genie(false, false, false));
     }
 
     fn fg(class: &str, rect: RECT, zoomed: bool) -> ForegroundInfo {

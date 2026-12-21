@@ -710,6 +710,8 @@ struct Bar {
     thumbs: Vec<(i64, [f32; 4])>,
     /// A hover delay ends then: draw again.
     wake_at: Option<Instant>,
+    /// A captured frame arrived during a genie and is still to be uploaded.
+    frame_held: bool,
     made: Instant,
     /// Current blend of the cover art and when its drifting band was last uploaded.
     cover: Option<Arc<image::RgbaImage>>,
@@ -895,6 +897,13 @@ impl Bar {
         if !self.shown || !self.live() {
             return;
         }
+        // The genie owns the graphics device: the newest frame is read once it is done.
+        if lucent_core::win32::genie::holds_dock() {
+            self.frame_held = true;
+            self.wake_at = Some(Instant::now() + Duration::from_millis(60));
+            return;
+        }
+        self.frame_held = false;
         let pill = Self::rect_of(self.to_screen(self.dock.screen_pill()));
         let card = self.card_area;
         let renderer = &mut self.renderer;
@@ -1035,6 +1044,9 @@ impl Bar {
     /// Draw one frame; true once everything has settled (the genie icon rects may be measured). Widget side
     /// effects of the frame go to `acts`.
     fn draw(&mut self, index: usize, watch: &watch::Watch, acts: &mut Vec<Act>, load_icons: &mut Vec<String>, load_pictures: &mut Vec<(String, String)>) -> bool {
+        if self.frame_held {
+            self.on_frame();
+        }
         if !self.shown || self.frame_size == (0, 0) {
             return false;
         }
@@ -1199,6 +1211,10 @@ impl Bar {
         self.sync_thumbs();
         self.wake_at = frame.wake.map(|w| now + Duration::from_secs_f32(w));
         if settling {
+            let next = now + Duration::from_millis(60);
+            self.wake_at = Some(self.wake_at.map_or(next, |w| w.min(next)));
+        }
+        if self.frame_held {
             let next = now + Duration::from_millis(60);
             self.wake_at = Some(self.wake_at.map_or(next, |w| w.min(next)));
         }
@@ -1917,6 +1933,7 @@ impl App {
             peek: false,
             thumbs: Vec::new(),
             wake_at: None,
+            frame_held: false,
             made: Instant::now(),
             cover: None,
             cover_at: Instant::now(),

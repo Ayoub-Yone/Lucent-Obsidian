@@ -5,7 +5,7 @@
 //! (`DWMWA_TRANSITIONS_FORCEDISABLED`, restored afterwards). Geometry is pure (`strips`, tested).
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -165,17 +165,17 @@ pub fn bezier((x1, y1, x2, y2): (f32, f32, f32, f32), x: f32) -> f32 {
     at(0.5 * (lo + hi), y1, y2)
 }
 
-/// Phase A, neck pinch (p 0..0.58): the sides start bending at once (ease-out, no dead first frame).
-const PINCH: (f32, f32, f32, f32) = (0.22, 1.0, 0.36, 1.0);
+/// Phase A, neck pinch (p 0..0.58): the sides ease into the bend (an ease-out moved 5 % on frame 1, a snap).
+const PINCH: (f32, f32, f32, f32) = (0.3, 0.0, 0.3, 1.0);
 const PINCH_END: f32 = 0.58;
 /// Phase B, suction (p 0.22..1, overlapping A): the far edge pours into the icon, slow start, long tail.
 /// The near edge rides the same curve a little ahead so the window never pauses between phases.
-const POUR: (f32, f32, f32, f32) = (0.32, 0.0, 0.15, 1.0);
+const POUR: (f32, f32, f32, f32) = (0.4, 0.0, 0.3, 1.0);
 const FAR_START: f32 = 0.22;
 const NEAR_START: f32 = 0.06;
 const NEAR_END: f32 = 0.88;
-/// Restore: time is eased with a fast launch and a soft landing.
-pub const RESTORE_EASE: (f32, f32, f32, f32) = (0.16, 1.0, 0.3, 1.0);
+/// Restore: a quick launch and a soft landing (an expo-out crammed the whole travel into 100 of 735 ms).
+pub const RESTORE_EASE: (f32, f32, f32, f32) = (0.25, 0.5, 0.4, 1.0);
 
 /// Genie frame at progress `p` (0 = the window as it is, 1 = inside the icon), solved with the icon
 /// below the window (a dock on top is the mirror image). Computed once per frame.
@@ -307,6 +307,15 @@ static BUSY: Lazy<Mutex<HashSet<isize>>> = Lazy::new(|| Mutex::new(HashSet::new(
 /// A minimize / restore animation is running.
 pub fn busy() -> bool {
     !BUSY.lock().is_empty()
+}
+
+/// The window a restore is handing back to right now (its animation has landed).
+static LANDING: AtomicIsize = AtomicIsize::new(0);
+
+/// `hwnd`'s restore animation has landed and its picture is fading over the real window.
+pub fn landing(hwnd: HWND) -> bool {
+    let key = hwnd.0 as isize;
+    LANDING.load(Ordering::SeqCst) == key && BUSY.lock().contains(&key)
 }
 
 /// The dock holds its own redraws. Only the Genie draws on the dock's graphics device; DWM moves the other styles.
@@ -466,6 +475,7 @@ pub fn restore(hwnd: HWND, icon: RECT, focus: fn(HWND)) {
             run_frames(style.ms(true), true, Some(RESTORE_EASE), |p| funnel.frame(p));
             // The landed funnel is the window's picture where it returns: it stays up while the window
             // is restored (or made visible again) under it, until the app has presented, then fades.
+            LANDING.store(h.0 as isize, Ordering::SeqCst);
             restore_window(h);
             drop(unseen);
             focus(h);
@@ -488,6 +498,7 @@ pub fn restore(hwnd: HWND, icon: RECT, focus: fn(HWND)) {
         // picture fades out once the app has had time to present.
         let freeze = Freeze::capture(&win);
         drop(overlay);
+        LANDING.store(h.0 as isize, Ordering::SeqCst);
         restore_window(h);
         focus(h);
         if let Some(freeze) = freeze {
@@ -597,6 +608,7 @@ fn spawn(hwnd: HWND, job: impl FnOnce(HWND) + Send + 'static) {
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         }
         job(HWND(key as *mut core::ffi::c_void));
+        let _ = LANDING.compare_exchange(key, 0, Ordering::SeqCst, Ordering::SeqCst);
         BUSY.lock().remove(&key);
     };
     if std::thread::Builder::new().name("lucent-genie".into()).spawn(run).is_err() {
@@ -1286,8 +1298,8 @@ mod tests {
             let v: Vec<f32> = (0..=100).map(|i| bezier(c, i as f32 / 100.0)).collect();
             assert!(v.windows(2).all(|w| w[1] >= w[0] - 1e-5), "{c:?} not monotonic");
         }
-        // The pinch launches at once (ease-out): no dead first frames.
-        assert!(bezier(PINCH, 0.05) > 0.15);
+        // The pinch eases in: no snap on the first frame, yet moving within a few.
+        assert!(bezier(PINCH, 0.01) < 0.005 && bezier(PINCH, 0.1) > 0.03);
         // The pour starts gently (ease-in): no jolt where it joins the pinch.
         assert!(bezier(POUR, 0.05) < 0.02);
     }
