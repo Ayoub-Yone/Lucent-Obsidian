@@ -77,7 +77,11 @@ pub fn state_tile(ui: &mut Ui, r: [f32; 4], span: Span, id: &str, mark: Mark, na
     let small = cx.size.small;
     if v.status == "error" {
         ui.glyph(glyph::FLAG, 9.0, ui.at(r, x, 10.0) + 5.0, cy + crate::widgets::ls(8.0), AMBER);
-        ui.label(&line, small, 400, ui.at(r, x + 14.0, w - 14.0), w - 14.0, cy + crate::widgets::ls(8.0), Align::Start, c);
+        let (tx, tw) = (ui.at(r, x + 14.0, w - 14.0), w - 14.0);
+        let hovered = ui.hovered(r);
+        if !ui.marquee(&line, small, 400, tx, tw, cy + crate::widgets::ls(8.0), c, hovered) {
+            ui.label(&line, small, 400, tx, tw, cy + crate::widgets::ls(8.0), Align::Start, c);
+        }
     } else {
         ui.label(&line, small, 400, ui.at(r, x, w), w, cy + crate::widgets::ls(8.0), Align::Start, c);
     }

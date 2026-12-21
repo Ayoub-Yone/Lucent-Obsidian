@@ -26,12 +26,13 @@ pub struct AiResetRule {
     pub chatgpt: bool,
     pub gemini: bool,
     pub glm: bool,
+    pub minimax: bool,
     pub antigravity: bool,
 }
 
 impl Default for AiResetRule {
     fn default() -> Self {
-        Self { enabled: true, sound: false, claude: true, chatgpt: true, gemini: true, antigravity: true, glm: true }
+        Self { enabled: true, sound: false, claude: true, chatgpt: true, gemini: true, antigravity: true, glm: true, minimax: true }
     }
 }
 
@@ -42,6 +43,7 @@ impl AiResetRule {
             "chatgpt" => self.chatgpt,
             "gemini" => self.gemini,
             "glm" => self.glm,
+            "minimax" => self.minimax,
             "antigravity" => self.antigravity,
             _ => false,
         }
@@ -131,6 +133,8 @@ pub struct ProviderConfig {
     pub revenue_goal: f64,
     pub deepseek_budget: f64,
     pub grok_budget: f64,
+    /// MiniMax API site: `cn` (api.minimax.cn) or `global` (api.minimax.io).
+    pub minimax_region: String,
     /// Read Gemini CLI / Codex CLI credentials from the user's profile when no token is set.
     pub use_local_cli_credentials: bool,
     pub poll_minutes: u32,
@@ -155,6 +159,7 @@ impl Default for ProviderConfig {
             revenue_goal: 15000.0,
             deepseek_budget: 50.0,
             grok_budget: 50.0,
+            minimax_region: "cn".into(),
             use_local_cli_credentials: false,
             poll_minutes: 5,
         }
@@ -868,6 +873,22 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::{DEFAULT_FROST_LEVEL, DEFAULT_MINIMIZED_OPACITY, MAX_CUSTOM_CSS, MAX_DOCK_OFFSET, Settings};
+
+    #[test]
+    fn minimax_service_defaults_to_china_and_reset_notifications_on() {
+        let d = Settings::default();
+        assert_eq!(d.providers.minimax_region, "cn");
+        assert!(d.automations.ai_reset.minimax && d.automations.ai_reset.allows("minimax"));
+        let old: Settings = serde_json::from_str(r#"{"providers":{"pollMinutes":7}}"#).unwrap();
+        assert_eq!(old.providers.minimax_region, "cn");
+        assert!(old.automations.ai_reset.allows("minimax"));
+        let mut custom = Settings::default();
+        custom.providers.minimax_region = "global".into();
+        custom.automations.ai_reset.minimax = false;
+        let round: Settings = serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
+        assert_eq!(round.providers.minimax_region, "global");
+        assert!(!round.automations.ai_reset.allows("minimax"));
+    }
 
     #[test]
     fn built_in_start_buttons_replace_the_picture_and_reset_the_logo() {

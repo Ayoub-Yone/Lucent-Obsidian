@@ -412,6 +412,7 @@ pub fn setup_row(provider: &str) -> Option<usize> {
         "grok" => ("xai_management_key", ""),
         "deepseek" => ("deepseek_api_key", ""),
         "glm" => ("glm_api_key", ""),
+        "minimax" => ("minimax_api_key", ""),
         "stripe" => ("stripe_api_key", ""),
         "polar" => ("polar_access_token", ""),
         "dodo" => ("dodo_api_key", ""),
@@ -917,7 +918,7 @@ fn set_clock_zone<const N: usize>(s: &mut Settings, v: &str) {
 type Account = (&'static str, &'static [(&'static str, &'static str)], Option<&'static str>);
 
 /// `AI_ACCOUNTS` / `OTHER_ACCOUNTS`: name, (secret, label) fields, note.
-const AI_ACCOUNTS: [Account; 7] = [
+const AI_ACCOUNTS: [Account; 8] = [
     ("Claude", &[("claude_session_key", "account.claude.session"), ("claude_oauth_token", "account.claude.oauth")], Some("account.claude.note")),
     ("ChatGPT", &[("chatgpt_access_token", "account.chatgpt.token"), ("chatgpt_account_id", "account.chatgpt.account")], Some("account.chatgpt.note")),
     ("Gemini", &[("gemini_api_key", "account.gemini.chatKey"), ("gemini_oauth_token", "account.gemini.token"), ("gemini_project_id", "account.gemini.project")], None),
@@ -925,6 +926,7 @@ const AI_ACCOUNTS: [Account; 7] = [
     ("Grok (xAI)", &[("xai_management_key", "account.grok.key"), ("xai_team_id", "account.grok.team")], None),
     ("DeepSeek", &[("openrouter_api_key", "account.deepseek.openrouter"), ("deepseek_api_key", "account.apiKey")], None),
     ("GLM (Z.ai)", &[("glm_api_key", "account.glm.key")], None),
+    ("MiniMax", &[("minimax_api_key", "account.minimax.key")], None),
 ];
 /// « Sign in with … » for the AI accounts whose official CLI can sign in (`accounts::AI_PROVIDERS`).
 fn sign_in_button(section: &str) -> Option<&'static [(Label, Cmd)]> {
@@ -1061,6 +1063,23 @@ fn calendar_status(c: &Ctx) -> String {
         "error" => format!("{} · {}", tr(c.lang, "settings.status.error"), text(p, "error")),
         _ if c.secrets.iter().any(|s| s == "ics_urls") => tr(c.lang, "common.loading").into(),
         _ => tr(c.lang, "settings.status.unconfigured").into(),
+    }
+}
+
+/// The MiniMax account row: the poller's state for the stored key, with the readable error (invalid key, wrong
+/// region…) when reading the quota failed; the same message the widget tile shows.
+fn minimax_status(c: &Ctx) -> String {
+    if !c.secrets.iter().any(|s| s == "minimax_api_key") {
+        return tr(c.lang, "settings.status.unconfigured").into();
+    }
+    let p = c.data.provider("minimax");
+    match text(p, "status") {
+        "ok" | "simulated" => tr(c.lang, "settings.status.ok").into(),
+        "error" => {
+            let e = text(p, "error");
+            if e.is_empty() { tr(c.lang, "settings.status.error").into() } else { format!("{} · {}", tr(c.lang, "settings.status.error"), e) }
+        }
+        _ => tr(c.lang, "common.loading").into(),
     }
 }
 
@@ -1565,6 +1584,21 @@ fn build() -> Table {
         for (secret, label) in fields {
             b.row(K(label), None, Ctl::Secret(secret));
         }
+        if name == "MiniMax" {
+            b.row(
+                K("settings.minimaxRegion"),
+                Some("settings.minimaxRegionHint"),
+                Ctl::Seg {
+                    values: &["cn", "global"],
+                    get: |s| s.providers.minimax_region.clone(),
+                    set: |s, v| s.providers.minimax_region = v.into(),
+                    name: |l, v| tr(l, if v == "global" { "minimax.region.global" } else { "minimax.region.cn" }).to_string(),
+                    dot: None,
+                },
+            );
+            // Key state / full readable error (the tile's message may not fit on a small widget).
+            b.row(Label::None, None, Ctl::Info(minimax_status, None));
+        }
     }
     b.sec(K("settings.otherAccounts"), None);
     for (name, fields, note) in OTHER_ACCOUNTS {
@@ -1609,6 +1643,7 @@ fn build() -> Table {
     b.row(Raw("Gemini"), None, toggle!(automations.ai_reset.gemini));
     b.row(Raw("Antigravity"), None, toggle!(automations.ai_reset.antigravity));
     b.row(Raw("GLM (Z.ai)"), None, toggle!(automations.ai_reset.glm));
+    b.row(Raw("MiniMax"), None, toggle!(automations.ai_reset.minimax));
     b.sec(K("settings.rule2"), Some("settings.rule2Desc"));
     b.row(K("common.enabled"), None, Ctl::Rule("aiLimitWarning", |s| s.automations.ai_limit_warning.enabled, |s, v| s.automations.ai_limit_warning.enabled = v));
     b.row(
@@ -3117,6 +3152,7 @@ impl State {
             let (action, via) = match *id {
                 "gemini" => (tr(lang, "aichat.getKey"), tr(lang, "aichat.viaGemini")),
                 "deepseek" | "glm" | "gemma" | "nemotron" => (tr(lang, "aichat.getKey"), tr(lang, "aichat.viaOpenRouter")),
+                "minimax" => (tr(lang, "aichat.addKey"), tr(lang, "account.minimax.key")),
                 other => (tr(lang, ["account.signIn.claude", "account.signIn.chatgpt", "account.signIn.antigravity"][["claude", "chatgpt", "antigravity"].iter().position(|a| *a == other).unwrap_or(0)]), tr(lang, "aichat.viaCli")),
             };
             // A ready AI needs nothing more: its button goes.
@@ -3131,6 +3167,7 @@ impl State {
                 match *id {
                     "gemini" => p.acts.push(Act::Open(GEMINI_KEY_URL.into())),
                     "deepseek" | "glm" | "gemma" | "nemotron" => p.acts.push(Act::Open(OPENROUTER_KEY_URL.into())),
+                    "minimax" => p.acts.push(Act::Setup("minimax".into())),
                     id => p.acts.push(Act::SignIn(id)),
                 }
             }
@@ -3592,6 +3629,34 @@ mod tests {
             assert!(old.id == id && old.icon_theme && old.surface != new.surface, "{id}");
             assert!(crate::widgets::brand::capsule_png(id).and_then(crate::ui::icons::icon_mips).is_some() && crate::widgets::brand::stone_image(id).is_none(), "{id}");
         }
+    }
+
+    #[test]
+    fn the_minimax_account_row_shows_the_full_error_from_the_poller() {
+        let stored = vec!["minimax_api_key".to_string()];
+        let none: Vec<String> = Vec::new();
+        let mut data = Data::default();
+        // No stored key: « Not set up », whatever the poller last said.
+        let c = Ctx { lang: Lang::En, data: &data, secrets: &none };
+        assert_eq!(minimax_status(&c), "Not set up");
+        // A stored key whose quota read failed shows the same readable message as the widget tile, in full.
+        let msg = "MiniMax subscription key is invalid or expired (use an M Plan key)";
+        data.apply("provider:update", serde_json::json!({"id": "minimax", "status": "error", "error": msg}));
+        let c = Ctx { lang: Lang::En, data: &data, secrets: &stored };
+        assert_eq!(minimax_status(&c), format!("Error · {msg}"));
+        // A key stored but not polled yet: loading; a good read: connected.
+        let fresh = Data::default();
+        assert_eq!(minimax_status(&Ctx { lang: Lang::En, data: &fresh, secrets: &stored }), "Loading…");
+        data.apply("provider:update", serde_json::json!({"id": "minimax", "status": "ok", "data": {"tiers": []}}));
+        assert_eq!(minimax_status(&Ctx { lang: Lang::En, data: &data, secrets: &stored }), "Connected");
+        // The Accounts table carries that unlabelled status row inside the MiniMax section, after the region row.
+        let tb = table();
+        let sec = tb.secs.iter().position(|s| matches!(s.title, Label::Raw("MiniMax"))).unwrap();
+        let row = tb.rows.iter().find(|r| r.sec == sec && matches!(r.ctl, Ctl::Info(..))).expect("MiniMax status row");
+        assert!(matches!(row.label, Label::None), "the error needs the row's full width");
+        let Ctl::Info(f, None) = row.ctl else { panic!("plain status row") };
+        data.apply("provider:update", serde_json::json!({"id": "minimax", "status": "error", "error": msg}));
+        assert_eq!(f(&Ctx { lang: Lang::En, data: &data, secrets: &stored }), format!("Error · {msg}"));
     }
 
     fn has(key: &str) -> bool {

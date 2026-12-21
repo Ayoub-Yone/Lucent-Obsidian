@@ -520,6 +520,43 @@ impl<'a> Ui<'a> {
         self.p.label(self.m, text, size, weight, x, w, cy, align, c)
     }
 
+    /// `text` in `[x, w]` while `hovered` and wider than the box: a clipped ticker scrolling the whole text past (a
+    /// second copy follows after a gap, so it loops), redrawn every frame until the pointer leaves. Returns false when
+    /// the caller should draw its plain ellipsized `label` instead (not hovered, or it fits).
+    #[allow(clippy::too_many_arguments)]
+    pub fn marquee(&mut self, text: &str, size: f32, weight: u16, x: f32, w: f32, cy: f32, color: Rgba, hovered: bool) -> bool {
+        let tw = self.measure(text, size, weight);
+        let key = self.id_base ^ 0x6d61_7271_5f71_7565;
+        if !hovered || tw <= w || w <= 0.0 {
+            self.input.anim.remove(&key);
+            return false;
+        }
+        const SPEED: f32 = 34.0;
+        const GAP: f32 = 28.0;
+        let cycle = (tw + GAP).max(1.0);
+        let now = std::time::Instant::now();
+        let elapsed = match self.input.anim.get(&key).copied() {
+            Some((e, at)) => e + now.duration_since(at).as_secs_f32().min(0.1),
+            None => 0.0,
+        };
+        if self.input.anim.len() > 256 {
+            self.input.anim.clear();
+        }
+        self.input.anim.insert(key, (elapsed, now));
+        let off = (elapsed * SPEED) % cycle;
+        self.a11y_text(text, x, w, cy, size);
+        let rtl = self.rtl();
+        // Left to right the text travels left; right to left it travels right from its right-aligned start.
+        let base = if rtl { x + w - tw + off } else { x - off };
+        let other = if rtl { base - cycle } else { base + cycle };
+        self.clipped([x, cy - size, w, size * 2.0 + 2.0], |ui| {
+            ui.text(text, size, weight, base, cy, color);
+            ui.text(text, size, weight, other, cy, color);
+        });
+        self.moving = true;
+        true
+    }
+
     /// An app icon (`icon_key` of lucent-core) in `r`; a rounded placeholder until it is loaded.
     pub fn app_icon(&mut self, key: &str, r: [f32; 4]) {
         if key.is_empty() {
@@ -1240,5 +1277,48 @@ pub(crate) mod pointer {
         input.cursor = (196.0, 10.0);
         frame(&mut input);
         assert_eq!(frame(&mut input), 150.0);
+    }
+
+    #[test]
+    fn a_hovered_error_text_scrolls_inside_its_box() {
+        let mut input = Input::default();
+        let parts = crate::widgets::CxParts {
+            settings: &Default::default(),
+            theme: &crate::ui::theme::theme("dark", ""),
+            size: &crate::ui::theme::size("medium"),
+            lang: Lang::En,
+            now: chrono::Local::now(),
+            card_radius: 14.0,
+            icons: &Default::default(),
+            pictures: &Default::default(),
+        };
+        let data = crate::widgets::Data::default();
+        let cx = parts.cx(&data, "media");
+        let mut acts = Vec::new();
+        // Fixed meets every string at 49 px: wider than 30 px, narrower than 100 px.
+        let mut paint = |input: &mut Input, w: f32, hovered: bool| {
+            let mut p = crate::ui::paint::Painter::new(1.0, (400.0, 400.0));
+            let mut fixed = Fixed;
+            let mut ui = Ui::new(&mut p, &mut fixed, input, &mut acts, &cx, 1.0);
+            let ran = ui.marquee("MiniMax subscription key is invalid or expired (use an M Plan key)", 11.0, 400, 10.0, w, 20.0, [1.0; 4], hovered);
+            (ran, ui.moving, p.texts.iter().map(|t| (t.x, t.clip)).collect::<Vec<_>>())
+        };
+        // Not hovered, or fits: the caller keeps its plain ellipsized label.
+        assert_eq!(paint(&mut input, 30.0, false).0, false);
+        assert_eq!(paint(&mut input, 100.0, true).0, false);
+        // Hovered and too long: two copies (the second one a loop later), clipped to the 30 px box, redrawn every frame.
+        let (ran, moving, texts) = paint(&mut input, 30.0, true);
+        assert!(ran && moving);
+        assert_eq!(texts.len(), 2);
+        assert_eq!(texts[0], (10.0, [10.0, 9.0, 40.0, 33.0]));
+        assert_eq!(texts[1].0, 10.0 + 49.0 + 28.0);
+        // Time passes (2 s at 34 px/s = 68 px into the 77 px cycle): the text has moved left and loops.
+        let key = 0x6d61_7271_5f71_7565u64;
+        input.anim.insert(key, (2.0, std::time::Instant::now()));
+        let (_, _, later) = paint(&mut input, 30.0, true);
+        assert!(later[0].0 < -50.0, "moved left by ~68 px: {}", later[0].0);
+        // Pointer leaves: the ticker state is dropped and the plain label returns on the next frame.
+        assert_eq!(paint(&mut input, 30.0, false).0, false);
+        assert!(!input.anim.contains_key(&key));
     }
 }

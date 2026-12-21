@@ -54,7 +54,7 @@ const GROUPS: &[&str] = &[
     "usb cle disque eject ejecter drive stick peripherique device externe external stockage storage",
     "meteo weather temps temperature pluie soleil sun rain ville city climat prevision forecast lever coucher sunrise sunset",
     "calendrier agenda evenement reunion meeting calendar rendezvous event planning ics outlook google jour",
-    "ia ai claude chatgpt gemini quota usage limite limit openai anthropic deepseek grok glm token credit",
+    "ia ai claude chatgpt gemini quota usage limite limit openai anthropic deepseek grok glm minimax mplan token credit",
     "cpu processeur ram memoire gpu performance systeme system monitor moniteur carte graphique vram coeur core charge load utilisation ressource resource",
     "pressepapiers presse papiers clipboard copier coller copy paste historique history copie",
     "priere prayer mawaqit salat adhan mosquee mosque islam iqama fajr maghrib",
