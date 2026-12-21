@@ -1,0 +1,143 @@
+//! Small widget state that outlives Lucent (running timers): JSON in the notes table, like the folder's and the image
+//! frame's. Every dock showing the widget hears of a change through its note.
+//!
+//! Times are Unix milliseconds, not `Instant`s: they mean the same after a restart or a reboot.
+
+use serde::{Serialize, de::DeserializeOwned};
+
+use super::Act;
+use super::ui::Ui;
+
+/// The link between a widget's state and its note `<kind>:<instance>`.
+#[derive(Default, Debug)]
+pub struct Kept {
+    asked: bool,
+    /// The note as last received, and as last written here.
+    seen: Option<String>,
+    own: Option<String>,
+}
+
+impl Kept {
+    /// Once per frame, before the state is used: asks for the note the first time, then gives the stored state each
+    /// time it changed elsewhere. The answer to a `save` comes frames later: until then the older note is not news.
+    pub fn sync<T: DeserializeOwned + Default>(&mut self, ui: &mut Ui, kind: &str) -> Option<T> {
+        let id = format!("{kind}:{}", ui.cx.instance);
+        if !self.asked {
+            self.asked = true;
+            ui.act(Act::LoadNote(id.clone()));
+        }
+        let raw = ui.cx.data.get(&format!("note:{id}")).as_str()?;
+        if self.seen.as_deref() == Some(raw) {
+            return None;
+        }
+        self.seen = Some(raw.to_string());
+        if self.own.as_deref() == Some(raw) {
+            return None;
+        }
+        self.own = Some(raw.to_string());
+        // Nothing stored yet, or a note this version cannot read: a fresh widget.
+        Some(serde_json::from_str(raw).unwrap_or_default())
+    }
+
+    pub fn save<T: Serialize>(&mut self, ui: &mut Ui, kind: &str, state: &T) {
+        let Ok(raw) = serde_json::to_string(state) else { return };
+        ui.act(Act::NoteSave(format!("{kind}:{}", ui.cx.instance), raw.clone()));
+        self.own = Some(raw);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lucent_core::i18n::Lang;
+    use serde_json::Value;
+
+    use super::super::ui::{Input, pointer::with_data};
+    use super::super::{Act, Data, DockWidget, Span, make};
+    use crate::dock::Button;
+
+    const TILE: [f32; 4] = [0.0, 0.0, 206.0, 38.0];
+
+    /// One frame of `w`'s tile (a click at `at` first), then what the notes table answers reaches `data`.
+    fn frame(w: &mut Box<dyn DockWidget>, data: &mut Data, at: Option<(f32, f32)>) -> Vec<Act> {
+        let mut input = Input::default();
+        if let Some((x, y)) = at {
+            input.cursor = (x, y);
+            input.press_at = Some((x, y, Button::Left));
+            input.release = Some((x, y, Button::Left));
+        }
+        let mut acts = Vec::new();
+        with_data(&mut input, Lang::En, &data.clone(), &mut acts, |ui| w.tile(ui, TILE, Span::Two));
+        for a in &acts {
+            if let Act::NoteSave(id, text) = a {
+                data.apply(&format!("note:{id}"), Value::String(text.clone()));
+            }
+        }
+        acts
+    }
+
+    fn note(data: &Data, id: &str) -> Value {
+        data.get(&format!("note:{id}")).as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default()
+    }
+
+    fn toasts(acts: &[Act]) -> Vec<String> {
+        acts.iter().filter_map(|a| if let Act::Toast(t) = a { Some(t.id.clone()) } else { None }).collect()
+    }
+
+    fn saves(acts: &[Act]) -> usize {
+        acts.iter().filter(|a| matches!(a, Act::NoteSave(..))).count()
+    }
+
+    #[test]
+    fn a_timer_started_before_a_restart_still_runs_after_it() {
+        // Play is left of reset: centre at 206 - 8 - 24 - 4 - 14 (Pomodoro), 206 - 8 - 24 - 6 - 12 (Stopwatch).
+        for (id, field, play) in [("pomodoro", "ends", 156.0), ("stopwatch", "started", 156.0)] {
+            let mut data = Data::default();
+            let mut w = make(id).unwrap();
+            assert!(matches!(&frame(&mut w, &mut data, None)[..], [Act::LoadNote(n)] if *n == format!("{id}:media")));
+            assert_eq!(saves(&frame(&mut w, &mut data, Some((play, 19.0)))), 1, "{id}: play is stored");
+            let at = note(&data, &format!("{id}:media"))[field].as_i64().expect("running");
+            // Lucent starts again: a new widget reads the same note, and a click pauses what was running.
+            let mut again = make(id).unwrap();
+            assert_eq!(saves(&frame(&mut again, &mut data, None)), 0, "{id}: reading changes nothing");
+            assert_eq!(note(&data, &format!("{id}:media"))[field].as_i64(), Some(at));
+            frame(&mut again, &mut data, Some((play, 19.0)));
+            assert!(note(&data, &format!("{id}:media"))[field].is_null(), "{id}: it was running");
+        }
+    }
+
+    #[test]
+    fn a_timer_that_ended_while_lucent_was_closed_says_so_once() {
+        for (id, raw) in [
+            ("clock", r#"{"kind":"countdown","ends":1000,"minutes":5}"#),
+            ("pomodoro", r#"{"phase":"focus","round":2,"ends":1000,"remaining":null}"#),
+        ] {
+            let mut data = Data::default();
+            data.apply(&format!("note:{id}:media"), Value::String(raw.into()));
+            // Two docks paint it before either hears of the other: the same toast, which replaces itself.
+            let (mut a, mut b) = (make(id).unwrap(), make(id).unwrap());
+            let mut other = data.clone();
+            let first = toasts(&frame(&mut a, &mut data, None));
+            assert_eq!(first.len(), 1, "{id}");
+            assert_eq!(first, toasts(&frame(&mut b, &mut other, None)), "{id}");
+            for w in [&mut a, &mut b, &mut make(id).unwrap()] {
+                assert!(toasts(&frame(w, &mut data, None)).is_empty(), "{id}: said once");
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_is_not_undone_by_the_older_note() {
+        let mut data = Data::default();
+        data.apply("note:stopwatch:media", Value::String(r#"{"started":null,"accumulated":5000}"#.into()));
+        let mut w = make("stopwatch").unwrap();
+        frame(&mut w, &mut data, None);
+        // The save is not answered yet: this frame and the next still see the old note.
+        let mut old = data.clone();
+        frame(&mut w, &mut old, Some((156.0, 19.0)));
+        assert_eq!(saves(&frame(&mut w, &mut data, Some((156.0, 19.0)))), 1);
+        assert!(note(&data, "stopwatch:media")["started"].is_null(), "the second click paused it");
+        // A note from a newer version is a fresh widget, not a crash.
+        data.apply("note:stopwatch:media", Value::String("{bad".into()));
+        frame(&mut w, &mut data, None);
+    }
+}
