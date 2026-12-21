@@ -1,6 +1,6 @@
 # MiniMax 功能本地测试步骤（v3.0.25）
 
-> 适用代码：分支 `feat/minimax-v3.0.25`（HEAD `13de1a8 feat: MiniMax in AI Chat and AI usage widget`，基于上游 v3.0.25）  
+> 适用代码：分支 `feat/minimax-v3.0.25`（MiniMax 功能提交 `80dc2a9 feat: MiniMax in AI Chat and AI usage widget`，基于上游 v3.0.25）  
 > 环境：Windows / PowerShell，工作目录 `D:\tiger\Lucent-Obsidian`  
 > 自动化测试基线：`cargo test --workspace` → 581 passed / 0 failed / 31 ignored  
 > 本文件取代旧版 v3.0.22 的清单（历史：旧版 28 项中已手工通过的为 1–8、10、17、18、20、21、26、27）。
@@ -49,7 +49,7 @@ cargo test --workspace
 
 **预期结果**
 
-- `git log -1` 显示 `13de1a8 feat: MiniMax in AI Chat and AI usage widget`。
+- `git log --oneline -3` 中包含 `80dc2a9 feat: MiniMax in AI Chat and AI usage widget`（其上是测试文档提交，其下是上游 `02cfad4 3.0.25: ...`）。
 - `cargo check --workspace` 通过。本机工具链可能出现一条链接器告警  
   `ld.exe: .rsrc merge failure: multiple non-default manifests`，是已知的本地环境问题，不影响运行，可忽略。
 - `cargo test --workspace` 每个测试二进制都输出 `ok`：
