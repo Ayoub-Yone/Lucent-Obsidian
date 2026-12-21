@@ -222,8 +222,13 @@ fn sdShape(p: vec2f, hp: vec2f, r: f32) -> f32 {
 // Two-layer drop shadow from the same deformed capsule (light from above), under the music glow: alpha outside it.
 fn outside(p: vec2f, hp: vec2f, r: f32, d: f32, steep: f32) -> f32 {
     let dpr = u_dpr();
-    let ds = sdShape(p + vec2f(0.0, 2.0 * dpr), hp, r) / steep;
-    let dsw = sdShape(p + vec2f(0.0, 5.0 * dpr), hp, r) / steep;
+    // A loop, like the gradient in `fs_composite`: FXC inlines every call of `sdShape`.
+    var far = array<f32, 2>();
+    for (var i = 0; i < 2; i++) {
+        far[i] = sdShape(p + vec2f(0.0, select(2.0, 5.0, i == 1) * dpr), hp, r) / steep;
+    }
+    let ds = far[0];
+    let dsw = far[1];
     let contact = 0.13 * (1.0 - smoothstep(-1.0 * dpr, 5.0 * dpr, ds));
     let penumbra = 1.0 - smoothstep(-4.0 * dpr, 16.0 * dpr, dsw);
     let shadow = contact + 0.1 * penumbra * penumbra - contact * 0.1 * penumbra * penumbra;
@@ -242,7 +247,6 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
     let pill_size = hp * 2.0;
     let p = uv_gl * cu.size - half_size - cu.geo.zw;
     let r = min(u_radius(), min(hp.x, hp.y));
-    let d0 = sdShape(p, hp, r);
     let op = cu.fx.x;
     let amb = cu.amb0.rgb;
     // Near a widget drop the glass turns thick crystal, like the reference: deep lens, wide prism, bright rim.
@@ -250,19 +254,32 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
     let dropW = step(0.001, cu.blob.z) * (1.0 - smoothstep(0.0, 14.0 * dpr, dd));
 
     // Outward unit normal from the SDF gradient (follows the droplet's curve).
-    let e = vec2f(1.0, 0.0);
-    var n = vec2f(sdShape(p + e.xy, hp, r) - sdShape(p - e.xy, hp, r), sdShape(p + e.yx, hp, r) - sdShape(p - e.yx, hp, r));
+    // One `sdShape` in a loop, not five calls: FXC inlines each of them, and compiling them was half of Lucent's start.
+    var d0 = 0.0;
+    var n = vec2f(0.0);
+    for (var i = 0; i < 5; i++) {
+        let dir = vec2f(f32(i == 1) - f32(i == 2), f32(i == 3) - f32(i == 4));
+        let di = sdShape(p + dir, hp, r);
+        d0 += di * f32(i == 0);
+        n += di * dir;
+    }
     // Tall music crests are steep there: the distance is brought back to pixels, or their edges turn jagged and thin.
     let steep = max(1.0, 0.5 * length(n));
     let d = d0 / steep;
     n = normalize(n + vec2f(1e-6));
+
+    // Strictly inside the opaque capsule (alpha == 1), or hollow: no shadow to evaluate.
+    var shade = 0.0;
+    if (d > -1.0 * dpr && cu.fx.y <= 0.5) {
+        shade = outside(p, hp, r, d, steep);
+    }
 
     // Outside the anti-aliased capsule edge (alpha == 0): only the drop shadow and the music glow, no glass at all.
     if (d >= 1.0 * dpr) {
         if (cu.fx.y > 0.5) {
             return vec4f(0.0);
         }
-        return op * vec4f(musicGlow(d) * amb, outside(p, hp, r, d, steep));
+        return op * vec4f(musicGlow(d) * amb, shade);
     }
 
     let dxc = p.x - cursorX();
@@ -351,9 +368,8 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
         return vec4f(vec3f(a), a);
     }
     let bodyCol = clamp(col, vec3f(0.0), vec3f(1.0));
-    // Strictly inside the opaque capsule (alpha == 1): skip the two shadow SDF evaluations.
     if (d <= -1.0 * dpr) {
         return op * vec4f(bodyCol, 1.0);
     }
-    return op * vec4f(bodyCol * alpha + (1.0 - alpha) * musicGlow(d) * amb, alpha + (1.0 - alpha) * outside(p, hp, r, d, steep));
+    return op * vec4f(bodyCol * alpha + (1.0 - alpha) * musicGlow(d) * amb, alpha + (1.0 - alpha) * shade);
 }
