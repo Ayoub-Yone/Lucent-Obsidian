@@ -193,6 +193,9 @@ pub enum Act {
     /// Profiles: an operation (main.rs), or a read into the data key `profiles` ({ active, names }).
     Profile(ProfileOp),
     LoadProfiles,
+    /// Run a Start menu mode (its id), and the one marked for startup.
+    RunMode(u64),
+    StartupMode,
     /// Lucent's own settings (the Step 4 hook; main.rs runs it).
     LucentSettings,
     /// A card on the toast overlay (main.rs shows it).
@@ -493,7 +496,7 @@ pub(crate) fn report(what: &str, r: Result<(), String>) {
 
 /// Change one setting: re-read first (only this key changes, whatever the Tauri app saved meanwhile), save, and
 /// hand the result to the docks (`settings`).
-fn edit_settings(host: &HostRef, f: impl FnOnce(&mut lucent_core::storage::settings::Settings)) {
+pub(crate) fn edit_settings(host: &HostRef, f: impl FnOnce(&mut lucent_core::storage::settings::Settings)) {
     let mut s = lucent_core::storage::settings::Settings::load(host.db());
     f(&mut s);
     report("settings", s.save(host.db()));
@@ -947,6 +950,14 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
         Act::LoadProfiles => {
             let ps = lucent_core::storage::profiles::Profiles::load(host.db());
             emit("profiles", serde_json::json!({ "active": ps.active, "names": ps.names() }));
+        }
+        Act::RunMode(id) => {
+            let host = host.clone();
+            slow("mode", move || crate::modes::run(&host, id))
+        }
+        Act::StartupMode => {
+            let host = host.clone();
+            slow("mode", move || crate::modes::run_startup(&host))
         }
         Act::Profile(_) => {}
         Act::Pin(..) | Act::PinStart(..) | Act::UnpinStart(_) | Act::StartPinColor(..) | Act::LucentSettings | Act::Toast(_) => {}
