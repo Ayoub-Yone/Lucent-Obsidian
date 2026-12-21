@@ -1,6 +1,6 @@
 //! Start menu (SystemMenu.tsx), drawn natively over the Start button. Top to bottom: a search pill, a 6 x 3 grid
 //! (the dock pins, or the search results) or the A to Z « All apps » list, then the
-//! Tauri menu's option rows (glassy switches) and its footer band: account, Lucent settings, power (Restart / Shut down
+//! Wi-Fi, Bluetooth and Windows settings, and the footer band: account, Lucent settings, power (Restart / Shut down
 //! ask once more).
 //!
 //! The open menu takes the keyboard: typing searches, arrows move through the grid, Enter launches, Esc steps back
@@ -27,31 +27,33 @@ use super::caret::Caret;
 use super::ui::{KeyIn, RED, Ui, glyph, inside};
 use super::{Act, Cx, DockWidget, Need, Span};
 use crate::dock::Button;
-use crate::ui::paint::Align;
+use crate::ui::paint::{Align, ellipsize};
 use crate::ui::theme::with_alpha;
 
 pub fn make() -> Box<dyn DockWidget> {
     Box::new(StartMenu::default())
 }
 
-const WIDTH: f32 = 600.0;
+const WIDTH: f32 = 420.0;
 const COLS: usize = 6;
 const ROWS: usize = 3;
 /// The open folder's card: three columns, like Windows.
 const CARD_COLS: usize = 3;
-const CELL_H: f32 = 86.0;
+const CELL_H: f32 = 62.0;
 /// How long the cursor must rest on a tile's edge before the grid makes room for the dragged item.
 const SHIFT_DELAY: std::time::Duration = std::time::Duration::from_millis(350);
-/// A typed command's row: two of them take one line of the grid.
-const CMD_H: f32 = 40.0;
+/// A typed command's row: three of them leave one line of the grid.
+const CMD_H: f32 = 38.0;
 /// App icon in a grid cell, and the cell's hover tile radius.
-const ICON: f32 = 40.0;
-const CELL_RADIUS: f32 = 14.0;
+const ICON: f32 = 26.0;
+const CELL_RADIUS: f32 = 12.0;
 /// Search pill height.
-const SEARCH_H: f32 = 42.0;
+const SEARCH_H: f32 = 30.0;
 /// Round quick-action buttons in the bottom bar.
-const QUICK: f32 = 36.0;
-const LIST_ROW: f32 = 36.0;
+const QUICK: f32 = 28.0;
+/// The profile's name on its button in the bottom bar.
+const PROFILE_W: f32 = 80.0;
+const LIST_ROW: f32 = 30.0;
 const LIST_H: f32 = LIST_ROW * 7.0;
 const POWER: [(PowerAction, &str, char); 4] = [
     (PowerAction::Lock, "sysmenu.lock", '\u{E72E}'),
@@ -404,8 +406,9 @@ impl StartMenu {
             search::Item::Url(_) | search::Item::Web(_) => 3,
             _ => 0,
         });
-        cmds.truncate(if alone { 2 * ROWS } else { 2 * (ROWS - 1) });
-        grid.truncate(COLS * (ROWS - cmds.len().div_ceil(2)));
+        let lines = if alone { ROWS } else { ROWS - 1 };
+        cmds.truncate((lines as f32 * CELL_H / CMD_H) as usize);
+        grid.truncate(COLS * ((ROWS as f32 * CELL_H - cmds.len() as f32 * CMD_H) / CELL_H) as usize);
         (cmds, grid, true)
     }
 
@@ -932,8 +935,8 @@ impl StartMenu {
                 }
                 // Pressed: the icon sinks a little.
                 let s = if ui.held(b) && !dragging { ICON - 3.0 } else { ICON };
-                ui.app_icon(&app.icon, [b[0] + (b[2] - s) / 2.0, b[1] + 12.0 + (ICON - s) / 2.0, s, s]);
-                ui.label(&app.name, 11.5, 500, b[0] + 6.0, b[2] - 12.0, b[1] + 66.0, Align::Center, cx.theme.text);
+                ui.app_icon(&app.icon, [b[0] + (b[2] - s) / 2.0, b[1] + 6.0 + (ICON - s) / 2.0, s, s]);
+                cell_name(ui, &app.name, b);
             }
             Item::Folder(i) => {
                 let Some(g) = self.groups.get(*i).cloned() else { return };
@@ -947,9 +950,9 @@ impl StartMenu {
                 // A drag hovering the folder swells it, like it is about to take the app.
                 let over = dragging && ui.hovered(b);
                 let s = if over { ICON + 6.0 } else if ui.held(b) && !dragging { ICON - 3.0 } else { ICON };
-                let f = [b[0] + (b[2] - s) / 2.0, b[1] + 12.0 + (ICON - s) / 2.0, s, s];
+                let f = [b[0] + (b[2] - s) / 2.0, b[1] + 6.0 + (ICON - s) / 2.0, s, s];
                 folder_icon(ui, &g, f);
-                ui.label(&g.name, 11.5, 500, b[0] + 6.0, b[2] - 12.0, b[1] + 66.0, Align::Center, cx.theme.text);
+                cell_name(ui, &g.name, b);
             }
         }
         ui.alpha = saved;
@@ -1503,83 +1506,60 @@ impl StartMenu {
         if self.profiles_open {
             y = self.profiles_row(ui, r, y);
         }
-        // The options: two columns of rows like the Tauri menu, a glassy switch (or a chevron) at the end of each.
+        // Wi-Fi, Bluetooth and Windows settings on one line, each as wide as its name needs, tinted when on. A radio
+        // switches on a click; its arrow (or a right-click) lists the networks / devices.
         let ethernet = cx.data.sample().is_some_and(|s| text(s, "networkType") == "ethernet");
-        let st = &cx.settings;
-        let opts: [(char, &str, Opt); 8] = [
+        let opts: [(char, &str, Opt); 3] = [
             (if ethernet { glyph::ETHERNET } else { glyph::WIFI }, if ethernet { "sysmenu.ethernet" } else { "sysmenu.wifi" }, if ethernet { Opt::Link("ms-settings:network-ethernet") } else { Opt::Radio(0) }),
             (glyph::BLUETOOTH, "sysmenu.bluetooth", Opt::Radio(1)),
-            (glyph::SUN, "sysmenu.clear", Opt::Flag("clear", st.clear_mode)),
-            (glyph::MUSIC, "sysmenu.ambiance", Opt::Flag("ambiance", st.music_ambiance)),
-            (glyph::BELL_OFF, "sysmenu.dnd", Opt::Flag("dnd", st.do_not_disturb)),
-            ('', "sysmenu.bulge", Opt::Flag("bulge", st.glass_bulge)),
-            ('', "sysmenu.captureVisible", Opt::Flag("capture", st.capture_visible)),
             (glyph::SETTINGS, "sysmenu.windowsSettings", Opt::Link("ms-settings:")),
         ];
-        let w = (r[2] - 6.0) / 2.0;
-        for (k, (g, key, opt)) in opts.into_iter().enumerate() {
-            let b = [ui.at(r, (k % 2) as f32 * (w + 6.0), w), y + (k / 2) as f32 * (OPT_H + 6.0), w, OPT_H];
-            let cy = b[1] + OPT_H / 2.0;
-            let on = match opt {
-                Opt::Radio(i) => self.radio(cx, i) == Some(true),
-                Opt::Flag(_, v) => v,
-                Opt::Link(_) => false,
-            };
-            let fill = if ui.hovered(b) { cx.theme.card_hover } else { cx.theme.card };
-            ui.quad(lucent_render::Quad::new(b[0], b[1], b[2], b[3], fill).radius(cx.card_radius.min(12.0)).border(1.0, cx.theme.border));
-            ui.glyph(g, 14.0, ui.at(b, 12.0, 16.0) + 8.0, cy, if on { cx.theme.accent } else { cx.theme.muted });
-            let more = matches!(opt, Opt::Radio(_));
-            let tw = w - 40.0 - 48.0 - if more { 26.0 } else { 0.0 };
-            ui.label(cx.t(key), 12.0, 500, ui.at(b, 36.0, tw), tw, cy, Align::Start, cx.theme.text);
-            let end = ui.at(b, w - 48.0, 36.0);
-            let mut hit = false;
+        let mut widths = opts.map(|(_, key, opt)| ui.measure(cx.t(key), 11.0, 500) + OPT_TEXT + opt.end());
+        let spare = r[2] - 2.0 * OPT_GAP - widths.iter().sum::<f32>();
+        if spare >= 0.0 {
+            widths = widths.map(|w| w + spare / 3.0);
+        } else {
+            // A long name for the settings is cut, not the radios'.
+            widths[2] += spare;
+        }
+        let mut x = 0.0;
+        for ((g, key, opt), w) in opts.into_iter().zip(widths) {
+            let b = [ui.at(r, x, w), y, w, OPT_H];
+            x += w + OPT_GAP;
+            let cy = y + OPT_H / 2.0;
+            let on = matches!(opt, Opt::Radio(i) if self.radio(cx, i) == Some(true));
+            let fill = if on { with_alpha(cx.theme.accent, 0.28) } else if ui.hovered(b) { cx.theme.card_hover } else { cx.theme.card };
+            ui.quad(lucent_render::Quad::new(b[0], b[1], b[2], b[3], fill).radius(cx.card_radius.min(10.0)).border(1.0, cx.theme.border));
+            ui.glyph(g, 13.0, ui.at(b, 10.0, 14.0) + 7.0, cy, if on { cx.theme.accent } else { cx.theme.text });
+            let tw = w - OPT_TEXT - opt.end();
+            ui.label(cx.t(key), 11.0, 500, ui.at(b, OPT_TEXT, tw), tw, cy, Align::Start, cx.theme.text);
             match opt {
-                Opt::Link(_) => ui.glyph(if cx.rtl { glyph::CHEVRON_LEFT } else { glyph::CHEVRON_RIGHT }, 11.0, end + 26.0, cy, cx.theme.muted),
-                _ => hit = ui.glass_toggle(end, cy, on),
-            }
-            if let Opt::Radio(i) = opt {
-                let m = [ui.at(b, w - 48.0 - 28.0, 24.0), cy - crate::widgets::ls(12.0), 24.0, 24.0];
-                if ui.icon_button(m, '', 12.0, cx.theme.muted, None) || ui.clicked_with(b, Button::Right) {
-                    self.radio_list = if self.radio_list == Some(i) { None } else { Some(i) };
-                    continue;
-                }
-            }
-            if hit || ui.clicked(b) {
-                match opt {
-                    Opt::Radio(i) => {
+                Opt::Radio(i) => {
+                    let m = [ui.at(b, w - 22.0, 18.0), cy - 9.0, 18.0, 18.0];
+                    if ui.icon_button(m, if cx.rtl { glyph::CHEVRON_LEFT } else { glyph::CHEVRON_RIGHT }, 8.0, cx.theme.muted, None) || ui.clicked_with(b, Button::Right) {
+                        self.radio_list = if self.radio_list == Some(i) { None } else { Some(i) };
+                    } else if ui.clicked(b) {
                         if let Some(v) = self.radio(cx, i) {
                             self.held[i] = Some((!v, Instant::now()));
                             ui.act(Act::Radio(RADIOS[i], !v));
                         }
                     }
-                    Opt::Flag("dnd", v) => ui.act(Act::Dnd(!v)),
-                    Opt::Flag(n, v) => ui.act(Act::Flag(n, !v)),
-                    Opt::Link(t) => {
+                }
+                Opt::Link(t) => {
+                    if ui.clicked(b) {
                         ui.act(Act::Open(t.into()));
                         ui.close_flyout = true;
                     }
                 }
             }
         }
-        y += 4.0 * (OPT_H + 6.0) + 8.0;
-        // The footer band: the account at the start, Lucent settings and power at the end.
-        let h = 52.0;
+        y += OPT_H + 10.0;
+        // The footer band: the account at the start, Lucent settings and power at the end. It ends the card.
+        let h = 50.0;
         let band = [r[0] - 12.0, y, r[2] + 24.0, h];
-        ui.quad(lucent_render::Quad::new(band[0], band[1], band[2], band[3], cx.theme.card).radius(cx.card_radius.min(14.0)));
+        ui.quad(lucent_render::Quad::new(band[0], band[1], band[2], band[3], cx.theme.card).radius(crate::ui::menu::RADIUS));
         ui.hairline(band[0] + 14.0, band[1], band[2] - 28.0);
         let cy = y + h / 2.0;
-        let user = std::env::var("USERNAME").unwrap_or_default();
-        let aw = (ui.measure(&user, 13.0, 500) + 52.0).min(r[2] / 2.0);
-        let acc = [ui.at(r, 0.0, aw), cy - crate::widgets::ls(18.0), aw, 36.0];
-        ui.row(acc);
-        if ui.clicked(acc) {
-            ui.act(Act::Open("ms-settings:yourinfo".into()));
-            ui.close_flyout = true;
-        }
-        let ax = ui.at(acc, 6.0, 28.0);
-        ui.quad(lucent_render::Quad::new(ax, cy - crate::widgets::ls(14.0), 28.0, 28.0, cx.theme.track).radius(14.0));
-        ui.glyph('', 13.0, ax + 14.0, cy, cx.theme.text);
-        ui.label(&user, 13.0, 500, ui.at(acc, 42.0, aw - 48.0), aw - 48.0, cy, Align::Start, cx.theme.text);
         let p = [ui.at(r, r[2] - QUICK, QUICK), cy - QUICK / 2.0, QUICK, QUICK];
         let lit = (self.power_open || self.armed.is_some()).then_some(cx.theme.card_hover);
         if ui.icon_button(p, glyph::POWER, 15.0, cx.theme.text, lit) {
@@ -1605,6 +1585,7 @@ impl StartMenu {
         // The active profile (or « Profils »): opens the profiles row above the options.
         let label = cx.data.get("profiles").get("active").and_then(Value::as_str).map(str::to_string);
         let label = label.unwrap_or_else(|| super::folder::s(cx.lang, "Profils", "Profiles").to_string());
+        let label = ellipsize(&label, PROFILE_W, |s| ui.measure(s, 12.0, 600));
         let end = if cx.rtl { s[0] + s[2] + 6.0 } else { s[0] - 6.0 };
         let (pb, go) = ui.pill_button(end, cy, &label, 12.0, !cx.rtl);
         if self.profiles_open {
@@ -1616,18 +1597,54 @@ impl StartMenu {
             self.profile_renaming = None;
             ui.act(Act::LoadProfiles);
         }
-        // An update found by the background check: a small green « Install and restart » before the profile pill.
+        let mut last = pb;
+        // An update found by the background check: a small green « Update » before the profile pill.
         if matches!(text(cx.data.get("update"), "state"), "available" | "failed") {
             let end = if cx.rtl { pb[0] + pb[2] + 6.0 } else { pb[0] - 6.0 };
-            let label = tr(cx.lang, Text::UpdateInstall);
+            let label = i18n::ui(cx.lang, "settings.adminKeysUpdate");
             let (ub, go) = ui.pill_button(end, cy, label, 11.0, !cx.rtl);
             ui.quad(lucent_render::Quad::new(ub[0], ub[1], ub[2], ub[3], [0.0; 4]).radius(6.0).border(1.0, [0.2, 0.78, 0.35, 0.9]));
             if go {
                 ui.act(Act::UpdateNow);
                 ui.close_flyout = true;
             }
+            last = ub;
         }
-        y + h - top
+        let user = std::env::var("USERNAME").unwrap_or_default();
+        // The account takes the room the buttons leave: a long name is cut, never under them.
+        let room = if cx.rtl { r[0] + r[2] - last[0] - last[2] } else { last[0] - r[0] } - 6.0;
+        let aw = (ui.measure(&user, 13.0, 500) + 52.0).min(room).max(40.0);
+        let acc = [ui.at(r, 0.0, aw), cy - crate::widgets::ls(18.0), aw, 36.0];
+        ui.row(acc);
+        if ui.clicked(acc) {
+            ui.act(Act::Open("ms-settings:yourinfo".into()));
+            ui.close_flyout = true;
+        }
+        let ax = ui.at(acc, 6.0, 28.0);
+        ui.quad(lucent_render::Quad::new(ax, cy - crate::widgets::ls(14.0), 28.0, 28.0, cx.theme.track).radius(14.0));
+        ui.glyph('', 13.0, ax + 14.0, cy, cx.theme.text);
+        ui.label(&user, 13.0, 500, ui.at(acc, 42.0, aw - 48.0), aw - 48.0, cy, Align::Start, cx.theme.text);
+        y + h - super::FLYOUT_PAD - top
+    }
+}
+
+/// The name under a cell's icon, centred: on two lines when it is too long for one (« Bloc de / notas »).
+fn cell_name(ui: &mut Ui, name: &str, b: [f32; 4]) {
+    const SIZE: f32 = 10.5;
+    let (x, w) = (b[0] - 1.0, b[2] + 2.0);
+    let mut lines = (name, "");
+    if ui.measure(name, SIZE, 500) > w {
+        // As many words as fit on the first line, at least one.
+        for (i, _) in name.match_indices(' ') {
+            if lines.1.is_empty() || ui.measure(&name[..i], SIZE, 500) <= w {
+                lines = (&name[..i], &name[i + 1..]);
+            }
+        }
+    }
+    let color = ui.cx.theme.text;
+    ui.label(lines.0, SIZE, 500, x, w, b[1] + 40.0, Align::Center, color);
+    if !lines.1.is_empty() {
+        ui.label(lines.1, SIZE, 500, x, w, b[1] + 52.0, Align::Center, color);
     }
 }
 
@@ -1648,12 +1665,23 @@ fn folder_icon(ui: &mut Ui, g: &Group, f: [f32; 4]) {
 #[derive(Clone, Copy)]
 enum Opt {
     Radio(usize),
-    Flag(&'static str, bool),
     Link(&'static str),
 }
 
-/// An option row's height.
-const OPT_H: f32 = 40.0;
+impl Opt {
+    /// Room after its name: a radio has its arrow there.
+    fn end(self) -> f32 {
+        match self {
+            Opt::Radio(_) => 24.0,
+            Opt::Link(_) => 10.0,
+        }
+    }
+}
+
+/// An option's height, the gap between two, and where its name starts.
+const OPT_H: f32 = 32.0;
+const OPT_GAP: f32 = 6.0;
+const OPT_TEXT: f32 = 30.0;
 
 impl DockWidget for StartMenu {
     fn width(&mut self, _cx: &Cx, _m: &mut dyn crate::dock::Measure, _span: Span, _size: &crate::ui::theme::Size) -> f32 {
@@ -1688,7 +1716,7 @@ impl DockWidget for StartMenu {
         ui.quad(lucent_render::Quad::new(r[0], y, r[2], SEARCH_H, cx.theme.track).radius(SEARCH_H / 2.0));
         ui.glyph(glyph::SEARCH, 14.0, ui.at(r, 18.0, 14.0) + 7.0, y + SEARCH_H / 2.0, cx.theme.muted);
         ui.edit_line([ui.at(r, 42.0, r[2] - 60.0), y, r[2] - 60.0, SEARCH_H], &self.query, cx.t("sysmenu.searchPlaceholder"), if self.renaming.is_none() { Some(&mut self.caret) } else { None }, 14.0);
-        y += SEARCH_H + 16.0;
+        y += SEARCH_H + 10.0;
         let (cmds, grid, searching) = self.results(cx);
         let selected = self.pick(cx, &cmds, &grid).and_then(|i| i.checked_sub(cmds.len())).and_then(|i| grid.get(i));
         let app = match selected { Some(Item::App(a, _)) => Some(a), _ => None };
@@ -1711,8 +1739,8 @@ impl DockWidget for StartMenu {
                 self.select(i);
                 self.run_command(ui, &cmds[i]);
             }
-            // The commands take whole lines of the grid: the menu keeps its height.
-            let taken = cmds.len().div_ceil(2) as f32 * CELL_H;
+            // The commands take the grid's room: the menu keeps its height.
+            let taken = cmds.len() as f32 * CMD_H;
             y += taken;
             let area = ROWS as f32 * CELL_H - taken;
             let area = area - taller.min((area - grid.len().div_ceil(COLS) as f32 * CELL_H).max(0.0));
@@ -1922,6 +1950,26 @@ mod tests {
         assert!(m.query.is_empty() && !m.all_apps && !m.power_open && m.armed.is_none());
         assert!(m.held[0].is_some());
         assert_eq!(acts, [Act::AllApps, Act::LoadNote(NOTE.into()), Act::LoadNote(ORDER_NOTE.into()), Act::LoadProfiles]);
+    }
+
+    #[test]
+    fn the_menu_is_never_cut_whatever_is_open() {
+        use crate::widgets::{Data, FLYOUT_MAX_H, FLYOUT_PAD, ui::{Input, pointer::with_data}};
+        let mut data = Data::default();
+        data.apply("update", serde_json::json!({ "state": "available" }));
+        let app = App { name: "Notepad".into(), target: r"C:\Windows\notepad.exe".into(), icon: String::new() };
+        for open in [
+            StartMenu::default(),
+            StartMenu { all_apps: true, ..Default::default() },
+            StartMenu { profiles_open: true, armed: Some(PowerAction::Restart), ..Default::default() },
+            StartMenu { pin_bar: Some(app), profiles_open: true, armed: Some(PowerAction::Shutdown), ..Default::default() },
+        ] {
+            let mut menu = open;
+            let h = with_data(&mut Input::default(), i18n::Lang::En, &data, &mut Vec::new(), |ui| menu.flyout(ui, [0.0, 0.0, WIDTH - 2.0 * FLYOUT_PAD, 596.0]));
+            assert!(h + 2.0 * FLYOUT_PAD <= FLYOUT_MAX_H, "{h}");
+        }
+        // A search keeps a line of apps under its commands.
+        assert!(((ROWS - 1) as f32 * CELL_H / CMD_H).floor() * CMD_H + CELL_H <= ROWS as f32 * CELL_H);
     }
 
     #[test]

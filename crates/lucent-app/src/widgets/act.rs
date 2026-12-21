@@ -164,8 +164,6 @@ pub enum Act {
     Poke(Need),
     /// « Focus » (Lucent's own do-not-disturb), saved to the settings.
     Dnd(bool),
-    /// A Start menu switch: `clear`, `ambiance`, `bulge` or `capture`.
-    Flag(&'static str, bool),
     /// Join a Wi-Fi network with its saved profile (or an open one).
     WifiConnect(String),
     /// Leave the connected Wi-Fi network.
@@ -1080,13 +1078,6 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
             slow("diagnostics", move || report("diagnostics export", crate::diag::export(&host, owner, lang)));
         }
         Act::Dnd(on) => edit_settings(host, |s| s.do_not_disturb = on),
-        Act::Flag(name, on) => edit_settings(host, |s| match name {
-            "clear" => s.clear_mode = on,
-            "ambiance" => s.music_ambiance = on,
-            "bulge" => s.glass_bulge = on,
-            "capture" => s.capture_visible = on,
-            _ => {}
-        }),
         Act::PrayerAlerts(keys) => edit_settings(host, |s| s.prayer.alerts = keys),
         Act::PrayerReminder(m) => edit_settings(host, |s| s.prayer.reminder_minutes = m),
         Act::PrayerPlace(p) => edit_settings(host, |s| match p {

@@ -4455,12 +4455,9 @@ impl ApplicationHandler<UserEvent> for App {
                     if s.start_button_image_path.is_some() {
                         s.start_button_windows_logo = false;
                     }
-                    // The Start menu's switches (`Act::Flag`).
-                    s.clear_mode = w.clear_mode;
+                    // Search answers (`Act::Tweak`): dock settings said in words.
                     s.music_ambiance = w.music_ambiance;
                     s.glass_bulge = w.glass_bulge;
-                    s.capture_visible = w.capture_visible;
-                    // Search answers (`Act::Tweak`): dock settings said in words.
                     s.size = w.size;
                     s.dock_radius = w.dock_radius;
                     s.accent = w.accent;
