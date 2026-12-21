@@ -5569,6 +5569,7 @@ fn main() {
     }
     // Every way out of the loop gives the taskbar back (TaskbarGuard's Drop; idempotent after `quit`).
     genie::set_title_bar_hook(false);
+    lucent_core::win32::microphone::release_apps();
     drop(app.bars.drain(..));
     let error = app.error.take();
     let install = app.install.take();

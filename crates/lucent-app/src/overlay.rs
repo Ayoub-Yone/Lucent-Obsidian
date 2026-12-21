@@ -477,6 +477,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_notch_never_costs_a_game_its_cursor_lock() {
+        let cage = Some(RECT { left: 0, top: 0, right: 1920, bottom: 1080 });
+        let mut l = GameLock::default();
+        assert_eq!(l.step(7, true, cage, false), None);
+        // Lost at the notch: put back, also when seen a moment before the notch's event, and after the notch was in front.
+        assert_eq!(l.step(7, true, None, false), None);
+        assert_eq!(l.step(9, false, None, true), None);
+        assert_eq!(l.step(7, true, None, true), cage);
+        assert_eq!(l.step(7, true, cage, true), None);
+        // Unlocked by the game or the player, away from the notch: left alone, even if the notch is touched later.
+        l.step(7, true, None, false);
+        l.step(7, true, None, false);
+        assert_eq!(l.step(7, true, None, true), None);
+    }
+
+    #[test]
     fn overlays_lose_every_frame_style() {
         // The style winit left on the live dock (measured: 0x16CB0000) becomes a bare visible popup.
         assert_eq!(overlay_style(0x16CB_0000), 0x9600_0000);
@@ -633,6 +649,53 @@ fn lift_notch(screen: RECT) {
     let _ = unsafe { SetWindowPos(notch, Some(HWND_TOPMOST), 0, 0, 0, 0, flags) };
 }
 
+/// When the mouse was last on the notch.
+static NOTCH_TOUCH: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+pub fn notch_touched() {
+    if let Ok(mut t) = NOTCH_TOUCH.lock() {
+        *t = Some(std::time::Instant::now());
+    }
+}
+
+/// The cursor's cage, `None` when it may go everywhere.
+fn cursor_clip() -> Option<RECT> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetClipCursor, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN};
+    let mut c = RECT::default();
+    unsafe {
+        GetClipCursor(&mut c).ok()?;
+        let (x, y) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
+        (c.left > x || c.top > y || c.right < x + GetSystemMetrics(SM_CXVIRTUALSCREEN) || c.bottom < y + GetSystemMetrics(SM_CYVIRTUALSCREEN)).then_some(c)
+    }
+}
+
+/// The cursor lock of the game in front. The mouse on the notch makes Windows drop it while the game believes it still
+/// holds (League of Legends: the mouse left for the second screen until its lock key was pressed twice).
+#[derive(Default)]
+struct GameLock {
+    game: isize,
+    clip: Option<RECT>,
+    missed: bool,
+}
+
+impl GameLock {
+    /// The lock to put back now. `touched`: the mouse was on the notch a moment ago; otherwise a lock that goes is the
+    /// game's own choice, and is forgotten (at the second look: the notch's event may come just after the loss).
+    fn step(&mut self, fg: isize, game: bool, clip: Option<RECT>, touched: bool) -> Option<RECT> {
+        if game && clip.is_some() {
+            *self = GameLock { game: fg, clip, missed: false };
+        } else if touched {
+            self.missed = false;
+            return self.clip.filter(|_| fg == self.game);
+        } else if self.missed {
+            *self = GameLock::default();
+        } else {
+            self.missed = true;
+        }
+        None
+    }
+}
+
 /// A 150 ms watch of the foreground window: any change (an app, the Start menu, another topmost window) puts the
 /// floating windows back on top; once a second anyway. While a game or a fullscreen app is in front, Lucent's
 /// floating windows on its screen go behind it instead and stay there: a window forced over a fullscreen game made
@@ -644,6 +707,7 @@ pub fn start_float_keeper() {
         let mut n = 0u32;
         let mut game: Option<(RECT, bool)> = None;
         let mut since = None;
+        let mut lock = GameLock::default();
         loop {
             std::thread::sleep(std::time::Duration::from_millis(150));
             let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }.0 as isize;
@@ -670,6 +734,14 @@ pub fn start_float_keeper() {
                     }
                     None => raise_floats(),
                 }
+            }
+            let touched = NOTCH_TOUCH.lock().is_ok_and(|t| t.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(1500)));
+            if touched && lock.game != 0 && fg != 0 && fg == NOTCH.load(std::sync::atomic::Ordering::Relaxed) {
+                // The click put the notch in front: the game gets its place back.
+                let _ = unsafe { SetForegroundWindow(HWND(lock.game as *mut core::ffi::c_void)) };
+            }
+            if let Some(clip) = lock.step(fg, game.is_some(), cursor_clip(), touched) {
+                let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::ClipCursor(Some(&clip)) };
             }
         }
     });

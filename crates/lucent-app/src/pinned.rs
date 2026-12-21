@@ -9,14 +9,15 @@
 //! Desktop widgets (`desk`, the « Widgets du bureau » menu): a large card showing the widget's flyout view (the photo
 //! frame: its picture), kept at the bottom of the window stack, so it shows on the desktop and under every app.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use lucent_core::i18n::Lang;
 use lucent_render::Gpu;
 use serde_json::{Value, json};
-use windows::Win32::Foundation::{POINT, RECT};
+use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::HHOOK;
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 
@@ -178,12 +179,64 @@ const ON_NOTCH: u8 = 1;
 const ON_BUTTON: u8 = 2;
 
 /// A window the mouse goes through hears nothing of it: a thread watches the cursor while the notch is locked, and
-/// takes the clicks back over the padlock and the music buttons only. It ends with the last `Arc` (unlocked, or the notch gone).
+/// takes the clicks back over the padlock and the music buttons only. On the rest of the pill a mouse hook, there only
+/// while the cursor is, takes the wheel (the music's volume). It ends with the last `Arc` (unlocked, or the notch gone).
 struct Padlock {
     /// The closed notch, then its padlock, its back / play-pause (the cover) / forward buttons and the call chip, physical
     /// px from the window's corner.
     rects: parking_lot::Mutex<[[f32; 4]; 6]>,
     over: AtomicU8,
+}
+
+/// A track is there for the wheel to turn: without one the wheel keeps going to the window behind.
+static WHEEL_ON: AtomicBool = AtomicBool::new(false);
+/// Wheel units (120 a notch) taken over the locked pill and not drawn yet.
+static WHEEL: AtomicI32 = AtomicI32::new(0);
+
+unsafe extern "system" fn wheel_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging::{CallNextHookEx, HC_ACTION, MSLLHOOKSTRUCT, WM_MOUSEWHEEL};
+    if code == HC_ACTION as i32 && wp.0 as u32 == WM_MOUSEWHEEL && WHEEL_ON.load(Ordering::Relaxed) {
+        let info = unsafe { &*(lp.0 as *const MSLLHOOKSTRUCT) };
+        WHEEL.fetch_add((info.mouseData >> 16) as i16 as i32, Ordering::Relaxed);
+        return LRESULT(1);
+    }
+    unsafe { CallNextHookEx(None, code, wp, lp) }
+}
+
+/// The mouse hook of the thread that made it; gone when dropped.
+struct WheelHook(HHOOK);
+
+impl WheelHook {
+    fn new() -> Option<WheelHook> {
+        use windows::Win32::UI::WindowsAndMessaging::{SetWindowsHookExW, WH_MOUSE_LL};
+        unsafe {
+            let module = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).ok()?;
+            SetWindowsHookExW(WH_MOUSE_LL, Some(wheel_hook), Some(module.into()), 0).ok().map(WheelHook)
+        }
+    }
+}
+
+impl Drop for WheelHook {
+    fn drop(&mut self) {
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::UnhookWindowsHookEx(self.0) };
+    }
+}
+
+/// Waits `ms`, answering the hook at once: Windows holds the mouse until it does.
+fn wait_hooked(ms: u32) {
+    use windows::Win32::UI::WindowsAndMessaging::{MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT};
+    let until = Instant::now() + Duration::from_millis(ms as u64);
+    loop {
+        let left = until.saturating_duration_since(Instant::now()).as_millis() as u32;
+        unsafe {
+            MsgWaitForMultipleObjects(None, false, left, QS_ALLINPUT);
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {}
+        }
+        if left == 0 {
+            return;
+        }
+    }
 }
 
 impl Padlock {
@@ -192,6 +245,7 @@ impl Padlock {
         let (weak, window, hwnd): (Weak<Padlock>, _, _) = (Arc::downgrade(&lock), Arc::downgrade(&panel.window), panel.hwnd.0 as isize);
         let _ = std::thread::Builder::new().name("lucent-padlock".into()).spawn(move || {
             let hwnd = windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void);
+            let mut hook = None;
             while let Some(lock) = weak.upgrade() {
                 let mut r = RECT::default();
                 let shown = crate::overlay::is_visible(hwnd) && unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut r) }.is_ok();
@@ -203,7 +257,21 @@ impl Padlock {
                     w.request_redraw();
                 }
                 drop(lock);
-                std::thread::sleep(Duration::from_millis(if over == AWAY { 40 } else { 8 }));
+                if over != ON_NOTCH {
+                    hook = None;
+                } else if hook.is_none() {
+                    WHEEL.store(0, Ordering::Relaxed);
+                    hook = WheelHook::new();
+                }
+                if hook.is_some() {
+                    wait_hooked(8);
+                    if WHEEL.load(Ordering::Relaxed) != 0 {
+                        let Some(w) = window.upgrade() else { return };
+                        w.request_redraw();
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(if over == AWAY { 40 } else { 8 }));
+                }
             }
         });
         lock
@@ -584,6 +652,9 @@ impl Pinned {
     }
 
     pub fn event(&mut self, event: &WindowEvent) -> Out {
+        if self.notch && matches!(event, WindowEvent::MouseInput { .. } | WindowEvent::CursorMoved { .. } | WindowEvent::CursorLeft { .. }) {
+            crate::overlay::notch_touched();
+        }
         // Locked, a left click on the padlock or a music button is all there is, and the wheel there (the music's volume): no
         // page taken off, no notch carried away.
         if self.notch && self.locked && matches!(event, WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } | WindowEvent::CursorMoved { .. } | WindowEvent::CursorLeft { .. }) {
@@ -769,6 +840,12 @@ impl Pinned {
         if self.locked && over != ON_BUTTON {
             // No event tells that the cursor left the button, or let go beside it.
             self.panel.input = Default::default();
+            let turned = WHEEL.swap(0, Ordering::Relaxed);
+            if let (true, Some(p), Some(r)) = (over == ON_NOTCH && turned != 0, crate::overlay::cursor(), crate::overlay::actual_rect(self.panel.hwnd)) {
+                let s = self.panel.scale as f32;
+                self.panel.input.cursor = ((p.0 - r.left) as f32 / s, (p.1 - r.top) as f32 / s);
+                self.panel.input.wheel = turned as f32 / 120.0;
+            }
         }
         // Eases toward its hover size (~180 ms), snaps with reduced motion.
         let now = Instant::now();
@@ -850,12 +927,13 @@ impl Pinned {
         let mut skips = [[0.0; 4]; 3];
         // Once shown the track buttons stay: between two tracks the player is empty for a moment, and the notch opened under the click.
         let has_media = !text(m, "title").is_empty() || !thumb.is_empty() || self.keys[2] > 0.0;
+        WHEEL_ON.store(has_media, Ordering::Relaxed);
         let (mut lock_hit, mut tab_hit, mut settings) = (false, None, false);
         let mut frame = self.panel.draw(style, data, |ui, r| {
             // The top TUCK px are above the screen.
             let r = [r[0], r[1] + TUCK, r[2], r[3] - TUCK];
             let cx = ui.cx;
-            // The wheel on the pill, or on the open notch's header (its pages keep theirs), turns the music.
+            // The wheel on the pill, or on the open notch's header, turns the music (its pages go first, below).
             let band = if g < 0.85 { r } else { [r[0], r[1], r[2], HEAD_H] };
             scrolled = has_media && vol.wheel(ui, band, m);
             slot_ws = std::iter::once(&**widget).chain(pages.iter().map(|p| &*p.1)).enumerate().map(|(i, w)| slot_w(&names[i], w, cx)).collect();
@@ -870,6 +948,16 @@ impl Pinned {
                     ui.glyph(crate::widgets::system::battery_glyph(Some(&s)), 14.0, x + 8.0, cy, crate::widgets::devices::ring_color(pct, charging));
                     ui.label_ltr(&format!("{}%", pct.clamp(0.0, 100.0).round()), 11.0, 600, x + 18.0, BATT_W - 18.0, cy, Align::Start, white);
                 }
+            };
+            // Just turned: the music's level, its speaker, a bar and the percent.
+            let level = |ui: &mut Ui, v: f64, x0: f32, w: f32, cy: f32| {
+                let pw = 34.0;
+                ui.glyph(crate::widgets::audio::speaker(v, false), 12.0, x0 + 7.0, cy, white);
+                let bar = [x0 + 20.0, cy - 2.0, w - 20.0 - pw - 4.0, 4.0];
+                ui.quad(Quad::new(bar[0], bar[1], bar[2], bar[3], tint(0.18)).radius(2.0));
+                ui.quad(Quad::new(bar[0], bar[1], bar[2] * (v as f32 / 100.0).clamp(0.0, 1.0), bar[3], cx.theme.accent).radius(2.0));
+                ui.label_ltr(&format!("{}%", v.round()), 11.0, 600, x0 + w - pw, pw, cy, Align::End, white);
+                ui.wake_in(0.1);
             };
             if g < 0.2 {
                 // Closed: the playing cover at the start, unread notifications and the battery at the end.
@@ -908,20 +996,12 @@ impl Pinned {
                 let mut end = r[2] - 8.0;
                 let lyric_end = end - if charge.is_some() { BATT_W } else { 0.0 } - if call.is_some() { CALL_W } else { 0.0 } - if unread > 0 { 34.0 } else { 0.0 } - 8.0;
                 // The padlock takes the sung line's place under the cursor.
-                let padlock = locked && (over != AWAY || line.is_none());
-                if let Some(v) = vol.level().filter(|_| !padlock) {
-                    // Just turned: the music's level in the line's place, its speaker, a bar and the percent.
+                let padlock = locked && vol.level().is_none() && (over != AWAY || line.is_none());
+                if let Some(v) = vol.level() {
+                    // In the line's place, and the padlock's for that moment.
                     let x = if playing { 100.0 } else { 84.0 };
                     let w = (lyric_end - x).max(60.0);
-                    let x0 = ui.at(r, x, w);
-                    let pct = format!("{}%", v.round());
-                    let pw = 34.0;
-                    ui.glyph(crate::widgets::audio::speaker(v, false), 12.0, x0 + 7.0, cy, white);
-                    let bar = [x0 + 20.0, cy - 2.0, w - 20.0 - pw - 4.0, 4.0];
-                    ui.quad(Quad::new(bar[0], bar[1], bar[2], bar[3], tint(0.18)).radius(2.0));
-                    ui.quad(Quad::new(bar[0], bar[1], bar[2] * (v as f32 / 100.0).clamp(0.0, 1.0), bar[3], cx.theme.accent).radius(2.0));
-                    ui.label_ltr(&pct, 11.0, 600, x0 + w - pw, pw, cy, Align::End, white);
-                    ui.wake_in(0.1);
+                    level(ui, v, ui.at(r, x, w), w, cy);
                 } else if let Some((l, t, p, next)) = line.as_ref().filter(|_| !padlock) {
                     // The sung line, lit as it is sung; too long, it slides across its time (the media tile's way).
                     let x = if playing { 100.0 } else { 84.0 };
@@ -1023,6 +1103,12 @@ impl Pinned {
                     end -= BATT_W + 4.0;
                     battery(ui, ui.at(r, end, BATT_W), hy);
                 }
+                if let Some(v) = vol.level() {
+                    let w = (end - x - 16.0).min(160.0);
+                    if w >= 90.0 {
+                        level(ui, v, ui.at(r, end - w - 8.0, w), w, hy);
+                    }
+                }
                 let top = r[1] + HEAD_H;
                 if tab == 1 {
                     shelf.flyout(ui, [r[0] + PAD, top, r[2] - 2.0 * PAD, slot_h]);
@@ -1069,6 +1155,10 @@ impl Pinned {
                         x += sw + GAP;
                     }
                     ui.input.keys.clear();
+                }
+                // No page took the wheel (a list, a slider): the music gets it, and the notch stays open.
+                if has_media && vol.wheel(ui, r, m) {
+                    ui.wake_in(0.0);
                 }
             }
             // No flyout opens from the notch.
@@ -1182,6 +1272,21 @@ mod tests {
         assert_eq!(zone(&rects, (90.0, 16.0)), AWAY);
         assert_eq!(zone(&rects, (300.0, 16.0)), ON_BUTTON, "the call chip");
         assert_eq!(zone(&[[0.0; 4]; 6], (0.0, 0.0)), AWAY, "not laid out yet");
+    }
+
+    #[test]
+    fn the_locked_pill_takes_the_wheel_only_with_a_track() {
+        use windows::Win32::UI::WindowsAndMessaging::{MSLLHOOKSTRUCT, WM_MOUSEWHEEL};
+        let turn = |delta: i16| {
+            let e = MSLLHOOKSTRUCT { mouseData: (delta as u16 as u32) << 16, ..Default::default() };
+            unsafe { wheel_hook(0, WPARAM(WM_MOUSEWHEEL as usize), LPARAM(&raw const e as isize)) }.0
+        };
+        WHEEL_ON.store(false, Ordering::Relaxed);
+        turn(120);
+        assert_eq!(WHEEL.swap(0, Ordering::Relaxed), 0, "no track: the window behind scrolls");
+        WHEEL_ON.store(true, Ordering::Relaxed);
+        assert_eq!((turn(-120), turn(-120)), (1, 1));
+        assert_eq!(WHEEL.swap(0, Ordering::Relaxed), -240, "two notches down");
     }
 
     #[test]
