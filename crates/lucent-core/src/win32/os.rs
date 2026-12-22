@@ -57,6 +57,31 @@ pub fn version() -> OsVersion {
     *VERSION
 }
 
+/// When this Windows session was opened (FILETIME): the same until the user signs out or the PC restarts, fast startup
+/// included (the uptime goes on through that one).
+pub fn logon_time() -> Option<i64> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::Authentication::Identity::{LsaFreeReturnBuffer, LsaGetLogonSessionData, SECURITY_LOGON_SESSION_DATA};
+    use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_STATISTICS, TokenStatistics};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+        let mut stats = TOKEN_STATISTICS::default();
+        let mut len = 0u32;
+        let ok = GetTokenInformation(token, TokenStatistics, Some(&mut stats as *mut _ as _), size_of::<TOKEN_STATISTICS>() as u32, &mut len);
+        let _ = CloseHandle(token);
+        ok.ok()?;
+        let mut data: *mut SECURITY_LOGON_SESSION_DATA = std::ptr::null_mut();
+        if LsaGetLogonSessionData(&stats.AuthenticationId, &mut data).is_err() || data.is_null() {
+            return None;
+        }
+        let at = (*data).LogonTime;
+        let _ = LsaFreeReturnBuffer(data as *const _);
+        (at > 0).then_some(at)
+    }
+}
+
 type GetDpiForWindowFn = unsafe extern "system" fn(HWND) -> u32;
 type GetDpiForMonitorFn = unsafe extern "system" fn(HMONITOR, i32, *mut u32, *mut u32) -> HRESULT;
 /// `MDT_EFFECTIVE_DPI`.

@@ -658,6 +658,12 @@ pub fn notch_touched() {
     }
 }
 
+/// The window under the mouse, 0 = none.
+fn under_cursor() -> isize {
+    let mut p = windows::Win32::Foundation::POINT::default();
+    unsafe { GetCursorPos(&mut p) }.map_or(0, |()| unsafe { windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(p) }.0 as isize)
+}
+
 /// The cursor's cage, `None` when it may go everywhere.
 fn cursor_clip() -> Option<RECT> {
     use windows::Win32::UI::WindowsAndMessaging::{GetClipCursor, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN};
@@ -735,8 +741,11 @@ pub fn start_float_keeper() {
                     None => raise_floats(),
                 }
             }
-            let touched = NOTCH_TOUCH.lock().is_ok_and(|t| t.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(1500)));
-            if touched && lock.game != 0 && fg != 0 && fg == NOTCH.load(std::sync::atomic::Ordering::Relaxed) {
+            let notch = NOTCH.load(std::sync::atomic::Ordering::Relaxed);
+            // A mouse resting on the notch sends no event: look where it is too.
+            let touched = NOTCH_TOUCH.lock().is_ok_and(|t| t.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(1500)))
+                || (lock.game != 0 && notch != 0 && (fg == notch || under_cursor() == notch));
+            if touched && lock.game != 0 && fg != 0 && fg == notch {
                 // The click put the notch in front: the game gets its place back.
                 let _ = unsafe { SetForegroundWindow(HWND(lock.game as *mut core::ffi::c_void)) };
             }

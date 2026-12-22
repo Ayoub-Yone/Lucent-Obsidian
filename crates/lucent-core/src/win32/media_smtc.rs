@@ -256,6 +256,11 @@ fn send_media_key(key: VIRTUAL_KEY) -> Result<(), String> {
     if sent as usize == inputs.len() { Ok(()) } else { Err("the media key could not be sent".into()) }
 }
 
+/// The keyboard's play / pause key, for a player Windows knows nothing about yet. A toggle: only while nothing plays.
+pub fn press_play_key() -> Result<(), String> {
+    send_media_key(VK_MEDIA_PLAY_PAUSE)
+}
+
 fn session_status(session: &GlobalSystemMediaTransportControlsSession) -> Status {
     session
         .GetPlaybackInfo()
@@ -841,7 +846,10 @@ struct MediaEvent<'a> {
 pub fn start(app: Sink) {
     let (tx, rx) = mpsc::channel::<Msg>();
     let wake = Arc::new(parking_lot::Mutex::new(tx.clone()));
-    let _ = SENDER.set(parking_lot::Mutex::new(tx));
+    // Once: a mode can ask for it before any widget does.
+    if SENDER.set(parking_lot::Mutex::new(tx)).is_err() {
+        return;
+    }
     let _ = LATEST.set(parking_lot::Mutex::new(MediaState::default()));
     if let Err(err) = std::thread::Builder::new()
         .name("lucent-media".into())

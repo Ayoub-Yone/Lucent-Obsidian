@@ -34,6 +34,7 @@ mod diag;
 mod dock;
 mod floating;
 mod genie_gpu;
+mod modes;
 mod motion;
 mod a11y;
 mod hover;
@@ -4510,6 +4511,11 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::Data(topic, _) if topic == "admin:update" => self.set_admin_keys(true, true),
+            UserEvent::Data(topic, v) if topic == "mode:profile" => {
+                if let Some(name) = v.as_str() {
+                    self.profile(widgets::act::ProfileOp::Switch(name.into()), event_loop);
+                }
+            }
             UserEvent::Data(topic, _) if topic == "open:games" => self.open_settings(event_loop, Some(settings::Tab::Gaming)),
             UserEvent::Data(topic, v) if topic == "open:setup" => {
                 if let Some(id) = v.as_str() {
@@ -5469,6 +5475,7 @@ fn main() {
     let _ = std::thread::Builder::new().name("lucent-providers".into()).spawn(move || rt.block_on(std::future::pending::<()>()));
     let poller = Poller::start(host.clone());
     let runner = Runner::start(host.clone(), rt_handle.clone(), poller.clone());
+    runner.send(Act::StartupMode);
     let media_due = media.as_ref().filter(|m| m.frames.len() > 1).map(|m| Instant::now() + m.frames[0].1);
     let automations = automations::Automations::load(host.db(), chrono::Utc::now().timestamp_millis());
     let db_pinned = host.db().kv_get(pinned::KV).map(|j| pinned::parse(&j)).unwrap_or_default();
