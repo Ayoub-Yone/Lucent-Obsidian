@@ -193,9 +193,9 @@ pub fn fit_in(boxed: RECT, src_w: i32, src_h: i32) -> RECT {
     RECT { left, top, right: left + w, bottom: top + h }
 }
 
-/// Show live thumbnails of `items` (listed app windows; boxes in client px / `scale`, CSS px in the Tauri dock)
+/// Show live thumbnails of `items` (listed app windows; boxes in client px / `scale` (across, down), CSS px)
 /// inside the window `dest`; its other live thumbnails are removed. An empty list removes them all.
-pub fn set_live(dest: isize, scale: f64, mut items: Vec<(i64, [f64; 4])>) -> Result<(), String> {
+pub fn set_live(dest: isize, scale: (f64, f64), mut items: Vec<(i64, [f64; 4])>) -> Result<(), String> {
     if !items.is_empty() {
         let listed_now: Vec<i64> = apps_enum::list_apps().iter().flat_map(|a| a.windows.iter().map(|w| w.hwnd)).collect();
         items.retain(|(h, _)| listed_now.contains(h));
@@ -204,7 +204,7 @@ pub fn set_live(dest: isize, scale: f64, mut items: Vec<(i64, [f64; 4])>) -> Res
 }
 
 /// `set_live` for windows that were just listed (the Alt+Tab switcher): no second enumeration.
-pub fn show_live(dest: isize, scale: f64, items: Vec<(i64, [f64; 4])>) -> Result<(), String> {
+pub fn show_live(dest: isize, scale: (f64, f64), items: Vec<(i64, [f64; 4])>) -> Result<(), String> {
     use windows::Win32::Graphics::Dwm::{
         DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE, DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE,
         DwmRegisterThumbnail, DwmUnregisterThumbnail, DwmUpdateThumbnailProperties,
@@ -249,14 +249,14 @@ pub fn show_live(dest: isize, scale: f64, items: Vec<(i64, [f64; 4])>) -> Result
         }
         let src = RECT { left: frame.left - outer.left, top: frame.top - outer.top, right: frame.right - outer.left, bottom: frame.bottom - outer.top };
         let boxed = RECT {
-            left: (r[0] * scale).round() as i32,
-            top: (r[1] * scale).round() as i32,
-            right: ((r[0] + r[2]) * scale).round() as i32,
-            bottom: ((r[1] + r[3]) * scale).round() as i32,
+            left: (r[0] * scale.0).round() as i32,
+            top: (r[1] * scale.1).round() as i32,
+            right: ((r[0] + r[2]) * scale.0).round() as i32,
+            bottom: ((r[1] + r[3]) * scale.1).round() as i32,
         };
         let props = DWM_THUMBNAIL_PROPERTIES {
             dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY,
-            rcDestination: fit_in(boxed, src.right - src.left, src.bottom - src.top),
+            rcDestination: fit_in(boxed, ((src.right - src.left) as f64 * scale.0 / scale.1).round() as i32, src.bottom - src.top),
             rcSource: src,
             opacity: 255,
             fVisible: true.into(),

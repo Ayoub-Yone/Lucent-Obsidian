@@ -201,7 +201,7 @@ pub struct Out {
 impl Picker {
     /// Centred on `work` (the main dock's monitor work area, physical px).
     pub fn new(event_loop: &ActiveEventLoop, gpus: &mut Vec<Gpu>, work: windows::Win32::Foundation::RECT, scale: f64, items: Vec<Item>, lang: Lang, exclude: bool) -> Result<Picker, String> {
-        let (w, h) = ((W as f64 * scale) as i32, (H as f64 * scale) as i32);
+        let (w, h) = ((W as f64 * scale * lucent_core::win32::stretch::over(&work)) as i32, (H as f64 * scale) as i32);
         let pos = ((work.left + work.right - w) / 2, (work.top + work.bottom - h) / 2);
         let mut panel = Panel::new(event_loop, gpus, pos, (W, H), RADIUS, lang, "LucentObsidianPicker", exclude)?;
         panel.show();

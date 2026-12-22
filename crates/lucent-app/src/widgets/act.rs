@@ -95,6 +95,12 @@ pub enum Act {
     /// AI chat: one reply (request id, AI id, the conversation as `(who, text)`), answered as `chat:reply`
     /// `{ id, who, text }` or `{ id, who, error }`.
     Chat(u64, String, Vec<(String, String)>),
+    /// The same to a local model, which may change Lucent's settings: answered as `chat:set` `{ id, who, changes: [{ row,
+    /// value }] }` if it asks for some (main.rs makes them), else like `Chat`. The changes the last message may ask for, and
+    /// whether it surely does (small models); every setting (`ask::catalog`, big models).
+    ChatLocal(u64, String, Vec<(String, String)>, Vec<crate::settings::ask::Change>, bool, String),
+    /// Take back the last change (answered as `settings:undo`).
+    UndoSettings,
     /// Settings › AI Chat, local models (`providers::local_ai`): every one answers `local-ai` with the whole status.
     LocalStatus,
     LocalInstall,
@@ -805,15 +811,33 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
                 host.emit("chat:ais", serde_json::json!(ids));
             });
         }
-        Act::Chat(id, who, turns) if who.starts_with(lucent_core::providers::local_ai::PREFIX) => {
-            let host = host.clone();
+        Act::UndoSettings => emit("settings:undo", Value::Null),
+        Act::ChatLocal(id, who, turns, changes, sure, catalog) => {
+            let (host, model) = (host.clone(), who[lucent_core::providers::local_ai::PREFIX.len()..].to_string());
             rt.spawn(async move {
                 use lucent_core::providers::{chat, local_ai};
                 let turns: Vec<chat::Turn> = turns.into_iter().map(|(who, text)| chat::Turn { who, text }).collect();
-                let answer = match local_ai::reply(&who[local_ai::PREFIX.len()..], &turns).await {
+                let set = |list: Vec<Value>| host.emit("chat:set", serde_json::json!({ "id": id, "who": who, "changes": list }));
+                let text = match local_ai::act(&model, &turns, &catalog).await {
+                    Some(local_ai::Answer::Changes(list)) => return set(list.into_iter().map(|(row, value)| serde_json::json!({ "row": row, "value": value })).collect()),
+                    Some(local_ai::Answer::Text(text)) => Ok(text),
+                    None => {
+                        let texts: Vec<String> = changes.iter().map(|c| c.text.clone()).collect();
+                        let asked = turns.last().map_or("", |t| t.text.as_str());
+                        if let Some(c) = local_ai::pick(&model, asked, &texts, sure).await.map(|i| &changes[i]) {
+                            return set(vec![serde_json::json!({ "row": c.row, "value": c.value })]);
+                        }
+                        local_ai::reply(&model, &turns).await
+                    }
+                };
+                let mut answer = match text {
                     Ok(text) => serde_json::json!({ "id": id, "who": who, "text": text }),
                     Err(error) => serde_json::json!({ "id": id, "who": who, "error": error }),
                 };
+                // A model may claim it changed something: Lucent says what is true.
+                if !changes.is_empty() {
+                    answer["unchanged"] = true.into();
+                }
                 host.emit("chat:reply", answer);
             });
         }

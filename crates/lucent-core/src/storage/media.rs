@@ -61,6 +61,20 @@ pub fn save(ext: &str, bytes: &[u8], replace: Option<&str>) -> Result<String, St
     Ok(name)
 }
 
+/// A picture from an imported setup, under the name its widgets know. A file already there is that same picture (names
+/// are the microsecond it was picked): it is never overwritten.
+pub fn restore(name: &str, bytes: &[u8]) -> Result<(), String> {
+    let ext = name.rsplit_once('.').map_or("", |(_, e)| e);
+    if !valid_name(name) || bytes.len() > MAX_BYTES || !matches_magic(ext, bytes) {
+        return Err("this file is not a valid image".into());
+    }
+    let path = dir().join(name);
+    if path.exists() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dir()).and_then(|_| std::fs::write(path, bytes)).map_err(|e| e.to_string())
+}
+
 pub fn delete(name: &str) {
     if valid_name(name) {
         let _ = std::fs::remove_file(dir().join(name));
@@ -94,6 +108,7 @@ mod tests {
         assert!(matches_magic("gif", b"GIF89a....."));
         assert!(matches_magic("webp", b"RIFF\0\0\0\0WEBPVP8 "));
         assert!(!matches_magic("png", b"GIF89a"));
+        assert!(restore("../frame-1.png", &[0x89, b'P', b'N', b'G']).is_err() && restore("frame-1.png", b"MZ").is_err());
         assert!(save("exe", b"MZ", None).is_err());
         assert!(save("png", b"not a png", None).is_err());
         assert!(save("gif", &vec![0u8; MAX_BYTES + 1], None).is_err());

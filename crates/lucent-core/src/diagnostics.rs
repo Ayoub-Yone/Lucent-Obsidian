@@ -192,11 +192,11 @@ fn sanitize_value(value: &mut Value, profile: Option<&str>, user: Option<&str>) 
 }
 
 /// Appearance and behaviour settings only: no location, accounts, providers, paths or custom CSS.
-const SETTINGS_KEYS: [&str; 46] = [
+const SETTINGS_KEYS: [&str; 49] = [
     "theme", "size", "position", "monitorPinned", "taskbarMode", "hideOnFullscreen", "fullscreenDwellReveal", "autoHideDock",
-    "dockAllMonitors", "glassAllMonitors", "macosWindowAnimation", "windowAnimationStyle", "windowAnimationSpeed", "glassTint",
+    "dockAllMonitors", "glassAllMonitors", "stretchFix", "macosWindowAnimation", "windowAnimationStyle", "windowAnimationSpeed", "glassTint",
     "simulation", "doNotDisturb", "launchAtLogin", "ecoMode", "language", "glassFrostLevel", "clearMode", "musicAmbiance",
-    "glassBulge", "iconMagnify", "iconMagnifyInPlace", "soundWave", "musicBulge", "captureVisible", "screenshotDock", "disabledModules", "appsScope", "winKeySearch", "winKeyMenu", "altTab", "altTabHover", "adminKeys", "searchHotkey", "windowOverlap",
+    "glassBulge", "iconMagnify", "iconMagnifyInPlace", "soundWave", "barScrollVolume", "barSounds", "musicBulge", "captureVisible", "screenshotDock", "disabledModules", "appsScope", "winKeySearch", "winKeyMenu", "altTab", "altTabHover", "adminKeys", "searchHotkey", "windowOverlap",
     "dockOffset", "fullWidth", "barOutline", "startButtonWidth", "startButtonFit", "dockRadius", "glassRefraction", "schema",
 ];
 
@@ -224,6 +224,7 @@ pub fn monitors() -> Vec<Value> {
                 "workArea": [w.left, w.top, w.right - w.left, w.bottom - w.top],
                 "refreshHz": hz,
                 "scale": dpi.map(|d| d as f64 / 96.0),
+                "squeeze": crate::win32::stretch::over(&m),
             }));
         }
         true.into()

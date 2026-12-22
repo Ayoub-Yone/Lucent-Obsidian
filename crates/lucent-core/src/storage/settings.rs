@@ -283,6 +283,8 @@ pub struct Settings {
     /// « Verre liquide sur tous les écrans »: extra docks get their own live capture (one more desktop
     /// duplication and thread per extra screen, so more CPU / RAM). Off by default: they paint the theme surface.
     pub glass_all_monitors: bool,
+    /// Lucent keeps its real shape on a stretched resolution (4:3 on a 16:9 screen, `win32::stretch`).
+    pub stretch_fix: bool,
     /// macOS genie on dock minimize / restore; off = Windows' own window animation.
     pub macos_window_animation: bool,
     /// Motion used while `macos_window_animation` is on: "genie" | "pop" | "glide" | "windows" | "none" (old "warp" = genie).
@@ -384,6 +386,11 @@ pub struct Settings {
     pub apps_max: u32,
     /// Percent per wheel notch over a dock app icon (that app's mixer volume): 1, 2 or 5.
     pub app_volume_step: u32,
+    /// The wheel on the bar (an app icon, the media tile) changes that app's volume. The notch, the player and the
+    /// flyouts keep their own wheel. On by default.
+    pub bar_scroll_volume: bool,
+    /// Soft sounds when the bar is hovered, clicked, opened and scrolled. Off by default.
+    pub bar_sounds: bool,
     /// A lone Windows key press opens Lucent search instead of Start (off by default).
     pub win_key_search: bool,
     /// A lone Windows key press opens Lucent's Start menu instead of Windows' (on by default, Windows Start stays one more press away; wins over search).
@@ -500,6 +507,7 @@ impl Default for Settings {
             auto_hide_dock: true,
             dock_all_monitors: true,
             glass_all_monitors: false,
+            stretch_fix: true,
             macos_window_animation: true,
             window_animation_style: "genie".into(),
             window_animation_speed: "normal".into(),
@@ -552,6 +560,8 @@ impl Default for Settings {
             app_order: Vec::new(),
             apps_max: 0,
             app_volume_step: 5,
+            bar_scroll_volume: true,
+            bar_sounds: false,
             win_key_search: false,
             alt_tab: true,
             alt_tab_hover: true,

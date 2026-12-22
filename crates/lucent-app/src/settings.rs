@@ -21,6 +21,8 @@ use windows::Win32::Foundation::RECT;
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 
+pub mod ask;
+
 use crate::panel::{Frame, Panel, Style};
 use crate::picker;
 use crate::ui::paint::Align;
@@ -1195,6 +1197,7 @@ fn build() -> Table {
     );
     b.row(K("settings.allMonitors"), Some("settings.allMonitorsHint"), toggle!(dock_all_monitors));
     b.row(K("settings.glassAllMonitors"), Some("settings.glassAllMonitorsHint"), toggle!(glass_all_monitors)).show = |s| s.dock_all_monitors;
+    b.row(K("settings.stretchFix"), Some("settings.stretchFixHint"), toggle!(stretch_fix));
     b.row(K("settings.hideFullscreen"), Some("settings.hideFullscreenHint"), toggle!(hide_on_fullscreen));
     b.row(K("settings.hideMaximized"), None, toggle!(hide_on_maximized));
     b.row(K("settings.keepOtherScreens"), Some("settings.keepOtherScreensHint"), toggle!(keep_other_screens)).show = |s| s.dock_all_monitors && (s.hide_on_fullscreen || s.game_mode);
@@ -1428,11 +1431,14 @@ fn build() -> Table {
         Some("settings.appsMaxHint"),
         seg(&["0", "4", "6", "8", "10", "12"], |s| s.apps_max.to_string(), |s, v| s.apps_max = v.parse().unwrap_or(0), |l, v| if v == "0" { tr(l, "settings.appsMax.all").into() } else { v.into() }),
     );
+    b.row(K("settings.barSounds"), Some("settings.barSoundsHint"), toggle!(bar_sounds));
+    b.row(K("settings.barScrollVolume"), Some("settings.barScrollVolumeHint"), toggle!(bar_scroll_volume));
     b.row(
         K("settings.appVolumeStep"),
         Some("settings.appVolumeStepHint"),
         seg(&["1", "2", "5"], |s| s.app_volume_step.to_string(), |s, v| s.app_volume_step = v.parse().unwrap_or(2), |l, v| format::percent(l, v.parse().unwrap_or(0.0))),
-    );
+    )
+    .show = |s| s.bar_scroll_volume;
     b.row(
         Label::TrayIconSize,
         None,
@@ -1532,6 +1538,15 @@ fn build() -> Table {
     // ------------------------------------------------ Modules & recipes
     b.tab = Tab::Modules;
     b.sec(K("recipes.title"), Some("recipes.desc"));
+    // Portable JSON layout/config export & import using native COM file dialogs.
+    b.row(
+        K("settings.shareBar"),
+        Some("settings.shareBarHint"),
+        Ctl::Actions(&[
+            (Label::Bi("Exporter…", "Export…"), Cmd::ExportLayout),
+            (Label::Bi("Importer…", "Import…"), Cmd::ImportLayout),
+        ]),
+    );
     b.row(Label::None, None, Ctl::Custom(Custom::Recipes));
     b.sec(K("modules.title"), Some("modules.desc"));
     b.row(Label::None, None, Ctl::Custom(Custom::Modules));
@@ -1674,15 +1689,6 @@ fn build() -> Table {
     b.sec(K("settings.data"), None);
     b.row(K("settings.pollMinutes"), None, Ctl::Text(number!("5", 1, 120, u32, providers.poll_minutes)));
     b.row(K("settings.storage"), Some("settings.storageHint"), Ctl::Info(|_| data_dir(), Some((K("report.open"), Cmd::DataFolder))));
-    // Portable JSON layout/config export & import using native COM file dialogs.
-    b.row(
-        Label::Bi("Sauvegarde portable", "Portable layout backup"),
-        None,
-        Ctl::Actions(&[
-            (Label::Bi("Exporter…", "Export layout…"), Cmd::ExportLayout),
-            (Label::Bi("Importer…", "Import layout…"), Cmd::ImportLayout),
-        ]),
-    );
     // shortcut: the capture status is the core's English diagnostic line, as in the Tauri app.
     b.row(K("settings.glassCapture"), Some("settings.glassCaptureHint"), Ctl::Info(|_| graphics::status(), None));
     b.sec(K("settings.safety"), None);
@@ -1889,9 +1895,10 @@ impl SettingsPanel {
     /// Centred on `work` (the main dock's monitor work area, physical px), at most 1000 x 680 CSS px.
     #[allow(clippy::too_many_arguments)]
     pub fn new(event_loop: &ActiveEventLoop, gpus: &mut Vec<Gpu>, work: RECT, scale: f64, lang: Lang, topmost: bool, secrets: Vec<String>, tab: Tab) -> Result<SettingsPanel, String> {
-        let room = |a: i32, b: i32| ((b - a) as f64 / scale) as f32 - 40.0;
-        let card = (W.min(room(work.left, work.right)).max(640.0), H.min(room(work.top, work.bottom)).max(420.0));
-        let (w, h) = ((card.0 as f64 * scale) as i32, (card.1 as f64 * scale) as i32);
+        let sx = scale * lucent_core::win32::stretch::over(&work);
+        let room = |a: i32, b: i32, s: f64| ((b - a) as f64 / s) as f32 - 40.0;
+        let card = (W.min(room(work.left, work.right, sx)).max(640.0), H.min(room(work.top, work.bottom, scale)).max(420.0));
+        let (w, h) = ((card.0 as f64 * sx) as i32, (card.1 as f64 * scale) as i32);
         let pos = ((work.left + work.right - w) / 2, (work.top + work.bottom - h) / 2);
         let mut panel = Panel::new(event_loop, gpus, pos, card, RADIUS, lang, "LucentObsidianSettings", false)?;
         panel.set_topmost(topmost);
@@ -2053,7 +2060,7 @@ impl SettingsPanel {
         let mut frame = self.panel.draw(&look, data, |ui, r| st.paint(ui, r, &mut s, data, &mut p, lang));
         frame.acts.append(&mut p.acts);
         let title = lucent_core::i18n::ui_dyn(lang, "settings.title").unwrap_or("Lucent");
-        self.access.update(title, &frame.a11y, self.panel.scale, self.panel.input.kb_focus);
+        self.access.update(title, &frame.a11y, (self.panel.sx(), self.panel.scale), self.panel.input.kb_focus);
         if frame.moving || p.changed {
             self.panel.redraw();
         }

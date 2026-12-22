@@ -510,6 +510,51 @@ fn says(q: &str, lang: Lang) -> Vec<Say> {
     Vec::new()
 }
 
+/// What an order is about: the sentence without its verbs and small words. « put the bar on the left » -> « bar left ».
+pub fn topic(q: &str) -> String {
+    const SMALL: &str = "when i im my me you your she he they it its that this so please pls can could would will should dont do not use using using want need like just now one quand je tu il elle ne pas utilise ca cela stp svp plus";
+    let keep = |t: &String| {
+        let c = concepts(t, false);
+        !SMALL.split(' ').any(|s| s == t) && (c.is_empty() || !c.iter().all(|w| matches!(w, On | Off | Set | Open | Close | Not | Filler)))
+    };
+    // « the sound effect of Lucent Obsidian » is about the sound; alone, « effect » or « obsidian » still name a row.
+    const VAGUE: &str = "lucent obsidian effect effects effet effets efecto efectos effekt effekte setting settings option options feature app reglage reglages parametre parametres";
+    let mut words: Vec<String> = tokens(q).into_iter().map(|t| if matches!(t.as_str(), "son" | "sonore" | "sonores") { "sons".into() } else { t }).filter(keep).collect();
+    let vague = |w: &String| VAGUE.split(' ').any(|v| v == w);
+    if !words.iter().all(vague) {
+        words.retain(|w| !vague(w));
+    }
+    words.join(" ")
+}
+
+/// Is this sentence an order (« turn on… », « mets… »), and does it say on or off? None: a question or plain talk.
+pub fn order(q: &str) -> Option<Option<bool>> {
+    const ASKS: &str = "what why who whom whose when where which how quoi quel quelle quels quelles pourquoi qui quand ou comment combien que quien cuando donde como cual was warum wer wann wo wie welche cosa perche chi quando dove come";
+    let first = tokens(q).into_iter().next()?;
+    if ASKS.split(' ').any(|a| a == first) {
+        return None;
+    }
+    let s = parse(q);
+    let adds = tokens(q).iter().any(|t| matches!(t.as_str(), "add" | "ajoute" | "ajouter"));
+    let uses = adds || matches!(first.as_str(), "use" | "utilise" | "utiliser" | "usa" | "verwende" | "gebruik");
+    if !uses && !s.any(&[Up, Down, More, Less, On, Off, Open, Close, Show, Hide, Set, Max, Min, Big, Small, Not, Lock]) {
+        return None;
+    }
+    // « on the left » is a place, « turn on the sound » and « the sound on » are orders.
+    let t = tokens(q);
+    let place = t.iter().enumerate().all(|(i, w)| if w == "on" { i + 1 < t.len() && !(i > 0 && matches!(t[i - 1].as_str(), "turn" | "switch" | "put")) } else { !concepts(w, false).contains(&On) });
+    Some(match (s.is(On) && !place, s.is(Off)) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
+    })
+}
+
+/// The number said, if any.
+pub fn number(q: &str) -> Option<f64> {
+    parse(q).number.map(|(n, _)| n as f64)
+}
+
 fn percent(lang: Lang, v: i32, step: bool) -> String {
     let sp = if lang == Lang::Fr { " " } else { "" };
     if step { format!("{v:+}{sp}%") } else { format!("{v}{sp}%") }

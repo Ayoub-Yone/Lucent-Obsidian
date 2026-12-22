@@ -264,7 +264,7 @@ pub async fn delete(model: &str) -> Result<(), String> {
 
 /// The conversation as chat messages: the user's turns as `user`, every AI's as `assistant`. Pure.
 pub fn messages(turns: &[Turn]) -> Vec<Value> {
-    let mut out = vec![json!({ "role": "system", "content": "You are a helpful assistant in a desktop app. Answer in plain text; short Markdown lists are fine." })];
+    let mut out = vec![json!({ "role": "system", "content": "You are a helpful assistant in a desktop app. Answer in plain text; short Markdown lists are fine. You cannot change the app's settings in this answer: never say that you did." })];
     out.extend(turns.iter().map(|t| json!({ "role": if t.who == "user" { "user" } else { "assistant" }, "content": t.text.trim() })));
     out
 }
@@ -279,6 +279,120 @@ pub fn without_thinking(text: &str) -> String {
         s.replace_range(a..b + "</think>".len(), "");
     }
     s.trim().to_string()
+}
+
+/// Which of `changes` the message asks for, None when it asks for something else. The answer is forced to one of them
+/// (Ollama's structured output), so the model cannot invent a change. `sure`: the message does ask for one, « none » is not an answer.
+pub async fn pick(model: &str, message: &str, changes: &[String], sure: bool) -> Option<usize> {
+    const NONE: &str = "none";
+    if !valid_model(model) || changes.is_empty() {
+        return None;
+    }
+    if sure && changes.len() == 1 {
+        return Some(0);
+    }
+    let list: String = changes.iter().map(|c| format!("- {c}\n")).collect();
+    let prompt = format!(
+        "A user of a desktop dock app wrote a message. Which change to the app's settings do they ask for?\n\nPossible changes, likeliest first:\n{list}{}\nMessage: {}",
+        if sure { String::new() } else { format!("- {NONE}\n\nPick \"{NONE}\" if the message asks for something else than these settings, like a text, a translation, a recipe or information.\n") },
+        message.trim()
+    );
+    let allowed: Vec<&str> = changes.iter().map(String::as_str).chain((!sure).then_some(NONE)).collect();
+    let body = json!({
+        "model": model, "stream": false, "think": false, "options": { "temperature": 0 },
+        "messages": [{ "role": "user", "content": prompt }],
+        "format": { "type": "object", "properties": { "change": { "type": "string", "enum": allowed } }, "required": ["change"] },
+    });
+    let ask = |body: Value| async move { client(REPLY_TIMEOUT).ok()?.post(format!("{API}/api/chat")).json(&body).send().await.ok()?.json::<Value>().await.ok() };
+    let v = ask(body).await?;
+    let v: Value = serde_json::from_str(v.pointer("/message/content")?.as_str()?).ok()?;
+    let said = v.get("change")?.as_str()?;
+    changes.iter().position(|c| c == said)
+}
+
+/// Models from this download size may read every setting and change several (`act`). Smaller ones change things nobody
+/// asked for: they keep `pick`. Measured with gpt-oss:20b (14 GB) and gemma3:1b, 2026-12-22.
+const ACT_BYTES: u64 = 8_000_000_000;
+/// Room for the settings list and the conversation (Ollama's default 4096 holds little more than the list).
+const ACT_CONTEXT: u32 = 12_288;
+
+/// Whether `model` is big enough for `act` and can call tools, from Ollama's `/api/tags`. Pure.
+fn can_act(tags: &Value, model: &str) -> bool {
+    tags.get("models").and_then(Value::as_array).into_iter().flatten().filter(|m| m["name"] == model).any(|m| {
+        m["size"].as_u64().unwrap_or(0) >= ACT_BYTES && m["capabilities"].as_array().is_some_and(|c| c.iter().any(|c| c == "tools"))
+    })
+}
+
+/// What a big model answers.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Answer {
+    Text(String),
+    /// (setting number in the list, value), as the model wrote them: checked by whoever applies them.
+    Changes(Vec<(usize, String)>),
+}
+
+/// The tool calls of an answer, else its text. None: neither. Pure.
+fn parse_answer(message: &Value) -> Option<Answer> {
+    let calls = message.get("tool_calls").and_then(Value::as_array).into_iter().flatten().filter(|c| c.pointer("/function/name").is_some_and(|n| n == "change_settings"));
+    let changes: Vec<(usize, String)> = calls
+        .filter_map(|c| c.pointer("/function/arguments/changes")?.as_str())
+        .flat_map(|list| list.split([';', '\n']))
+        .filter_map(|one| one.split_once('=').and_then(|(n, v)| Some((n.trim().parse().ok()?, v.trim().to_string()))))
+        .collect();
+    if !changes.is_empty() {
+        return Some(Answer::Changes(changes));
+    }
+    let text = without_thinking(message.get("content").and_then(Value::as_str).unwrap_or(""));
+    (!text.is_empty()).then_some(Answer::Text(text))
+}
+
+/// One reply from a big model that sees the whole conversation and every setting (`catalog`, one numbered line each) and
+/// may ask for changes. None: this model may not, or gave nothing usable (the caller then goes the small models' way).
+pub async fn act(model: &str, turns: &[Turn], catalog: &str) -> Option<Answer> {
+    if !valid_model(model) {
+        return None;
+    }
+    let tags: Value = client(Duration::from_secs(5)).ok()?.get(format!("{API}/api/tags")).send().await.ok()?.json().await.ok()?;
+    if !can_act(&tags, model) {
+        return None;
+    }
+    let system = format!(
+        "You are a helpful assistant inside Lucent, a dock and taskbar app for Windows. Answer in the user's language, in plain text; short Markdown lists are fine.\n\
+        You can change Lucent's settings with the change_settings tool, and only with it: never say a setting was changed without calling it.\n\
+        Call it when the user asks for a change to Lucent, in an order, a polite question, a complaint about how Lucent behaves, or a yes to a change you proposed. Change only what was asked, nothing extra; several changes go in one call.\n\
+        Do not call it for general talk, questions about what a setting does, texts to write or translate, or requests about other things (a TV, a lamp, a reminder). If you are not sure which setting is meant, ask.\n\
+        What is not in the list (adding widgets, pinning apps, accounts, administrator rights) you cannot do: say so.\n\n\
+        Settings, as number. name [section]: values (now: current value)\n{catalog}"
+    );
+    let mut all = messages(turns);
+    all[0] = json!({ "role": "system", "content": system });
+    let mut body = json!({
+        "model": model, "stream": false, "messages": all, "options": { "temperature": 0, "num_ctx": ACT_CONTEXT },
+        "tools": [{ "type": "function", "function": {
+            "name": "change_settings",
+            "description": "Change one or more of Lucent's settings.",
+            // One flat text: gpt-oss forgets the closing brackets of a nested list, and Ollama then refuses the answer.
+            "parameters": { "type": "object", "required": ["changes"], "properties": { "changes": {
+                "type": "string",
+                "description": "number=value for each change, separated by ;  The value is one of the setting's listed values, exactly as written, or for a range: a number in it, or more / less when the user gives no amount. Example: 12=on; 40=0.5; 41=more"
+            } } }
+        } }],
+    });
+    // Only gpt-oss has levels; at its default one it thinks for 20 s before moving a slider.
+    if model.starts_with("gpt-oss") {
+        body["think"] = "low".into();
+    }
+    for again in [false, true] {
+        if again {
+            // The same words would come out the same.
+            body["options"]["temperature"] = 0.6.into();
+        }
+        let v: Value = client(REPLY_TIMEOUT).ok()?.post(format!("{API}/api/chat")).json(&body).send().await.ok()?.json().await.ok()?;
+        if let Some(answer) = v.get("message").and_then(parse_answer) {
+            return Some(answer);
+        }
+    }
+    None
 }
 
 /// One reply from a downloaded model (`model` without `PREFIX`).
@@ -496,6 +610,18 @@ mod tests {
         let turns = [Turn { who: "user".into(), text: "hi ".into() }, Turn { who: "claude".into(), text: "Hello".into() }];
         let m = messages(&turns);
         assert_eq!((m[1]["role"].as_str(), m[1]["content"].as_str(), m[2]["role"].as_str()), (Some("user"), Some("hi"), Some("assistant")));
+    }
+
+    #[test]
+    fn only_big_models_with_tools_act_and_their_calls_are_read() {
+        let tags = json!({ "models": [
+            { "name": "big", "size": 13_000_000_000u64, "capabilities": ["tools"] }, { "name": "mute", "size": 13_000_000_000u64, "capabilities": [] }, { "name": "small", "size": 800_000_000, "capabilities": ["tools"] }
+        ] });
+        assert_eq!(["big", "mute", "small", "gone"].map(|m| can_act(&tags, m)), [true, false, false, false]);
+        let call = |name: &str| json!({ "content": "Done!", "tool_calls": [{ "function": { "name": name, "arguments": { "changes": "3=on; 7 = Pure black;nothing; x=1" } } }] });
+        assert_eq!(parse_answer(&call("change_settings")), Some(Answer::Changes(vec![(3, "on".into()), (7, "Pure black".into())])));
+        assert_eq!(parse_answer(&call("format_disk")), Some(Answer::Text("Done!".into())));
+        assert_eq!(parse_answer(&json!({ "content": "" })), None);
     }
 
     #[test]

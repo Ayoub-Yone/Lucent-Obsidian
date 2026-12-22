@@ -187,6 +187,34 @@ pub fn score(query: &str, texts: &[&str]) -> u32 {
     total
 }
 
+/// How many words of the best of these names `query` says, spelt right.
+pub fn said(query: &str, names: &[&str]) -> usize {
+    let qs = words(query);
+    names.iter().map(|n| words(n).iter().filter(|w| qs.iter().any(|q| word_score(q, w) == 3)).count()).max().unwrap_or(0)
+}
+
+/// Rows a whole sentence talks about, best first: `texts` is each row's title, then the rest. Unlike `score`, words that
+/// match nothing are fine, and a word found in most rows counts for little. With it, whether every word matches the best
+/// row's title or its other texts.
+pub fn loose(query: &str, texts: &[[String; 2]]) -> (Vec<usize>, bool) {
+    let rows: Vec<[Vec<String>; 2]> = texts.iter().map(|t| [words(&t[0]), words(&t[1])]).collect();
+    let mut totals = vec![0.0f32; rows.len()];
+    for q in words(query).iter().filter(|w| !STOP.split(' ').any(|s| s == w.as_str())) {
+        let best = |ws: &[String]| ws.iter().map(|w| word_score(q, w)).max().unwrap_or(0) as f32;
+        let hits: Vec<f32> = rows.iter().map(|[title, rest]| (best(title) * 2.0).max(best(rest))).collect();
+        let n = hits.iter().filter(|h| **h > 0.0).count();
+        let rare = (rows.len() as f32 / n.max(1) as f32).ln();
+        totals.iter_mut().zip(hits).for_each(|(t, h)| *t += h * h * rare);
+    }
+    let top = totals.iter().copied().fold(0.0, f32::max);
+    let mut order: Vec<usize> = (0..rows.len()).filter(|&i| totals[i] > 0.0 && totals[i] >= top * 0.35).collect();
+    order.sort_by(|&a, &b| totals[b].total_cmp(&totals[a]));
+    let sure = order.first().is_some_and(|&i| {
+        words(query).iter().filter(|w| !STOP.split(' ').any(|s| s == w.as_str())).all(|q| rows[i].iter().flatten().any(|w| word_score(q, w) >= 2))
+    });
+    (order, sure)
+}
+
 /// `items` that match `query`, best first (stable for equal scores): `smartFilter`.
 pub fn filter<T>(items: Vec<T>, query: &str, texts: impl Fn(&T) -> Vec<String>) -> Vec<T> {
     let mut scored: Vec<(u32, T)> = items

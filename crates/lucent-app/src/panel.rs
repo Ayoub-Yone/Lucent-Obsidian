@@ -60,6 +60,8 @@ pub struct Panel {
     /// Card top-left on screen, physical px.
     pub pos: (i32, i32),
     pub scale: f64,
+    /// Horizontal correction on a stretched screen (`stretch::at`).
+    pub squeeze: f64,
     pub shown: bool,
     topmost: bool,
     pub input: Input,
@@ -131,6 +133,7 @@ impl Panel {
         let mut panel = Panel {
             matte: false,
             scale: window.scale_factor(),
+            squeeze: 1.0,
             window,
             hwnd,
             renderer,
@@ -160,21 +163,41 @@ impl Panel {
         Ok(panel)
     }
 
+    /// CSS px to screen px, across (`scale` is the other way).
+    pub fn sx(&self) -> f64 {
+        self.scale * self.squeeze
+    }
+
+    /// The correction of the screen the card lies on when its top-left is at `pos`.
+    fn squeeze_at(&self, pos: (i32, i32)) -> f64 {
+        let half = |v: f32, s: f64| (v as f64 * s / 2.0) as i32;
+        lucent_core::win32::stretch::at(pos.0 + half(self.card.0, self.sx()), pos.1 + half(self.card.1, self.scale))
+    }
+
+    /// Its screen switched to a stretched resolution or back: drawn again in its real shape.
+    pub fn sync_stretch(&mut self) {
+        if self.squeeze_at(self.pos) != self.squeeze {
+            self.place(self.pos);
+            self.redraw();
+        }
+    }
+
     /// The window rect for the card at `pos` at the current scale.
     fn window_rect(&self, pos: (i32, i32)) -> RECT {
-        let s = self.scale;
-        let pad = (PAD as f64 * s).round() as i32;
-        let (w, h) = ((self.card.0 as f64 * s).round() as i32, (self.card.1 as f64 * s).round() as i32);
-        RECT { left: pos.0 - pad, top: pos.1 - pad, right: pos.0 + w + pad, bottom: pos.1 + h + pad }
+        let (s, sx) = (self.scale, self.sx());
+        let (px, py) = ((PAD as f64 * sx).round() as i32, (PAD as f64 * s).round() as i32);
+        let (w, h) = ((self.card.0 as f64 * sx).round() as i32, (self.card.1 as f64 * s).round() as i32);
+        RECT { left: pos.0 - px, top: pos.1 - py, right: pos.0 + w + px, bottom: pos.1 + h + py }
     }
 
     /// Move the card's top-left to `pos` (screen px); the size follows `card` and the monitor's scale.
     pub fn place(&mut self, pos: (i32, i32)) {
         self.pos = pos;
+        self.squeeze = self.squeeze_at(pos);
         let r = self.window_rect(pos);
         overlay::place(self.hwnd, r);
         let (w, h) = ((r.right - r.left) as u32, (r.bottom - r.top) as u32);
-        self.renderer.resize(w, h);
+        self.renderer.resize(w, h, self.squeeze);
         // The flat frame the glass refracts: nothing to capture, nothing to refresh.
         if !self.renderer.has_frame() {
             self.renderer.upload(32, 16, &[0x20u8, 0x20, 0x20, 0xFF].repeat(32 * 16));
@@ -187,7 +210,7 @@ impl Panel {
     /// The card on screen, physical px.
     pub fn card_screen(&self) -> RECT {
         let s = self.scale;
-        let (w, h) = ((self.card.0 as f64 * s).round() as i32, (self.card.1 as f64 * s).round() as i32);
+        let (w, h) = ((self.card.0 as f64 * self.sx()).round() as i32, (self.card.1 as f64 * s).round() as i32);
         RECT { left: self.pos.0, top: self.pos.1, right: self.pos.0 + w, bottom: self.pos.1 + h }
     }
 
@@ -203,7 +226,7 @@ impl Panel {
         let Some(label) = self.live.clone() else { return };
         // The glass maps `inner` onto the drawn shape (the notch's `view`, not its whole window-sized card), 1:1 with the
         // screen: unclamped, so the notch's tuck above the screen edge stays off screen instead of shifting the image.
-        let (pos, scale, v) = (self.pos, self.scale, self.shape());
+        let (pos, scale, v) = (self.pos, (self.sx(), self.scale), self.shape());
         let renderer = &mut self.renderer;
         let got = lucent_core::graphics::dxgi_capture::with_extra(&label, |f| {
             renderer.upload(f.width, f.height, &f.bgra);
@@ -262,9 +285,10 @@ impl Panel {
         let s = self.window.scale_factor();
         let dpi_changed = (s - self.scale).abs() > 1e-6;
         self.scale = s;
-        let pad = (PAD as f64 * s).round() as i32;
-        self.pos = (window_pos.0 + pad, window_pos.1 + pad);
-        if dpi_changed {
+        let corner = |sx: f64| (window_pos.0 + (PAD as f64 * sx).round() as i32, window_pos.1 + (PAD as f64 * s).round() as i32);
+        let squeeze = self.squeeze_at(corner(self.sx()));
+        self.pos = corner(s * squeeze);
+        if dpi_changed || squeeze != self.squeeze {
             self.place(self.pos);
         } else {
             self.sync_capture();
@@ -290,11 +314,12 @@ impl Panel {
     /// Clicks beside the card go through: the window's region is the card's rounded rect.
     fn sync_region(&mut self) {
         use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn};
-        let s = self.scale;
+        let (s, sx) = (self.scale, self.sx());
         let v = self.shape();
-        let (x, y) = (((PAD + v[0]) as f64 * s).round() as i32, ((PAD + v[1]) as f64 * s).round() as i32);
-        let (w, h) = ((v[2] as f64 * s).round() as i32, (v[3] as f64 * s).round() as i32);
+        let (x, y) = (((PAD + v[0]) as f64 * sx).round() as i32, ((PAD + v[1]) as f64 * s).round() as i32);
+        let (w, h) = ((v[2] as f64 * sx).round() as i32, (v[3] as f64 * s).round() as i32);
         let d = (2.0 * self.radius as f64 * s).round() as i32;
+        let dx = (2.0 * self.radius as f64 * sx).round() as i32;
         if self.region == (x, y, w, h, d) {
             return;
         }
@@ -304,7 +329,7 @@ impl Panel {
             // A GDI region is aliased and its round corners are coarse: grow it 6 px so it never cuts the shader's
             // anti-aliased rim (2 px left pixel steps on the corners).
             let g = (6.0 * s).ceil() as i32;
-            let rgn = CreateRoundRectRgn(pad.0 - g, pad.1 - g, pad.0 + w + 1 + g, pad.1 + h + 1 + g, d + 2 * g, d + 2 * g);
+            let rgn = CreateRoundRectRgn(pad.0 - g, pad.1 - g, pad.0 + w + 1 + g, pad.1 + h + 1 + g, dx + 2 * g, d + 2 * g);
             // The window owns the region from here on; freed here only when Windows refuses it.
             if SetWindowRgn(self.hwnd, Some(rgn), true) == 0 {
                 let _ = DeleteObject(rgn.into());
@@ -376,7 +401,7 @@ impl Panel {
         let s = self.scale as f32;
         match event {
             WindowEvent::CursorMoved { position, .. } => {
-                self.input.cursor = (position.x as f32 / s, position.y as f32 / s);
+                self.input.cursor = (position.x as f32 / self.sx() as f32, position.y as f32 / s);
                 true
             }
             WindowEvent::CursorLeft { .. } => {
@@ -541,10 +566,10 @@ impl Drop for Panel {
 
 /// Where the drawn shape (`v`, CSS px inside the card at `pos`, screen px) lies in a captured frame whose top-left pixel is
 /// at `origin` (screen px): `[x, y, w, h]` frame px, not clamped (a part off the frame is off screen).
-fn shape_in_frame(pos: (i32, i32), scale: f64, v: [f32; 4], origin: [i32; 2]) -> [f32; 4] {
-    let x = pos.0 as f64 + v[0] as f64 * scale - origin[0] as f64;
+fn shape_in_frame(pos: (i32, i32), (sx, scale): (f64, f64), v: [f32; 4], origin: [i32; 2]) -> [f32; 4] {
+    let x = pos.0 as f64 + v[0] as f64 * sx - origin[0] as f64;
     let y = pos.1 as f64 + v[1] as f64 * scale - origin[1] as f64;
-    [x as f32, y as f32, (v[2] as f64 * scale) as f32, (v[3] as f64 * scale) as f32]
+    [x as f32, y as f32, (v[2] as f64 * sx) as f32, (v[3] as f64 * scale) as f32]
 }
 
 #[cfg(test)]
@@ -553,7 +578,7 @@ mod tests {
     fn the_notch_pill_samples_only_what_is_behind_it() {
         // A 900x230 notch card hung 25 px above a 1.25x screen, its 230x52 pill centred at the top; the frame was read
         // from the screen top (clamped) with a 64 px margin on the sides.
-        let inner = super::shape_in_frame((750, -25), 1.25, [335.0, 0.0, 230.0, 52.0], [686, 0]);
+        let inner = super::shape_in_frame((750, -25), (1.25, 1.25), [335.0, 0.0, 230.0, 52.0], [686, 0]);
         assert_eq!(inner, [482.75, -25.0, 287.5, 65.0]);
     }
 }

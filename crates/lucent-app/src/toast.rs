@@ -7,6 +7,7 @@
 //! underdamped spring and leaves shrinking and fading; the windows are destroyed once it is gone, so nothing draws
 //! (and no window exists) while no toast shows.
 
+use lucent_core::win32::sfx::{self, Sfx};
 use std::time::{Duration, Instant};
 
 use lucent_core::i18n::Lang;
@@ -126,6 +127,13 @@ fn spring(mut x: f32, mut v: f32, dt: f32) -> (f32, f32) {
     (x, v)
 }
 
+impl Anchor {
+    /// Left edge of the cards, screen px.
+    fn left(&self) -> i32 {
+        self.center_x - (W as f64 * self.scale * lucent_core::win32::stretch::at(self.center_x, self.edge_y) / 2.0).round() as i32
+    }
+}
+
 /// Card tops (screen px) for heights listed newest first.
 fn stack(anchor: Anchor, heights: &[f32]) -> Vec<i32> {
     let s = anchor.scale as f32;
@@ -207,7 +215,7 @@ impl Toasts {
             self.relayout();
             return Ok(());
         }
-        let x = anchor.center_x - (W as f64 * anchor.scale / 2.0).round() as i32;
+        let x = anchor.left();
         let panel = Panel::new(event_loop, gpus, (x, anchor.edge_y), (W, spec.height()), RADIUS, lang, "LucentObsidianToast", exclude)?;
         let dir = if anchor.up { 1.0 } else { -1.0 };
         self.live.push(Live { spec, panel, remaining, since: Some(Instant::now()), leaving: false, y: RISE * dir, vy: 0.0, show: 0.0, slot: (x, anchor.edge_y), last: Instant::now() });
@@ -220,6 +228,7 @@ impl Toasts {
         if let Some(l) = self.live.last_mut() {
             l.panel.show();
         }
+        sfx::play(Sfx::Notify);
         Ok(())
     }
 
@@ -228,7 +237,7 @@ impl Toasts {
         let Some(anchor) = self.anchor else { return };
         let heights: Vec<f32> = self.live.iter().rev().map(|l| l.panel.card.1).collect();
         let tops = stack(anchor, &heights);
-        let x = anchor.center_x - (W as f64 * anchor.scale / 2.0).round() as i32;
+        let x = anchor.left();
         for (l, top) in self.live.iter_mut().rev().zip(tops) {
             if l.slot != (x, top) {
                 // Keep the card where it is on screen: the spring carries it to the new slot.

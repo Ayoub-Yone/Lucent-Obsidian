@@ -229,6 +229,18 @@ pub fn areas(monitor: HMONITOR) -> Option<(RECT, RECT)> {
     unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool().then_some((info.rcWork, info.rcMonitor))
 }
 
+/// A window corner saved on another PC: as it is while a screen holds it, else inside the nearest screen.
+pub fn on_a_screen(pos: (i32, i32)) -> (i32, i32) {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MonitorFromPoint};
+    let p = POINT { x: pos.0, y: pos.1 };
+    if !unsafe { MonitorFromPoint(p, MONITOR_DEFAULTTONULL) }.is_invalid() {
+        return pos;
+    }
+    let Some((work, _)) = areas(unsafe { MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST) }) else { return pos };
+    (pos.0.min(work.right - 400).max(work.left), pos.1.min(work.bottom - 300).max(work.top))
+}
+
 /// Hidden for real (fullscreen app, auto-hide finished): no present, no hit test, and an extra dock's capture parks.
 pub fn hide(hwnd: HWND) {
     unsafe {
@@ -245,9 +257,10 @@ pub fn cursor() -> Option<(i32, i32)> {
 /// above the work area's bottom so that a pill sitting `pad` above the window's bottom is `offset` above the work area.
 /// Full width so the capsule can grow, and menus open anywhere, without ever resizing the swapchain.
 /// The dock window on its edge (`position`: bottom / top / left / right). A left / right window is `height` wide
-/// (the column and the popups beside it) and as tall as the work area; it sits flush with its edge.
-pub fn bar_rect(work: RECT, scale: f64, height: f64, pad: f64, offset: f64, position: &str) -> RECT {
-    let across = (height * scale).round() as i32;
+/// (the column and the popups beside it) and as tall as the work area; it sits flush with its edge. `sx`: `scale` across
+/// (narrower on a stretched screen).
+pub fn bar_rect(work: RECT, scale: f64, sx: f64, height: f64, pad: f64, offset: f64, position: &str) -> RECT {
+    let across = (height * sx).round() as i32;
     match position {
         "left" => RECT { left: work.left, top: work.top, right: work.left + across, bottom: work.bottom },
         "right" => RECT { left: work.right - across, top: work.top, right: work.right, bottom: work.bottom },

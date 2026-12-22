@@ -59,8 +59,8 @@ impl Access {
         self.adapter.process_event(window, e);
     }
 
-    /// The frame's nodes, `scale` = CSS px to window px; `focus` = the focused control (keyboard stop index).
-    pub fn update(&mut self, title: &str, nodes: &[A11y], scale: f64, focus: Option<usize>) {
+    /// The frame's nodes, `scale` = CSS px to window px (across, down); `focus` = the focused control (keyboard stop index).
+    pub fn update(&mut self, title: &str, nodes: &[A11y], scale: (f64, f64), focus: Option<usize>) {
         if let Ok(mut s) = self.stops.lock() {
             *s = nodes.iter().map(|n| n.stop).collect();
         }
@@ -68,7 +68,7 @@ impl Access {
     }
 }
 
-pub fn tree(title: &str, nodes: &[A11y], scale: f64, focus: Option<usize>) -> TreeUpdate {
+pub fn tree(title: &str, nodes: &[A11y], scale: (f64, f64), focus: Option<usize>) -> TreeUpdate {
     let root = NodeId(0);
     let mut out = Vec::with_capacity(nodes.len() + 1);
     let mut kids = Vec::with_capacity(nodes.len());
@@ -78,7 +78,8 @@ pub fn tree(title: &str, nodes: &[A11y], scale: f64, focus: Option<usize>) -> Tr
         if !n.name.is_empty() {
             node.set_label(n.name.clone());
         }
-        let r = n.rect.map(|v| v as f64 * scale);
+        let [x, y, w, h] = n.rect.map(f64::from);
+        let r = [x * scale.0, y * scale.1, w * scale.0, h * scale.1];
         node.set_bounds(Rect { x0: r[0], y0: r[1], x1: r[0] + r[2], y1: r[1] + r[3] });
         if let Some(t) = n.toggled {
             node.set_toggled(if t { Toggled::True } else { Toggled::False });
@@ -113,11 +114,11 @@ mod tests {
             A11y { role: Role::Label, name: "Mode Clear".into(), rect: [0.0, 0.0, 10.0, 10.0], toggled: None, value: None, stop: None },
             A11y { role: Role::Switch, name: "Mode Clear".into(), rect: [20.0, 0.0, 46.0, 26.0], toggled: Some(true), value: None, stop: Some(0) },
         ];
-        let t = tree("Settings", &n, 2.0, Some(0));
+        let t = tree("Settings", &n, (2.0, 2.0), Some(0));
         assert_eq!(t.nodes.len(), 3);
         assert_eq!(t.focus, NodeId(2));
         assert_eq!(t.nodes[2].1.toggled(), Some(Toggled::True));
         assert_eq!(t.nodes[2].1.bounds().map(|b| b.x1), Some(132.0));
-        assert_eq!(tree("x", &n, 1.0, None).focus, NodeId(0));
+        assert_eq!(tree("x", &n, (1.0, 1.0), None).focus, NodeId(0));
     }
 }

@@ -13,6 +13,7 @@ use lucent_core::i18n::{self, Dock as Str, Lang};
 use lucent_core::storage::settings::{DockAnchor, Settings};
 use lucent_core::win32::apps_enum::AppEntry;
 use lucent_core::win32::jump_list;
+use lucent_core::win32::sfx::Sfx;
 use lucent_render::{Hover, Quad, Text, TextDraw, TextStyle};
 use windows::Win32::Foundation::RECT;
 
@@ -453,6 +454,14 @@ pub struct Dock {
     /// The wheel over an app icon: last volume sent (pid, %, when) and the last notch (fast spins).
     app_vol: Option<(u32, f64, std::time::Instant, String)>,
     app_vol_wheel: Option<std::time::Instant>,
+    /// « Sons de la barre »: the sound the next frame plays, what was under the pointer, whether something was open, a
+    /// wheel notch handed to a tile.
+    sfx: Option<Sfx>,
+    sfx_key: Option<Key>,
+    sfx_open: bool,
+    sfx_wheel: bool,
+    /// While something is resized by hand: its size at the press and the last one heard, in `resize_steps`.
+    sfx_size: Option<(i32, i32)>,
     pill_w: f32,
     layout: DockLayout,
     /// Animated item centres, relative to the pill centre.
@@ -674,6 +683,11 @@ impl Dock {
             cursor: (-1.0e4, -1.0e4),
             app_vol: None,
             app_vol_wheel: None,
+            sfx: None,
+            sfx_key: None,
+            sfx_open: false,
+            sfx_wheel: false,
+            sfx_size: None,
             pill_w: 0.0,
             search_w: 0.0,
             layout: DockLayout { width: 0.0, items: Vec::new() },
@@ -756,9 +770,9 @@ impl Dock {
     }
 
     /// Keep the transparent strip monitor-wide and give popups room toward the screen centre.
-    pub fn placement(&self, work: RECT, scale: f64) -> RECT {
+    pub fn placement(&self, work: RECT, scale: f64, sx: f64) -> RECT {
         if !self.free_position() {
-            return crate::overlay::bar_rect(work, scale, f64::from(self.window_height()), f64::from(PAD), self.settings.edge_offset(), &self.settings.position);
+            return crate::overlay::bar_rect(work, scale, sx, f64::from(self.window_height()), f64::from(PAD), self.settings.edge_offset(), &self.settings.position);
         }
         let span = work.bottom - work.top;
         let height = ((f64::from(self.window_height()) * scale).round() as i32).clamp(1, span.max(1));
@@ -937,26 +951,33 @@ impl Dock {
             return;
         }
         // Over an app that plays sound the vertical wheel sets its volume; elsewhere on a scrolling strip it scrolls it.
-        if let Some(Key::App(id)) = self.key_at(self.cursor) {
-            if self.app_volume(&id, dy) {
+        let key = self.key_at(self.cursor);
+        if let Some(Key::App(id)) = key.as_ref().filter(|_| self.settings.bar_scroll_volume) {
+            if self.app_volume(id, dy) {
                 return;
             }
         }
+        // Switched off, the media tile gives its wheel up too (it turns the playing app's volume).
+        let media_off = !self.settings.bar_scroll_volume && matches!(&key, Some(Key::Widget(i)) if self.widgets.items.get(*i).is_some_and(|it| it.widget == "media"));
         for k in 0..2 {
             let Some((x, w)) = self.strip_window(k) else { continue };
             if self.cursor.0 < x || self.cursor.0 > x + w || !in_capsule(self.pill(), self.radius(), self.cursor) {
                 continue;
             }
             // Widgets that take the wheel themselves keep it.
-            if let Some(Key::Widget(i)) = self.key_at(self.cursor) {
-                if self.widgets.items.get(i).is_some_and(|it| matches!(it.widget.as_str(), "volume" | "brightness" | "media" | "desktops")) {
+            if let Some(Key::Widget(i)) = key.as_ref().filter(|_| !media_off) {
+                if self.widgets.items.get(*i).is_some_and(|it| matches!(it.widget.as_str(), "volume" | "brightness" | "media" | "desktops")) {
                     break;
                 }
             }
             self.scroll[k] = (self.scroll[k] - dy * 60.0).clamp(0.0, self.max_scroll(k));
             return;
         }
+        if media_off {
+            return;
+        }
         self.widgets.input.wheel += dy;
+        self.sfx_wheel = true;
     }
 
     /// The wheel over an app icon sets that app's own volume (its mixer session, matched by exe). False when the
@@ -978,8 +999,53 @@ impl Dock {
         };
         let v = (current + crate::widgets::audio::wheel_step(lines, &mut self.app_vol_wheel, self.settings.app_volume_step as f64) as f64).clamp(0.0, 100.0);
         self.app_vol = Some((pid, v, std::time::Instant::now(), id.to_string()));
+        self.sound(Sfx::Level(v.round() as u8));
         self.widgets.push_act(crate::widgets::Act::AppVolume(pid, v.round() as u32));
         true
+    }
+
+    /// The sound the next frame plays: the strongest of what happened since the last one.
+    fn sound(&mut self, s: Sfx) {
+        if self.settings.bar_sounds && self.sfx.is_none_or(|old| s.rank() >= old.rank()) {
+            self.sfx = Some(s);
+        }
+    }
+
+    /// Run after a frame: a menu or flyout that came or went, a tile's volume the wheel turned. Takes the sound to play.
+    pub fn take_sound(&mut self, acts: &[Act]) -> Option<Sfx> {
+        let open = self.menu.is_some() || self.widgets.open_index().is_some();
+        if std::mem::replace(&mut self.sfx_open, open) != open {
+            self.sound(if open { Sfx::Open } else { Sfx::Close });
+        }
+        if std::mem::take(&mut self.sfx_wheel) {
+            if let Some(v) = acts.iter().find_map(|a| match a {
+                Act::AppVolume(_, v) | Act::Volume(v) => Some(*v),
+                _ => None,
+            }) {
+                self.sound(Sfx::Level(v.min(100) as u8));
+            }
+        }
+        // Resized by hand: the note climbs as it grows and falls as it shrinks; silent once it cannot go further.
+        self.sfx_size = self.resize_steps().map(|now| {
+            let (start, heard) = self.sfx_size.unwrap_or((now, now));
+            if now != heard {
+                self.sound(Sfx::Level((50 + 10 * (now - start)).clamp(0, 100) as u8));
+            }
+            (start, now)
+        });
+        self.sfx.take()
+    }
+
+    /// The size of what is being resized by hand, a step per 3 px of bar or quarter of a tile.
+    fn resize_steps(&self) -> Option<i32> {
+        let rz = self.resize.as_ref()?;
+        let size = match (rz.bar, rz.widget, &rz.frame) {
+            (Some(_), ..) => self.size.height / 3.0,
+            (_, Some(k), _) => self.widgets.items.get(k)?.span.units() * 4.0,
+            (.., Some(id)) => widgets::note_ratio(&self.widgets.data, id) * 4.0,
+            _ => self.settings.start_button_width as f32 * 4.0,
+        };
+        Some(size.round() as i32)
     }
 
     /// A key for the focused widget.
@@ -2699,6 +2765,14 @@ impl Dock {
     pub fn pointer_move(&mut self, p: (f32, f32)) {
         self.cursor = self.unfold(p);
         self.widgets.input.cursor = self.cursor;
+        // Another icon or tile under the pointer (never one that slid under a resting cursor, or during a drag).
+        let key = self.key_at(self.cursor);
+        if key != self.sfx_key {
+            if key.is_some() && !self.holds_pointer() && self.menu.is_none() && !self.slid_away() {
+                self.sound(Sfx::Hover);
+            }
+            self.sfx_key = key;
+        }
         if self.move_tray(p) { return; }
         let p = self.cursor;
         if let Some((k, off)) = self.sbar {
@@ -2952,6 +3026,9 @@ impl Dock {
                     });
                     self.grab = Some(Grab { offset: self.settings.dock_offset as f32, y: p.1, win: self.placed, moved: false, free });
                 }
+            }
+            if key.is_some() {
+                self.sound(Sfx::Press);
             }
             self.press = Some(Press { key, at: p, button, app_click });
         }
@@ -4257,7 +4334,7 @@ mod tests {
         d.set_primary(true);
         let work = RECT { left: -1600, top: -100, right: 0, bottom: 800 };
         let place = |d: &mut Dock| {
-            let r = d.placement(work, 1.0);
+            let r = d.placement(work, 1.0, 1.0);
             d.set_placement(work, r, 1.0);
             d.set_window((r.right - r.left) as f32, (r.bottom - r.top) as f32);
         };
@@ -4853,6 +4930,88 @@ mod tests {
             assert!(d.app_volume("b", 1.0));
             assert_eq!(d.app_vol.as_ref().map(|x| (x.0, x.1)), Some((42, 50.0 + step as f64)));
         }
+    }
+
+    #[test]
+    fn the_bar_scroll_switch_covers_icons_and_the_media_tile_only() {
+        let mut d = dock(Lang::En);
+        d.reload_layout(vec![
+            widgets::Item { instance: "apps-1".into(), widget: "apps".into(), span: widgets::Span::One },
+            widgets::Item { instance: "media-1".into(), widget: "media".into(), span: widgets::Span::Three },
+            widgets::Item { instance: "volume-1".into(), widget: "volume".into(), span: widgets::Span::One },
+        ]);
+        d.widgets.data.apply("mixer", serde_json::json!([{ "pid": 42, "exe": "b.exe", "volume": 50.0, "isSystem": false }]));
+        (0..180).for_each(|_| drop(d.frame(1.0 / 60.0, &mut Fixed, 1.0)));
+        let tile = |d: &Dock, w: &str| {
+            let k = d.widgets.items.iter().position(|it| it.widget == w).unwrap();
+            let r = d.widgets.tiles[k];
+            (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0)
+        };
+        for on in [true, false] {
+            d.settings.bar_scroll_volume = on;
+            d.app_vol = None;
+            d.pointer_move(centre(&d, "b"));
+            d.wheel(0.0, 1.0);
+            assert_eq!(d.app_vol.is_some(), on, "app icon");
+            for (w, taken) in [("media", on), ("volume", true)] {
+                d.widgets.input.wheel = 0.0;
+                let p = tile(&d, w);
+                d.pointer_move(p);
+                d.wheel(0.0, 1.0);
+                assert_eq!(d.widgets.input.wheel != 0.0, taken, "{w}, switch {on}");
+            }
+        }
+    }
+
+    #[test]
+    fn bar_sounds_follow_the_pointer_the_menu_and_the_wheel() {
+        let mut d = dock(Lang::En);
+        d.widgets.data.apply("mixer", serde_json::json!([{ "pid": 42, "exe": "b.exe", "volume": 50.0, "isSystem": false }]));
+        d.frame(1.0 / 60.0, &mut Fixed, 1.0);
+        let b = centre(&d, "b");
+        d.pointer_move(b);
+        d.toggle_start();
+        assert_eq!(d.take_sound(&[]), None, "off by default");
+        d.toggle_start();
+        d.pointer_move((-1.0e4, -1.0e4));
+        assert_eq!(d.take_sound(&[]), None);
+
+        d.settings.bar_sounds = true;
+        d.pointer_move(b);
+        assert_eq!(d.take_sound(&[]), Some(Sfx::Hover));
+        d.pointer_move((b.0 + 1.0, b.1));
+        assert_eq!(d.take_sound(&[]), None, "once per icon");
+        d.wheel(0.0, 1.0);
+        assert_eq!(d.take_sound(&[]), Some(Sfx::Level(55)));
+        d.toggle_start();
+        assert_eq!(d.take_sound(&[]), Some(Sfx::Open));
+        d.toggle_start();
+        assert_eq!(d.take_sound(&[]), Some(Sfx::Close));
+        assert_eq!(d.take_sound(&[]), None);
+
+        // The Start button dragged wider, back, then narrower than it can be.
+        d.settings.start_button_width = 1.0;
+        d.resize = Some(Resize { tiles: 1.0, x: 100.0, frame: None, widget: None, bar: None });
+        assert_eq!(d.take_sound(&[]), None, "grabbed, not moved yet");
+        let y = b.1;
+        let quarter = d.tile() / 4.0;
+        d.pointer_move((100.0 + 2.0 * quarter, y));
+        assert_eq!(d.take_sound(&[]), Some(Sfx::Level(70)), "bigger is higher");
+        d.pointer_move((100.0 + quarter, y));
+        assert_eq!(d.take_sound(&[]), Some(Sfx::Level(60)), "smaller is lower");
+        d.pointer_move((100.0, y));
+        assert_eq!(d.take_sound(&[]), Some(Sfx::Level(50)));
+        d.pointer_move((60.0, y));
+        assert_eq!(d.take_sound(&[]), None, "at its smallest");
+        // The bar itself, pulled up by its inner rim.
+        d.resize = d.resize.take().map(|r| Resize { bar: Some(BarDrag { h: d.size.extra, w: 800.0, sign: -1.0, rim: true, y: 100.0, win_h: d.window.1, start: 40.0 }), ..r });
+        d.sfx_size = None;
+        d.take_sound(&[]);
+        d.pointer_move((100.0, 88.0));
+        assert!(matches!(d.take_sound(&[]), Some(Sfx::Level(51..))), "a taller bar is higher");
+        d.resize = None;
+        assert_eq!(d.take_sound(&[]), None);
+        assert_eq!(d.sfx_size, None);
     }
 
     #[test]

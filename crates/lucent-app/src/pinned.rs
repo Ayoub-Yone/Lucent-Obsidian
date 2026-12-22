@@ -9,6 +9,7 @@
 //! Desktop widgets (`desk`, the « Widgets du bureau » menu): a large card showing the widget's flyout view (the photo
 //! frame: its picture), kept at the bottom of the window stack, so it shows on the desktop and under every app.
 
+use lucent_core::win32::sfx::{self, Sfx};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -118,9 +119,9 @@ pub fn monitor_at(p: (i32, i32)) -> RECT {
     crate::overlay::areas(m).map(|(_, full)| full).unwrap_or(RECT { left: 0, top: 0, right: 1920, bottom: 1080 })
 }
 
-/// The notch card's top-left (screen px) for a card `w` CSS px wide on `mon`.
-fn notch_pos(mon: RECT, w: f32, scale: f64) -> (i32, i32) {
-    let w = (w as f64 * scale).round() as i32;
+/// The notch card's top-left (screen px) for a card `w` CSS px wide on `mon`; `sx` = `scale` across (`Panel::sx`).
+fn notch_pos(mon: RECT, w: f32, scale: f64, sx: f64) -> (i32, i32) {
+    let w = (w as f64 * sx).round() as i32;
     ((mon.left + mon.right - w) / 2, mon.top - (TUCK as f64 * scale).round() as i32)
 }
 
@@ -566,7 +567,7 @@ impl Pinned {
         crate::overlay::set_click_through(self.panel.hwnd, false);
         let s = self.panel.scale;
         let x = self.panel.card_rect()[0] - crate::dock::PAD;
-        let pos = (self.panel.pos.0 + (x as f64 * s).round() as i32, self.panel.pos.1 + (TUCK as f64 * s).round() as i32);
+        let pos = (self.panel.pos.0 + (x as f64 * self.panel.sx()).round() as i32, self.panel.pos.1 + (TUCK as f64 * s).round() as i32);
         self.panel.set_view(None);
         self.panel.radius = (c.1 * 0.36).round();
         self.panel.card = c;
@@ -585,9 +586,11 @@ impl Pinned {
         let win = (open.0, open.1 + TUCK);
         let radius = TUCK;
         let s = self.panel.scale;
-        let centre = (self.panel.pos.0 + (self.panel.card.0 as f64 * s / 2.0) as i32, self.panel.pos.1 + (TUCK as f64 * s) as i32 + 1);
-        let pos = notch_pos(monitor_at(centre), win.0, s);
-        if win != self.panel.card || pos != self.panel.pos || radius != self.panel.radius {
+        let centre = (self.panel.pos.0 + (self.panel.card.0 as f64 * self.panel.sx() / 2.0) as i32, self.panel.pos.1 + (TUCK as f64 * s) as i32 + 1);
+        // A screen switched to a stretched resolution (or back) under the notch.
+        let squeeze = lucent_core::win32::stretch::at(centre.0, centre.1);
+        let pos = notch_pos(monitor_at(centre), win.0, s, s * squeeze);
+        if squeeze != self.panel.squeeze || win != self.panel.card || pos != self.panel.pos || radius != self.panel.radius {
             self.panel.card = win;
             self.panel.radius = radius;
             self.panel.place(pos);
@@ -661,7 +664,7 @@ impl Pinned {
             // The move that brought the cursor here may have gone through the window: a click reads where it really is.
             if let (WindowEvent::MouseInput { .. }, Some(p), Some(r)) = (event, crate::overlay::cursor(), crate::overlay::actual_rect(self.panel.hwnd)) {
                 let s = self.panel.scale as f32;
-                self.panel.input.cursor = ((p.0 - r.left) as f32 / s, (p.1 - r.top) as f32 / s);
+                self.panel.input.cursor = ((p.0 - r.left) as f32 / self.panel.sx() as f32, (p.1 - r.top) as f32 / s);
             }
             if !matches!(event, WindowEvent::MouseInput { button: MouseButton::Right, .. }) && self.panel.window_event(event, None) {
                 self.panel.redraw();
@@ -843,7 +846,7 @@ impl Pinned {
             let turned = WHEEL.swap(0, Ordering::Relaxed);
             if let (true, Some(p), Some(r)) = (over == ON_NOTCH && turned != 0, crate::overlay::cursor(), crate::overlay::actual_rect(self.panel.hwnd)) {
                 let s = self.panel.scale as f32;
-                self.panel.input.cursor = ((p.0 - r.left) as f32 / s, (p.1 - r.top) as f32 / s);
+                self.panel.input.cursor = ((p.0 - r.left) as f32 / self.panel.sx() as f32, (p.1 - r.top) as f32 / s);
                 self.panel.input.wheel = turned as f32 / 120.0;
             }
         }
@@ -854,6 +857,9 @@ impl Pinned {
         let on_keys = self.grow < 0.2 && [self.keys, self.call_key].iter().any(|k| crate::widgets::ui::inside(*k, self.panel.input.cursor));
         let target = if self.drag_page.is_some() || self.typing || (notch_opens(self.hover, self.clicked, self.over_game()) && !self.locked && !on_keys && !self.quiet) { 1.0 } else { 0.0 };
         let opening = self.grow == 0.0 && target == 1.0;
+        if self.notch && !self.over_game() && (opening || self.grow == 1.0 && target == 0.0) {
+            sfx::play(if opening { Sfx::Open } else { Sfx::Close });
+        }
         self.grow = if crate::motion::reduced() { target } else { self.grow + (target - self.grow) * (1.0 - (-dt * 18.0).exp()) };
         if (self.grow - target).abs() < 0.01 {
             self.grow = target;
@@ -1170,12 +1176,12 @@ impl Pinned {
         self.call_key = call_key;
         self.quiet |= scrolled;
         if let Some(l) = &self.padlock {
-            let (r, s) = (self.panel.card_rect(), self.panel.scale as f32);
+            let (r, s, sx) = (self.panel.card_rect(), self.panel.scale as f32, self.panel.sx() as f32);
             let (top, h) = (r[1] + TUCK, r[3] - TUCK);
             let lock = [r[0] + (r[2] - PADLOCK) / 2.0, top + (h - PADLOCK) / 2.0, PADLOCK, PADLOCK];
             // Still closing: nothing to click yet.
             let [lock, back, toggle, fwd, call] = if g == 0.0 { [lock, skips[0], skips[1], skips[2], call_key] } else { [[0.0; 4]; 5] };
-            *l.rects.lock() = [[r[0], top, r[2], h], lock, back, toggle, fwd, call].map(|r| r.map(|v| v * s));
+            *l.rects.lock() = [[r[0], top, r[2], h], lock, back, toggle, fwd, call].map(|[x, y, w, h]| [x * sx, y * s, w * sx, h * s]);
         }
         // The open notch takes the size its pages asked for (next frame).
         let used_h = if g > 0.85 && tab != 1 { used_h.clamp(if tab == 2 { 0.0 } else { SLOT_H }, SLOT_MAX_H).round() } else { self.slot_h };
@@ -1377,7 +1383,7 @@ mod tests {
         assert!(in_notch_zone((2880 + 300, 130), mon, 1.0));
         assert!(!in_notch_zone((2880 + 400, 30), mon, 1.0));
         assert!(!in_notch_zone((2880, 200), mon, 1.0));
-        assert_eq!(notch_pos(mon, 200.0, 1.5), (2880 - 150, -30));
+        assert_eq!(notch_pos(mon, 200.0, 1.5, 1.5), (2880 - 150, -30));
     }
 
     #[test]

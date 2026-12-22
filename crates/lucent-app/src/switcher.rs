@@ -2,6 +2,7 @@
 //! live DWM preview), most recently used first. `win_key` takes the keys and calls in here; nothing is ever activated
 //! before the switch itself, so the window in front keeps the keyboard and Escape leaves everything as it was.
 
+use lucent_core::win32::sfx::{self, Sfx};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -214,14 +215,15 @@ impl Switcher {
         let (mut dpi, mut y) = (96u32, 96u32);
         let _ = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut y) };
         let s = dpi as f64 / 96.0;
-        let (w, h) = ((work.right - work.left) as f64 / s, (work.bottom - work.top) as f64 / s);
+        let squeeze = lucent_core::win32::stretch::over(&work);
+        let (w, h) = ((work.right - work.left) as f64 / (s * squeeze), (work.bottom - work.top) as f64 / s);
         self.grid = Grid::new(wins.len(), (w as f32 * 0.9, h as f32 * 0.86));
         wins.truncate(self.grid.cols * self.grid.rows);
         self.sel = first(&wins, back);
         self.wins = wins;
         self.panel.scale = s;
         self.panel.card = self.grid.size();
-        self.panel.place(centred(work, self.panel.card, s));
+        self.panel.place(centred(work, self.panel.card, (s * squeeze, s)));
         self.cursor = overlay::cursor();
         self.open = true;
         self.released = false;
@@ -231,12 +233,16 @@ impl Switcher {
 
     pub fn close(&mut self) {
         if self.panel.shown {
-            let _ = window_previews::show_live(self.panel.hwnd.0 as isize, self.panel.scale, Vec::new());
+            let _ = window_previews::show_live(self.panel.hwnd.0 as isize, (self.panel.sx(), self.panel.scale), Vec::new());
         }
         self.panel.hide();
         self.open = false;
         self.due = None;
         closed();
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open
     }
 
     /// The window to switch to; None when nothing changes.
@@ -248,6 +254,7 @@ impl Switcher {
 
     pub fn step(&mut self, by: isize) {
         if self.open {
+            sfx::play(Sfx::Step);
             self.sel = (self.sel as isize + by).rem_euclid(self.wins.len() as isize) as usize;
             self.cursor = overlay::cursor();
             self.panel.redraw();
@@ -275,7 +282,7 @@ impl Switcher {
         overlay::show_no_activate(self.panel.hwnd);
         let (card, n) = (self.panel.card_rect(), self.wins.len());
         let items = (0..n).filter(|i| !self.wins[*i].minimized).map(|i| (self.wins[i].hwnd, thumb_box(self.grid.cell_rect(card, i, n, self.rtl)).map(f64::from))).collect();
-        if let Err(e) = window_previews::show_live(self.panel.hwnd.0 as isize, self.panel.scale, items) {
+        if let Err(e) = window_previews::show_live(self.panel.hwnd.0 as isize, (self.panel.sx(), self.panel.scale), items) {
             eprintln!("lucent-obsidian: switcher previews: {e}");
         }
         self.panel.redraw();
@@ -374,8 +381,8 @@ impl Drop for Switcher {
     }
 }
 
-fn centred(work: RECT, card: (f32, f32), s: f64) -> (i32, i32) {
-    let (w, h) = ((card.0 as f64 * s) as i32, (card.1 as f64 * s) as i32);
+fn centred(work: RECT, card: (f32, f32), s: (f64, f64)) -> (i32, i32) {
+    let (w, h) = ((card.0 as f64 * s.0) as i32, (card.1 as f64 * s.1) as i32);
     ((work.left + work.right - w) / 2, (work.top + work.bottom - h) / 2)
 }
 

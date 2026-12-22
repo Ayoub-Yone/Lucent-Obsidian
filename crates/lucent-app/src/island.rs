@@ -141,7 +141,7 @@ pub fn saved_pos(json: Option<&str>) -> Option<(i32, i32)> {
 
 /// Default place: centred at the top of the primary work area.
 pub fn default_pos(work: RECT, scale: f64) -> (i32, i32) {
-    let w = (W as f64 * scale).round() as i32;
+    let w = (W as f64 * scale * lucent_core::win32::stretch::over(&work)).round() as i32;
     ((work.left + work.right - w) / 2, work.top + (16.0 * scale).round() as i32)
 }
 

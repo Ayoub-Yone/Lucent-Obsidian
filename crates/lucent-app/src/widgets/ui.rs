@@ -2,6 +2,7 @@
 //! Pointer input arrives between frames (`Input`); a click is a press and a release both inside the rect. The one
 //! thing kept across frames is which control holds the pointer (a slider being dragged) and scroll offsets.
 
+use lucent_core::win32::sfx::{self, Sfx};
 use std::collections::HashMap;
 
 use lucent_render::{Quad, Rgba};
@@ -429,12 +430,14 @@ impl<'a> Ui<'a> {
     }
 
     pub fn clicked_with(&self, r: [f32; 4], b: Button) -> bool {
-        if b == Button::Left && self.kb_stop(r) && self.input.kb_activate {
-            return true;
+        let hit = b == Button::Left && self.kb_stop(r) && self.input.kb_activate
+            || self.enabled
+                && self.input.release.is_some_and(|(x, y, rb)| rb == b && inside(r, (x, y)))
+                && self.input.press_at.is_some_and(|(x, y, pb)| pb == b && inside(r, (x, y)));
+        if hit {
+            sfx::play(Sfx::Tap);
         }
-        self.enabled
-            && self.input.release.is_some_and(|(x, y, rb)| rb == b && inside(r, (x, y)))
-            && self.input.press_at.is_some_and(|(x, y, pb)| pb == b && inside(r, (x, y)))
+        hit
     }
 
     pub fn clicked(&self, r: [f32; 4]) -> bool {
@@ -851,7 +854,7 @@ impl<'a> Ui<'a> {
         self.a11y_kind.set(Kind::Switch(on));
         // Asked every frame: it also counts the switch among the keyboard's stops.
         let clicked = self.clicked(hit);
-        match held {
+        let flips = match held {
             Some(h) if !self.input.down => {
                 // The tile or row under the switch must not take the end of a drag for a click.
                 self.input.release = None;
@@ -860,7 +863,11 @@ impl<'a> Ui<'a> {
             }
             Some(_) => false,
             None => clicked,
+        };
+        if flips {
+            sfx::play(if on { Sfx::Off } else { Sfx::On });
         }
+        flips
     }
 
     /// Horizontal slider, `value` 0..1. While dragged (or clicked, or wheeled by `step`), returns the new value.
@@ -900,6 +907,10 @@ impl<'a> Ui<'a> {
         let k = 14.0;
         self.quad(Quad::new(kx - k / 2.0, cy - k / 2.0 + 1.0, k, k, [0.0, 0.0, 0.0, 0.3]).radius(k / 2.0).soft(3.0));
         self.quad(Quad::new(kx - k / 2.0, cy - k / 2.0, k, k, self.t().text).radius(k / 2.0));
+        // One note per tenth, not per pixel.
+        if (v * 10.0) as u8 != (value * 10.0) as u8 {
+            sfx::play(Sfx::Level((v * 100.0) as u8));
+        }
         out.filter(|o| (o - value).abs() > 1e-4)
     }
 

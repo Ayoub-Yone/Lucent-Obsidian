@@ -12,6 +12,7 @@ hashbrown = { version = "0.16", default-features = false }
 wgpu = { version = "31", default-features = false, features = ["dx12", "wgsl"] }
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "1"
+windows.workspace = true
 # Vendored 0.12 on wgpu 31 (upstream is still on wgpu 30); brings cosmic-text (HarfBuzz shaping, bidi).
 glyphon = { path = "../../vendor/glyphon" }
 

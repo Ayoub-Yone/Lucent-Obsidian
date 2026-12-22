@@ -50,7 +50,7 @@ const KV_NOTCH_HUB: &str = "notch_hub_added";
 /// The centre of this floating card lies in the dynamic notch's zone (top centre of its screen).
 fn in_notch_zone(p: &panel::Panel) -> bool {
     let s = p.scale;
-    let c = (p.pos.0 + (p.card.0 as f64 * s / 2.0) as i32, p.pos.1 + (p.card.1 as f64 * s / 2.0) as i32);
+    let c = (p.pos.0 + (p.card.0 as f64 * p.sx() / 2.0) as i32, p.pos.1 + (p.card.1 as f64 * s / 2.0) as i32);
     pinned::in_notch_zone(c, pinned::monitor_at(c), s)
 }
 mod overlay;
@@ -67,6 +67,7 @@ mod update;
 mod widgets;
 mod watch;
 
+use lucent_core::win32::sfx::{self, Sfx};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -86,7 +87,7 @@ use lucent_core::win32::apps_enum::{self, AppEntry};
 use lucent_core::win32::dock::{AutoHideEffect, DockEdge, MonitorRect, monitor_rect_of, set_overlays_hidden};
 use lucent_core::win32::taskbar::TaskbarMode;
 use lucent_core::win32::file_drag::{self, Dropped};
-use lucent_core::win32::{admin_keys, genie, jump_list, sentinel, set_last_external_foreground, win_key, window_previews};
+use lucent_core::win32::{admin_keys, genie, jump_list, sentinel, set_last_external_foreground, stretch, win_key, window_previews};
 use lucent_render::{GlassDraw, GlassRenderer, Gpu, Look, bright_diffusion, frost_preset};
 use parking_lot::Mutex;
 use windows::Win32::Foundation::{HWND, RECT};
@@ -681,6 +682,8 @@ struct Bar {
     window_rect: RECT,
     monitor_rect: RECT,
     scale: f64,
+    /// Horizontal correction on a stretched screen (`stretch::over`).
+    squeeze: f64,
     cursor: (i32, i32),
     preview_pending: bool,
     preview_checked: Option<(preview_actions::Target, Instant)>,
@@ -739,7 +742,7 @@ impl Drop for Bar {
     fn drop(&mut self) {
         self.shared.gone.store(true, Ordering::Relaxed);
         if !self.thumbs.is_empty() {
-            let _ = window_previews::set_live(self.hwnd.0 as isize, self.scale, Vec::new());
+            let _ = window_previews::set_live(self.hwnd.0 as isize, (self.sx(), self.scale), Vec::new());
         }
     }
 }
@@ -751,6 +754,16 @@ impl Bar {
 
     fn live(&self) -> bool {
         self.body == Body::Live
+    }
+
+    /// CSS px to screen px, across (`scale` is the other way).
+    fn sx(&self) -> f64 {
+        self.scale * self.squeeze
+    }
+
+    /// Client px in the window -> CSS px.
+    fn local(&self, (x, y): (i32, i32)) -> (f32, f32) {
+        (x as f32 / self.sx() as f32, y as f32 / self.scale as f32)
     }
 
     fn visible(&self) -> bool {
@@ -780,6 +793,7 @@ impl Bar {
     /// `layout` without moving the window: room, placement and `window_rect` for `base`.
     fn plan(&mut self, base: RECT) -> RECT {
         self.scale = self.monitor.scale_factor();
+        self.squeeze = stretch::over(&base);
         self.base = base;
         // A flyout may grow the window up to the top of its area.
         let base_h = (base.bottom - base.top) as f32 / self.scale as f32;
@@ -789,7 +803,7 @@ impl Bar {
         // Room kept from a taller screen (sleep, resolution switch) would make the window taller than this one: the bar
         // ended below the screen with only the top of Start showing.
         self.dock.room = self.dock.room.min(self.dock.max_room);
-        let r = self.dock.placement(base, self.scale);
+        let r = self.dock.placement(base, self.scale, self.sx());
         self.dock.set_placement(base, r, self.scale);
         self.window_rect = r;
         r
@@ -807,14 +821,14 @@ impl Bar {
         let client = dock_client_rect(r, size);
         self.shared.set_window(client);
         let (w, h) = ((client.right - r.left) as u32, (client.bottom - r.top) as u32);
-        self.renderer.resize(w, h);
-        self.dock.set_window(w as f32 / self.scale as f32, h as f32 / self.scale as f32);
+        self.renderer.resize(w, h, self.squeeze);
+        self.dock.set_window(w as f32 / self.sx() as f32, h as f32 / self.scale as f32);
     }
 
     /// CSS px in the window -> screen physical px.
     fn to_screen(&self, r: [f32; 4]) -> [f32; 4] {
-        let s = self.scale as f32;
-        [self.window_rect.left as f32 + (r[0] * s).round(), self.window_rect.top as f32 + (r[1] * s).round(), (r[2] * s).round(), (r[3] * s).round()]
+        let (s, sx) = (self.scale as f32, self.sx() as f32);
+        [self.window_rect.left as f32 + (r[0] * sx).round(), self.window_rect.top as f32 + (r[1] * s).round(), (r[2] * sx).round(), (r[3] * s).round()]
     }
 
     fn rect_of(r: [f32; 4]) -> RECT {
@@ -822,8 +836,7 @@ impl Bar {
     }
 
     fn cursor_local(&self) -> (f32, f32) {
-        let s = self.scale as f32;
-        ((self.cursor.0 - self.window_rect.left) as f32 / s, (self.cursor.1 - self.window_rect.top) as f32 / s)
+        self.local((self.cursor.0 - self.window_rect.left, self.cursor.1 - self.window_rect.top))
     }
 
     /// Hit shapes for the cursor thread and the watcher, and click-through on / off for where the cursor is now.
@@ -1067,7 +1080,10 @@ impl Bar {
         self.ink = if self.ink < 0.0 { ink_goal } else { self.ink + (ink_goal - self.ink) * (1.0 - (-dt / LUM_TAU).exp()) };
         self.dock.glass_ink = if self.live() { self.ink } else { 0.0 };
         let frame = self.dock.frame(dt, self.renderer.text(), s);
-        let r = self.dock.placement(self.base, self.scale);
+        if let Some(sound) = self.dock.take_sound(&frame.acts) {
+            sfx::play(sound);
+        }
+        let r = self.dock.placement(self.base, self.scale, self.sx());
         // A newly opened card (an app's right-click menu) needs a taller surface. Moving the window first showed the
         // last compact frame at the new, higher top for a frame or two: a faded second bar above the dock. So the
         // tall frame is presented first and the window moves once the GPU is done with it; a race now at worst
@@ -1245,7 +1261,7 @@ impl Bar {
         if live != self.thumbs {
             self.thumbs = live;
             let items = self.thumbs.iter().map(|(h, r)| (*h, r.map(f64::from))).collect();
-            if let Err(e) = window_previews::set_live(self.hwnd.0 as isize, self.scale, items) {
+            if let Err(e) = window_previews::set_live(self.hwnd.0 as isize, (self.sx(), self.scale), items) {
                 eprintln!("lucent-obsidian: live previews: {e}");
             }
         }
@@ -1327,6 +1343,8 @@ struct App {
     picker: Option<picker::Picker>,
     /// Settings while it is open; when its last change is written to lucent.db (a slider drag is one write).
     settings_panel: Option<settings::SettingsPanel>,
+    /// How many windows (Settings, picker, guide, Alt+Tab) were open at the last look, for their sounds.
+    windows_open: usize,
     settings_save: Option<Instant>,
     /// Next look at the day / night theme and Windows' accent (`follow_look_now`).
     look_due: Option<Instant>,
@@ -1831,7 +1849,7 @@ impl App {
         dock.media = self.media.clone();
         dock.set_start_list(self.start_list.clone());
         dock.set_primary(index == 0);
-        let r = dock.placement(base, monitor.scale_factor());
+        let r = dock.placement(base, monitor.scale_factor(), monitor.scale_factor() * stretch::over(&base));
         dock.set_placement(base, r, monitor.scale_factor());
         let label = if index == 0 { MAIN.to_string() } else { format!("{MAIN}-{index}") };
         let attrs = Window::default_attributes()
@@ -1911,6 +1929,7 @@ impl App {
             window_rect: r,
             monitor_rect: full,
             scale: 1.0,
+            squeeze: 1.0,
             cursor: (i32::MIN / 2, i32::MIN / 2),
             preview_pending: false,
             preview_checked: None,
@@ -2328,7 +2347,9 @@ impl App {
                 .map(|b| {
                     let m = b.monitor_rect;
                     let o = &b.dock.settings;
-                    (MonitorRect { x: m.left, y: m.top, width: (m.right - m.left) as u32, height: (m.bottom - m.top) as u32 }, o.reserved_thickness(), b.scale, DockEdge::parse(&o.position))
+                    let edge = DockEdge::parse(&o.position);
+                    let scale = if matches!(edge, DockEdge::Left | DockEdge::Right) { b.sx() } else { b.scale };
+                    (MonitorRect { x: m.left, y: m.top, width: (m.right - m.left) as u32, height: (m.bottom - m.top) as u32 }, o.reserved_thickness(), scale, edge)
                 })
                 .collect()
         } else {
@@ -2684,7 +2705,7 @@ impl App {
                     };
                     let bar = &self.bars[i];
                     let actual = overlay::actual_rect(bar.hwnd);
-                    let stale = base != bar.base || monitor.scale_factor() != bar.scale;
+                    let stale = base != bar.base || monitor.scale_factor() != bar.scale || stretch::over(&base) != bar.squeeze;
                     let off = actual.is_some_and(|r| r != bar.window_rect && Some(r) != bar.refused);
                     let bar = &mut self.bars[i];
                     if !stale && !off && bar.shown && dock_client_rect(bar.window_rect, bar.window.inner_size()) != bar.shared.window() {
@@ -2701,6 +2722,9 @@ impl App {
                         bar.refused = overlay::actual_rect(bar.hwnd).filter(|r| *r != bar.window_rect);
                         moved = true;
                     }
+                }
+                for p in self.panels() {
+                    p.sync_stretch();
                 }
                 if moved {
                     self.sync_watch();
@@ -2747,7 +2771,7 @@ impl App {
                 // Always on screen, over maximized apps and games too, except over a fullscreen video.
                 for p in self.pinned.iter_mut().filter(|p| p.notch) {
                     let s = p.panel.scale;
-                    let centre = (p.panel.pos.0 + (p.panel.card.0 as f64 * s / 2.0) as i32, p.panel.pos.1 + (p.panel.card.1 as f64 * s / 2.0) as i32);
+                    let centre = (p.panel.pos.0 + (p.panel.card.0 as f64 * p.panel.sx() / 2.0) as i32, p.panel.pos.1 + (p.panel.card.1 as f64 * s / 2.0) as i32);
                     if self.video_screens.contains(&pinned::monitor_at(centre)) {
                         p.panel.hide();
                     } else {
@@ -2785,6 +2809,16 @@ impl App {
         if let Some(is) = &mut self.island {
             is.apply(topic, v);
         }
+    }
+
+    /// Every floating card and window but the toasts and the switcher, which are placed at each show.
+    fn panels(&mut self) -> impl Iterator<Item = &mut panel::Panel> {
+        self.pinned.iter_mut().map(|p| &mut p.panel)
+            .chain(self.floaters.iter_mut().map(|f| &mut f.panel))
+            .chain(self.island.as_mut().map(|i| &mut i.panel))
+            .chain(self.picker.as_mut().map(|p| &mut p.panel))
+            .chain(self.settings_panel.as_mut().map(|p| &mut p.panel))
+            .chain(self.wizard.as_mut().map(|w| &mut w.panel))
     }
 
     /// Panels hide from screen capture only while live glass captures the desktop (it must not refract them).
@@ -3017,11 +3051,11 @@ impl App {
     /// Each dock reaches for a floating card carried near it (the liquid neck before it drops back in).
     fn update_lures(&mut self) {
         for bar in &mut self.bars {
-            let s = bar.scale as f32;
+            let (s, sx) = (bar.scale as f32, bar.sx() as f32);
             let (l, t) = (bar.window_rect.left as f32, bar.window_rect.top as f32);
             let lure = self.pinned.iter().map(|p| &p.panel).chain(self.island.as_ref().map(|is| &is.panel)).map(|p| {
                 let ps = p.scale as f32;
-                [(p.pos.0 as f32 - l) / s, (p.pos.1 as f32 - t) / s, p.card.0 * ps / s, p.card.1 * ps / s]
+                [(p.pos.0 as f32 - l) / sx, (p.pos.1 as f32 - t) / s, p.card.0 * p.sx() as f32 / sx, p.card.1 * ps / s]
             }).find(|r| {
                 let pill = bar.dock.pill();
                 let cx = r[0] + r[2] / 2.0;
@@ -3037,7 +3071,7 @@ impl App {
     /// The centre of this floating card lies on a shown dock capsule (24 px of slack above and below).
     fn over_dock(&self, p: &panel::Panel) -> bool {
         let s = p.scale as f32;
-        let c = (p.pos.0 as f32 + p.card.0 * s / 2.0, p.pos.1 as f32 + p.card.1 * s / 2.0);
+        let c = (p.pos.0 as f32 + p.card.0 * p.sx() as f32 / 2.0, p.pos.1 as f32 + p.card.1 * s / 2.0);
         self.bars.iter().filter(|b| b.visible()).any(|b| {
             let r = b.to_screen(b.dock.pill());
             let pad = 24.0 * b.scale as f32;
@@ -3562,7 +3596,7 @@ impl App {
                 let proxy = self.proxy.clone();
                 let title = lucent_core::i18n::bi(self.lang, "Exporter la disposition Lucent", "Export Lucent layout").to_string();
                 let _ = std::thread::Builder::new().name("lucent-export-dialog".into()).spawn(move || {
-                    match overlay::pick_save(hwnd, &title, "lucent-layout.json") {
+                    match overlay::pick_save(hwnd, &title, "lucent-bar.json") {
                         Ok(Some(path)) => {
                             let _ = proxy.send_event(UserEvent::PortableExport(path));
                         }
@@ -3619,6 +3653,10 @@ impl App {
         }
         let new = self.synced_look(new);
         let old = std::mem::replace(&mut self.settings, new.clone());
+        sfx::set_on(new.bar_sounds);
+        if new.bar_sounds && !old.bar_sounds {
+            sfx::play(Sfx::On);
+        }
         if new.app_order != old.app_order {
             self.sync_tray_entries();
         }
@@ -3815,6 +3853,8 @@ impl App {
                 self.switcher = None;
             }
         }
+        // The next tick places the bars and cards again.
+        stretch::set_enabled(new.stretch_fix);
         if new.eco_mode != old.eco_mode {
             lucent_core::win32::os::set_eco_setting(new.eco_mode || self.software());
         }
@@ -4062,10 +4102,10 @@ impl App {
         let bar = self.bars.first()?;
         let (work, _) = self.base(&bar.monitor)?;
         let scale = bar.scale;
-        let center_x = work.right - ((toast::W * 0.5 + 16.0) as f64 * scale).round() as i32;
+        let center_x = work.right - ((toast::W * 0.5 + 16.0) as f64 * bar.sx()).round() as i32;
         let mut edge_y = work.bottom;
         let pill = bar.to_screen(bar.dock.target_pill());
-        if pill[0] + pill[2] > center_x as f32 - toast::W * scale as f32 / 2.0
+        if pill[0] + pill[2] > center_x as f32 - toast::W * bar.sx() as f32 / 2.0
             && pill[1] + pill[3] > work.bottom as f32 - 120.0 * scale as f32 {
             edge_y = edge_y.min(pill[1] as i32);
         }
@@ -4520,6 +4560,33 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::Data(topic, _) if topic == "open:games" => self.open_settings(event_loop, Some(settings::Tab::Gaming)),
+            UserEvent::Data(topic, _) if topic == "settings:undo" => self.undo(event_loop),
+            // The chat's local AI picked the changes the user asked for: made here in one go (one Undo), then told in the chat.
+            UserEvent::Data(topic, v) if topic == "chat:set" => {
+                let mut s = self.settings.clone();
+                let asked = v["changes"].as_array().map_or(&[][..], Vec::as_slice);
+                let done: Vec<String> = asked
+                    .iter()
+                    .filter_map(|c| {
+                        let change = settings::ask::Change { row: c["row"].as_u64()? as usize, value: c["value"].as_str()?.into(), text: String::new() };
+                        let (what, value) = settings::ask::apply(&mut s, &change, self.lang)?;
+                        Some(lucent_core::i18n::ui_fill(self.lang, "chat.changed", &[("what", &what), ("value", &value)]))
+                    })
+                    .collect();
+                const REFUSED: &str = "This setting cannot be changed from the chat";
+                let answer = if done.is_empty() {
+                    serde_json::json!({ "id": v["id"], "who": v["who"], "error": REFUSED })
+                } else {
+                    self.all_looks_follow(&s);
+                    self.apply_settings(event_loop, s, true);
+                    let mut text = done.join("\n");
+                    if done.len() < asked.len() {
+                        text.push_str(&format!("\n{REFUSED} ({})", asked.len() - done.len()));
+                    }
+                    serde_json::json!({ "id": v["id"], "who": v["who"], "text": text, "changed": true })
+                };
+                self.host.emit("chat:reply", answer);
+            }
             UserEvent::Data(topic, v) if topic == "open:setup" => {
                 if let Some(id) = v.as_str() {
                     let row = settings::setup_row(id);
@@ -4542,6 +4609,10 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::PortableExport(path) => {
+                // A change made a moment ago is still waiting to be written.
+                if self.settings_save.is_some() {
+                    self.save_settings();
+                }
                 match lucent_core::storage::portable::export_to_file(self.host.db(), &path) {
                     Ok(_) => {
                         let title = lucent_core::i18n::bi(self.lang, "Disposition exportée", "Layout exported");
@@ -4554,6 +4625,9 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::PortableImport(path) => {
+                if self.settings_save.is_some() {
+                    self.save_settings();
+                }
                 let backup_dir = lucent_core::storage::db::data_dir();
                 match lucent_core::storage::portable::import_from_file(self.host.db(), &path, Some(&backup_dir)) {
                     Ok(report) => {
@@ -4563,10 +4637,30 @@ impl ApplicationHandler<UserEvent> for App {
                         let new_settings = Settings::load(db);
                         let shared_layout = widgets::layout(db.kv_get("layout").as_deref(), &new_settings.disabled_modules);
                         let start: Option<Vec<serde_json::Value>> = db.kv_get("start_pins").and_then(|j| serde_json::from_str(&j).ok());
+                        let mut pinned = db.kv_get(pinned::KV).map(|j| pinned::parse(&j)).unwrap_or_default();
+                        let mut floats = db.kv_get("floating_pictures").map(|j| floating::parse(&j)).unwrap_or_default();
+                        // Placed on someone else's screens.
+                        for pos in pinned.iter_mut().map(|p| &mut p.pos).chain(floats.iter_mut().map(|f| &mut f.pos)) {
+                            *pos = overlay::on_a_screen(*pos);
+                        }
+                        let island = db.kv_get(KV_ISLAND).filter(|j| !j.trim().is_empty()).and_then(|j| widgets::layout(Some(&j), &[]).into_iter().find(|it| it.widget == "media"));
+                        let looks = presets::load(db);
                         apps_enum::load_pins(db);
                         self.edit_bar = 0;
                         self.layout = shared_layout;
                         self.apply_settings(event_loop, new_settings, false);
+                        // The new settings may have hung or dropped a notch and saved that: the imported list wins. Both
+                        // lists open with the main dock's next frame, as at start.
+                        let _ = self.host.db().kv_set(pinned::KV, &pinned::to_json(&pinned));
+                        self.pinned.clear();
+                        self.pinned_pending = pinned;
+                        self.floaters.clear();
+                        self.float_pending = floats;
+                        self.island = None;
+                        self.island_item = island;
+                        if let Some(p) = &mut self.settings_panel {
+                            p.set_presets(looks);
+                        }
                         let layouts: Vec<Vec<widgets::Item>> = self.bars.iter().map(|b| self.layout_of(&b.monitor)).collect();
                         for (bar, l) in self.bars.iter_mut().zip(layouts) {
                             bar.dock.reload_layout(l);
@@ -4576,6 +4670,9 @@ impl ApplicationHandler<UserEvent> for App {
                         self.set_start_list(start);
                         for k in lucent_core::storage::profiles::NOTE_KEYS {
                             self.runner.send(Act::LoadNote(k.into()));
+                        }
+                        for id in report.notes {
+                            self.runner.send(Act::LoadNote(id));
                         }
                         let title = lucent_core::i18n::bi(self.lang, "Disposition importée", "Layout imported");
                         let sub = if report.skipped_missing_paths.is_empty() {
@@ -4608,9 +4705,9 @@ impl ApplicationHandler<UserEvent> for App {
                     self.pinned.remove(k);
                 } else {
                     let Some((work, _)) = self.bars.first().and_then(|b| overlay::areas(hmonitor(&b.monitor))) else { return };
-                    let s = self.bars.first().map_or(1.0, |b| b.scale);
+                    let (s, sx) = self.bars.first().map_or((1.0, 1.0), |b| (b.scale, b.sx()));
                     // Start on this monitor. The settled layout uses the measured card size.
-                    let pos = ((work.right - (380.0 * s) as i32).max(work.left), work.top + (40.0 * s) as i32);
+                    let pos = ((work.right - (380.0 * sx) as i32).max(work.left), work.top + (40.0 * s) as i32);
                     let item = widgets::Item { instance: format!("desk-{id}"), widget: id.into(), span: widgets::Span::Two };
                     self.open_pinned(event_loop, &pinned::Saved { item, pos, notch: false, desk: true, pages: Vec::new(), locked: false });
                 }
@@ -4704,7 +4801,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::AltTab(key, wins, at) => self.on_alt_tab(event_loop, key, wins, at),
             UserEvent::DragHover(hwnd, at, pinnable) => {
                 let Some(bar) = self.bars.iter_mut().find(|b| b.hwnd.0 as isize == hwnd) else { return };
-                let p = at.map(|(x, y)| (x as f32 / bar.scale as f32, y as f32 / bar.scale as f32));
+                let p = at.map(|at| bar.local(at));
                 let slot = p.filter(|_| pinnable).and_then(|p| bar.dock.pin_destination(p));
                 if bar.dock.preview_pin(slot) {
                     bar.redraw();
@@ -4739,7 +4836,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Drop(hwnd, x, y, what) => {
                 let Some(bar) = self.bars.iter().find(|b| b.hwnd.0 as isize == hwnd) else { return };
-                let p = (x as f32 / bar.scale as f32, y as f32 / bar.scale as f32);
+                let p = bar.local((x, y));
                 let shelf = bar.dock.widgets.items.iter().any(|it| it.widget == "shelf");
                 if shelf && (matches!(what, Dropped::Text(_)) || bar.dock.on_shelf(p)) {
                     self.runner.send(Act::ShelfAdd(what));
@@ -4987,7 +5084,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::ScaleFactorChanged { mut inner_size_writer, .. } => {
                 let monitor = self.bars[i].monitor.clone();
                 if let Some((base, _)) = self.base(&monitor) {
-                    let r = self.bars[i].dock.placement(base, monitor.scale_factor());
+                    let r = self.bars[i].dock.placement(base, monitor.scale_factor(), monitor.scale_factor() * stretch::over(&base));
                     let _ = inner_size_writer.request_inner_size(PhysicalSize::new((r.right - r.left) as u32, (r.bottom - r.top) as u32));
                     self.bars[i].layout(base);
                     self.sync_bands();
@@ -5179,6 +5276,11 @@ impl ApplicationHandler<UserEvent> for App {
             if let Some(s) = &mut self.switcher {
                 s.reveal();
             }
+        }
+        let windows = [self.settings_panel.is_some(), self.picker.is_some(), self.wizard.is_some(), self.switcher.as_ref().is_some_and(|s| s.is_open())].into_iter().filter(|&w| w).count();
+        if windows != self.windows_open {
+            sfx::play(if windows > self.windows_open { Sfx::Open } else { Sfx::Close });
+            self.windows_open = windows;
         }
         let save = self.island.as_ref().and_then(|is| is.save_at);
         let next = self.bars.iter().filter_map(|b| b.wake_at).chain(self.media_due).chain(self.anims.values().map(|a| a.2)).chain(self.floaters.iter().filter_map(|f| f.due)).chain(self.pinned.iter().flat_map(|p| [p.wake, p.save_at]).flatten()).chain(self.island_wake).chain(save).chain(self.toast_due).chain(self.prayer_due).chain(self.calendar_due).chain(self.picker.as_ref().and_then(|p| p.wake)).chain(self.settings_panel.as_ref().and_then(|p| p.wake)).chain(self.settings_save).chain(self.look_due.filter(|_| self.settings.auto_theme != "off" || self.settings.accent_windows)).chain(self.switcher.as_ref().and_then(|s| s.due)).min();
@@ -5417,6 +5519,7 @@ fn main() {
         settings.glass_frost_level = frost;
     }
     let lang = Lang::parse(options.lang.as_deref().unwrap_or(&settings.language));
+    sfx::set_on(settings.bar_sounds);
     let options = Options { setup_wizard: options.setup_wizard || !settings.has_completed_setup, ..options };
     settings.language = lang.code().into();
     lucent_render::set_font(&settings.font);
@@ -5424,6 +5527,7 @@ fn main() {
     let media = settings.start_button_image_path.as_deref().and_then(start_media);
     // Live glass needs Windows 10 2004+ (WDA_EXCLUDEFROMCAPTURE); older builds keep the frosted fallback.
     let body = if options.test_pill { Body::Pure } else { probe.body(dxgi_capture::live_supported()) };
+    stretch::set_enabled(settings.stretch_fix);
     genie::set_style(&settings.window_animation_style, &settings.window_animation_speed);
     genie::set_title_bar_hook(settings.macos_window_animation);
 
@@ -5550,6 +5654,7 @@ fn main() {
         win_opened: None,
         picker: None,
         settings_panel: None,
+        windows_open: 0,
         settings_save: None,
         look_due: Some(Instant::now() + Duration::from_secs(2)),
         tray_preview: false,

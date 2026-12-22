@@ -166,6 +166,8 @@ pub struct GlassRenderer {
     queue: wgpu::Queue,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
+    /// Horizontal scale the compositor gives the picture (1 but on a stretched screen).
+    narrow: f32,
     sampler: wgpu::Sampler,
     blur_layout: wgpu::BindGroupLayout,
     comp_layout: wgpu::BindGroupLayout,
@@ -531,6 +533,7 @@ impl GlassRenderer {
             queue,
             surface,
             config,
+            narrow: 1.0,
             sampler,
             blur_layout,
             comp_layout,
@@ -546,13 +549,29 @@ impl GlassRenderer {
         })
     }
 
-    /// New window size (physical px): resize, DPI change, other monitor.
-    pub fn resize(&mut self, width: u32, height: u32) {
+    /// New window size (physical px): resize, DPI change, other monitor. `squeeze`: on a stretched screen the picture is
+    /// drawn `width / squeeze` wide, in its real shape, and the compositor narrows it to the window.
+    pub fn resize(&mut self, width: u32, height: u32, squeeze: f64) {
         let (width, height) = (width.max(1), height.max(1));
-        if (width, height) != (self.config.width, self.config.height) {
-            self.config.width = width;
+        let drawn = ((width as f64 / squeeze).round() as u32).max(1);
+        let narrow = width as f32 / drawn as f32;
+        if (drawn, height, narrow) != (self.config.width, self.config.height, self.narrow) {
+            self.config.width = drawn;
             self.config.height = height;
-            self.surface.configure(&self.device, &self.config);
+            self.narrow = narrow;
+            self.configure();
+        }
+    }
+
+    fn configure(&self) {
+        use windows::Win32::Graphics::Dxgi::DXGI_MATRIX_3X2_F;
+        self.surface.configure(&self.device, &self.config);
+        let transform = DXGI_MATRIX_3X2_F { _11: self.narrow, _22: 1.0, ..Default::default() };
+        // SAFETY: the swapchain is only given its transform, wgpu keeps owning it.
+        if let Some(chain) = unsafe { self.surface.as_hal::<wgpu::hal::api::Dx12>() }.and_then(|s| s.swap_chain()) {
+            if let Err(e) = unsafe { chain.SetMatrixTransform(&transform) } {
+                eprintln!("lucent-render: swapchain transform: {e}");
+            }
         }
     }
 
@@ -804,7 +823,7 @@ impl GlassRenderer {
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface.configure(&self.device, &self.config);
+                self.configure();
                 return false;
             }
             _ => return false,
@@ -891,6 +910,35 @@ mod tests {
         for entry in ["vs_main", "fs_down", "fs_up", "fs_gauss", "fs_composite"] {
             assert!(module.entry_points.iter().any(|e| e.name == entry), "{entry}");
         }
+    }
+
+    /// A hidden window: nothing shows on screen.
+    #[test]
+    #[ignore = "requires a Windows DX12 adapter"]
+    fn a_stretched_screens_picture_is_drawn_wide_and_narrowed_by_the_compositor() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP};
+        use windows::core::w;
+        let hwnd = unsafe { CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, w!("STATIC"), w!(""), WS_POPUP, 0, 0, 1440, 200, None, None, None, None) }.unwrap();
+        let instance = super::instance();
+        let handle = wgpu::rwh::Win32WindowHandle::new(std::num::NonZeroIsize::new(hwnd.0 as isize).unwrap());
+        let target = wgpu::SurfaceTargetUnsafe::RawHandle {
+            raw_display_handle: Some(wgpu::rwh::RawDisplayHandle::Windows(wgpu::rwh::WindowsDisplayHandle::new())),
+            raw_window_handle: wgpu::rwh::RawWindowHandle::Win32(handle),
+        };
+        let surface = unsafe { instance.create_surface_unsafe(target) }.unwrap();
+        let gpu = super::Gpu::new(&instance, &surface, None).unwrap();
+        let mut r = super::GlassRenderer::new(&gpu, surface, 1440, 200, "en").unwrap();
+        // (width given to the window, squeeze, width drawn)
+        for (w, squeeze, drawn) in [(1440, 0.75, 1920), (1080, 0.75, 1440), (1080, 1.0, 1080)] {
+            r.resize(w, 200, squeeze);
+            assert_eq!((r.config.width, r.config.height), (drawn, 200));
+            let chain = unsafe { r.surface.as_hal::<wgpu::hal::api::Dx12>() }.and_then(|s| s.swap_chain()).expect("a swapchain");
+            let mut m = Default::default();
+            unsafe { chain.GetMatrixTransform(&mut m) }.unwrap();
+            assert_eq!((m._11, m._22, m._31), (squeeze as f32, 1.0, 0.0));
+        }
+        drop(r);
+        unsafe { DestroyWindow(hwnd) }.unwrap();
     }
 
     #[test]

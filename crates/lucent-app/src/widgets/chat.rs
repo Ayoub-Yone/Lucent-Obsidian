@@ -66,6 +66,8 @@ struct Chat {
     ai: Option<String>,
     /// The request waiting for its reply (id, AI, sent at).
     pending: Option<(u64, String, Instant)>,
+    /// The last turn says a setting was changed: « Undo » shows under it.
+    changed: bool,
     next_id: u64,
     error: Option<String>,
     /// Each turn wrapped (lines, widest line) for (turn count, text width): turns are only appended or all cleared.
@@ -171,7 +173,11 @@ impl Chat {
         }
         self.pending = None;
         match v.get("text").and_then(Value::as_str) {
-            Some(t) => self.turns.push((who, t.to_string())),
+            Some(t) => {
+                self.changed = v.get("changed").is_some();
+                let note = if v.get("unchanged").is_some() { format!("\n\n{}", cx.t("chat.unchanged")) } else { String::new() };
+                self.turns.push((who, format!("{t}{note}")));
+            }
             None => self.error = Some(text(v, "error").to_string()),
         }
     }
@@ -184,7 +190,15 @@ impl Chat {
         }
         self.turns.push(("user".into(), msg));
         self.next_id += 1;
-        ui.act(Act::Chat(self.next_id, ai.clone(), self.turns.clone()));
+        self.changed = false;
+        // A model on this PC can change Lucent's settings when asked to.
+        ui.act(if ai.starts_with(PREFIX) {
+            use crate::settings::ask;
+            let (changes, sure) = ask::changes(&self.turns[self.turns.len() - 1].1, ui.cx.lang, ui.cx.settings);
+            Act::ChatLocal(self.next_id, ai.clone(), self.turns.clone(), changes, sure, ask::catalog(ui.cx.settings))
+        } else {
+            Act::Chat(self.next_id, ai.clone(), self.turns.clone())
+        });
         self.pending = Some((self.next_id, ai, Instant::now()));
         self.draft.clear();
         self.caret = Caret::default();
@@ -503,7 +517,7 @@ impl DockWidget for Chat {
         // ------------------------------------------------ conversation
         let tw = (r[2] * BUBBLE - 2.0 * PAD_X).floor();
         if self.turns.is_empty() && self.pending.is_none() {
-            let hint = if ais.is_empty() && cx.data.get("chat:ais").is_array() { cx.t("chat.none") } else { cx.t("chat.empty") };
+            let hint = if ais.is_empty() && cx.data.get("chat:ais").is_array() { cx.t("chat.none") } else if self.ai.as_deref().is_some_and(|a| a.starts_with(PREFIX)) { cx.t("chat.emptyLocal") } else { cx.t("chat.empty") };
             let d = 44.0;
             let mid = r[0] + r[2] / 2.0;
             ui.quad(Quad::new(mid - d / 2.0, y + 8.0, d, d, with_alpha(t.accent, 0.16)).radius(d / 2.0));
@@ -580,6 +594,14 @@ impl DockWidget for Chat {
                 }
             });
             y += view + 8.0;
+            if self.changed && self.pending.is_none() {
+                let label = lucent_core::i18n::bi(cx.lang, "Annuler la dernière action", "Undo last change");
+                if ui.pill_button(ui.at(r, 0.0, 0.0), y + 10.0, label, 11.5, cx.rtl).1 {
+                    ui.act(Act::UndoSettings);
+                    self.changed = false;
+                }
+                y += 28.0;
+            }
         }
         if let Some(e) = &self.error {
             y += ui.wrapped(e, 11.5, 400, r[0] + 6.0, r[2] - 12.0, y, 16.0, RED) + 8.0;
