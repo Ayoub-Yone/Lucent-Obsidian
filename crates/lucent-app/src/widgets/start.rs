@@ -312,6 +312,7 @@ struct StartMenu {
     /// A right-clicked folder (and its cell): the header becomes its Rename / Delete bar.
     folder_bar: Option<(usize, [f32; 4])>,
     power_open: bool,
+    modes: super::modes::Modes,
     /// The profiles row above the options, a right-clicked profile's Rename / Delete bar (Delete asked once more),
     /// and a profile being renamed (old name, typed text).
     profiles_open: bool,
@@ -892,6 +893,9 @@ impl StartMenu {
                     g.push(Group { name: super::folder::s(cx.lang, "Dossier", "Folder").into(), apps: Vec::new(), id });
                     self.save(ui, g);
                 }
+                // The modes between the title and « + ».
+                let from = ui.measure(title, 13.0, 600) + 14.0;
+                self.modes.pills(ui, r, from, r[2] - pb[2] - 38.0, cy);
             }
         }
         28.0
@@ -1667,10 +1671,11 @@ impl DockWidget for StartMenu {
     }
 
     fn opened(&mut self, acts: &mut Vec<Act>) {
-        *self = StartMenu { held: self.held, groups: std::mem::take(&mut self.groups), raw: self.raw.take(), order: std::mem::take(&mut self.order), order_raw: self.order_raw.take(), ..StartMenu::default() };
+        *self = StartMenu { held: self.held, groups: std::mem::take(&mut self.groups), raw: self.raw.take(), order: std::mem::take(&mut self.order), order_raw: self.order_raw.take(), modes: self.modes.reopened(), ..StartMenu::default() };
         acts.push(Act::AllApps);
         acts.push(Act::LoadNote(NOTE.into()));
         acts.push(Act::LoadNote(ORDER_NOTE.into()));
+        acts.push(Act::LoadNote(lucent_core::storage::modes::NOTE.into()));
         acts.push(Act::LoadProfiles);
     }
 
@@ -1681,6 +1686,10 @@ impl DockWidget for StartMenu {
         }
         self.sync(ui.cx);
         self.prune(ui);
+        self.modes.sync(ui);
+        if self.modes.is_open() {
+            return self.modes.page(ui, r);
+        }
         self.keys(ui);
         let cx = ui.cx;
         let mut y = r[1];
@@ -1879,6 +1888,9 @@ impl DockWidget for StartMenu {
     }
 
     fn needs(&self, open: bool) -> Vec<Need> {
+        if open && self.modes.is_open() {
+            return vec![Need::Telemetry, Need::AppIndex, Need::Audio];
+        }
         match (open, self.radio_list) {
             (false, _) => Vec::new(),
             (true, Some(0)) => vec![Need::Telemetry, Need::AppIndex, Need::Wifi],
@@ -1921,7 +1933,7 @@ mod tests {
         m.opened(&mut acts);
         assert!(m.query.is_empty() && !m.all_apps && !m.power_open && m.armed.is_none());
         assert!(m.held[0].is_some());
-        assert_eq!(acts, [Act::AllApps, Act::LoadNote(NOTE.into()), Act::LoadNote(ORDER_NOTE.into()), Act::LoadProfiles]);
+        assert_eq!(acts, [Act::AllApps, Act::LoadNote(NOTE.into()), Act::LoadNote(ORDER_NOTE.into()), Act::LoadNote(lucent_core::storage::modes::NOTE.into()), Act::LoadProfiles]);
     }
 
     #[test]

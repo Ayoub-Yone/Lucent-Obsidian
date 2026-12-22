@@ -4147,6 +4147,65 @@ mod tests {
         }
     }
 
+    /// The Start menu open with these modes in its note.
+    fn start_with_modes(lang: Lang, note: &str) -> Dock {
+        let mut d = dock(lang);
+        d.set_window(1920.0, 1080.0);
+        d.toggle_start();
+        d.widgets.data.apply("note:start-modes", note.into());
+        for _ in 0..10 {
+            d.frame(0.05, &mut Fixed, 1.0);
+        }
+        d
+    }
+
+    /// Clicks the text `label` of the open menu; the acts of the frame that answers.
+    fn click_text(d: &mut Dock, label: &str) -> Vec<Act> {
+        let f = d.frame(0.05, &mut Fixed, 1.0);
+        let t = f.texts.iter().rev().find(|t| t.text == label).unwrap_or_else(|| panic!("no « {label} » in {:?}", f.texts.iter().map(|t| &t.text).collect::<Vec<_>>()));
+        let p = (t.x + 3.0, t.y + 3.0);
+        d.pointer_move(p);
+        d.pointer_down(Button::Left, p, None);
+        let mut acts = d.frame(0.05, &mut Fixed, 1.0).acts;
+        d.pointer_up(Button::Left, p, &mut Fixed, 1.0);
+        acts.extend(d.frame(0.05, &mut Fixed, 1.0).acts);
+        acts
+    }
+
+    #[test]
+    fn a_mode_in_the_start_menu_runs_in_one_click() {
+        for lang in [Lang::Fr, Lang::Ar] {
+            let mut d = start_with_modes(lang, r#"[{"id":4,"name":"Jeu"},{"id":7,"name":"Travail"}]"#);
+            assert!(click_text(&mut d, "Travail").contains(&Act::RunMode(7)));
+        }
+    }
+
+    #[test]
+    fn a_new_mode_is_named_set_and_saved_as_it_is_typed() {
+        use lucent_core::storage::modes::{NOTE, parse};
+        let mut d = start_with_modes(Lang::En, "");
+        let saved = |acts: &[Act]| acts.iter().rev().find_map(|a| match a { Act::NoteSave(id, t) if id == NOTE => Some(parse(t)), _ => None });
+        click_text(&mut d, "Modes");
+        assert_eq!(saved(&click_text(&mut d, "New mode")).expect("saved")[0].name, "Mode 1");
+        // Its name is selected: typing replaces it.
+        d.key_input(KeyIn::Text("Work".into()));
+        let acts = d.frame(0.05, &mut Fixed, 1.0).acts;
+        assert_eq!(saved(&acts).expect("saved")[0].name, "Work");
+        // The first save comes back after more was typed: nothing typed is lost.
+        d.widgets.data.apply("note:start-modes", lucent_core::storage::modes::to_json(&[lucent_core::storage::modes::Mode { id: 1, name: "Mode 1".into(), ..Default::default() }]).into());
+        click_text(&mut d, "Music");
+        let m = saved(&click_text(&mut d, "Play the music")).expect("saved").remove(0);
+        assert_eq!((m.name.as_str(), m.play, m.volume, m.output), ("Work", Some(true), None, None), "the rest is left alone");
+        // Esc: out of the name, to the list, to the menu.
+        for _ in 0..3 {
+            assert!(d.widgets.menu_open());
+            d.key_input(KeyIn::Escape);
+            d.frame(0.05, &mut Fixed, 1.0);
+        }
+        let f = d.frame(0.05, &mut Fixed, 1.0);
+        assert!(f.texts.iter().any(|t| t.text == "Work") && !f.texts.iter().any(|t| t.text == "New mode"), "back on the menu, with its pill");
+    }
+
     #[test]
     fn shift_right_click_opens_the_shells_menu_in_the_bars_style() {
         let mut d = dock(Lang::En);

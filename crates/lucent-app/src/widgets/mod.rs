@@ -31,6 +31,7 @@ mod dev;
 pub mod devices;
 mod folder;
 mod kept;
+mod modes;
 pub(crate) mod media;
 pub use media::{frame_file, frame_ratio, frame_with_ratio, FRAME_MAX_RATIO};
 mod notifications;

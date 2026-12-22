@@ -27,9 +27,9 @@ const MIN_RATIO: f32 = 0.5;
 const MAX_APPS: usize = 24;
 
 #[derive(Clone, Debug, PartialEq)]
-struct App {
-    name: String,
-    path: String,
+pub(super) struct App {
+    pub name: String,
+    pub path: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -120,19 +120,6 @@ impl Folder {
         self.save(ui, c);
     }
 
-    /// Installed apps for the add list: the search results for the query, else every indexed app (A–Z).
-    fn candidates(&self, cx: &Cx) -> Vec<App> {
-        let hit = |h: &Value| App { name: text(h, "name").into(), path: text(h, "path").into() };
-        if self.query.trim().is_empty() {
-            return cx.data.get("apps:all").as_array().map_or(&[][..], Vec::as_slice).iter().map(hit).filter(|a| !a.path.is_empty()).collect();
-        }
-        let r = cx.data.get("search");
-        if text(r, "query") != self.query {
-            return Vec::new();
-        }
-        r.get("hits").and_then(Value::as_array).map_or(&[][..], Vec::as_slice).iter().map(hit).filter(|a| !a.path.is_empty()).collect()
-    }
-
     fn keys(&mut self, ui: &mut Ui) {
         for k in ui.keys() {
             let mut q = self.query.clone();
@@ -194,43 +181,65 @@ impl Folder {
         let cx = ui.cx;
         self.keys(ui);
         ui.text_field([r[0], y, r[2], 32.0], &self.query, s(cx.lang, "Rechercher une app", "Search apps"), Some(&mut self.caret), 12.5);
-        let y = y + 40.0;
-        let apps = self.candidates(cx);
-        if apps.is_empty() {
-            ui.label(cx.t("common.loading"), 12.0, 400, r[0], r[2], y + 30.0, Align::Center, cx.theme.muted);
-            return 40.0 + 60.0;
-        }
-        let content = apps.len() as f32 * ROW;
-        let h = content.min(LIST_H);
-        let picked = ui.scroll(7, [r[0], y, r[2], h], content, |ui, off| {
-            let mut picked = None;
-            for (i, app) in apps.iter().enumerate() {
-                let ry = y + i as f32 * ROW - off;
-                if ry + ROW < y || ry > y + h {
-                    continue;
-                }
-                let b = [r[0], ry, r[2] - 6.0, ROW];
-                if ui.hovered(b) {
-                    ui.quad(Quad::new(b[0], b[1], b[2], b[3], cx.theme.card_hover).radius(8.0));
-                }
-                let inside = self.config.apps.iter().any(|a| a.path.eq_ignore_ascii_case(&app.path));
-                ui.app_icon(&app.path, [ui.at(b, 8.0, 22.0), ry + 6.0, 22.0, 22.0]);
-                let tx = if ui.rtl() { b[0] + 30.0 } else { b[0] + 38.0 };
-                ui.label(&app.name, 12.0, 500, tx, b[2] - 70.0, ry + ROW / 2.0, Align::Start, cx.theme.text);
-                let mark = if inside { glyph::CHECK } else { glyph::ADD };
-                let mx = ui.at(b, b[2] - 26.0, 20.0);
-                ui.glyph(mark, 12.0, mx + 10.0, ry + ROW / 2.0, if inside { cx.theme.accent } else { cx.theme.muted });
-                if ui.clicked(b) {
-                    picked = Some(app.clone());
-                }
-            }
-            picked
-        });
+        let (h, picked) = pick_list(ui, r, y + 40.0, LIST_H, &self.query, |p| self.config.apps.iter().any(|a| a.path.eq_ignore_ascii_case(p)));
         if let Some(app) = picked {
             self.toggle_app(ui, app);
         }
         40.0 + h
     }
+}
+
+/// Installed apps for an add list: the search results for the query, else every indexed app (A–Z).
+fn candidates(cx: &Cx, query: &str) -> Vec<App> {
+    let hit = |h: &Value| App { name: text(h, "name").into(), path: text(h, "path").into() };
+    if query.trim().is_empty() {
+        return cx.data.get("apps:all").as_array().map_or(&[][..], Vec::as_slice).iter().map(hit).filter(|a| !a.path.is_empty()).collect();
+    }
+    let r = cx.data.get("search");
+    if text(r, "query") != query {
+        return Vec::new();
+    }
+    r.get("hits").and_then(Value::as_array).map_or(&[][..], Vec::as_slice).iter().map(hit).filter(|a| !a.path.is_empty()).collect()
+}
+
+/// The installed apps matching `query`, those already `chosen` (by path) checked, at most `max_h` tall. Its height, and
+/// the app clicked.
+pub(super) fn pick_list(ui: &mut Ui, r: [f32; 4], y: f32, max_h: f32, query: &str, chosen: impl Fn(&str) -> bool) -> (f32, Option<App>) {
+    let cx = ui.cx;
+    let apps = candidates(cx, query);
+    if apps.is_empty() {
+        let none = !query.trim().is_empty() && text(cx.data.get("search"), "query") == query;
+        ui.label(cx.t(if none { "search.noResults" } else { "common.loading" }), 12.0, 400, r[0], r[2], y + 30.0, Align::Center, cx.theme.muted);
+        return (60.0, None);
+    }
+    let content = apps.len() as f32 * ROW;
+    let h = content.min(max_h);
+    let picked = ui.scroll(7, [r[0], y, r[2], h], content, |ui, off| {
+        let mut picked = None;
+        for (i, app) in apps.iter().enumerate() {
+            let ry = y + i as f32 * ROW - off;
+            if ry + ROW < y || ry > y + h {
+                continue;
+            }
+            let b = [r[0], ry, r[2] - 6.0, ROW];
+            if ui.hovered(b) {
+                ui.quad(Quad::new(b[0], b[1], b[2], b[3], cx.theme.card_hover).radius(8.0));
+            }
+            let inside = chosen(&app.path);
+            ui.app_icon(&app.path, [ui.at(b, 8.0, 22.0), ry + 6.0, 22.0, 22.0]);
+            let tx = if ui.rtl() { b[0] + 30.0 } else { b[0] + 38.0 };
+            ui.label(&app.name, 12.0, 500, tx, b[2] - 70.0, ry + ROW / 2.0, Align::Start, cx.theme.text);
+            let mark = if inside { glyph::CHECK } else { glyph::ADD };
+            let mx = ui.at(b, b[2] - 26.0, 20.0);
+            ui.glyph(mark, 12.0, mx + 10.0, ry + ROW / 2.0, if inside { cx.theme.accent } else { cx.theme.muted });
+            // A row half scrolled out reaches under the search field: a click there is the field's.
+            if ui.clicked(b) && super::ui::inside([r[0], y, r[2], h], ui.input.cursor) {
+                picked = Some(app.clone());
+            }
+        }
+        picked
+    });
+    (h, picked)
 }
 
 impl DockWidget for Folder {

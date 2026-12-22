@@ -5,7 +5,7 @@
 
 use chrono::{DateTime, Local, TimeZone};
 use lucent_core::automations::{self as core, Burns, Fired, Revenue};
-use lucent_core::i18n::{Lang, ui, ui_dyn, ui_fill};
+use lucent_core::i18n::{Lang, bi, ui, ui_dyn, ui_fill};
 use lucent_core::storage::db::Db;
 use lucent_core::storage::settings::Settings;
 use serde_json::Value;
@@ -317,6 +317,11 @@ pub fn from_event(topic: &str, v: &Value, usb: &Value, lang: Lang) -> Option<Toa
             let action = ui_dyn(lang, &format!("act.{what}")).unwrap_or(what);
             Some(Toast::new(format!("act-{what}"), "warning", ui_fill(lang, "sysmenu.failed", &[("action", action)]), Some(text(v, "error").to_string())))
         }
+        "mode:done" => {
+            let title = bi(lang, "Mode {name} lancé", "{name} mode is on").replace("{name}", text(v, "name"));
+            let errors: Vec<&str> = v.get("errors").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+            Some(Toast::new("mode", if errors.is_empty() { "success" } else { "warning" }, title, Some(errors.join(" · "))))
+        }
         "usb:ejected" => {
             let id = text(v, "id");
             let drive = usb.as_array().into_iter().flatten().find(|d| text(d, "id") == id).map(|d| {
@@ -519,6 +524,10 @@ mod tests {
         assert_eq!((ok.kind.as_deref(), ok.subtitle.as_deref()), (Some("success"), Some("KEY (E:)")));
         let busy = from_event("usb:ejected", &json!({ "id": "USB\\1", "error": "Device is currently in use" }), &usb, Lang::En).unwrap();
         assert_eq!(busy.kind.as_deref(), Some("warning"));
+        let mode = from_event("mode:done", &json!({ "name": "Jeu", "errors": [] }), &Value::Null, Lang::Fr).unwrap();
+        assert_eq!((mode.title.as_str(), mode.kind.as_deref(), mode.subtitle), ("Mode Jeu lancé", Some("success"), None));
+        let mode = from_event("mode:done", &json!({ "name": "Jeu", "errors": ["a", "b"] }), &Value::Null, Lang::En).unwrap();
+        assert_eq!((mode.kind.as_deref(), mode.subtitle.as_deref()), (Some("warning"), Some("a · b")));
         let failed = from_event("act:failed", &json!({ "what": "volume", "error": "no device" }), &Value::Null, Lang::En).unwrap();
         assert_eq!(failed.title, "volume failed");
     }
