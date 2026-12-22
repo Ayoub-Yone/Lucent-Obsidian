@@ -1,7 +1,7 @@
 //! AI usage-limit trackers: Claude, ChatGPT, Gemini, Antigravity, Grok, DeepSeek, GLM (AiUsageWidgets.tsx). Tiles show slim bars
 //! (green, amber / red near the limit) with reset times and an alert ring past the Settings › Automations thresholds;
 //! a click opens the telemetry flyout: every tier, this window's burn chart with its projection to 100 %, the plan
-//! and a Refresh that re-reads the provider at once.
+//! and a Refresh that re-reads the provider at once. `ai-usage` puts Claude and ChatGPT in one tile, a row each.
 //
 // shortcut: the burn chart's history lives in memory (the WebView kept it in localStorage), so after a restart the
 // chart starts as a straight line from the window's start; persist the samples in `kv` if that matters.
@@ -27,6 +27,9 @@ pub fn provider(id: &str) -> Option<(&'static str, &'static str)> {
 }
 
 pub fn make(id: &str) -> Option<Box<dyn DockWidget>> {
+    if id == "ai-usage" {
+        return Some(Box::new(AiUsageAll { services: [provider("claude")?, provider("chatgpt")?] }));
+    }
     let (id, name) = provider(id)?;
     Some(Box::new(AiUsage { id, name, history: Vec::new() }))
 }
@@ -89,6 +92,16 @@ fn projection(t: &Tier, now: i64) -> Option<burn::Projection> {
 /// The tier the chart follows: the longest window, the first of equals (Weekly before Opus, like the stable JS sort).
 fn chart_tier<'t, 'a>(tiers: &'t [Tier<'a>]) -> Option<&'t Tier<'a>> {
     tiers.iter().filter(|t| !t.missing && t.window_secs.is_some() && t.resets.is_some()).min_by(|a, b| b.window_secs.partial_cmp(&a.window_secs).unwrap_or(std::cmp::Ordering::Equal))
+}
+
+/// The tier closest to its limit, the first of equals; None when no tier has a figure.
+fn most_used<'t, 'a>(tiers: &'t [Tier<'a>]) -> Option<&'t Tier<'a>> {
+    tiers.iter().filter(|t| !t.missing).reduce(|top, t| if t.percent > top.percent { t } else { top })
+}
+
+/// The bar colour of a service far from its limits.
+fn usage_accent(cx: &Cx, id: &str) -> Rgba {
+    if id == "chatgpt" { cx.theme.accent } else { GREEN }
 }
 
 /// Known tiers are localized by key; others keep the backend's English label.
@@ -175,14 +188,10 @@ fn dashed(ui: &mut Ui, a: (f32, f32), b: (f32, f32), w: f32, on: f32, off: f32, 
 }
 
 impl AiUsage {
-    fn usage_accent(&self, cx: &Cx) -> Rgba {
-        if self.id == "chatgpt" { cx.theme.accent } else { GREEN }
-    }
-
     /// `BurnChart` in `[x, y, w, 104]`; returns its height with the caption.
     fn burn_chart(&self, ui: &mut Ui, x: f32, y: f32, w: f32, t: &Tier, now: i64) -> f32 {
         let cx = ui.cx;
-        let accent = self.usage_accent(cx);
+        let accent = usage_accent(cx, self.id);
         let Some(p) = projection(t, now) else { return 0.0 };
         let h = 104.0;
         // Time runs left to right in every language.
@@ -238,6 +247,49 @@ fn heading(ui: &mut Ui, r: [f32; 4], y: f32, label: &str) {
     let faint = ui.cx.theme.faint;
     let up = label.to_uppercase();
     ui.label(&up, 10.5, 600, r[0], r[2], y + 6.0, Align::Start, faint);
+}
+
+/// The plan's pill at offset `x` of a flyout header row centred on `cy`, clear of the button at the row's end.
+fn plan_pill(ui: &mut Ui, r: [f32; 4], x: f32, cy: f32, plan: &str) {
+    if plan.is_empty() {
+        return;
+    }
+    let (fill, text_c) = (ui.cx.theme.card_hover, ui.cx.theme.text);
+    let pw = (ui.measure(plan, 11.0, 600) + 16.0).min(r[2] - x - 36.0);
+    let px = ui.at(r, x, pw);
+    ui.quad(Quad::new(px, cy - 10.0, pw, 20.0, fill).radius(10.0));
+    ui.label(plan, 11.0, 600, px, pw, cy, Align::Center, text_c);
+}
+
+/// Every tier of `d` from `y` down: label, note, percentage and bar; returns the y after the last one's 10 px gap.
+fn tier_list(ui: &mut Ui, r: [f32; 4], mut y: f32, d: &Value, all: &[Tier], now: i64, base: Rgba) -> f32 {
+    let cx = ui.cx;
+    let (text_c, muted) = (cx.theme.text, cx.theme.muted);
+    let cur = d.get("currency").and_then(Value::as_str).unwrap_or("USD");
+    for t in all {
+        let p = projection(t, now);
+        let note = if let (true, Some(b)) = (t.key == "credits", num(d, "balance")) {
+            cx.tf("ai.left", &[("amount", &format::money(cx.lang, b, cur, false))])
+        } else if let Some(o) = p.as_ref().and_then(|p| p.out_at) {
+            cx.tf("ai.outBy", &[("when", &when(cx, o))])
+        } else if t.resets.is_some() {
+            cx.tf("ai.resets", &[("when", &reset_label(cx, t, now, true))])
+        } else {
+            String::new()
+        };
+        let rcy = y + 8.0;
+        let label = tier_label(cx, t);
+        let lw = ui.measure(label, 12.5, 600) + 2.0;
+        ui.label(label, 12.5, 600, ui.at(r, 0.0, lw), lw, rcy, Align::Start, text_c);
+        let pct = percentage(cx, t);
+        ui.label_ltr(&pct, 12.5, 700, ui.at(r, r[2] - 38.0, 38.0), 38.0, rcy, if cx.rtl { Align::Start } else { Align::End }, text_c);
+        let room = r[2] - lw - 38.0 - 16.0;
+        let c = if p.as_ref().is_some_and(|p| p.out_at.is_some()) { AMBER } else { muted };
+        ui.label(&note, 11.5, 400, ui.at(r, lw + 8.0, room), room, rcy, Align::End, c);
+        ui.progress([r[0], y + 18.0, r[2], 6.0], (t.percent / 100.0) as f32, usage_color(t.percent, base));
+        y += 18.0 + 6.0 + 10.0;
+    }
+    y
 }
 
 impl DockWidget for AiUsage {
@@ -301,7 +353,7 @@ impl DockWidget for AiUsage {
         }
         for t in shown {
             let b = (t.key == "credits").then_some(balance.as_deref()).flatten();
-            tier_row(ui, r, x, w, ry, t, now, long, b, self.usage_accent(cx));
+            tier_row(ui, r, x, w, ry, t, now, long, b, usage_accent(cx, self.id));
             ry += pitch;
         }
     }
@@ -325,7 +377,7 @@ impl DockWidget for AiUsage {
         let Some(d) = v.data else { return 0.0 };
         let now = cx.now.timestamp_millis();
         let all = tiers(d);
-        let (text_c, muted, faint) = (cx.theme.text, cx.theme.muted, cx.theme.faint);
+        let (text_c, faint) = (cx.theme.text, cx.theme.faint);
         let mut y = r[1];
         // Header: brand, name, plan, close.
         let hcy = y + 14.0;
@@ -333,12 +385,7 @@ impl DockWidget for AiUsage {
         let nw = ui.measure(self.name, 14.0, 700) + 2.0;
         ui.label(self.name, 14.0, 700, ui.at(r, 34.0, nw), nw, hcy, Align::Start, text_c);
         let plan = text(d, "plan");
-        if !plan.is_empty() {
-            let pw = (ui.measure(plan, 11.0, 600) + 16.0).min(r[2] - 34.0 - nw - 8.0 - 36.0);
-            let pr = [ui.at(r, 34.0 + nw + 8.0, pw), hcy - 10.0, pw, 20.0];
-            ui.quad(Quad::new(pr[0], pr[1], pw, 20.0, cx.theme.card_hover).radius(10.0));
-            ui.label(plan, 11.0, 600, pr[0], pw, hcy, Align::Center, text_c);
-        }
+        plan_pill(ui, r, 34.0 + nw + 8.0, hcy, plan);
         if ui.icon_button([ui.at(r, r[2] - 28.0, 28.0), y, 28.0, 28.0], glyph::CLOSE, 13.0, text_c, None) {
             ui.close_flyout = true;
         }
@@ -346,31 +393,7 @@ impl DockWidget for AiUsage {
 
         heading(ui, r, y, cx.t("ai.section.usage"));
         y += 12.0 + 8.0;
-        let cur = d.get("currency").and_then(Value::as_str).unwrap_or("USD");
-        for t in &all {
-            let p = projection(t, now);
-            let note = if let (true, Some(b)) = (t.key == "credits", num(d, "balance")) {
-                cx.tf("ai.left", &[("amount", &format::money(cx.lang, b, cur, false))])
-            } else if let Some(o) = p.as_ref().and_then(|p| p.out_at) {
-                cx.tf("ai.outBy", &[("when", &when(cx, o))])
-            } else if t.resets.is_some() {
-                cx.tf("ai.resets", &[("when", &reset_label(cx, t, now, true))])
-            } else {
-                String::new()
-            };
-            let rcy = y + 8.0;
-            let label = tier_label(cx, t);
-            let lw = ui.measure(label, 12.5, 600) + 2.0;
-            ui.label(label, 12.5, 600, ui.at(r, 0.0, lw), lw, rcy, Align::Start, text_c);
-            let pct = percentage(cx, t);
-            ui.label_ltr(&pct, 12.5, 700, ui.at(r, r[2] - 38.0, 38.0), 38.0, rcy, if cx.rtl { Align::Start } else { Align::End }, text_c);
-            let room = r[2] - lw - 38.0 - 16.0;
-            let c = if p.as_ref().is_some_and(|p| p.out_at.is_some()) { AMBER } else { muted };
-            ui.label(&note, 11.5, 400, ui.at(r, lw + 8.0, room), room, rcy, Align::End, c);
-            ui.progress([r[0], y + 18.0, r[2], 6.0], (t.percent / 100.0) as f32, usage_color(t.percent, self.usage_accent(cx)));
-            y += 18.0 + 6.0 + 10.0;
-        }
-        y += 2.0;
+        y = tier_list(ui, r, y, d, &all, now, usage_accent(cx, self.id)) + 2.0;
 
         if let Some(t) = chart_tier(&all) {
             if projection(t, now).is_some() {
@@ -405,6 +428,164 @@ impl DockWidget for AiUsage {
     }
 }
 
+/// Claude and ChatGPT in one tile: a row each, on the limit closest to running out.
+struct AiUsageAll {
+    /// (id, name), top row first.
+    services: [(&'static str, &'static str); 2],
+}
+
+/// One service's row of the combined tile, centred on `cy`.
+fn service_row(ui: &mut Ui, r: [f32; 4], span: Span, cy: f32, (id, name): (&'static str, &'static str), now: i64) {
+    let cx = ui.cx;
+    let small = cx.size.small;
+    let (muted, faint, text_c) = (cx.theme.muted, cx.theme.faint, cx.theme.text);
+    let one = span == Span::One;
+    // A side bar's tile has just the room for the mark and « 100% ».
+    let (pad, gap) = if one && r[2] < 70.0 { (4.0, 4.0) } else { (10.0, 8.0) };
+    let s = crate::widgets::ls(14.0);
+    brand::brand(ui, id, ui.at(r, pad, s), cy - s / 2.0, s);
+    let x = pad + s + gap;
+    let w = r[2] - x - pad;
+    let pw = w.min(34.0);
+    let (px, pct_align) = (ui.at(r, x + w - pw, pw), if cx.rtl { Align::Start } else { Align::End });
+
+    let v = provider::view(cx, id);
+    let Some(d) = v.data else {
+        if one {
+            ui.label_ltr("–", small, 700, px, pw, cy, pct_align, muted);
+            return;
+        }
+        let failed = v.status == "error";
+        let line = cx.t(match v.status {
+            "loading" | "refreshing" => "common.loading",
+            "error" => "ai.cantUpdate",
+            _ => "common.setup",
+        });
+        let lw = if failed { w - 16.0 } else { w };
+        ui.label(line, small, 400, ui.at(r, x, lw), lw, cy, Align::Start, muted);
+        if failed {
+            ui.glyph(glyph::WARNING, 9.0, ui.at(r, x + w - 10.0, 10.0) + 5.0, cy, AMBER);
+        }
+        return;
+    };
+
+    let all = tiers(d);
+    let top = most_used(&all);
+    let used = top.map_or(0.0, |t| t.percent);
+    let shown = top.or(all.first());
+    let pct = shown.map_or_else(|| "--".into(), |t| percentage(cx, t));
+    // « 100% » is wider than its column on a large side bar (and « 100 % » in French): smaller beats cut off.
+    let tw = ui.measure(&pct, small, 700);
+    let size = if tw > pw { small * pw / tw * 0.97 } else { small };
+    ui.label_ltr(&pct, size, 700, px, pw, cy, pct_align, text_c);
+
+    let mut end = x + w - pw - 6.0;
+    let mut start = x;
+    if !one {
+        ui.label(shown.map_or(name, |t| tier_label(cx, t)), small, 400, ui.at(r, x, 44.0), 44.0, cy, Align::Start, muted);
+        start += 50.0;
+        let alert = used >= 90.0;
+        if span == Span::Three {
+            let reset = shown.map(|t| reset_label(cx, t, now, true)).unwrap_or_default();
+            let rw = if reset.is_empty() { 0.0 } else { ui.measure(&reset, small, 400) + 2.0 };
+            if rw > 0.0 && end - rw - 6.0 - if alert { 14.0 } else { 0.0 } - start >= 14.0 {
+                end -= rw;
+                ui.label_ltr(&reset, small, 400, ui.at(r, end, rw), rw, cy, Align::Start, faint);
+                end -= 6.0;
+            }
+        }
+        if alert {
+            end -= 10.0;
+            ui.glyph(glyph::WARNING, 9.0, ui.at(r, end, 10.0) + 5.0, cy, RED);
+            end -= 4.0;
+        }
+    }
+    // Beside a label a stub of a bar still reads (an extra small bar's alert row leaves 10 px).
+    let bw = end - start;
+    if bw >= if one { 14.0 } else { 4.0 } {
+        ui.progress([ui.at(r, start, bw), cy - 2.0, bw, 4.0], (used / 100.0) as f32, usage_color(used, usage_accent(cx, id)));
+    }
+}
+
+impl DockWidget for AiUsageAll {
+    fn tile(&mut self, ui: &mut Ui, r: [f32; 4], span: Span) {
+        if ui.card(r, true) {
+            ui.toggle_flyout = true;
+        }
+        let now = ui.cx.now.timestamp_millis();
+        let (cy, half) = (r[1] + r[3] / 2.0, crate::widgets::ls(8.5));
+        for (service, cy) in self.services.into_iter().zip([cy - half, cy + half]) {
+            service_row(ui, r, span, cy, service, now);
+        }
+    }
+
+    fn tick(&self, cx: &Cx, _open: bool) -> Option<f32> {
+        // Reset countdowns move by the minute.
+        Some(super::clock::to_next_minute(cx))
+    }
+
+    fn needs(&self, _open: bool) -> Vec<Need> {
+        vec![Need::Providers]
+    }
+
+    fn flyout_width(&self, _cx: &Cx) -> Option<f32> {
+        Some(340.0)
+    }
+
+    fn flyout(&mut self, ui: &mut Ui, r: [f32; 4]) -> f32 {
+        let cx = ui.cx;
+        let now = cx.now.timestamp_millis();
+        let (text_c, muted, faint) = (cx.theme.text, cx.theme.muted, cx.theme.faint);
+        let mut y = r[1];
+        let tw = r[2] - 36.0;
+        ui.label(cx.t("widget.ai-usage.name"), 14.0, 700, ui.at(r, 0.0, tw), tw, y + 14.0, Align::Start, text_c);
+        if ui.icon_button([ui.at(r, r[2] - 28.0, 28.0), y, 28.0, 28.0], glyph::CLOSE, 13.0, text_c, None) {
+            ui.close_flyout = true;
+        }
+        y += 28.0;
+        let mut gap = 12.0;
+        for (id, name) in self.services {
+            y += gap;
+            gap = 16.0;
+            let v = provider::view(cx, id);
+            let hcy = y + 14.0;
+            brand::brand(ui, id, ui.at(r, 0.0, 20.0), hcy - 10.0, 20.0);
+            let nw = ui.measure(name, 13.0, 600) + 2.0;
+            ui.label(name, 13.0, 600, ui.at(r, 28.0, nw), nw, hcy, Align::Start, text_c);
+            // Before the plan: a button is read out by the text drawn last, here the service's name.
+            let br = [ui.at(r, r[2] - 28.0, 28.0), y, 28.0, 28.0];
+            if v.status == "refreshing" {
+                ui.glyph(glyph::REFRESH, 12.0, br[0] + 14.0, hcy, faint);
+            } else if ui.icon_button(br, glyph::REFRESH, 12.0, text_c, None) {
+                ui.act(Act::Refresh(id.to_string()));
+            }
+            y += 28.0 + 8.0;
+            if let Some(d) = v.data {
+                plan_pill(ui, r, 28.0 + nw + 8.0, hcy, text(d, "plan"));
+                // The section ends at its last bar, without the gap to a next tier.
+                y = (tier_list(ui, r, y, d, &tiers(d), now, usage_accent(cx, id)) - 10.0).max(y);
+                continue;
+            }
+            if v.status == "unconfigured" {
+                let line = cx.t("common.setup");
+                let lw = (ui.measure(line, 12.0, 400) + 2.0).min(r[2]);
+                let lr = [ui.at(r, 0.0, lw), y, lw, 18.0];
+                let c = if ui.hovered(lr) { text_c } else { muted };
+                ui.label(line, 12.0, 400, lr[0], lw, y + 9.0, Align::Start, c);
+                if ui.clicked(lr) {
+                    ui.act(Act::Setup(id.to_string()));
+                    ui.close_flyout = true;
+                }
+            } else {
+                let line = if v.status == "error" { v.error.unwrap_or(cx.t("ai.cantUpdate")) } else { cx.t("common.loading") };
+                ui.label(line, 12.0, 400, r[0], r[2], y + 9.0, Align::Start, muted);
+            }
+            y += 18.0;
+        }
+        y - r[1]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -430,6 +611,19 @@ mod tests {
         assert_eq!(projection(&tier(10.0, now + 4 * H, 5.0), now).unwrap().out_at, None);
         // Outside the window: nothing to project.
         assert_eq!(projection(&t, 15 * H), None);
+    }
+
+    #[test]
+    fn a_combined_row_shows_the_most_used_tier() {
+        let named = |label, percent| Tier { label, ..tier(percent, 5 * H, 5.0) };
+        let top = |ts: &[Tier<'static>]| most_used(ts).map(|t| t.label);
+        assert_eq!(top(&[named("Weekly", 78.0), named("Fable", 55.0)]), Some("Weekly"));
+        assert_eq!(top(&[named("Weekly", 40.0), named("Fable", 55.0)]), Some("Fable"));
+        assert_eq!(top(&[named("Weekly", 60.0), named("Fable", 60.0)]), Some("Weekly"), "the first of equals");
+        let missing = |label| Tier { missing: true, ..named(label, 99.0) };
+        assert_eq!(top(&[missing("Weekly"), named("Fable", 0.0)]), Some("Fable"));
+        assert_eq!(top(&[missing("Weekly"), missing("Fable")]), None);
+        assert_eq!(top(&[]), None);
     }
 
     #[test]

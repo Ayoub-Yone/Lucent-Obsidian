@@ -202,7 +202,7 @@ pub fn note_with_ratio(data: &Data, id: &str, ratio: f32) -> String {
 
 /// Every widget id of the registry, with its default span (`apps` is the dock's own app strip).
 pub const KNOWN: &[(&str, &str)] = &[
-    ("apps", "auto"), ("ai-chat", "2x1"), ("claude", "2x1"), ("chatgpt", "2x1"), ("gemini", "2x1"), ("antigravity", "2x1"), ("grok", "2x1"), ("deepseek", "2x1"), ("glm", "2x1"),
+    ("apps", "auto"), ("ai-chat", "2x1"), ("ai-usage", "2x1"), ("claude", "2x1"), ("chatgpt", "2x1"), ("gemini", "2x1"), ("antigravity", "2x1"), ("grok", "2x1"), ("deepseek", "2x1"), ("glm", "2x1"),
     ("media-frame", "auto"), ("media", "2x1"), ("screen-time", "2x1"), ("calendar", "2x1"), ("pomodoro", "2x1"), ("todos", "2x1"),
     ("day-timeline", "3x1"), ("clipboard", "2x1"), ("notes", "1x1"), ("stripe", "3x1"), ("polar", "2x1"), ("dodo", "2x1"),
     ("datafast", "2x1"), ("gmail", "2x1"), ("x", "1x1"), ("youtube", "1x1"), ("instagram", "1x1"), ("tiktok", "1x1"),
@@ -953,7 +953,7 @@ mod tests {
         let missing: Vec<&str> = KNOWN.iter().map(|&(id, _)| id).filter(|&id| id != "apps" && make(id).is_none()).collect();
         let allowed: Vec<&str> = if lucent_core::win32::power::has_battery() { Vec::new() } else { vec!["battery"] };
         assert_eq!(missing, allowed, "no native widget for {missing:?}");
-        assert_eq!(KNOWN.len(), 65, "the WebView registry has 55 widgets, plus the native folder, device batteries, Gaming Hub, Games, Notifications, Lucent links, Wi-Fi, Desktop, Antigravity and AI Chat widgets");
+        assert_eq!(KNOWN.len(), 66, "the WebView registry has 55 widgets, plus the native folder, device batteries, Gaming Hub, Games, Notifications, Lucent links, Wi-Fi, Desktop, Antigravity, AI Chat and AI Usage widgets");
     }
 
     #[test]
