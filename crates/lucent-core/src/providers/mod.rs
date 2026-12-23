@@ -8,5 +8,6 @@ pub mod local_ai;
 pub mod lyrics;
 pub mod prayer_times;
 pub mod rates;
+pub mod site_icon;
 pub mod spotifast;
 pub mod sun;

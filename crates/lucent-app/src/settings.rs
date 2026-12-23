@@ -1374,6 +1374,17 @@ fn build() -> Table {
     b.row(K("settings.barOutline"), None, toggle!(bar_outline));
     b.row(K("sysmenu.captureVisible"), Some("sysmenu.captureVisibleHint"), toggle!(capture_visible));
     b.row(K("settings.screenshotDock"), Some("settings.screenshotDockHint"), toggle!(screenshot_dock)).show = |s| !s.capture_visible;
+    b.sec(K("settings.startTiles"), Some("settings.startTilesDesc"));
+    macro_rules! tile {
+        ($label:literal, $slot:literal) => {
+            b.row(K($label), None, seg(&lucent_core::storage::settings::START_TILE_CHOICES, |s| s.start_tile($slot), |s, v| s.set_start_tile($slot, v), |l, v| ui_dyn(l, if v.is_empty() { "sysmenu.emptyTile" } else { crate::widgets::start_tile(v).1 }).unwrap_or(v).to_string()))
+        };
+    }
+    tile!("settings.startTile1", 0);
+    tile!("settings.startTile2", 1);
+    tile!("settings.startTile3", 2);
+    b.row(K("sysmenu.windowsSettings"), None, toggle!(start_show_windows_settings));
+    b.row(K("sysmenu.discord"), None, toggle!(start_show_discord));
     b.sec(Native(Text::StartButton), None);
     b.row(Label::None, None, Ctl::Actions(&[(K("startbtn.change"), Cmd::StartImage), (K("startbtn.windows"), Cmd::UseWindowsLogo), (K("startbtn.reset"), Cmd::ResetStartImage)]));
     b.row(K("frame.fit"), None, seg(&["cover", "contain"], |s| s.start_button_fit.clone(), |s, v| s.start_button_fit = v.into(), |l, v| dk(l, &format!("frame.{v}"), v)));

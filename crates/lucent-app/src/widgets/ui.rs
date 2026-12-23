@@ -756,7 +756,7 @@ impl<'a> Ui<'a> {
         self.lens_switch([x, cy - crate::widgets::ls(13.0), 46.0, 26.0], on, Some(id))
     }
 
-    /// The Start menu's switch, 36 x 20.
+    /// The Modes card's switch, 36 x 20.
     pub fn glass_toggle(&mut self, x: f32, cy: f32, on: bool) -> bool {
         self.lens_switch([x, cy - crate::widgets::ls(10.0), 36.0, 20.0], on, None)
     }

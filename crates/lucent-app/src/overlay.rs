@@ -414,18 +414,29 @@ pub fn pick_program(owner: isize, title: &str) -> Result<Option<std::path::PathB
     pick_file(owner, title, "EXE, LNK, URL", "*.exe;*.lnk;*.url")
 }
 
+/// The same dialog, picking a folder.
+pub fn pick_folder(owner: isize, title: &str) -> Result<Option<std::path::PathBuf>, String> {
+    pick_file(owner, title, "", "")
+}
+
+/// An empty `spec` picks a folder instead of a file.
 fn pick_file(owner: isize, title: &str, kinds: &str, spec: &str) -> Result<Option<std::path::PathBuf>, String> {
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize};
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
-    use windows::Win32::UI::Shell::{FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NODEREFERENCELINKS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
+    use windows::Win32::UI::Shell::{FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NODEREFERENCELINKS, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
     use windows::core::{HSTRING, PCWSTR};
     let (kinds, spec) = (HSTRING::from(kinds), HSTRING::from(spec));
     unsafe {
         let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let picked = (|| -> windows::core::Result<Option<std::path::PathBuf>> {
             let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-            dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(kinds.as_ptr()), pszSpec: PCWSTR(spec.as_ptr()) }])?;
-            dialog.SetOptions(dialog.GetOptions()? | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_NODEREFERENCELINKS)?;
+            let mut options = dialog.GetOptions()? | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_NODEREFERENCELINKS;
+            if spec.is_empty() {
+                options |= FOS_PICKFOLDERS;
+            } else {
+                dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(kinds.as_ptr()), pszSpec: PCWSTR(spec.as_ptr()) }])?;
+            }
+            dialog.SetOptions(options)?;
             dialog.SetTitle(&HSTRING::from(title))?;
             // Cancel answers ERROR_CANCELLED: not an error for the caller.
             if dialog.Show(Some(HWND(owner as *mut core::ffi::c_void))).is_err() {

@@ -220,6 +220,56 @@ pub const MAX_CUSTOM_CSS: usize = 32 * 1024;
 
 /// Current settings document revision.
 pub const SCHEMA: u32 = 11;
+
+/// Switches the Start menu can show as quick tiles (the ids of its `Act::Flag` / `Act::Dnd` switches).
+pub const START_TILES: [&str; 7] = ["dnd", "clear", "ambiance", "bulge", "capture", "autohide", "eco"];
+const DEFAULT_START_TILES: [&str; 3] = ["dnd", "clear", "ambiance"];
+
+/// `START_TILES` plus "" for an empty slot, for the Settings pickers.
+pub const START_TILE_CHOICES: [&str; 8] = ["", "dnd", "clear", "ambiance", "bulge", "capture", "autohide", "eco"];
+
+pub const START_LAYOUT: [&str; 5] = ["wifi", "bluetooth", "tile0", "tile1", "tile2"];
+pub const START_FOOTER: [&str; 4] = ["discord", "winsettings", "lucent", "power"];
+
+/// Every id of `all` once: the saved order first, what it lacks after it.
+fn ordered_ids(saved: &[String], all: &[&'static str]) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::with_capacity(all.len());
+    for id in saved.iter().filter_map(|s| all.iter().find(|a| **a == s.as_str())).chain(all) {
+        if !out.contains(id) {
+            out.push(*id);
+        }
+    }
+    out
+}
+
+fn swap_ids(saved: &mut Vec<String>, all: &[&'static str], a: &str, b: &str) {
+    let mut ids = ordered_ids(saved, all);
+    if let (Some(i), Some(j)) = (ids.iter().position(|x| *x == a), ids.iter().position(|x| *x == b)) {
+        ids.swap(i, j);
+        *saved = ids.into_iter().map(String::from).collect();
+    }
+}
+
+/// A tile that opens something is stored as `kind<TAB>target<TAB>name`, `kind` being "app", "folder" or "url"
+/// (http and https only). None for anything else.
+pub fn custom_start_tile(id: &str) -> Option<(&str, &str, &str)> {
+    let mut parts = id.splitn(3, '\t');
+    let (kind, target, name) = (parts.next()?, parts.next()?, parts.next()?);
+    let web = target.starts_with("https://") || target.starts_with("http://");
+    let fits = !target.is_empty() && !name.is_empty() && id.len() <= 2048;
+    (fits && match kind { "app" | "folder" => true, "url" => web, _ => false }).then_some((kind, target, name))
+}
+
+/// Exactly three slots; "" is an empty one. Unknown ids and repeats become empty.
+fn sanitize_start_tiles(tiles: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(3);
+    for slot in 0..3 {
+        let id = tiles.get(slot).map_or("", String::as_str);
+        let keep = (START_TILES.contains(&id) || custom_start_tile(id).is_some()) && !out.iter().any(|t| t == id);
+        out.push(if keep { id.into() } else { String::new() });
+    }
+    out
+}
 /// Start button width in tiles: 4 in Lucent, five times that here (edge drag or the slider).
 pub const MAX_START_WIDTH: f64 = 20.0;
 /// The bar height a drag of its end may reach (CSS px).
@@ -380,6 +430,15 @@ pub struct Settings {
     pub capture_visible: bool,
     /// The bar shows in screenshots while its glass stays live: capturable only from the screenshot key to the picture.
     pub screenshot_dock: bool,
+    /// The three quick tiles under Wi-Fi and Bluetooth in the Start menu, in order (`START_TILES` ids).
+    pub start_tiles: Vec<String>,
+    /// The Start menu footer's Windows settings gear and Discord button, each hideable.
+    pub start_show_windows_settings: bool,
+    pub start_show_discord: bool,
+    /// Where the Start menu's two wide and three small tile places are filled from (`START_LAYOUT` ids), and the order of
+    /// its footer icons (`START_FOOTER` ids). Both are changed by dragging in Edit mode.
+    pub start_layout: Vec<String>,
+    pub start_footer: Vec<String>,
     /// Module Manager: widget modules switched off (their tiles leave the dock and the picker, layout kept).
     pub disabled_modules: Vec<String>,
     /// "all" = every app window on the dock; "monitor" = only windows on the dock's monitor.
@@ -562,6 +621,11 @@ impl Default for Settings {
             minimized_opacity: DEFAULT_MINIMIZED_OPACITY,
             capture_visible: false,
             screenshot_dock: false,
+            start_tiles: DEFAULT_START_TILES.map(String::from).to_vec(),
+            start_show_windows_settings: true,
+            start_show_discord: true,
+            start_layout: START_LAYOUT.map(String::from).to_vec(),
+            start_footer: START_FOOTER.map(String::from).to_vec(),
             // « Réseau » (live network speed) is off on a fresh install: the bar is not a speedometer.
             disabled_modules: vec!["network".into()],
             apps_scope: "all".into(),
@@ -776,8 +840,53 @@ impl Settings {
         if settings.theme == "white" {
             settings.theme = "frost".into();
         }
+        settings.start_tiles = sanitize_start_tiles(&settings.start_tiles);
         settings.schema = SCHEMA;
         (settings, migrated)
+    }
+
+    /// The quick tile in `slot` (0..3).
+    pub fn start_tile(&self, slot: usize) -> String {
+        sanitize_start_tiles(&self.start_tiles)[slot.min(2)].clone()
+    }
+
+    /// Puts `id` in `slot` ("" empties it). A tile already shown elsewhere trades places.
+    pub fn set_start_tile(&mut self, slot: usize, id: &str) {
+        let mut tiles = sanitize_start_tiles(&self.start_tiles);
+        if slot >= 3 || !(START_TILE_CHOICES.contains(&id) || custom_start_tile(id).is_some()) {
+            return;
+        }
+        match tiles.iter().position(|t| t == id) {
+            Some(from) if !id.is_empty() => tiles.swap(from, slot),
+            _ => tiles[slot] = id.into(),
+        }
+        self.start_tiles = tiles;
+    }
+
+    pub fn start_layout_ids(&self) -> Vec<&'static str> {
+        ordered_ids(&self.start_layout, &START_LAYOUT)
+    }
+
+    pub fn start_footer_ids(&self) -> Vec<&'static str> {
+        ordered_ids(&self.start_footer, &START_FOOTER)
+    }
+
+    pub fn swap_start(&mut self, footer: bool, a: &str, b: &str) {
+        if footer {
+            swap_ids(&mut self.start_footer, &START_FOOTER, a, b);
+        } else {
+            swap_ids(&mut self.start_layout, &START_LAYOUT, a, b);
+        }
+    }
+
+    /// Edit mode's « Reset layout »: the Start menu's tiles, their places and the footer icons as they came.
+    pub fn reset_start_layout(&mut self) {
+        let d = Settings::default();
+        self.start_tiles = d.start_tiles;
+        self.start_layout = d.start_layout;
+        self.start_footer = d.start_footer;
+        self.start_show_windows_settings = d.start_show_windows_settings;
+        self.start_show_discord = d.start_show_discord;
     }
 
     pub fn save(&self, db: &Db) -> Result<(), String> {
@@ -1163,5 +1272,41 @@ mod tests {
         assert_eq!(Settings::parse(r#"{"schema":11,"trayIconSize":"4"}"#).0.tray_icon_size, "14");
         assert_eq!(Settings::parse(r#"{"schema":11,"trayIconSize":"NaN"}"#).0.tray_icon_size, "medium");
         assert_eq!(Settings::parse(r#"{"schema":11,"trayIconSize":"huge"}"#).0.tray_icon_size, "medium");
+    }
+}
+
+#[cfg(test)]
+mod start_tile_tests {
+    use super::Settings;
+
+    #[test]
+    fn start_tiles_stay_three_distinct_known_ids() {
+        assert_eq!(Settings::parse(r#"{"schema":11}"#).0.start_tiles, ["dnd", "clear", "ambiance"]);
+        assert_eq!(Settings::parse(r#"{"schema":11,"startTiles":["capture","capture","wifi"]}"#).0.start_tiles, ["capture", "", ""]);
+        let mut s = Settings::default();
+        s.set_start_tile(0, "eco");
+        assert_eq!(s.start_tiles, ["eco", "clear", "ambiance"]);
+        s.set_start_tile(2, "eco");
+        assert_eq!(s.start_tiles, ["ambiance", "clear", "eco"]);
+        s.set_start_tile(1, "nope");
+        assert_eq!(s.start_tiles, ["ambiance", "clear", "eco"]);
+        s.set_start_tile(1, "");
+        assert_eq!(s.start_tiles, ["ambiance", "", "eco"]);
+        let kept = Settings::parse(r#"{"schema":11,"startTiles":["","eco",""]}"#).0;
+        assert_eq!(kept.start_tiles, ["", "eco", ""]);
+        s.swap_start(false, "wifi", "tile1");
+        assert_eq!(s.start_layout_ids(), ["tile1", "bluetooth", "tile0", "wifi", "tile2"]);
+        s.swap_start(true, "discord", "power");
+        assert_eq!(s.start_footer_ids(), ["power", "winsettings", "lucent", "discord"]);
+        let odd = Settings::parse(r#"{"schema":11,"startFooter":["power","power","nope"]}"#).0;
+        assert_eq!(odd.start_footer_ids(), ["power", "discord", "winsettings", "lucent"]);
+        let site = "url\thttps://example.com\texample.com";
+        s.set_start_tile(1, site);
+        assert_eq!(s.start_tile(1), site);
+        s.set_start_tile(0, "url\tfile:///c:/x\tbad");
+        assert_eq!(s.start_tile(0), "ambiance");
+        s.reset_start_layout();
+        assert_eq!(s.start_tiles, ["dnd", "clear", "ambiance"]);
+        assert_eq!(s.start_layout_ids(), ["wifi", "bluetooth", "tile0", "tile1", "tile2"]);
     }
 }

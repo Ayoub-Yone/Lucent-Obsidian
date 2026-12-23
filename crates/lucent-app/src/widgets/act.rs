@@ -7,7 +7,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use lucent_core::host::HostRef;
-use lucent_core::providers::{api_poller, prayer_times};
+use lucent_core::providers::{api_poller, prayer_times, site_icon};
 use lucent_core::storage::{media, secrets, shelf};
 use lucent_core::win32::file_drag::Dropped;
 use lucent_core::win32::games;
@@ -60,6 +60,16 @@ pub enum Act {
     TrayMenu(String, String, bool, bool),
     /// Not run: the dock opens its glass menu with the power choices, at the cursor.
     PowerMenu,
+    /// A Start menu quick tile slot gets this switch ("" empties it).
+    StartTile(usize, String),
+    /// A website tile has no icon yet: fetch it from the site (`siteicon` once saved, so the tile is drawn again).
+    SiteIcon(String),
+    /// « Open a folder » tile: Windows' folder dialog (title), the pick goes into this slot.
+    PickStartFolder(usize, String),
+    /// Edit mode's « Reset layout ».
+    StartReset,
+    /// Two Start menu tiles (or footer icons, `true`) trade places.
+    StartSwap(bool, &'static str, &'static str),
     /// Windows' notification center: one gone, all gone.
     NoteDismiss(u32),
     NotesClear,
@@ -1114,12 +1124,41 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
             let lang = lucent_core::i18n::Lang::parse(lang);
             slow("diagnostics", move || report("diagnostics export", crate::diag::export(&host, owner, lang)));
         }
+        Act::StartTile(slot, id) => edit_settings(host, |s| s.set_start_tile(slot, &id)),
+        Act::SiteIcon(url) => {
+            let host = host.clone();
+            rt.spawn(async move {
+                match site_icon::fetch(&url).await {
+                    Ok(()) => host.emit("siteicon", Value::String(url)),
+                    // Not the address: it is the user's own, and this goes to the log.
+                    Err(e) => report("site icon", Err(e)),
+                }
+            });
+        }
+        Act::PickStartFolder(slot, title) => {
+            let host = host.clone();
+            slow("start-folder", move || {
+                let r = crate::overlay::pick_folder(0, &title).map(|p| {
+                    let Some(p) = p else { return };
+                    let path = p.to_string_lossy();
+                    let name = p.file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy());
+                    edit_settings(&host, |s| s.set_start_tile(slot, &format!("folder\t{path}\t{name}")));
+                });
+                report("start folder", r)
+            });
+        }
+        Act::StartReset => edit_settings(host, |s| s.reset_start_layout()),
+        Act::StartSwap(footer, a, b) => edit_settings(host, |s| s.swap_start(footer, a, b)),
         Act::Dnd(on) => edit_settings(host, |s| s.do_not_disturb = on),
         Act::Flag(name, on) => edit_settings(host, |s| match name {
             "clear" => s.clear_mode = on,
             "ambiance" => s.music_ambiance = on,
             "bulge" => s.glass_bulge = on,
             "capture" => s.capture_visible = on,
+            "autohide" => s.auto_hide_dock = on,
+            "eco" => s.eco_mode = on,
+            "winsettings" => s.start_show_windows_settings = on,
+            "discord" => s.start_show_discord = on,
             _ => {}
         }),
         Act::PrayerAlerts(keys) => edit_settings(host, |s| s.prayer.alerts = keys),

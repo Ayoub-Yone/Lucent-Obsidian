@@ -4598,6 +4598,12 @@ impl ApplicationHandler<UserEvent> for App {
                     s.music_ambiance = w.music_ambiance;
                     s.glass_bulge = w.glass_bulge;
                     s.capture_visible = w.capture_visible;
+                    s.eco_mode = w.eco_mode;
+                    s.start_tiles = w.start_tiles;
+                    s.start_show_windows_settings = w.start_show_windows_settings;
+                    s.start_show_discord = w.start_show_discord;
+                    s.start_layout = w.start_layout;
+                    s.start_footer = w.start_footer;
                     // Search answers (`Act::Tweak`): dock settings said in words.
                     s.size = w.size;
                     s.dock_radius = w.dock_radius;
