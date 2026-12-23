@@ -87,7 +87,15 @@ Check "it is in Windows' installed apps" (Test-Path "HKCU:\$uninstall\LucentObsi
 Check "its data folder exists" (Test-Path "$env:APPDATA\lucent-obsidian\lucent.db")
 $names = if (Test-Path $run) { (Get-Item $run).Property } else { @() }
 Write-Host "Run: $($names -join ', ')"
-Check "it starts with the session" ($names -contains "LucentObsidian")
+$taskName = "Lucent Obsidian Startup $([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)"
+$task = Get-ScheduledTask -TaskPath '\' -TaskName $taskName -ErrorAction SilentlyContinue
+if ($From -eq 'none') {
+    Check "fresh installs keep the registry Run entry" ($names -contains 'LucentObsidian')
+    Check "fresh installs do not add a task by default" ($null -eq $task)
+} else {
+    Check "existing installations keep the Run entry" ($names -contains 'LucentObsidian')
+    Check "upgrades do not add a task" ($null -eq $task)
+}
 Check "Lucent 2.x does not" (-not ($names -contains "Lucent"))
 if ($From -ne "none") {
     Check "the old exe is gone" (-not (Test-Path $old))
@@ -105,6 +113,11 @@ if ($From -eq "nsis") {
 Start-Process "$env:LOCALAPPDATA\Lucent Obsidian\uninstall.exe" "/S" -Wait
 Check "uninstalling closes it" (Wait-For 40 { @(Get-Process lucent-obsidian -ErrorAction SilentlyContinue).Count -eq 0 })
 Check "the Windows taskbar is back" (Wait-For 10 { [Tray]::Visible() })
+Check "uninstall removes the login task" ($null -eq (Get-ScheduledTask -TaskPath '\' -TaskName $taskName -ErrorAction SilentlyContinue))
+foreach ($valueName in 'LucentObsidian', 'LucentOptimized') {
+    $runValue = (Get-ItemProperty -Path $run -Name $valueName -ErrorAction SilentlyContinue).PSObject.Properties[$valueName].Value
+    Check "uninstall removes $valueName from Run" ([string]::IsNullOrEmpty([string]$runValue))
+}
 Save-Screen "3-uninstalled"
 Copy-Item "$env:APPDATA\lucent\exit.log" upgrade-log\ -ErrorAction SilentlyContinue
 if (Test-Path upgrade-log\exit.log) { Get-Content upgrade-log\exit.log }

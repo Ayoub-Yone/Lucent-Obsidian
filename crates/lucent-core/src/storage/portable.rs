@@ -24,9 +24,9 @@ pub const SCHEMA_VERSION: u32 = 2;
 
 /// Settings that are about the person or this PC, not the bar: accounts, places and alerts, then screen, hardware,
 /// language and startup choices. Left out of an export; an import keeps the ones already here.
-const LOCAL_KEYS: [&str; 14] = [
+const LOCAL_KEYS: [&str; 15] = [
     "providers", "prayer", "automations", "monitor", "monitorPinned", "gpuPreference", "ecoMode", "adminKeys",
-    "launchAtLogin", "language", "hasCompletedSetup", "simulation", "doNotDisturb", "startTiles",
+    "launchAtLogin", "launchMethod", "language", "hasCompletedSetup", "simulation", "doNotDisturb", "startTiles",
 ];
 
 /// Widgets whose content is a note `<widget>:<instance>` made of pictures and apps (never the user's writing).

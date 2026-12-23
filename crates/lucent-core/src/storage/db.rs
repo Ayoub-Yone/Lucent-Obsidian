@@ -267,11 +267,12 @@ impl Db {
     // ---------- key/value ----------
 
     pub fn kv_get(&self, key: &str) -> Option<String> {
+        self.try_kv_get(key).ok().flatten()
+    }
+
+    pub(super) fn try_kv_get(&self, key: &str) -> rusqlite::Result<Option<String>> {
         let conn = self.conn.lock();
-        conn.query_row("SELECT value FROM kv WHERE key = ?1", params![key], |r| r.get(0))
-            .optional()
-            .ok()
-            .flatten()
+        conn.query_row("SELECT value FROM kv WHERE key = ?1", params![key], |r| r.get(0)).optional()
     }
 
     pub fn kv_set(&self, key: &str, value: &str) -> rusqlite::Result<()> {
