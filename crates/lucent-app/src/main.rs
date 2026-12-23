@@ -171,6 +171,8 @@ enum UserEvent {
     JumpList(isize, String, Vec<jump_list::Group>),
     /// A lone Windows key press the helper process took (its number, answered through `win_key::answered`).
     WinKey(u64),
+    /// A volume key Lucent answered: the PC's volume after it, and muted.
+    MasterVolume(u32, bool),
     /// Win + a digit: that app of the bar, from 1.
     WinNumber(usize),
     /// An Alt+Tab key, the windows when it opens the switcher, and when it came.
@@ -234,6 +236,36 @@ const BARS_TRIES: u32 = 15;
 const RESTART_FLAG: &str = "--restart";
 /// How long a graphics card must be back before Lucent restarts on it (the driver setup may still be running).
 const CARD_SETTLES: Duration = Duration::from_secs(5);
+
+/// What one press of a volume key changes, in percent (« Volume step »).
+static VOLUME_STEP: AtomicI32 = AtomicI32::new(2);
+
+/// The volume keys: Windows does not get them, so the volume changes here, on a thread of its own (the audio service
+/// may be slow to answer, and the key helper's thread must not wait).
+fn answer_volume_keys(proxy: EventLoopProxy<UserEvent>) {
+    use lucent_core::win32::{audio, win_key::VolumeKey};
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new().name("lucent-volume-keys".into()).spawn(move || {
+        while let Ok(key) = rx.recv() {
+            let step = VOLUME_STEP.load(Ordering::Relaxed);
+            let state = match key {
+                VolumeKey::Mute => audio::set_mute(None),
+                VolumeKey::Down => audio::step(-step),
+                VolumeKey::Up => audio::step(step),
+            };
+            match state {
+                Ok(s) => {
+                    let _ = proxy.send_event(UserEvent::MasterVolume(s.volume, s.muted));
+                }
+                Err(e) => eprintln!("lucent-obsidian: volume key: {e}"),
+            }
+        }
+    });
+    let tx = Mutex::new(tx);
+    win_key::set_volume_handler(move |key| {
+        let _ = tx.lock().send(key);
+    });
+}
 
 fn parse_args() -> Result<Options, String> {
     // Lucent replaces the taskbar: it hides it unless told not to (live checks, benchmarks).
@@ -1422,6 +1454,7 @@ fn copy_look(to: &mut Settings, from: &Settings) {
     to.glass_bulge = from.glass_bulge;
     to.icon_magnify = from.icon_magnify;
     to.icon_magnify_in_place = from.icon_magnify_in_place;
+    to.volume_drop = from.volume_drop;
     to.dim_minimized = from.dim_minimized;
     to.minimized_opacity = from.minimized_opacity;
     to.bar_outline = from.bar_outline;
@@ -2084,8 +2117,9 @@ impl App {
     fn sync_keys(&self) {
         // Win + digit opens the apps of the Windows taskbar, which is not there any more: the bar's instead.
         let numbers = self.taskbar.is_some() && TaskbarMode::parse(&self.settings.taskbar_mode) == TaskbarMode::CompletelyHidden;
-        win_key::set_enabled(self.bars.first().map(|b| b.hwnd), self.settings.win_key_menu, numbers, self.settings.alt_tab, self.settings.screenshot_dock, self.settings.admin_keys);
+        win_key::set_enabled(self.bars.first().map(|b| b.hwnd), self.settings.win_key_menu, numbers, self.settings.alt_tab, self.settings.takes_volume_keys(), self.settings.screenshot_dock, self.settings.admin_keys);
         graphics::dxgi_capture::set_screenshots(self.settings.screenshot_dock);
+        VOLUME_STEP.store(self.settings.volume_step.round().max(1.0) as i32, Ordering::Relaxed);
     }
 
     /// Set up or remove the administrator key helper. Windows' prompt: off this thread; `admin:keys` carries the answer.
@@ -2402,7 +2436,7 @@ impl App {
         if self.settings_save.is_some() {
             self.save_settings();
         }
-        win_key::set_enabled(None, false, false, false, false, false);
+        win_key::set_enabled(None, false, false, false, false, false, false);
         self.switcher = None;
         self.island = None;
         self.pinned.clear();
@@ -3881,7 +3915,8 @@ impl App {
             }
             self.set_admin_keys(new.admin_keys, false);
         }
-        if (new.win_key_menu, new.alt_tab, new.screenshot_dock) != (old.win_key_menu, old.alt_tab, old.screenshot_dock) {
+        let keys = |s: &Settings| (s.win_key_menu, s.alt_tab, s.takes_volume_keys(), s.screenshot_dock, s.volume_step);
+        if keys(&new) != keys(&old) {
             self.sync_keys();
             if !new.alt_tab {
                 self.switcher = None;
@@ -4590,7 +4625,7 @@ impl ApplicationHandler<UserEvent> for App {
                 match failed {
                     None if on == self.settings.admin_keys => {
                         // The same keys, another helper: started again.
-                        win_key::set_enabled(None, false, false, false, false, false);
+                        win_key::set_enabled(None, false, false, false, false, false, false);
                         self.sync_keys();
                     }
                     Some(e) if on => {
@@ -4851,6 +4886,11 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::WinKey(press) => self.on_win_key(press),
+            UserEvent::MasterVolume(volume, muted) => {
+                if let Some(bar) = self.bars.iter_mut().find_map(|b| b.dock.show_master_volume(volume, muted).then_some(b)) {
+                    bar.redraw();
+                }
+            }
             UserEvent::WinNumber(n) => {
                 let cmd = self.bars.first_mut().and_then(|b| b.dock.click_nth(n));
                 self.command(0, cmd, event_loop);
@@ -5622,6 +5662,7 @@ fn main() {
     win_key::set_handler(move |press| {
         let _ = keys.lock().send_event(UserEvent::WinKey(press));
     });
+    answer_volume_keys(proxy.clone());
     let keys = Mutex::new(proxy.clone());
     win_key::set_number_handler(move |n| {
         let _ = keys.lock().send_event(UserEvent::WinNumber(n));

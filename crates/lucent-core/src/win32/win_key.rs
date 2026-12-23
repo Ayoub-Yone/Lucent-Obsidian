@@ -213,6 +213,8 @@ const WM_ALT_ACK: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x35;
 const ALT_WAIT: std::time::Duration = std::time::Duration::from_millis(400);
 /// Helper -> the dock process: Win + a digit, the app's place on the bar (WPARAM).
 const WM_NUMBER: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x36;
+/// Helper -> the dock process: a volume key went down (WPARAM = its virtual-key code).
+const WM_VOLUME: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x37;
 /// Helper -> the dock process: a screenshot key went down.
 const WM_SCREENSHOT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x38;
 /// What the helper hooks (`KEYS`).
@@ -224,6 +226,27 @@ const KEYS_ADMIN: u32 = 4;
 const KEYS_NUMBERS: u32 = 8;
 /// Print Screen and Win+Shift+S: only told to the dock, Windows gets them as usual.
 const KEYS_SCREENSHOT: u32 = 32;
+/// The volume keys: kept from Windows, so its own pop-up stays away, and handed to the dock.
+const KEYS_VOLUME: u32 = 16;
+
+/// A volume key (keyboard, knob, headset).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VolumeKey {
+    Mute,
+    Down,
+    Up,
+}
+
+impl VolumeKey {
+    fn from_vk(vk: u32) -> Option<VolumeKey> {
+        match vk {
+            0xAD => Some(VolumeKey::Mute),
+            0xAE => Some(VolumeKey::Down),
+            0xAF => Some(VolumeKey::Up),
+            _ => None,
+        }
+    }
+}
 /// Delays between a foreground change and the re-registrations: WebView2 installs its hook as it takes focus,
 /// sometimes a few hundred ms late.
 const REHOOK_DELAYS: [u64; 2] = [150, 600];
@@ -281,6 +304,13 @@ static ALT_HANDLER: std::sync::OnceLock<AltHandler> = std::sync::OnceLock::new()
 /// Dock process: what a lone Win press does (gets the press number, answered with `answered`).
 type Handler = Box<dyn Fn(u64) + Send + Sync>;
 static HANDLER: std::sync::OnceLock<Handler> = std::sync::OnceLock::new();
+type VolumeHandler = Box<dyn Fn(VolumeKey) + Send + Sync>;
+static VOLUME_HANDLER: std::sync::OnceLock<VolumeHandler> = std::sync::OnceLock::new();
+
+/// Dock process: what a volume key does. Called on the helper's thread: it must not wait.
+pub fn set_volume_handler(handler: impl Fn(VolumeKey) + Send + Sync + 'static) {
+    let _ = VOLUME_HANDLER.set(Box::new(handler));
+}
 type NumberHandler = Box<dyn Fn(usize) + Send + Sync>;
 static NUMBER_HANDLER: std::sync::OnceLock<NumberHandler> = std::sync::OnceLock::new();
 /// Dock process: lone Win presses handed to the handler (each carries its number), and the last one answered.
@@ -317,11 +347,11 @@ pub fn alt_ack() {
     }
 }
 
-/// Start the helper process for the lone Win key (`numbers`: and Win + digit), Alt+Tab and / or the screenshot keys, or
+/// Start the helper process for the lone Win key (`numbers`: and Win + digit), Alt+Tab, the volume keys and / or the screenshot keys, or
 /// stop it (none of them, or no dock). Idempotent, and restarted when the dock window or the keys changed; the helper is killed by the thread that
 /// started it, and exits on its own when Lucent does.
-pub fn set_enabled(dock: Option<HWND>, win: bool, numbers: bool, alt_tab: bool, screenshots: bool, admin: bool) {
-    let keys = if win { KEYS_WIN } else { 0 } | if alt_tab { KEYS_ALT } else { 0 } | if numbers { KEYS_NUMBERS } else { 0 } | if screenshots { KEYS_SCREENSHOT } else { 0 };
+pub fn set_enabled(dock: Option<HWND>, win: bool, numbers: bool, alt_tab: bool, volume: bool, screenshots: bool, admin: bool) {
+    let keys = if win { KEYS_WIN } else { 0 } | if alt_tab { KEYS_ALT } else { 0 } | if numbers { KEYS_NUMBERS } else { 0 } | if volume { KEYS_VOLUME } else { 0 } | if screenshots { KEYS_SCREENSHOT } else { 0 };
     let dock = dock.filter(|_| keys != 0);
     let keys = keys | if admin { KEYS_ADMIN } else { 0 };
     if let Some(d) = dock {
@@ -385,6 +415,12 @@ fn start_or_stop(dock: Option<HWND>) {
                     }
                     if msg.message == WM_SCREENSHOT {
                         crate::graphics::dxgi_capture::screenshot_key();
+                        continue;
+                    }
+                    if msg.message == WM_VOLUME {
+                        if let (Some(h), Some(key)) = (VOLUME_HANDLER.get(), VolumeKey::from_vk(msg.wParam.0 as u32)) {
+                            h(key);
+                        }
                         continue;
                     }
                     if msg.message == WM_ALT {
@@ -578,6 +614,17 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
         let win_shift_s = info.vkCode == 0x53 && held(0x10) && (held(VK_LWIN as u16) || held(VK_RWIN as u16));
         if (info.vkCode == 0x2C || win_shift_s) && info.dwExtraInfo != OWN_INPUT {
             let _ = unsafe { PostThreadMessageW(TARGET_THREAD.load(Ordering::SeqCst), WM_SCREENSHOT, WPARAM(0), LPARAM(0)) };
+        }
+    }
+    if code == HC_ACTION as i32 && keys & KEYS_VOLUME != 0 {
+        let info = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
+        // Injected presses count too: a knob's driver may send them that way.
+        if VolumeKey::from_vk(info.vkCode).is_some() && info.dwExtraInfo != OWN_INPUT {
+            let pressed = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+            // Not delivered (Lucent is closing): the key goes to Windows.
+            if !pressed || unsafe { PostThreadMessageW(TARGET_THREAD.load(Ordering::SeqCst), WM_VOLUME, WPARAM(info.vkCode as usize), LPARAM(0)) }.is_ok() {
+                return LRESULT(1);
+            }
         }
     }
     if code == HC_ACTION as i32 && keys & KEYS_ALT != 0 && WIN_DOWN.load(Ordering::SeqCst) == 0 {

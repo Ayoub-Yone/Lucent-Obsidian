@@ -348,6 +348,10 @@ pub struct Settings {
     pub app_icons: std::collections::BTreeMap<String, String>,
     /// Volume change per wheel notch (%), on the media widget, the player and the app icons (fast spins: twice).
     pub volume_step: f64,
+    /// The volume of an app or of the music, after a wheel notch, on a drop of the bar's glass (else on a small badge).
+    pub volume_drop: bool,
+    /// The volume keys too: Lucent answers them, and Windows' own volume pop-up stays away.
+    pub volume_keys: bool,
     /// Height of the music bulge (1 = default, 0 = flat, 2 = twice as tall).
     pub music_bulge: f64,
     /// « Ambiance Musique »: soft glow tinted by the playing track's cover art.
@@ -543,6 +547,8 @@ impl Default for Settings {
             quick_toggles: ["wifi", "bluetooth", "hotspot", "focus"].map(String::from).to_vec(),
             widget_options: std::collections::BTreeMap::new(),
             volume_step: 2.0,
+            volume_drop: false,
+            volume_keys: false,
             music_bulge: 1.0,
             music_ambiance: false,
             ambiance_cover: true,
@@ -809,6 +815,16 @@ impl Settings {
     /// A left / right dock.
     pub fn side(&self) -> bool {
         matches!(self.position.as_str(), "left" | "right")
+    }
+
+    /// The volume shows on a glass drop: not on a side bar, nor without a bar background to come out of.
+    pub fn glass_volume(&self) -> bool {
+        self.volume_drop && !self.side() && !self.clear_mode && self.theme != "transparent"
+    }
+
+    /// Lucent answers the volume keys: only with a bar that stays on screen to show them.
+    pub fn takes_volume_keys(&self) -> bool {
+        self.volume_keys && self.glass_volume() && !self.auto_hide_dock && !self.desktop_only
     }
 
     /// The dock's distance from its screen edge, logical px: a full-width bar sits flush with it.

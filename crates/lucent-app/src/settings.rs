@@ -1405,6 +1405,8 @@ fn build() -> Table {
     .show = |s| s.show_lyrics;
     b.row(K("settings.lyricsBassLight"), None, toggle!(lyrics_bass_light)).show = |s| s.show_lyrics && s.lyrics_placement == "outside" && !s.side();
     b.row(K("settings.accentControls"), None, toggle!(accent_controls));
+    b.row(K("settings.volumeDrop"), Some("settings.volumeDropHint"), toggle!(volume_drop)).show = |s| !s.side() && !s.clear_mode && s.theme != "transparent";
+    b.row(K("settings.volumeKeys"), Some("settings.volumeKeysHint"), toggle!(volume_keys)).show = |s| s.glass_volume() && !s.auto_hide_dock && !s.desktop_only;
     b.row(K("settings.volumeStep"), None, Ctl::Slider { get: |s| s.volume_step, set: |s, v| s.volume_step = v, min: 1.0, max: 20.0, step: 1.0, fmt: |_, v| format!("{} %", v.round()) });
 
     // ------------------------------------------------ Gaming
