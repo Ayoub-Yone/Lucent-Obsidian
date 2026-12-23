@@ -31,7 +31,7 @@ use super::ui::{KeyIn, RED, Ui, glyph, inside};
 use super::{Act, Cx, DockWidget, Need, Span};
 use crate::dock::Button;
 use crate::ui::paint::Align;
-use crate::ui::theme::with_alpha;
+use crate::ui::theme::{ink_on, with_alpha};
 
 pub fn make() -> Box<dyn DockWidget> {
     Box::new(StartMenu::default())
@@ -1941,7 +1941,7 @@ impl StartMenu {
                     "bluetooth" => glyph::BLUETOOTH,
                     _ => tile_glyph(&id),
                 };
-                ui.glyph(g, 15.0, at[0], at[1], [1.0; 4]);
+                ui.glyph(g, 15.0, at[0], at[1], ink_on(ui.cx.theme.accent));
             });
         }
         y += 2.0 * (TILE_H + 6.0) + 8.0;
@@ -2029,16 +2029,17 @@ impl StartMenu {
         if self.editing {
             self.drag_swap(ui, true, &rects, |ui, item, at| {
                 ui.quad(lucent_render::Quad::new(at[0] - 16.0, at[1] - 16.0, 32.0, 32.0, ui.cx.theme.accent).radius(16.0));
+                let ink = ink_on(ui.cx.theme.accent);
                 match item {
                     "discord" => ui.app_icon(crate::settings::DISCORD_ICON, [at[0] - 9.0, at[1] - 9.0, 18.0, 18.0]),
-                    "power" => ui.glyph(glyph::POWER, 15.0, at[0], at[1], [1.0; 4]),
-                    "lucent" => ui.glyph('', 15.0, at[0], at[1], [1.0; 4]),
-                    _ => ui.glyph(glyph::SETTINGS, 15.0, at[0], at[1], [1.0; 4]),
+                    "power" => ui.glyph(glyph::POWER, 15.0, at[0], at[1], ink),
+                    "lucent" => ui.glyph('', 15.0, at[0], at[1], ink),
+                    _ => ui.glyph(glyph::SETTINGS, 15.0, at[0], at[1], ink),
                 }
             });
         }
         let pencil = at(ui, shown.len());
-        let (g, color, fill) = if self.editing { (glyph::CHECK, [1.0; 4], Some(cx.theme.accent)) } else { ('\u{E70F}', cx.theme.text, None) };
+        let (g, color, fill) = if self.editing { (glyph::CHECK, ink_on(cx.theme.accent), Some(cx.theme.accent)) } else { ('\u{E70F}', cx.theme.text, None) };
         if ui.icon_button(pencil, g, 14.0, color, fill) {
             self.editing = !self.editing;
             self.picking = None;
@@ -2125,7 +2126,7 @@ fn edit_badge(ui: &mut Ui, b: [f32; 4], shown: bool) {
     let cx = ui.cx;
     let x = ui.at(b, b[2] - 14.0, 14.0);
     ui.quad(lucent_render::Quad::new(x, b[1], 14.0, 14.0, if shown { cx.theme.track } else { cx.theme.accent }).radius(7.0));
-    ui.glyph(if shown { glyph::CLOSE } else { glyph::ADD }, 7.0, x + 7.0, b[1] + 7.0, if shown { cx.theme.text } else { [1.0; 4] });
+    ui.glyph(if shown { glyph::CLOSE } else { glyph::ADD }, 7.0, x + 7.0, b[1] + 7.0, if shown { cx.theme.text } else { ink_on(cx.theme.accent) });
 }
 
 /// The pointer has left the spot it was pressed on.
@@ -2191,7 +2192,7 @@ fn tile_face(ui: &mut Ui, b: [f32; 4], g: char, on: bool) {
     let x = ui.at(b, 10.0, 32.0);
     let cy = b[1] + b[3] / 2.0;
     ui.quad(lucent_render::Quad::new(x, cy - 16.0, 32.0, 32.0, if on { cx.theme.accent } else { cx.theme.track }).radius(16.0));
-    ui.glyph(g, 14.0, x + 16.0, cy, if on { [1.0; 4] } else { cx.theme.muted });
+    ui.glyph(g, 14.0, x + 16.0, cy, if on { ink_on(cx.theme.accent) } else { cx.theme.muted });
 }
 
 impl DockWidget for StartMenu {
@@ -2231,7 +2232,7 @@ impl DockWidget for StartMenu {
         // Search: a pill with its magnifier, no focus ring (the menu always has the keyboard).
         ui.quad(lucent_render::Quad::new(r[0], y, r[2], SEARCH_H, cx.theme.track).radius(SEARCH_H / 2.0));
         ui.glyph(glyph::SEARCH, 14.0, ui.at(r, 18.0, 14.0) + 7.0, y + SEARCH_H / 2.0, cx.theme.muted);
-        ui.edit_line([ui.at(r, 42.0, r[2] - 60.0), y, r[2] - 60.0, SEARCH_H], &self.query, cx.t("sysmenu.searchPlaceholder"), if self.renaming.is_none() { Some(&mut self.caret) } else { None }, 14.0);
+        ui.edit_line([ui.at(r, 42.0, r[2] - 60.0), y, r[2] - 60.0, SEARCH_H], &self.query, cx.t("sysmenu.searchPlaceholder"), if self.renaming.is_none() && self.adding != Some(Adding::Site) { Some(&mut self.caret) } else { None }, 14.0);
         y += SEARCH_H + 16.0;
         if !self.query.is_empty() && self.adding != Some(Adding::App) {
             self.picking = None;
