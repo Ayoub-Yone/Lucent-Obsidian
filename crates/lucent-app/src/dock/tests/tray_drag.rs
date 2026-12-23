@@ -183,3 +183,33 @@ fn tray_order_survives_settings_reload_and_never_appears_in_start() {
     assert_eq!(d.apps.iter().map(|app| app.id.as_str()).collect::<Vec<_>>(), [ID, "tray-item:chat|notify-8", "a", "b", "c"]);
     assert_eq!(d.start_pin_values().len(), 3);
 }
+
+#[test]
+fn compact_tray_pin_can_be_removed_directly_with_or_without_an_app_menu() {
+    for (has_menu, lang) in [(false, Lang::En), (true, Lang::Ar)] {
+        let (mut d, _, _) = tray_dock("bottom", lang);
+        d.widgets.close();
+        d.apply_settings(Settings { tray_pinned: vec!["offline".into(), "chat".into()], ..d.settings.clone() }, lang);
+        d.widgets.data.apply("tray", serde_json::json!([
+            {"id":"notify-7","name":"Chat","exe":"C:\\Chat.exe","hasMenu":has_menu}
+        ]));
+        for _ in 0..6 { d.frame(1.0, &mut Fixed, 1.0); }
+        let frame = d.frame(1.0, &mut Fixed, 1.0);
+        let glyph = widgets::ui::glyph::LAYERS.to_string();
+        let icon = frame.texts.iter().find(|t| t.text == glyph).expect("compact tray pin");
+        let [w, h] = Fixed.measure(&icon.text, icon.style);
+        let p = (icon.x + w / 2.0, icon.y + h / 2.0);
+        click(&mut d, Button::Left, p);
+        let frame = d.frame(1.0, &mut Fixed, 1.0);
+        assert!(frame.acts.iter().any(|a| matches!(a, Act::Tray(id, TrayAction::Click) if id == "notify-7")));
+        click(&mut d, Button::Right, p);
+        let frame = d.frame(1.0, &mut Fixed, 1.0);
+        assert!(!frame.acts.iter().any(|a| matches!(a, Act::Tray(..))));
+        let menu = d.menu.as_ref().expect("Lucent menu on the pin");
+        assert_eq!(menu.entries.iter().any(|e| e.action == Action::AppMenu), has_menu);
+        let index = menu.entries.iter().position(|e| e.action == Action::Unpin).expect("remove from bar");
+        let row = menu.rows[index];
+        click(&mut d, Button::Left, (row[0] + 8.0, row[1] + 8.0));
+        assert!(matches!(d.pending_acts.as_slice(), [Act::TrayPin(name, false)] if name == "chat"));
+    }
+}
