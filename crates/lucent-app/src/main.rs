@@ -136,7 +136,7 @@ const APPS_POLL_GAMING: Duration = Duration::from_secs(5);
 const CLOSE_TRIM: Duration = Duration::from_secs(10);
 /// Idle desktop delay before trimming unused pages and extra cached icons.
 const IDLE_TRIM: Duration = Duration::from_secs(60);
-/// Periodic desktop trim interval so unused pages stay compact over long sessions.
+/// Periodic desktop trim interval so DX12/icon/swash caches stay compact over long sessions.
 const PERIODIC_TRIM: Duration = Duration::from_secs(120);
 /// Shared flag so background polling threads back off immediately during fullscreen gameplay.
 static GAMING_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -1761,6 +1761,7 @@ impl App {
             self.reset_toasts.dismiss_all();
             lucent_core::win32::genie_funnel::clear_cache();
             lucent_core::win32::file_search::clear_cache();
+            genie_gpu::reclaim();
             while self.icon_cache.len() > 24 {
                 self.icon_cache.pop_lru();
             }
@@ -5567,7 +5568,7 @@ impl ApplicationHandler<UserEvent> for App {
             && !self.bars.iter().any(|b| b.shared.menu_open.load(Ordering::Relaxed))
         {
             self.cache_trim_due = Some(now + PERIODIC_TRIM);
-            while self.icon_cache.len() > 32 {
+            while self.icon_cache.len() > 32.min(lucent_render::ICON_LAYERS as usize) {
                 self.icon_cache.pop_lru();
             }
             lucent_core::win32::genie_funnel::clear_cache();
@@ -5575,6 +5576,7 @@ impl ApplicationHandler<UserEvent> for App {
             for bar in &mut self.bars {
                 bar.renderer.trim_caches();
             }
+            genie_gpu::reclaim();
             lucent_core::win32::working_set::trim_own_working_set();
         }
         let save = self.island.as_ref().and_then(|is| is.save_at);

@@ -78,8 +78,13 @@ pub struct GeniePipeline {
 }
 
 /// One overlay: its surface, the snapshot texture and the per-frame uniforms.
+/// Inner state is held in `Option` so `Drop` releases every GPU handle BEFORE polling the device.
 pub struct GenieSurface {
     gpu: Gpu,
+    inner: Option<GenieSurfaceInner>,
+}
+
+struct GenieSurfaceInner {
     pipeline: wgpu::RenderPipeline,
     indices: wgpu::Buffer,
     surface: wgpu::Surface<'static>,
@@ -213,7 +218,22 @@ impl GeniePipeline {
                 wgpu::BindGroupEntry { binding: 2, resource: uniforms.as_entire_binding() },
             ],
         });
-        Ok(GenieSurface { gpu: gpu.clone(), pipeline: self.pipeline.clone(), indices: self.indices.clone(), surface, config, uniforms, group })
+        Ok(GenieSurface {
+            gpu: gpu.clone(),
+            inner: Some(GenieSurfaceInner {
+                pipeline: self.pipeline.clone(),
+                indices: self.indices.clone(),
+                surface,
+                config,
+                uniforms,
+                group,
+            }),
+        })
+    }
+
+    /// Poll the genie DX12 device to release any completed staging/resource allocations.
+    pub fn reclaim(&self) {
+        let _ = self.gpu.device.poll(wgpu::PollType::Poll);
     }
 }
 
@@ -222,17 +242,18 @@ impl GenieSurface {
     /// (window still hidden, lost). `wait`: block until the GPU finished it (the first frame, before the real
     /// window is hidden under it).
     pub fn draw(&self, rows: &[Row; GRID], alpha: f32, wait: bool) -> bool {
+        let Some(inner) = &self.inner else { return false };
         let started = Instant::now();
-        let frame = match self.surface.get_current_texture() {
+        let frame = match inner.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface.configure(&self.gpu.device, &self.config);
+                inner.surface.configure(&self.gpu.device, &inner.config);
                 return false;
             }
             _ => return false,
         };
-        let u = GenieU { size_alpha: [self.config.width as f32, self.config.height as f32, alpha.clamp(0.0, 1.0), 0.0], rows: *rows };
-        self.gpu.queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&u));
+        let u = GenieU { size_alpha: [inner.config.width as f32, inner.config.height as f32, alpha.clamp(0.0, 1.0), 0.0], rows: *rows };
+        self.gpu.queue.write_buffer(&inner.uniforms, 0, bytemuck::bytes_of(&u));
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("genie") });
         {
@@ -246,9 +267,9 @@ impl GenieSurface {
                 })],
                 ..Default::default()
             });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.group, &[]);
-            pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint16);
+            pass.set_pipeline(&inner.pipeline);
+            pass.set_bind_group(0, &inner.group, &[]);
+            pass.set_index_buffer(inner.indices.slice(..), wgpu::IndexFormat::Uint16);
             pass.draw_indexed(0..((GRID - 1) * (GRID - 1) * 6) as u32, 0, 0..1);
         }
         let submitted = started.elapsed().as_secs_f32() * 1e3;
@@ -258,9 +279,24 @@ impl GenieSurface {
         let presented = started.elapsed().as_secs_f32() * 1e3;
         if wait {
             let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        } else {
+            let _ = self.gpu.device.poll(wgpu::PollType::Poll);
         }
         perf(&format!("genie gpu acquire={submitted:.2}ms submit={:.2}ms present={:.2}ms wait={}", before_present - submitted, presented - before_present, wait));
         true
+    }
+}
+
+impl Drop for GenieSurface {
+    fn drop(&mut self) {
+        // Drop the swapchain, snapshot bind group, and uniform buffer BEFORE polling
+        // so wgpu/DX12 actually releases the underlying resources and OS handles.
+        self.inner = None;
+        let _ = self.gpu.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_millis(200)),
+        });
+        let _ = self.gpu.device.poll(wgpu::PollType::Poll);
     }
 }
 
