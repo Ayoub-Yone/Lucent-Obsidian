@@ -280,17 +280,21 @@ impl Panel {
     }
 
     /// Just move the window (a card carried by the cursor, once per frame): no renderer work.
-    pub fn shift(&mut self, pos: (i32, i32)) {
+    /// While `dragging` is true, live-glass DXGI capture is paused so moving across a static desktop
+    /// never tears down and recreates `IDXGIOutputDuplication` mid-drag; call `sync_capture()` on drop.
+    pub fn shift(&mut self, pos: (i32, i32), dragging: bool) {
         if self.pos == pos {
             return;
         }
         self.pos = pos;
-        overlay::place(self.hwnd, self.window_rect(pos));
-        self.sync_capture();
-        // The pointer did not move, the window did: what the card thinks where the cursor is inside it has to follow
-        // (`CursorMoved` never comes while the window follows the cursor).
+        let r = self.window_rect(pos);
+        overlay::move_only(self.hwnd, r.left, r.top);
+        if !dragging {
+            self.sync_capture();
+        }
+        // The pointer did not move, the window did: keep `input.cursor` in window CSS px (`r.left/top` includes PAD).
         if let Some((cx, cy)) = overlay::cursor() {
-            self.input.cursor = ((cx - pos.0) as f32 / self.sx() as f32, (cy - pos.1) as f32 / self.scale as f32);
+            self.input.cursor = ((cx - r.left) as f32 / self.sx() as f32, (cy - r.top) as f32 / self.scale as f32);
         }
     }
 
@@ -302,7 +306,11 @@ impl Panel {
         self.scale = s;
         let corner = |sx: f64| (window_pos.0 + (PAD as f64 * sx).round() as i32, window_pos.1 + (PAD as f64 * s).round() as i32);
         let squeeze = self.squeeze_at(corner(self.sx()));
-        self.pos = corner(s * squeeze);
+        let next_pos = corner(s * squeeze);
+        if !dpi_changed && squeeze == self.squeeze && next_pos == self.pos {
+            return;
+        }
+        self.pos = next_pos;
         if dpi_changed || squeeze != self.squeeze {
             self.place(self.pos);
         } else {
@@ -341,12 +349,16 @@ impl Panel {
         self.region = (x, y, w, h, d);
         let pad = (x, y);
         unsafe {
-            // A GDI region is aliased and its round corners are coarse: grow it 6 px so it never cuts the shader's
-            // anti-aliased rim (2 px left pixel steps on the corners).
-            let g = (6.0 * s).ceil() as i32;
-            let rgn = CreateRoundRectRgn(pad.0 - g, pad.1 - g, pad.0 + w + 1 + g, pad.1 + h + 1 + g, dx + 2 * g, d + 2 * g);
-            // The window owns the region from here on; freed here only when Windows refuses it.
-            if SetWindowRgn(self.hwnd, Some(rgn), true) == 0 {
+            // Cover the full drop shadow (`glass.wgsl::outside` reaches ~16 px side/top, ~21 px bottom)
+            // so the GDI region never slices the shader's soft shadow into a visible rounded border.
+            let max_pad_x = ((PAD as f64) * sx).floor() as i32;
+            let max_pad_y = ((PAD as f64) * s).floor() as i32;
+            let gx = ((16.0 * sx).ceil() as i32).min(max_pad_x);
+            let gt = ((16.0 * s).ceil() as i32).min(max_pad_y);
+            let gb = ((21.0 * s).ceil() as i32).min(max_pad_y);
+            let rgn = CreateRoundRectRgn(pad.0 - gx, pad.1 - gt, pad.0 + w + 1 + gx, pad.1 + h + 1 + gb, dx + 2 * gx, d + gt + gb);
+            // DirectComposition presents the surface; `bRedraw = false` avoids GDI non-client flashes.
+            if SetWindowRgn(self.hwnd, Some(rgn), false) == 0 {
                 let _ = DeleteObject(rgn.into());
             }
         }

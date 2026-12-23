@@ -20,11 +20,30 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
-/// Plug the GPU funnel into lucent-core's genie, on `gpu` (the primary dock's device).
+static DEDICATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// True when the genie funnel renders on its own DX12 device/queue instead of sharing the dock's.
+pub fn is_dedicated() -> bool {
+    DEDICATED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Plug the GPU funnel into lucent-core's genie, preferring a dedicated DX12 device on `gpu`'s adapter
+/// so the dock keeps animating smoothly while a window minimizes or restores.
 pub fn install(gpu: &Gpu) {
-    let i = gpu.adapter.get_info();
-    lucent_core::perf::log(&format!("genie renderer installed on {} ({:?}, {:?})", i.name, i.device_type, i.backend));
-    let pipeline = Arc::new(GeniePipeline::new(gpu));
+    let (genie_gpu, dedicated) = match gpu.dedicated_for_genie() {
+        Some(g) => (g, true),
+        None => (gpu.clone(), false),
+    };
+    DEDICATED.store(dedicated, std::sync::atomic::Ordering::Relaxed);
+    let i = genie_gpu.adapter.get_info();
+    lucent_core::perf::log(&format!(
+        "genie renderer installed on {} ({:?}, {:?}, {})",
+        i.name,
+        i.device_type,
+        i.backend,
+        if dedicated { "dedicated device" } else { "shared device" }
+    ));
+    let pipeline = Arc::new(GeniePipeline::new(&genie_gpu));
     genie_funnel::set_renderer(Box::new(move |win, icon, snap| {
         let started = Instant::now();
         let funnel = GpuFunnel::new(&pipeline, win, icon, snap);

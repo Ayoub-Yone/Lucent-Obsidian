@@ -12,8 +12,9 @@ use std::path::PathBuf;
 
 use glyphon::{Attrs, Buffer, Cache, Color, ColorMode, Family, FontSystem, Metrics, Resolution, Shaping, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport, Weight, fontdb};
 
-/// Font files read from `%WINDIR%\Fonts` when present.
-const FONT_FILES: [&str; 15] = [
+/// Font files loaded eagerly at startup (~8.5 MB). Heavy CJK fallbacks (~86 MB) load lazily only when
+/// the locale or rendered text actually needs them.
+const FONT_FILES: [&str; 8] = [
     "segoeui.ttf",
     // Display face for the lyrics line (variable weight), close to Liner's SF Pro / Inter.
     "SegUIVar.ttf",
@@ -21,15 +22,18 @@ const FONT_FILES: [&str; 15] = [
     "segoeuib.ttf",
     "seguisym.ttf",
     "tahoma.ttf",
+    // Menu glyphs: Windows 11, then Windows 10.
+    "SegoeIcons.ttf",
+    "segmdl2.ttf",
+];
+
+const CJK_FONT_FILES: [&str; 7] = [
     "YuGothR.ttc",
     "YuGothM.ttc",
     "msyh.ttc",
     "msyhbd.ttc",
     "malgun.ttf",
     "malgunbd.ttf",
-    // Menu glyphs: Windows 11, then Windows 10.
-    "SegoeIcons.ttf",
-    "segmdl2.ttf",
     "meiryo.ttc",
 ];
 
@@ -150,6 +154,7 @@ pub struct Text {
     family: &'static str,
     /// `han_family` of the UI language.
     han: &'static str,
+    cjk_loaded: bool,
     prepared: [bool; 2],
 }
 
@@ -182,6 +187,46 @@ fn family_weight(family: &str, weight: u16) -> Weight {
     Weight(if font_files(family).len() == 2 { if weight >= 600 { 700 } else { 400 } } else { weight })
 }
 
+fn cjk_sources() -> &'static [fontdb::Source] {
+    static CJK: std::sync::OnceLock<Vec<fontdb::Source>> = std::sync::OnceLock::new();
+    CJK.get_or_init(|| {
+        let dir = fonts_dir();
+        CJK_FONT_FILES
+            .iter()
+            .filter_map(|file| std::fs::read(dir.join(file)).ok().map(|bytes| fontdb::Source::Binary(std::sync::Arc::new(bytes))))
+            .collect()
+    })
+}
+
+fn load_cjk_into(db: &mut fontdb::Database) {
+    for src in cjk_sources() {
+        db.load_font_source(src.clone());
+    }
+}
+
+fn needs_cjk_locale(locale: &str) -> bool {
+    locale.starts_with("ja") || locale.starts_with("ko") || locale.starts_with("zh")
+}
+
+fn has_cjk(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(
+            c as u32,
+            0x1100..=0x11FF
+                | 0x3000..=0x303F
+                | 0x3040..=0x30FF
+                | 0x3130..=0x318F
+                | 0x31F0..=0x31FF
+                | 0x3400..=0x4DBF
+                | 0x4E00..=0x9FFF
+                | 0xAC00..=0xD7AF
+                | 0xF900..=0xFAFF
+                | 0xFF00..=0xFFEF
+                | 0x20000..=0x2FA1F
+        )
+    })
+}
+
 fn load_font_db() -> (fontdb::Database, Option<String>) {
     let mut db = fontdb::Database::new();
     let dir = fonts_dir();
@@ -207,13 +252,17 @@ impl Text {
 
     pub(crate) fn with_cache(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat, locale: &str, cache: &Cache) -> Text {
         let (mut db, icon_family) = font_db();
+        let cjk_loaded = needs_cjk_locale(locale);
+        if cjk_loaded {
+            load_cjk_into(&mut db);
+        }
         let family = load_family(&mut db, *FONT.lock().unwrap_or_else(|e| e.into_inner()));
         let fonts = FontSystem::new_with_locale_and_db(locale.to_string(), db);
         // Web: blend in gamma space like the WebView did (the swapchain is a non-sRGB UNORM format).
         let mut atlas = TextAtlas::with_color_mode(device, queue, cache, format, ColorMode::Web);
         let renderers = std::array::from_fn(|_| TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None));
         let viewport = Viewport::new(device, cache);
-        Text { fonts, swash: SwashCache::new(), atlas, renderers, viewport, buffers: Buffers::default(), preparing: false, icon_family, family, han: han_family(locale), prepared: [false; 2] }
+        Text { fonts, swash: SwashCache::new(), atlas, renderers, viewport, buffers: Buffers::default(), preparing: false, icon_family, family, han: han_family(locale), cjk_loaded, prepared: [false; 2] }
     }
 
     /// Whether menu glyphs can be drawn (an icon font is installed).
@@ -222,6 +271,10 @@ impl Text {
     }
 
     fn shaped(&mut self, text: &str, style: TextStyle) -> &(Buffer, [f32; 2]) {
+        if !self.cjk_loaded && has_cjk(text) {
+            load_cjk_into(self.fonts.db_mut());
+            self.cjk_loaded = true;
+        }
         let key = Key::of(text, style);
         if !self.buffers.contains_key(&key) {
             // Bounded: the dock shows a handful of strings; a language or DPI change starts over. Never while a
@@ -301,6 +354,8 @@ impl Text {
 
     pub(crate) fn release_layouts(&mut self) {
         self.buffers = Buffers::default();
+        self.swash = SwashCache::new();
+        self.atlas.trim();
     }
 
     /// After the frame: glyphs no longer used can leave the atlas.
@@ -342,8 +397,19 @@ mod tests {
     }
 
     #[test]
-    fn han_text_is_set_in_one_face() {
+    fn base_font_db_skips_cjk_until_needed() {
         let (db, _) = load_font_db();
+        for name in ["Microsoft YaHei", "Yu Gothic", "Malgun Gothic"] {
+            assert!(!db.faces().any(|f| f.families.iter().any(|(n, _)| n == name)), "unexpected eager CJK font: {name}");
+        }
+        assert!(has_cjk("日本語") && has_cjk("한국어") && has_cjk("简体中文") && has_cjk("Ａ"));
+        assert!(!has_cjk("Lucent Obsidian") && !has_cjk("Configurações") && !has_cjk("العربية"));
+    }
+
+    #[test]
+    fn han_text_is_set_in_one_face() {
+        let (mut db, _) = load_font_db();
+        load_cjk_into(&mut db);
         if !db.faces().any(|f| f.families.iter().any(|(n, _)| n == "Microsoft YaHei")) {
             return; // No CJK fonts on this machine.
         }

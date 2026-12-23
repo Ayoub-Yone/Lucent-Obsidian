@@ -468,6 +468,39 @@ impl Gpu {
         let ids_match = self.choice != GpuChoice::Auto || scanout.is_none_or(|ids| ids == self.ids || Some(ids) == self.avoided);
         ids_match && self.adapter.is_surface_supported(surface)
     }
+
+    /// Create a lightweight dedicated DX12 device/queue on the same hardware adapter so the genie
+    /// overlay never blocks dock frames on the shared wgpu mutex/queue. Returns `None` on WARP or if
+    /// the driver refuses a second device.
+    pub fn dedicated_for_genie(&self) -> Option<Gpu> {
+        if self.is_software {
+            return None;
+        }
+        let reduced = wgpu::Limits { max_non_sampler_bindings: 256, ..wgpu::Limits::downlevel_defaults().using_resolution(self.adapter.limits()) };
+        for limits in [reduced, self.adapter.limits()] {
+            if let Ok((device, queue)) = pollster::block_on(self.adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("lucent-genie"),
+                required_limits: limits,
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
+                ..Default::default()
+            })) {
+                watch_errors(&device);
+                return Some(Gpu {
+                    instance: self.instance.clone(),
+                    adapter: self.adapter.clone(),
+                    text_cache: glyphon::Cache::new(&device),
+                    ui_cache: std::sync::Arc::new([std::sync::OnceLock::new(), std::sync::OnceLock::new()]),
+                    device,
+                    queue,
+                    ids: self.ids,
+                    is_software: false,
+                    choice: self.choice,
+                    avoided: self.avoided,
+                });
+            }
+        }
+        None
+    }
 }
 
 impl GlassRenderer {
@@ -683,6 +716,13 @@ impl GlassRenderer {
             self.queue.submit(std::iter::empty());
             self.staged = 0;
         }
+    }
+
+    /// Gently release CPU-side text layouts and rasterized glyph caches without touching
+    /// the visible dock's blur chain or UI textures.
+    pub fn trim_caches(&mut self) {
+        self.text.release_layouts();
+        let _ = self.device.poll(wgpu::PollType::Poll);
     }
 
     /// Fill icon layer `layer` (see `ui::UiPipeline::set_icon`).

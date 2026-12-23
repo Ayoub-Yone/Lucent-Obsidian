@@ -132,6 +132,8 @@ const NEAR_PX: i32 = 48;
 /// App list fallback refresh (foreground/action events wake it immediately via `wake`).
 const APPS_POLL: Duration = Duration::from_millis(2500);
 const APPS_POLL_GAMING: Duration = Duration::from_secs(5);
+/// Trim delay after closing heavy auxiliary windows (Settings, Picker, Wizard, Switcher).
+const CLOSE_TRIM: Duration = Duration::from_secs(10);
 /// Idle desktop delay before trimming unused pages and extra cached icons.
 const IDLE_TRIM: Duration = Duration::from_secs(60);
 /// Periodic desktop trim interval so unused pages stay compact over long sessions.
@@ -1249,7 +1251,7 @@ impl Bar {
         // A genie owns the graphics device while a window pours into (or out of) the bar. Its own redraws are held
         // back meanwhile: measured on the RTX 5070, the bar's 16-49 ms frames cost the genie eight of its
         // forty-five frames (33-67 ms gaps), and holding them put every frame back on 16.7 ms.
-        let genie = lucent_core::win32::genie::holds_dock();
+        let genie = lucent_core::win32::genie::holds_dock() && !genie_gpu::is_dedicated();
         let changed = self.dirty || self.last_scene.as_ref() != Some(&scene);
         if changed && !genie {
             self.dirty = false;
@@ -1403,8 +1405,8 @@ struct App {
     /// A game is in front (« Mode jeu »): nothing polled, the process in efficiency mode; the next
     /// working-set trim is due at this instant.
     gaming: Option<Instant>,
-    /// Gentle working-set trim after a minute idle on the desktop with no auxiliary windows/menus open.
-    idle_trim_due: Option<Instant>,
+    /// Gentle cache/working-set trim scheduled after closing auxiliary windows or idle desktop/game exit.
+    cache_trim_due: Option<Instant>,
     /// The notch is shown over the game in front: what it shows is read.
     notch_over: bool,
     /// Screens with a fullscreen video in front: the dynamic notch hides there.
@@ -1757,9 +1759,14 @@ impl App {
         if on {
             self.toasts.dismiss_all();
             self.reset_toasts.dismiss_all();
+            lucent_core::win32::genie_funnel::clear_cache();
+            lucent_core::win32::file_search::clear_cache();
+            while self.icon_cache.len() > 24 {
+                self.icon_cache.pop_lru();
+            }
         } else {
             let _ = self.wake.send(());
-            self.idle_trim_due = Some(Instant::now() + IDLE_TRIM);
+            self.cache_trim_due = Some(Instant::now() + IDLE_TRIM);
             // A timer that ended during the game says so now, on a bar that stays hidden too.
             for bar in self.bars.iter_mut().filter(|b| !b.shown) {
                 bar.wake_at = Some(Instant::now());
@@ -2976,6 +2983,7 @@ impl App {
     fn island_event(&mut self, event: WindowEvent) {
         let Some(is) = self.island.as_mut() else { return };
         if !matches!(event, WindowEvent::RedrawRequested) {
+            let carrying = is.is_carried();
             if is.window_event(&event) {
                 // Right-click: the media widget goes back on the dock.
                 self.island = None;
@@ -2984,7 +2992,7 @@ impl App {
                     self.dock_widget_back(item);
                 }
             }
-            if matches!(event, WindowEvent::Moved(_)) {
+            if matches!(event, WindowEvent::Moved(_)) && !carrying {
                 self.update_lures();
             }
             return;
@@ -3215,6 +3223,7 @@ impl App {
     /// away from the bar and stays on screen.
     fn tear_off(&mut self, event_loop: &ActiveEventLoop, i: usize, cmd: Command) {
         let count = self.pinned.len();
+        let had_island = self.island.is_some();
         self.command(i, Some(cmd), event_loop);
         // No Windows move loop for a card born out of the bar: the press belongs to the bar, and the loop on the new
         // window never sees the mouse — the card sat where it was born and appeared under the cursor only at release.
@@ -3229,7 +3238,18 @@ impl App {
                 let gx = inset.min((w as i32 - inset).max(1));
                 let gy = if top.unwrap_or(false) { inset } else { (h as i32 - inset).max(1) };
                 p.carry = Some((gx, gy));
-                p.panel.shift((cx - gx, cy - gy));
+                p.panel.shift((cx - gx, cy - gy), true);
+            }
+        } else if !had_island && self.island.is_some() {
+            let cursor = overlay::cursor();
+            let top = self.bars.get(i).map(|b| b.dock.top());
+            if let (Some(is), Some((cx, cy))) = (self.island.as_mut(), cursor) {
+                let s = is.panel.scale as f32;
+                let (w, h) = (is.panel.card.0 * is.panel.sx() as f32, is.panel.card.1 * s);
+                let inset = (20.0 * s).round() as i32;
+                let gx = inset.min((w as i32 - inset).max(1));
+                let gy = if top.unwrap_or(false) { inset } else { (h as i32 - inset).max(1) };
+                is.start_carry((gx, gy), (cx, cy));
             }
         }
         if let Some(bar) = self.bars.get_mut(i) {
@@ -5338,15 +5358,31 @@ impl ApplicationHandler<UserEvent> for App {
         if self.pinned.iter().any(|p| p.carry.is_some()) {
             if let Some((cx, cy)) = overlay::cursor() {
                 let held = left_held();
+                let mut moved_any = false;
                 for p in &mut self.pinned {
                     if let Some((gx, gy)) = p.carry {
-                        p.panel.shift((cx - gx, cy - gy));
+                        let target = (cx - gx, cy - gy);
+                        if p.panel.pos != target {
+                            p.panel.shift(target, true);
+                            moved_any = true;
+                        }
                     }
                     if !held && p.carry.take().is_some() {
+                        p.panel.sync_capture();
+                        p.panel.redraw();
                         p.save_at = Some(now);
                     }
                 }
-                if held {
+                if held && moved_any {
+                    self.update_lures();
+                }
+            }
+        }
+        if self.island.as_ref().is_some_and(|is| is.is_carried()) {
+            if let Some(c) = overlay::cursor() {
+                let held = left_held();
+                let moved = self.island.as_mut().is_some_and(|is| is.step_carry(c, held, now));
+                if held && moved {
                     self.update_lures();
                 }
             }
@@ -5520,28 +5556,35 @@ impl ApplicationHandler<UserEvent> for App {
         let windows = [self.settings_panel.is_some(), self.picker.is_some(), self.wizard.is_some(), self.switcher.as_ref().is_some_and(|s| s.is_open())].into_iter().filter(|&w| w).count();
         if windows != self.windows_open {
             if windows < self.windows_open {
-                self.idle_trim_due = Some(now + IDLE_TRIM);
+                self.cache_trim_due = Some(now + CLOSE_TRIM);
             }
             sfx::play(if windows > self.windows_open { Sfx::Open } else { Sfx::Close });
             self.windows_open = windows;
         }
         if self.gaming.is_none()
             && self.windows_open == 0
-            && self.idle_trim_due.is_some_and(|d| now >= d)
+            && self.cache_trim_due.is_some_and(|d| now >= d)
             && !self.bars.iter().any(|b| b.shared.menu_open.load(Ordering::Relaxed))
         {
-            self.idle_trim_due = Some(now + PERIODIC_TRIM);
-            while self.icon_cache.len() > lucent_render::ICON_LAYERS as usize {
+            self.cache_trim_due = Some(now + PERIODIC_TRIM);
+            while self.icon_cache.len() > 32 {
                 self.icon_cache.pop_lru();
+            }
+            lucent_core::win32::genie_funnel::clear_cache();
+            lucent_core::win32::file_search::clear_cache();
+            for bar in &mut self.bars {
+                bar.renderer.trim_caches();
             }
             lucent_core::win32::working_set::trim_own_working_set();
         }
         let save = self.island.as_ref().and_then(|is| is.save_at);
         let next = self.bars.iter().filter_map(|b| b.wake_at).chain(self.media_due).chain(self.anims.values().map(|a| a.2)).chain(self.floaters.iter().filter_map(|f| f.due)).chain(self.pinned.iter().flat_map(|p| [p.wake, p.save_at]).flatten()).chain(self.island_wake).chain(save).chain(self.toast_due).chain(self.prayer_due).chain(self.calendar_due).chain(self.picker.as_ref().and_then(|p| p.wake)).chain(self.settings_panel.as_ref().and_then(|p| p.wake)).chain(self.settings_save).chain(self.look_due.filter(|_| self.settings.auto_theme != "off" || self.settings.accent_windows)).chain(self.switcher.as_ref().and_then(|s| s.due)).min();
-        let next = next.into_iter().chain(self.ambiance.due()).chain(self.ambient_cover_due).chain(self.idle_trim_due.filter(|_| self.gaming.is_none() && self.windows_open == 0)).min();
+        let next = next.into_iter().chain(self.ambiance.due()).chain(self.ambient_cover_due).chain(self.cache_trim_due.filter(|_| self.gaming.is_none() && self.windows_open == 0)).min();
         // A card carried by hand is moved here, not by Windows: the loop has to come back for it even when nothing
         // else is due.
-        let next = if self.pinned.iter().any(|p| p.carry.is_some()) {
+        let carrying = self.pinned.iter().any(|p| p.carry.is_some())
+            || self.island.as_ref().is_some_and(|is| is.is_carried());
+        let next = if carrying {
             let tick = now + Duration::from_millis(8);
             Some(next.map_or(tick, |n| n.min(tick)))
         } else {
@@ -5866,7 +5909,7 @@ fn main() {
         flashing_apps: HashSet::new(),
         attention,
         // 87 KB each; one that left is read again from the disk cache.
-        icon_cache: lru::LruCache::new(std::num::NonZeroUsize::new(96).unwrap()),
+        icon_cache: lru::LruCache::new(std::num::NonZeroUsize::new(48).unwrap()),
         picture_cache: lru::LruCache::new(std::num::NonZeroUsize::new(lucent_render::PICTURE_LAYERS as usize).unwrap()),
         anims: HashMap::new(),
         pictures,
@@ -5889,7 +5932,7 @@ fn main() {
         started: HashSet::new(),
         demand: Vec::new(),
         gaming: None,
-        idle_trim_due: Some(Instant::now() + IDLE_TRIM),
+        cache_trim_due: Some(Instant::now() + IDLE_TRIM),
         notch_over: false,
         video_screens: Vec::new(),
         boosted: Default::default(),

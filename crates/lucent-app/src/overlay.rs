@@ -46,6 +46,7 @@ pub fn prepare(hwnd: HWND, exclude_from_capture: bool) {
         if exclude_from_capture {
             let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
         }
+        clear_foreign_blur(hwnd);
     }
 }
 
@@ -132,7 +133,11 @@ const OVERLAY_SUBCLASS: usize = 0x4C44; // "LD"
 /// every window, and the dock's is screen-wide and mostly empty: half the screen was blurred. Cutting the window with
 /// SetWindowRgn does not help, acrylic ignores the region (measured on build 26300).
 fn clear_foreign_blur(hwnd: HWND) {
-    use windows::Win32::Graphics::Dwm::{DWM_BB_ENABLE, DWM_BLURBEHIND, DWMSBT_NONE, DWMWA_SYSTEMBACKDROP_TYPE, DwmEnableBlurBehindWindow, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute};
+    use windows::Win32::Graphics::Dwm::{
+        DWM_BB_ENABLE, DWM_BLURBEHIND, DWMSBT_NONE, DWMWCP_DONOTROUND, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
+        DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE, DwmEnableBlurBehindWindow, DwmExtendFrameIntoClientArea,
+        DwmSetWindowAttribute,
+    };
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows::Win32::UI::Controls::MARGINS;
     use windows::core::{BOOL, s, w};
@@ -160,6 +165,13 @@ fn clear_foreign_blur(hwnd: HWND) {
         if lucent_core::win32::os::version().build >= 22621 {
             let none = DWMSBT_NONE;
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, (&raw const none).cast(), std::mem::size_of_val(&none) as u32);
+        }
+        // Windows 11 paints a 1 px border and rounds top-level popup corners on drag/show unless explicitly disabled.
+        if lucent_core::win32::os::version().build >= 22000 {
+            let corner = DWMWCP_DONOTROUND;
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, (&raw const corner).cast(), std::mem::size_of_val(&corner) as u32);
+            let no_border = DWMWA_COLOR_NONE;
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, (&raw const no_border).cast(), std::mem::size_of_val(&no_border) as u32);
         }
         let _ = DwmExtendFrameIntoClientArea(hwnd, &MARGINS::default());
         let _ = DwmEnableBlurBehindWindow(hwnd, &DWM_BLURBEHIND { dwFlags: DWM_BB_ENABLE, ..Default::default() });
@@ -213,6 +225,14 @@ pub fn place(hwnd: HWND, r: RECT) {
         for _ in 0..2 {
             let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_NOZORDER);
         }
+    }
+}
+
+/// Move-only fast path for cursor-carried cards: single SetWindowPos without resizing or activating.
+pub fn move_only(hwnd: HWND, x: i32, y: i32) {
+    use windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE;
+    unsafe {
+        let _ = SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER);
     }
 }
 

@@ -30,7 +30,7 @@ use super::genie::{Rf, Shape, Style, layout, opacity};
 /// `PW_RENDERFULLCONTENT`: also captures DirectX / Chromium / UWP content (Windows 8.1+).
 const PW_RENDERFULLCONTENT: u32 = 2;
 /// Snapshots kept for a later restore (8 MB each at 1080p).
-const CACHE: usize = 4;
+const CACHE: usize = 2;
 
 /// One mip level: BGRA, opaque, top-down.
 struct Level {
@@ -116,6 +116,11 @@ pub fn remember(hwnd: HWND, snap: Arc<Snap>) {
     if cache.len() > CACHE {
         cache.remove(0);
     }
+}
+
+/// Drop cached window snapshots (e.g. on game mode or desktop idle). Restores fall back cleanly to `Unseen::restore`.
+pub fn clear_cache() {
+    SNAPS.lock().clear();
 }
 
 /// The picture taken when `hwnd` was minimized, if its size is still close to `win` (else the window
