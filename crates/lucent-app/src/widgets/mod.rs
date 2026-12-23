@@ -1001,7 +1001,7 @@ mod tests {
         for (id, wanted) in [
             ("weather", Some("-12")), ("gmail", None), ("youtube", None), ("stripe", Some("$")), ("leetcode", Some("321")), ("api-counter", None), ("github", Some("3")),
             ("screen-time", Some("3")), ("top-cpu", Some("12")), ("top-ram", Some("GB")), ("network", Some("↓")), ("todos", Some("0")), ("clipboard", Some("0")),
-            ("notifications", Some("0")), ("pomodoro", Some("25:00")), ("stopwatch", Some("0:00")), ("calendar", None), ("notes", None), ("prayer", None), ("x", None), ("polar", None),
+            ("notifications", Some("0")), ("pomodoro", Some("25:00")), ("stopwatch", Some("0:00")), ("world-clocks", Some(":")), ("ai-usage", None), ("calendar", None), ("notes", None), ("prayer", None), ("x", None), ("polar", None),
         ] {
             let cx = parts.cx(&data, id);
             let mut p = crate::ui::paint::Painter::new(1.0, (200.0, 200.0));

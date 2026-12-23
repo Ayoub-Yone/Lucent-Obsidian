@@ -375,6 +375,12 @@ impl DockWidget for WorldClocks {
             let x = ui.at([r[0] + 4.0, r[1], r[2] - 8.0, r[3]], i as f32 * cell, cell);
             let t = in_zone(cx, zone);
             let time = t.map_or_else(|| cx.t("worldClocks.badZone").to_string(), |t| format::time(cx.lang, &cx.settings.time_format, &t));
+            // A side bar has no room next to the dial: the city over its time.
+            if span == Span::One && cx.settings.side() {
+                ui.label(label, small, 600, r[0] + 2.0, r[2] - 4.0, cy - small * 0.6, Align::Center, cx.theme.text);
+                ui.label_ltr(&time, small, 400, r[0] + 2.0, r[2] - 4.0, cy + small * 0.6, Align::Center, cx.theme.muted);
+                break;
+            }
             let tw = text_w(ui.m, label, small, 600).max(text_w(ui.m, &time, small, 400)).min(cell - 30.0);
             let total = if t.is_some() { 22.0 + 6.0 + tw } else { tw };
             let x0 = x + (cell - total) / 2.0;
