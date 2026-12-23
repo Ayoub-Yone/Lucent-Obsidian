@@ -316,6 +316,16 @@ impl DockWidget for AiUsage {
         let one = span == Span::One;
         let s = if one { 26.0 } else { 24.0 };
         let cy = r[1] + r[3] / 2.0;
+        // A side bar's tile is too narrow for mark and figure in a row: one above the other.
+        if one && cx.settings.side() {
+            let s = crate::widgets::ls(16.0);
+            brand::ai_logo(ui, self.id, r[0] + (r[2] - s) / 2.0, cy - crate::widgets::ls(6.0) - s / 2.0, s);
+            let top = most_used(&all);
+            let pct = top.map_or_else(|| "–".to_string(), |t| format::percent(cx.lang, t.percent));
+            let c = top.map_or(cx.theme.text, |t| usage_color(t.percent, cx.theme.text));
+            ui.label_ltr(&pct, cx.size.small, 600, r[0] + 2.0, r[2] - 4.0, cy + crate::widgets::ls(9.0), Align::Center, c);
+            return;
+        }
         brand::ai_logo(ui, self.id, ui.at(r, 10.0, s), cy - s / 2.0, s);
         let x = 10.0 + s + 8.0;
         let w = r[2] - x - 10.0;

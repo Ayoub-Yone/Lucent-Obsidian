@@ -377,7 +377,9 @@ impl DockWidget for Media {
         let (font, small) = (cx.size.font, cx.size.small);
         let cy = r[1] + r[3] / 2.0;
         let art_side = r[3] - 8.0;
-        let art = [ui.at(r, 4.0, art_side), r[1] + 4.0, art_side, art_side];
+        // A side bar's tile holds the cover alone, in its middle.
+        let side = span == Span::One && cx.settings.side();
+        let art = [if side { r[0] + (r[2] - art_side) / 2.0 } else { ui.at(r, 4.0, art_side) }, r[1] + 4.0, art_side, art_side];
         let inner_radius = (cx.card_radius - 4.0).max(6.0);
         // The seek bar gets a band of its own at the foot and the text block sits above it, so the second line
         // never lands on the bar; offsets follow the tile height (a 30 px bar leaves a 24 px tile).
@@ -404,6 +406,9 @@ impl DockWidget for Media {
             // The artwork opens Liner (the WebView's « Open Liner » button).
             if ui.clicked(art) {
                 ui.act(Act::OpenLiner);
+            }
+            if side {
+                return;
             }
             let x = art_side + 12.0;
             let w = r[2] - x - 8.0;
@@ -433,6 +438,25 @@ impl DockWidget for Media {
             }
         }
         let (ink, ink2) = if on_cover { ([1.0; 4], [1.0, 1.0, 1.0, 0.72]) } else { (text_c, muted_c) };
+        if side {
+            // Play / pause comes up on the cover under the pointer; titles and the other controls are in the card.
+            let mut hit = false;
+            if ui.hovered(r) {
+                ui.quad(Quad::new(art[0], art[1], art[2], art[3], [0.0, 0.0, 0.0, 0.5]).radius(inner_radius));
+                let b = controls(r[3]).1;
+                let playing = text(m, "status") == "Playing";
+                if ui.icon_button([r[0] + (r[2] - b) / 2.0, cy - b / 2.0, b, b], if playing { glyph::PAUSE } else { glyph::PLAY }, b * 0.5, [1.0; 4], None) {
+                    ui.act(Act::Media(MediaCommand::TogglePlayPause));
+                    hit = true;
+                }
+            }
+            self.wheel(ui, r, m);
+            self.badge(ui, r, m);
+            if card_click && !hit {
+                ui.toggle_flyout = true;
+            }
+            return;
+        }
         // Transport and the open-app button scale with the tile; the open button gets a slot of its own at the
         // reading end instead of a corner box painted over the next button. It only shows under the pointer.
         let (small_b, play_b, gap, end) = controls(r[3]);
@@ -888,6 +912,33 @@ impl DockWidget for Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_side_bar_shows_the_cover_alone_in_the_middle() {
+        struct Fixed;
+        impl crate::dock::Measure for Fixed {
+            fn measure(&mut self, _: &str, _: lucent_render::TextStyle) -> [f32; 2] {
+                [40.0, 16.0]
+            }
+            fn has_icons(&self) -> bool {
+                true
+            }
+        }
+        let settings = lucent_core::storage::settings::Settings { position: "left".into(), ..Default::default() };
+        let (theme, size) = (crate::ui::theme::theme("dark", ""), crate::ui::theme::size("medium"));
+        let parts = crate::widgets::CxParts { settings: &settings, theme: &theme, size: &size, lang: lucent_core::i18n::Lang::En, now: chrono::Local::now(), card_radius: 14.0, icons: &Default::default(), pictures: &Default::default() };
+        let mut data = crate::widgets::Data::default();
+        data.apply("media:state", serde_json::json!({ "available": true, "title": "Song", "artist": "Band", "status": "Playing" }));
+        let cx = parts.cx(&data, "media");
+        let mut p = crate::ui::paint::Painter::new(1.0, (200.0, 200.0));
+        let mut input = super::super::ui::Input { cursor: (-50.0, -50.0), ..Default::default() };
+        let (mut acts, mut fixed) = (Vec::new(), Fixed);
+        let r = [20.0, 20.0, crate::widgets::SIDE_TILE, 40.0];
+        make("media").unwrap().tile(&mut Ui::new(&mut p, &mut fixed, &mut input, &mut acts, &cx, 1.0), r, Span::One);
+        assert!(!p.texts.iter().any(|t| t.text.contains("Song") || t.text.contains("Band")), "no cut-off title");
+        let art = p.quads.iter().find(|q| q.rect[2] == 32.0).expect("the cover's place");
+        assert_eq!(art.rect[0] + 16.0, r[0] + r[2] / 2.0, "centred");
+    }
 
     #[test]
     fn source_names_and_mixer_keys_match_the_webview() {
