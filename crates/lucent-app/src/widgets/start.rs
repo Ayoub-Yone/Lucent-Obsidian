@@ -998,7 +998,7 @@ impl StartMenu {
                 // Pressed: the icon sinks a little.
                 let s = if ui.held(b) && !dragging { ICON - 3.0 } else { ICON };
                 ui.app_icon(&app.icon, [b[0] + (b[2] - s) / 2.0, b[1] + 12.0 + (ICON - s) / 2.0, s, s]);
-                ui.label(&app.name, 11.5, 500, b[0] + 6.0, b[2] - 12.0, b[1] + 66.0, Align::Center, cx.theme.text);
+                cell_name(ui, &app.name, b);
             }
             Item::Folder(i) => {
                 let Some(g) = self.groups.get(*i).cloned() else { return };
@@ -1014,7 +1014,7 @@ impl StartMenu {
                 let s = if over { ICON + 6.0 } else if ui.held(b) && !dragging { ICON - 3.0 } else { ICON };
                 let f = [b[0] + (b[2] - s) / 2.0, b[1] + 12.0 + (ICON - s) / 2.0, s, s];
                 folder_icon(ui, &g, f);
-                ui.label(&g.name, 11.5, 500, b[0] + 6.0, b[2] - 12.0, b[1] + 66.0, Align::Center, cx.theme.text);
+                cell_name(ui, &g.name, b);
             }
         }
         ui.alpha = saved;
@@ -1951,18 +1951,6 @@ impl StartMenu {
         ui.quad(lucent_render::Quad::new(band[0], band[1], band[2], band[3], cx.theme.card).radius(cx.card_radius.min(14.0)));
         ui.hairline(band[0] + 14.0, band[1], band[2] - 28.0);
         let cy = y + h / 2.0;
-        let user = std::env::var("USERNAME").unwrap_or_default();
-        let aw = (ui.measure(&user, 13.0, 500) + 52.0).min(r[2] / 2.0);
-        let acc = [ui.at(r, 0.0, aw), cy - crate::widgets::ls(18.0), aw, 36.0];
-        ui.row(acc);
-        if ui.clicked(acc) {
-            ui.act(Act::Open("ms-settings:yourinfo".into()));
-            ui.close_flyout = true;
-        }
-        let ax = ui.at(acc, 6.0, 28.0);
-        ui.quad(lucent_render::Quad::new(ax, cy - crate::widgets::ls(14.0), 28.0, 28.0, cx.theme.track).radius(14.0));
-        ui.glyph('', 13.0, ax + 14.0, cy, cx.theme.text);
-        ui.label(&user, 13.0, 500, ui.at(acc, 42.0, aw - 48.0), aw - 48.0, cy, Align::Start, cx.theme.text);
         // The icons at the end, in the saved order (`start_footer`), with the Edit pencil before them. The gear and
         // Discord can be hidden: in Edit mode each carries a × (or, hidden, shows faded with a + to bring it back).
         let (show_win, show_discord) = (cx.settings.start_show_windows_settings, cx.settings.start_show_discord);
@@ -2059,6 +2047,7 @@ impl StartMenu {
                 }
                 self.reset_armed = !self.reset_armed;
             }
+            account(ui, r, cy, b);
             return y + h - top;
         }
         self.reset_armed = false;
@@ -2076,19 +2065,71 @@ impl StartMenu {
             self.profile_renaming = None;
             ui.act(Act::LoadProfiles);
         }
-        // An update found by the background check: a small green « Install and restart » before the profile pill.
+        let mut last = pb;
+        // An update found by the background check: a small green « Update » before the profile pill.
         if matches!(text(cx.data.get("update"), "state"), "available" | "failed") {
             let end = if cx.rtl { pb[0] + pb[2] + 6.0 } else { pb[0] - 6.0 };
-            let label = tr(cx.lang, Text::UpdateInstall);
+            let label = cx.t("settings.adminKeysUpdate");
             let (ub, go) = ui.pill_button(end, cy, label, 11.0, !cx.rtl);
             ui.quad(lucent_render::Quad::new(ub[0], ub[1], ub[2], ub[3], [0.0; 4]).radius(6.0).border(1.0, [0.2, 0.78, 0.35, 0.9]));
             if go {
                 ui.act(Act::UpdateNow);
                 ui.close_flyout = true;
             }
+            last = ub;
         }
+        account(ui, r, cy, last);
         y + h - top
     }
+}
+
+/// The Windows account at the start of the footer band. It takes the room the buttons leave, the innermost being
+/// `last`: a long name is cut, never under them.
+fn account(ui: &mut Ui, r: [f32; 4], cy: f32, last: [f32; 4]) {
+    let cx = ui.cx;
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    let room = if cx.rtl { r[0] + r[2] - last[0] - last[2] } else { last[0] - r[0] } - 6.0;
+    let w = (ui.measure(&user, 13.0, 500) + 52.0).min(r[2] / 2.0).min(room).max(40.0);
+    let acc = [ui.at(r, 0.0, w), cy - crate::widgets::ls(18.0), w, 36.0];
+    ui.row(acc);
+    if ui.clicked(acc) {
+        ui.act(Act::Open("ms-settings:yourinfo".into()));
+        ui.close_flyout = true;
+    }
+    let ax = ui.at(acc, 6.0, 28.0);
+    ui.quad(lucent_render::Quad::new(ax, cy - crate::widgets::ls(14.0), 28.0, 28.0, cx.theme.track).radius(14.0));
+    ui.glyph('\u{E77B}', 13.0, ax + 14.0, cy, cx.theme.text);
+    if w > 56.0 {
+        ui.label(&user, 13.0, 500, ui.at(acc, 42.0, w - 48.0), w - 48.0, cy, Align::Start, cx.theme.text);
+    }
+}
+
+/// The name under a cell's icon, centred: on two lines when it is too long for one.
+fn cell_name(ui: &mut Ui, name: &str, b: [f32; 4]) {
+    const SIZE: f32 = 11.5;
+    let (x, w, color) = (b[0] + 6.0, b[2] - 12.0, ui.cx.theme.text);
+    match two_lines(name, |s| ui.measure(s, SIZE, 500) <= w) {
+        (one, "") => {
+            ui.label(one, SIZE, 500, x, w, b[1] + 66.0, Align::Center, color);
+        }
+        (one, two) => {
+            ui.label(one, SIZE, 500, x, w, b[1] + 61.0, Align::Center, color);
+            ui.label(two, SIZE, 500, x, w, b[1] + 75.0, Align::Center, color);
+        }
+    }
+}
+
+/// `name` cut at a space when it does not fit on one line: as many words as fit first, at least one.
+fn two_lines(name: &str, mut fits: impl FnMut(&str) -> bool) -> (&str, &str) {
+    let mut lines = (name, "");
+    if !fits(name) {
+        for (i, _) in name.match_indices(' ') {
+            if lines.1.is_empty() || fits(&name[..i]) {
+                lines = (&name[..i], &name[i + 1..]);
+            }
+        }
+    }
+    lines
 }
 
 /// A folder's icon: a frosted rounded square with its first four apps in a 2 x 2 grid.
@@ -2464,6 +2505,21 @@ impl DockWidget for StartMenu {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_long_app_name_takes_two_lines() {
+        let fits = |s: &str| s.chars().count() <= 11;
+        for (name, lines) in [
+            ("Notepad", ("Notepad", "")),
+            ("Visual Studio Code", ("Visual", "Studio Code")),
+            ("Bloc de notas", ("Bloc de", "notas")),
+            // One word has nowhere to break: it is cut with an ellipsis, as before.
+            ("Snipping-and-Sketching", ("Snipping-and-Sketching", "")),
+            ("PowerToysPreview (x64)", ("PowerToysPreview", "(x64)")),
+        ] {
+            assert_eq!(super::two_lines(name, fits), lines);
+        }
+    }
+
     use super::*;
 
     #[test]
