@@ -2133,11 +2133,13 @@ impl SettingsPanel {
         let dark = theme::theme("obsidian", &s.accent);
         let look = Style { settings: style.settings, theme: &dark, size: style.size, lang };
         let st = &mut self.st;
+        let tab = st.tab;
         let mut frame = self.panel.draw(&look, data, |ui, r| st.paint(ui, r, &mut s, data, &mut p, lang));
         frame.acts.append(&mut p.acts);
         let title = lucent_core::i18n::ui_dyn(lang, "settings.title").unwrap_or("Lucent");
         self.access.update(title, &frame.a11y, (self.panel.sx(), self.panel.scale), self.panel.input.kb_focus);
-        if frame.moving || p.changed {
+        // The sidebar is drawn before its click is read: a new page needs one more frame to light its row.
+        if frame.moving || p.changed || self.st.tab != tab {
             self.panel.redraw();
         }
         let ai_poll = self.st.ai_poll.filter(|_| self.st.tab == Tab::AiChat);
