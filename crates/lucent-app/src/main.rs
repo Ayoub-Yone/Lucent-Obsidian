@@ -128,6 +128,8 @@ const POLL_FAR: Duration = Duration::from_millis(100);
 const NEAR_PX: i32 = 48;
 /// App list refresh (the Tauri dock polls every 1.5 s, plus a refresh after each foreground change it hears of).
 const APPS_POLL: Duration = Duration::from_millis(1000);
+/// Give a live capture a moment to publish its first frame before showing the dock.
+const FIRST_PICTURE_WAIT: Duration = Duration::from_millis(1500);
 /// The Start picture is decoded at most this tall (px): crisp on a 58 px bar at 200 %.
 const MEDIA_MAX_H: u32 = 128;
 /// Room the widget drop may travel above / below the capsule (CSS px).
@@ -705,6 +707,7 @@ struct Bar {
     last_frame: Option<Instant>,
     /// ShowWindow done (a hidden window's swapchain only ever reports Occluded).
     shown: bool,
+    presented: bool,
     /// Hidden behind a fullscreen app on its monitor / slid away by auto-hide.
     full: bool,
     auto_hidden: bool,
@@ -1180,8 +1183,13 @@ impl Bar {
             self.last_scene = Some(scene);
             self.window.pre_present_notify();
             let started = Instant::now();
-            // The scene cache is valid only after the swapchain accepts the frame.
-            if !self.renderer.render(&glass, &cards, &frame.quads, &frame.texts, frame.over) {
+            if self.renderer.render(&glass, &cards, &frame.quads, &frame.texts, frame.over) {
+                if index == 0 && !self.presented {
+                    shell::log_first_frame();
+                }
+                self.presented = true;
+                self.dirty = false;
+            } else {
                 self.dirty = true;
                 if cfg!(debug_assertions) {
                     eprintln!("lucent-obsidian: {} frame not presented", self.label);
@@ -1954,6 +1962,7 @@ impl App {
             ink: -1.0,
             last_frame: None,
             shown: false,
+            presented: false,
             // Rebuilt while a game is in front (it switched resolution): born hidden, never flashed over it.
             full: self.settings.hide_on_fullscreen && watch::fullscreen_in_front(full),
             auto_hidden: false,
@@ -2688,6 +2697,21 @@ impl App {
                         return self.retry_bars(event_loop, e);
                     }
                 }
+                // The screen cannot be captured (rotated, another GPU, refused by the driver): a dock that waited for its
+                // first picture never came up, and the taskbar stayed. A picture that comes later takes over (`on_frame`).
+                for bar in self.bars.iter_mut().filter(|b| !b.presented && b.frame_size == (0, 0) && b.made.elapsed() > FIRST_PICTURE_WAIT) {
+                    lucent_core::win32::exit_log(&format!("lucent-obsidian: {} shown without live glass ({})", bar.label, graphics::status()));
+                    bar.upload_flat();
+                    if bar.visible() {
+                        bar.show();
+                    }
+                    bar.force();
+                }
+                // Also covers an Explorer that finished before the sentinel heard TaskbarCreated.
+                if let Some(bar) = self.bars.first_mut().filter(|b| b.shown && !b.presented && b.frame_size != (0, 0)) {
+                    bar.force();
+                }
+                self.try_takeover(event_loop);
                 if let Some(t) = &mut self.taskbar {
                     t.enforce();
                 }
@@ -3880,7 +3904,7 @@ impl App {
             self.taskbar = None;
             self.taskbar = shell::TaskbarGuard::arm(&new.taskbar_mode);
             if let Some(t) = &mut self.taskbar {
-                t.apply();
+                t.apply(self.bars.first().is_some_and(|b| b.shown && b.presented));
             }
             if let Err(e) = self.sync_bars(event_loop) {
                 self.error = Some(e);
@@ -4277,16 +4301,17 @@ impl App {
         }
     }
 
-    /// Any usable monitor can finish startup. Never replace Explorer on a failed
-    /// present, a hidden window, or while the bar is still outside its monitor.
-    fn on_first_show(&mut self, index: usize, event_loop: &ActiveEventLoop) {
-        let Some(t) = self.taskbar.as_mut().filter(|t| !t.applied()) else { return };
-        let Some(bar) = self.bars.get(index) else { return };
-        if !bar.shown || !bar.visible() || bar.dirty
-            || !pill_on_monitor(bar.to_screen(bar.dock.screen_pill()), bar.monitor_rect) {
+    /// Any usable monitor can finish startup, but only after a successful present within the screen: now the taskbar may
+    /// go (never before: a dock that never came up must not leave a PC with neither). The docks then reflow.
+    fn try_takeover(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(t) = self.taskbar.as_mut() else { return };
+        let ready = self.bars.iter().any(|bar| {
+            bar.shown && bar.visible() && bar.presented && !bar.dirty
+                && pill_on_monitor(bar.to_screen(bar.dock.screen_pill()), bar.monitor_rect)
+        });
+        if !t.apply(ready) {
             return;
         }
-        t.apply();
         if let Err(e) = self.sync_bars(event_loop) {
             self.error = Some(e);
             return self.quit(event_loop, concat!("main.rs:", line!()));
@@ -4487,7 +4512,11 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Shell(shell::Event::TaskbarRecreated) => {
                 if let Some(t) = &self.taskbar {
-                    t.explorer_restarted();
+                    if t.applied() {
+                        t.explorer_restarted();
+                    } else {
+                        self.try_takeover(event_loop);
+                    }
                 }
             }
             UserEvent::Shell(shell::Event::SessionReturned) => {
@@ -5000,8 +5029,8 @@ impl ApplicationHandler<UserEvent> for App {
                         self.prepare_switcher(event_loop);
                     }
                 }
-                // Ongoing media animations need never settle. A successful frame is enough.
-                self.on_first_show(i, event_loop);
+                // Ongoing media animations need never settle; the first successful present is enough.
+                self.try_takeover(event_loop);
             }
             WindowEvent::Resized(_) => {
                 let bar = &mut self.bars[i];
