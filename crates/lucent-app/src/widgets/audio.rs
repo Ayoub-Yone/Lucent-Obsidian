@@ -341,12 +341,17 @@ impl DockWidget for Brightness {
         let main = list.first().map(|d| d.2);
         let cy = r[1] + r[3] / 2.0;
         let pad = 10.0;
-        ui.glyph(if main.is_some_and(|v| v < 40.0) { '\u{EC8A}' } else { glyph::SUN }, 18.0, ui.at(r, pad, 18.0) + 9.0, cy, AMBER);
+        let sun = if main.is_some_and(|v| v < 40.0) { '\u{EC8A}' } else { glyph::SUN };
+        let big = main.map_or_else(|| "–".to_string(), |v| format::percent(cx.lang, v));
+        if let Some((x, y)) = ui.stacked(r, span, &big, cx.theme.text) {
+            ui.glyph(sun, 16.0, x, y, AMBER);
+            return;
+        }
+        ui.glyph(sun, 18.0, ui.at(r, pad, 18.0) + 9.0, cy, AMBER);
         let w = r[2] - pad * 2.0 - 26.0;
         let x = ui.at(r, pad + 26.0, w);
         let loaded = !cx.data.get("brightness").is_null();
         if span == Span::One {
-            let big = main.map_or_else(|| "–".to_string(), |v| format::percent(cx.lang, v));
             ui.label_ltr(&big, cx.size.font + 4.0, 600, x, w, cy - crate::widgets::ls(5.0), if cx.rtl { Align::End } else { Align::Start }, cx.theme.text);
             let sub = if main.is_none() && loaded { cx.t("brightness.none") } else { cx.t("brightness.short") };
             ui.label(sub, cx.size.small, 400, x, w, cy + crate::widgets::ls(10.0), Align::Start, cx.theme.muted);

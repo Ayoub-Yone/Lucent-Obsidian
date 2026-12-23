@@ -996,12 +996,14 @@ mod tests {
         provider("github", json!({ "notifications": 3, "weeks": [[1, 2, 3, 4, 5, 6, 7]] }));
         data.apply("screen-time", json!({ "totalSeconds": 12_300.0 }));
         data.apply("top", json!({ "cpu": [{ "name": "chrome", "percent": 12.0 }], "memory": [{ "name": "chrome", "bytes": 3.2e9 }] }));
+        data.apply("telemetry:sample", json!({ "cpuPercent": 100.0, "ramUsedGb": 88.8, "diskFreeGb": 1888.8, "diskTotalGb": 2000.0, "keyboardLayout": "FRA", "networkType": "wifi" }));
         let r = [20.0, 20.0, SIDE_TILE, tile_height(&size)];
         // (widget, what it writes): with data, without any (`x`, `polar`: a logo alone), and counts of nothing.
         for (id, wanted) in [
             ("weather", Some("-12")), ("gmail", None), ("youtube", None), ("stripe", Some("$")), ("leetcode", Some("321")), ("api-counter", None), ("github", Some("3")),
             ("screen-time", Some("3")), ("top-cpu", Some("12")), ("top-ram", Some("GB")), ("network", Some("↓")), ("todos", Some("0")), ("clipboard", Some("0")),
             ("notifications", Some("0")), ("pomodoro", Some("25:00")), ("stopwatch", Some("0:00")), ("world-clocks", Some(":")), ("ai-usage", None), ("calendar", None), ("notes", None), ("prayer", None), ("x", None), ("polar", None),
+            ("cpu", Some("100%")), ("ram", Some("88.8")), ("storage", Some("GB")), ("brightness", Some("–")), ("keyboard", Some("FRA")), ("quick-toggles", None), ("desktops", Some("1")),
         ] {
             let cx = parts.cx(&data, id);
             let mut p = crate::ui::paint::Painter::new(1.0, (200.0, 200.0));
@@ -1015,6 +1017,12 @@ mod tests {
             }
             for q in &p.quads {
                 assert!(q.rect[0] >= r[0] - 0.5 && q.rect[0] + q.rect[2] <= r[0] + r[2] + 0.5, "{id}: a shape leaves the tile {:?}", q.rect);
+            }
+            if id == "quick-toggles" {
+                for (i, a) in p.texts.iter().enumerate() {
+                    let apart = |b: &lucent_render::TextDraw| (a.x - b.x).abs().max((a.y - b.y).abs()) >= a.style.size - 0.1;
+                    assert!(p.texts[i + 1..].iter().all(apart), "two switches overlap");
+                }
             }
             if let Some(s) = wanted {
                 assert!(p.texts.iter().any(|t| t.text.replace('−', "-").contains(s)), "{id}: no {s:?} in {:?}", p.texts.iter().map(|t| &t.text).collect::<Vec<_>>());

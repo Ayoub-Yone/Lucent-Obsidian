@@ -383,7 +383,7 @@ impl DockWidget for Metric {
         let (font, small) = (cx.size.font, cx.size.small);
         let cy = r[1] + r[3] / 2.0;
         let icon_c = if self.kind == Kind::Network && last.is_some_and(|s| text(s, "networkType") == "disconnected") { RED } else { color };
-        if self.kind == Kind::Storage {
+        if self.kind == Kind::Storage && !(span == Span::One && cx.settings.side()) {
             let Some(s) = last else { return };
             let pad = 10.0;
             ui.glyph(glyph::DRIVE, 16.0, ui.at(r, pad, 16.0) + 8.0, cy, color);
@@ -396,10 +396,11 @@ impl DockWidget for Metric {
             return;
         }
         let value = last.map_or_else(|| "–".to_string(), |s| self.kind.format(cx, s));
-        // A side bar's tile is too narrow for icon and value in a row: one above the other.
-        if span == Span::One && cx.settings.side() && self.kind != Kind::Network {
-            self.kind.icon(ui, last, r[0] + r[2] / 2.0, cy - crate::widgets::ls(6.0), icon_c);
-            ui.label_ltr(&value, small, 600, r[0] + 2.0, r[2] - 4.0, cy + crate::widgets::ls(8.0), Align::Center, text_c);
+        if self.kind != Kind::Network
+            && let Some((x, y)) = ui.stacked(r, span, &value, text_c)
+        {
+            let full = |s: &Value| num(s, "diskFreeGb").zip(num(s, "diskTotalGb")).is_some_and(|(free, total)| free < total * 0.1);
+            self.kind.icon(ui, last, x, y, if self.kind == Kind::Storage && last.is_some_and(full) { RED } else { icon_c });
             return;
         }
         if span == Span::One {
@@ -602,12 +603,16 @@ impl DockWidget for Top {
 struct Keyboard;
 
 impl DockWidget for Keyboard {
-    fn tile(&mut self, ui: &mut Ui, r: [f32; 4], _span: Span) {
+    fn tile(&mut self, ui: &mut Ui, r: [f32; 4], span: Span) {
         let cx = ui.cx;
         if ui.card(r, true) {
             ui.toggle_flyout = true;
         }
         let code = cx.data.sample().map(|s| text(s, "keyboardLayout")).filter(|s| !s.is_empty()).unwrap_or("–");
+        if let Some((x, y)) = ui.stacked(r, span, code, cx.theme.text) {
+            ui.glyph(glyph::KEYBOARD, 15.0, x, y, cx.theme.muted);
+            return;
+        }
         let cy = r[1] + r[3] / 2.0;
         let w = text_w(ui.m, code, cx.size.font, 600);
         let total = 15.0 + 6.0 + w;
@@ -772,21 +777,26 @@ impl DockWidget for Toggles {
                 _ => (glyph::SUN, lucent_core::i18n::bi(cx.lang, "Sombre", "Dark"), self.extra(cx, 2), "dark"),
             })
             .collect();
-        let n = pills.len() as f32;
-        let w = (r[2] - pad * 2.0 - (n - 1.0) * 4.0) / n;
+        // A side bar's tile is one unit wide: more than two switches go in two rows.
+        let rows = if cx.settings.side() && pills.len() > 2 { 2 } else { 1 };
+        let gap = if rows == 2 { 2.0 } else { 4.0 };
+        let cols = pills.len().div_ceil(rows);
+        let w = (r[2] - pad * 2.0 - (cols as f32 - 1.0) * gap) / cols as f32;
+        let h = (r[3] - pad * 2.0 - (rows as f32 - 1.0) * gap) / rows as f32;
+        let icon = w.min(h).min(15.0);
         for (i, (g, label, on, id)) in pills.into_iter().enumerate() {
-            let x = ui.at(r, pad + i as f32 * (w + 4.0), w);
-            let pr = [x, r[1] + pad, w, r[3] - pad * 2.0];
+            let x = ui.at(r, pad + (i % cols) as f32 * (w + gap), w);
+            let pr = [x, r[1] + pad + (i / cols) as f32 * (h + gap), w, h];
             let hover = ui.hovered(pr) && on.is_some();
             let fill = if on == Some(true) { cx.theme.accent } else if hover { cx.theme.card_hover } else { [0.0; 4] };
-            ui.quad(lucent_render::Quad::new(pr[0], pr[1], pr[2], pr[3], fill).radius(10.0));
+            ui.quad(lucent_render::Quad::new(pr[0], pr[1], pr[2], pr[3], fill).radius(10.0_f32.min(h / 2.0)));
             let color = if on == Some(true) { crate::ui::theme::ink_on(cx.theme.accent) } else if on.is_none() { cx.theme.faint } else { cx.theme.text };
             let cy = pr[1] + pr[3] / 2.0;
             if show_label {
                 ui.glyph(g, 15.0, x + w / 2.0, cy - crate::widgets::ls(6.0), color);
                 ui.label(label, cx.size.small - 1.0, 400, x + 2.0, w - 4.0, cy + crate::widgets::ls(9.0), Align::Center, color);
             } else {
-                ui.glyph(g, 15.0, x + w / 2.0, cy, color);
+                ui.glyph(g, icon, x + w / 2.0, cy, color);
             }
             if on.is_some() && ui.clicked(pr) {
                 let next = on != Some(true);
