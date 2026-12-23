@@ -103,7 +103,7 @@ fn scan(path: &str, packaged: bool, out: &mut Vec<String>) {
         if packaged && label == "NonPackaged" {
             continue;
         }
-        if capturing(qword(key, sub, "LastUsedTimeStart"), qword(key, sub, "LastUsedTimeStop")) && (packaged || running(&label)) {
+        if capturing(qword(key, sub, "LastUsedTimeStart"), qword(key, sub, "LastUsedTimeStop")) && (if packaged { package_running(&label, &super::tray_icons::processes()) } else { running(&label) }) {
             let app = app_label(&label, packaged);
             if !app.is_empty() && !out.contains(&app) {
                 out.push(app);
@@ -124,6 +124,15 @@ fn running(label: &str) -> bool {
     }
     let name = path.rsplit('\\').next().unwrap_or(&path).to_string();
     super::tray_icons::processes().iter().any(|(_, p)| *p == path || *p == name)
+}
+
+/// The same for a packaged app (`Microsoft.WindowsSoundRecorder_8wekyb3d8bbwe`): one of its programs runs, in
+/// the folder `<name>_<version>_<arch>_<resource>_<publisher>` or, for Windows' own, `<name>_<publisher>`.
+fn package_running(family: &str, processes: &[(u32, String)]) -> bool {
+    let family = family.to_ascii_lowercase();
+    let Some((name, publisher)) = family.rsplit_once('_') else { return false };
+    let is_folder = |dir: &str| dir.strip_prefix(name).and_then(|rest| rest.strip_suffix(publisher)).is_some_and(|mid| mid.starts_with('_') && mid.ends_with('_'));
+    processes.iter().any(|(_, path)| path.to_ascii_lowercase().split('\\').any(is_folder))
 }
 
 /// Apps with a live capture session on any microphone (the sessions Windows' volume mixer lists), by exe name.
@@ -329,6 +338,17 @@ mod tests {
         assert!(!capturing(Some(133_000_000_000_000_000), Some(133_000_000_100_000_000)));
         assert!(!capturing(None, Some(0)));
         assert!(!capturing(Some(0), Some(0)));
+    }
+
+    #[test]
+    fn a_closed_store_app_no_longer_uses_the_microphone() {
+        let run = |paths: &[&str]| paths.iter().map(|p| (1, p.to_string())).collect::<Vec<_>>();
+        let family = "MSTeams_8wekyb3d8bbwe";
+        assert!(package_running(family, &run(&[r"c:\program files\windowsapps\msteams_26300.1_x64__8wekyb3d8bbwe\ms-teams.exe"])));
+        assert!(package_running("Microsoft.Windows.Search_cw5n1h2txyewy", &run(&[r"C:\Windows\SystemApps\Microsoft.Windows.Search_cw5n1h2txyewy\SearchApp.exe"])));
+        assert!(!package_running(family, &run(&[r"c:\windows\explorer.exe", "ms-teams.exe"])));
+        assert!(!package_running(family, &run(&[r"c:\program files\windowsapps\msteamsaddin_1.0_x64__8wekyb3d8bbwe\a.exe"])), "another package of the same publisher");
+        assert!(!package_running(family, &[]));
     }
 
     #[test]
