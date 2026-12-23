@@ -92,9 +92,53 @@ pub struct GlassDraw {
 struct BlurU {
     halfpixel: [f32; 2],
     offset: f32,
-    sigma: f32,
+    center_w: f32,
     dir: [f32; 2],
-    _pad: [f32; 2],
+    pairs: u32,
+    _pad: u32,
+    /// Paired linear-sampled Gaussian taps on the 1.0-texel lattice: `[offset, normalized_weight, 0, 0]`.
+    taps: [[f32; 4]; 9],
+}
+
+/// Decompose the 1.5-texel-stride separable Gaussian onto the 1.0-texel lattice and pair
+/// adjacent integer texels for exact hardware bilinear sampling with zero per-pixel `exp()`.
+fn gaussian_pairs(sigma: f32) -> (f32, u32, [[f32; 4]; 9]) {
+    let sigma = sigma.max(0.5);
+    let k = -0.5 / (sigma * sigma);
+    let taps = (3.5 * sigma).ceil().clamp(1.0, 12.0) as usize;
+    let mut texel_w = [0.0f32; 19]; // indices 1..=18 (max 1.5 * 12 = 18)
+    let mut wsum = 1.0f32;
+    let mut max_idx = 0usize;
+    for i in 1..=taps {
+        let x = i as f32;
+        let w = (k * x * x).exp();
+        wsum += 2.0 * w;
+        if i % 2 == 1 {
+            let m = (3 * i - 1) / 2;
+            texel_w[m] += 0.5 * w;
+            texel_w[m + 1] += 0.5 * w;
+            max_idx = max_idx.max(m + 1);
+        } else {
+            let m = (3 * i) / 2;
+            texel_w[m] += w;
+            max_idx = max_idx.max(m);
+        }
+    }
+    let mut out = [[0.0f32; 4]; 9];
+    let mut pairs = 0usize;
+    let mut idx = 1usize;
+    while idx <= max_idx {
+        let wa = texel_w[idx];
+        let wb = if idx + 1 <= max_idx { texel_w[idx + 1] } else { 0.0 };
+        let wp = wa + wb;
+        if wp > 0.0 {
+            let offset = (idx as f32 * wa + (idx + 1) as f32 * wb) / wp;
+            out[pairs] = [offset, wp / wsum, 0.0, 0.0];
+            pairs += 1;
+        }
+        idx += 2;
+    }
+    (1.0 / wsum, pairs as u32, out)
 }
 
 #[repr(C)]
@@ -722,6 +766,7 @@ impl GlassRenderer {
         let blur = &self.blurs[b];
         let source = self.source.as_ref().expect("source texture");
         let passes = blur.chain.len();
+        let (center_w, pair_count, tap_pairs) = gaussian_pairs(frost.gauss);
         let mut slots = [0u8; (SLOT * MAX_PASSES) as usize];
         for k in 0..passes {
             let (in_w, in_h) = if k == 0 { (source.w, source.h) } else { (blur.chain[k - 1].w, blur.chain[k - 1].h) };
@@ -730,15 +775,17 @@ impl GlassRenderer {
             let u = BlurU {
                 halfpixel: [0.5 / in_w as f32, 0.5 / in_h as f32],
                 offset: frost.offset,
-                sigma: frost.gauss.max(0.5),
+                center_w,
                 dir: if !gauss {
                     [0.0, 0.0]
                 } else if horizontal {
-                    [1.5 / in_w as f32, 0.0]
+                    [1.0 / in_w as f32, 0.0]
                 } else {
-                    [0.0, 1.5 / in_h as f32]
+                    [0.0, 1.0 / in_h as f32]
                 },
-                _pad: [0.0; 2],
+                pairs: pair_count,
+                _pad: 0,
+                taps: tap_pairs,
             };
             let at = k * SLOT as usize;
             slots[at..at + std::mem::size_of::<BlurU>()].copy_from_slice(bytemuck::bytes_of(&u));
@@ -957,5 +1004,52 @@ mod tests {
         });
         assert_eq!(span("BlurU"), Some(std::mem::size_of::<super::BlurU>()));
         assert_eq!(span("CompU"), Some(std::mem::size_of::<super::CompU>()));
+    }
+
+    #[test]
+    fn gaussian_pairs_normalize_and_cut_taps() {
+        assert!(std::mem::size_of::<super::BlurU>() <= super::SLOT as usize);
+        for sigma in [0.4f32, 0.5, 1.04, 2.5, 3.5, 6.5] {
+            let (center_w, pairs, taps) = super::gaussian_pairs(sigma);
+            assert!((1..=9).contains(&pairs), "sigma={sigma} pairs={pairs}");
+            let total = center_w + 2.0 * taps[..pairs as usize].iter().map(|t| t[1]).sum::<f32>();
+            assert!((total - 1.0).abs() < 1e-5, "sigma={sigma} total={total}");
+            for pair in taps[..pairs as usize].windows(2) {
+                assert!(pair[0][0] < pair[1][0], "sigma={sigma} offsets not increasing: {pair:?}");
+            }
+            // Verify exact bilinear reconstruction of every integer texel 1..=18 vs the direct 1.5-stride kernel.
+            let mut got = [0.0f32; 19];
+            for &[off, w, _, _] in &taps[..pairs as usize] {
+                let lo = off.floor() as usize;
+                let frac = off - lo as f32;
+                if (1..=18).contains(&lo) {
+                    got[lo] += w * (1.0 - frac);
+                }
+                if lo + 1 <= 18 {
+                    got[lo + 1] += w * frac;
+                }
+            }
+            let s = sigma.max(0.5);
+            let k = -0.5 / (s * s);
+            let n = (3.5 * s).ceil().clamp(1.0, 12.0) as usize;
+            let mut exp_w = [0.0f32; 19];
+            let mut wsum = 1.0f32;
+            for i in 1..=n {
+                let w = (k * (i as f32) * (i as f32)).exp();
+                wsum += 2.0 * w;
+                if i % 2 == 1 {
+                    let m = (3 * i - 1) / 2;
+                    exp_w[m] += 0.5 * w;
+                    exp_w[m + 1] += 0.5 * w;
+                } else {
+                    exp_w[(3 * i) / 2] += w;
+                }
+            }
+            assert!((center_w - 1.0 / wsum).abs() < 1e-6, "sigma={sigma} center mismatch");
+            for idx in 1..=18 {
+                let want = exp_w[idx] / wsum;
+                assert!((got[idx] - want).abs() < 1e-6, "sigma={sigma} texel {idx}: got={} want={want}", got[idx]);
+            }
+        }
     }
 }
