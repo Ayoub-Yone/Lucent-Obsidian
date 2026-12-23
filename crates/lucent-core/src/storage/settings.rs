@@ -523,6 +523,8 @@ pub struct Settings {
     pub show_seconds: bool,
     /// The AI usage tiles show each service's bare symbol instead of its coloured square (off by default).
     pub ai_symbols: bool,
+    /// The AI usage bars take each service's own colour, warming to amber and red near the limit (off by default).
+    pub ai_colors: bool,
     /// The clock's date order: "auto" (the language's) | "dmy" (31/12/2026) | "mdy" (12/31/2026) | "ymd" (2026-12-31).
     pub date_format: String,
     /// The dock's Start button picture: a `storage::media` file name (GIF / PNG / JPG / WebP in `widget_media`),
@@ -677,6 +679,7 @@ impl Default for Settings {
             time_format: "auto".into(),
             show_seconds: false,
             ai_symbols: false,
+            ai_colors: false,
             date_format: "auto".into(),
             start_button_image_path: None,
             start_button_windows_logo: false,
@@ -1139,6 +1142,8 @@ mod tests {
         assert!(Settings::parse(r#"{"showSeconds":true}"#).0.show_seconds);
         assert!(!d.ai_symbols && !Settings::parse("{}").0.ai_symbols);
         assert!(Settings::parse(r#"{"aiSymbols":true}"#).0.ai_symbols);
+        assert!(!d.ai_colors && !Settings::parse("{}").0.ai_colors);
+        assert!(Settings::parse(r#"{"aiColors":true}"#).0.ai_colors);
         assert_eq!(Settings::parse(r#"{"appVolumeStep":1}"#).0.app_volume_step, 1);
         assert_eq!(Settings::parse(r#"{"appVolumeStep":2}"#).0.app_volume_step, 2);
         assert_eq!(Settings::parse(r#"{"appVolumeStep":0}"#).0.app_volume_step, 5);

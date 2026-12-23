@@ -244,6 +244,13 @@ pub fn text_w(m: &mut dyn Measure, text: &str, size: f32, weight: u16) -> f32 {
     m.measure(text, lucent_render::TextStyle { size, weight, icons: false })[0]
 }
 
+/// A track's gradient as its filled part (`share` of it) draws it: stops past the fill land over 1, where the shader
+/// never gets; `mirror` for a bar filled from the right.
+pub fn on_fill(at: [f32; 3], colors: [Rgba; 3], share: f32, mirror: bool) -> ([f32; 3], [Rgba; 3]) {
+    let [a, b, c] = at.map(|s| s / share);
+    if mirror { ([1.0 - c, 1.0 - b, 1.0 - a], [colors[2], colors[1], colors[0]]) } else { ([a, b, c], colors) }
+}
+
 /// uv of the part of a picture (image on `b` of its square layer) that fills `r`, `zoom` times closer, `at` 0..1 across
 /// and down of what is left over.
 pub fn crop_picture(r: [f32; 4], b: [f32; 4], zoom: f32, at: (f32, f32)) -> [f32; 4] {
@@ -770,6 +777,19 @@ impl<'a> Ui<'a> {
             let w = (r[2] * f).max(r[3]);
             let x = if self.rtl() { r[0] + r[2] - w } else { r[0] };
             self.quad(Quad::new(x, r[1], w, r[3], color).radius(r[3] / 2.0));
+        }
+    }
+
+    /// The same with a gradient that belongs to the whole track: `at` = its stops as shares of the track.
+    pub fn progress_ramp(&mut self, r: [f32; 4], frac: f32, at: [f32; 3], colors: [Rgba; 3]) {
+        let track = self.t().track;
+        let f = frac.clamp(0.0, 1.0);
+        self.quad(Quad::new(r[0], r[1], r[2], r[3], track).radius(r[3] / 2.0));
+        if f > 0.0 {
+            let w = (r[2] * f).max(r[3]);
+            let x = if self.rtl() { r[0] + r[2] - w } else { r[0] };
+            let (at, colors) = on_fill(at, colors, w / r[2], self.rtl());
+            self.quad(Quad::new(x, r[1], w, r[3], colors[0]).ramp(1.0, at, colors).radius(r[3] / 2.0));
         }
     }
 
