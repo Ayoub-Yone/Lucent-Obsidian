@@ -44,6 +44,9 @@ const ROWS: usize = 3;
 const CARD_COLS: usize = 3;
 /// The open folder's own scroll.
 const FOLDER_SCROLL: u64 = 0xF01D;
+/// The profiles row: its scroll, and the height the menu has left for it.
+const PROFILES_SCROLL: u64 = 0xF01E;
+const PROFILES_H: f32 = 54.0;
 const CELL_H: f32 = 86.0;
 /// How long the cursor must rest on a tile's edge before the grid makes room for the dragged item.
 const SHIFT_DELAY: std::time::Duration = std::time::Duration::from_millis(350);
@@ -1149,38 +1152,48 @@ impl StartMenu {
             }
             return y + 40.0;
         }
-        // Pills from the reading start, wrapping to a new line when full.
-        let mut x = if cx.rtl { r[0] + r[2] } else { r[0] };
-        let mut line = 0.0;
-        let mut place = |ui: &mut Ui, text: &str, line: &mut f32| -> ([f32; 4], bool) {
-            let w = ui.measure(text, 12.0, 500) + 24.0;
-            let room = if cx.rtl { x - r[0] } else { r[0] + r[2] - x };
-            if w > room && room < r[2] {
-                *line += 34.0;
-                x = if cx.rtl { r[0] + r[2] } else { r[0] };
-            }
-            let out = ui.pill_button(x, cy + *line, text, 12.0, cx.rtl);
-            x = if cx.rtl { out.0[0] - 6.0 } else { out.0[0] + out.0[2] + 6.0 };
-            out
-        };
-        for name in &names {
-            let (b, go) = place(ui, name, &mut line);
-            if active.as_deref() == Some(name.as_str()) {
-                ui.quad(lucent_render::Quad::new(b[0], b[1], b[2], b[3], [0.0; 4]).radius(6.0).border(1.5, cx.theme.accent));
-            }
-            if go && active.as_deref() != Some(name.as_str()) {
-                ui.act(Act::Profile(ProfileOp::Switch(name.clone())));
-            }
-            if ui.clicked_with(b, Button::Right) {
-                self.profile_bar = Some(name.clone());
-                self.profile_del_armed = false;
-            }
-        }
+        // Pills from the reading start, wrapping to a new line when full: (from the start, line).
         let add = if names.is_empty() { s(cx.lang, "+ Enregistrer ce profil", "+ Save this setup") } else { "+" };
-        if place(ui, add, &mut line).1 {
-            ui.act(Act::Profile(ProfileOp::New));
+        let (mut x, mut line) = (0.0f32, 0.0f32);
+        let mut slots = Vec::new();
+        for text in names.iter().map(String::as_str).chain([add]) {
+            let w = ui.measure(text, 12.0, 600) + 16.0;
+            if x > 0.0 && x + w > r[2] {
+                (x, line) = (0.0, line + 34.0);
+            }
+            slots.push((x, line));
+            x += w + 6.0;
         }
-        y + 40.0 + line
+        // The lines the menu has no height for scroll: they pushed the account row out of the card.
+        let content = 40.0 + line;
+        let view = [r[0], y, r[2], content.min(PROFILES_H)];
+        ui.scroll(PROFILES_SCROLL, view, content, |ui, off| {
+            let enabled = ui.enabled;
+            // The clip hides the lines out of view but does not stop a click on them.
+            ui.enabled = enabled && (inside(view, ui.input.cursor) || ui.input.press.is_none() && ui.input.release.is_none());
+            let place = |ui: &mut Ui, i: usize, text: &str| {
+                let (x, line) = slots[i];
+                ui.pill_button(if cx.rtl { r[0] + r[2] - x } else { r[0] + x }, cy + line - off, text, 12.0, cx.rtl)
+            };
+            for (i, name) in names.iter().enumerate() {
+                let (b, go) = place(ui, i, name);
+                if active.as_deref() == Some(name.as_str()) {
+                    ui.quad(lucent_render::Quad::new(b[0], b[1], b[2], b[3], [0.0; 4]).radius(6.0).border(1.5, cx.theme.accent));
+                }
+                if go && active.as_deref() != Some(name.as_str()) {
+                    ui.act(Act::Profile(ProfileOp::Switch(name.clone())));
+                }
+                if ui.clicked_with(b, Button::Right) {
+                    self.profile_bar = Some(name.clone());
+                    self.profile_del_armed = false;
+                }
+            }
+            if place(ui, names.len(), add).1 {
+                ui.act(Act::Profile(ProfileOp::New));
+            }
+            ui.enabled = enabled;
+        });
+        y + view[3]
     }
 
     /// The rect the open folder's card occupies: the grid skips the cells it covers (labels draw over quads,
@@ -2502,17 +2515,54 @@ mod tests {
         assert_eq!(hit(&h), App { name: "Notepad".into(), target: "C:\\x\\Notepad.lnk".into(), icon: "C:\\x\\Notepad.lnk".into() });
     }
 
+    struct Fixed;
+    impl crate::dock::Measure for Fixed {
+        fn measure(&mut self, _: &str, _: lucent_render::TextStyle) -> [f32; 2] {
+            [40.0, 16.0]
+        }
+        fn has_icons(&self) -> bool {
+            true
+        }
+    }
+
+    /// The footer was cut off when something opened in the menu (#248).
     #[test]
-    fn a_full_folder_scrolls_inside_its_card() {
-        struct Fixed;
-        impl crate::dock::Measure for Fixed {
-            fn measure(&mut self, _: &str, _: lucent_render::TextStyle) -> [f32; 2] {
-                [40.0, 16.0]
-            }
-            fn has_icons(&self) -> bool {
-                true
+    fn the_menu_fits_its_card_whatever_is_open() {
+        let settings = lucent_core::storage::settings::Settings::default();
+        let theme = crate::ui::theme::theme("dark", "");
+        for (size_id, lang) in [("medium", i18n::Lang::En), ("large", i18n::Lang::Fr), ("xs", i18n::Lang::Ar)] {
+            let size = crate::ui::theme::size(size_id);
+            let parts = crate::widgets::CxParts { settings: &settings, theme: &theme, size: &size, lang, now: chrono::Local::now(), card_radius: 14.0, icons: &Default::default(), pictures: &Default::default() };
+            let mut data = crate::widgets::Data::default();
+            let nets: Vec<Value> = (0..40).map(|i| serde_json::json!({ "name": format!("Net {i}"), "ssid": format!("Net {i}"), "id": format!("{i}") })).collect();
+            data.apply("wifi", nets.clone().into());
+            data.apply("bluetooth", nets.into());
+            data.apply("profiles", serde_json::json!({ "active": "P0", "names": (0..40).map(|i| format!("P{i}")).collect::<Vec<_>>() }));
+            let cx = parts.cx(&data, "start");
+            let app = || App { name: "A".into(), target: "a.lnk".into(), icon: String::new() };
+            let states: [(&str, StartMenu); 8] = [
+                ("home", StartMenu::default()),
+                ("all apps", StartMenu { all_apps: true, ..Default::default() }),
+                ("wifi", StartMenu { radio_list: Some(0), ..Default::default() }),
+                ("bluetooth", StartMenu { radio_list: Some(1), ..Default::default() }),
+                ("editing", StartMenu { editing: true, ..Default::default() }),
+                ("tile picker", StartMenu { editing: true, picking: Some(0), ..Default::default() }),
+                ("profiles", StartMenu { profiles_open: true, ..Default::default() }),
+                ("app actions", StartMenu { pin_bar: Some(app()), ..Default::default() }),
+            ];
+            for (name, mut m) in states {
+                let r = [20.0, 20.0, WIDTH - 2.0 * super::super::FLYOUT_PAD, 600.0];
+                let mut p = crate::ui::paint::Painter::new(1.0, (700.0, 900.0));
+                let mut input = super::super::ui::Input { cursor: (-9.0, -9.0), ..Default::default() };
+                let (mut acts, mut fixed) = (Vec::new(), Fixed);
+                let used = m.flyout(&mut Ui::new(&mut p, &mut fixed, &mut input, &mut acts, &cx, 1.0), r);
+                assert!(used + 2.0 * super::super::FLYOUT_PAD <= super::super::FLYOUT_MAX_H, "{size_id}, {name}: {used} is cut off");
             }
         }
+    }
+
+    #[test]
+    fn a_full_folder_scrolls_inside_its_card() {
         let settings = lucent_core::storage::settings::Settings::default();
         let (theme, size) = (crate::ui::theme::theme("dark", ""), crate::ui::theme::size("medium"));
         let parts = crate::widgets::CxParts { settings: &settings, theme: &theme, size: &size, lang: i18n::Lang::En, now: chrono::Local::now(), card_radius: 14.0, icons: &Default::default(), pictures: &Default::default() };
