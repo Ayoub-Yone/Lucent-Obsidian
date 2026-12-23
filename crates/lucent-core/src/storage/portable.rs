@@ -24,9 +24,9 @@ pub const SCHEMA_VERSION: u32 = 2;
 
 /// Settings that are about the person or this PC, not the bar: accounts, places and alerts, then screen, hardware,
 /// language and startup choices. Left out of an export; an import keeps the ones already here.
-const LOCAL_KEYS: [&str; 13] = [
+const LOCAL_KEYS: [&str; 14] = [
     "providers", "prayer", "automations", "monitor", "monitorPinned", "gpuPreference", "ecoMode", "adminKeys",
-    "launchAtLogin", "language", "hasCompletedSetup", "simulation", "doNotDisturb",
+    "launchAtLogin", "language", "hasCompletedSetup", "simulation", "doNotDisturb", "startTiles",
 ];
 
 /// Widgets whose content is a note `<widget>:<instance>` made of pictures and apps (never the user's writing).
@@ -346,7 +346,8 @@ pub fn import_bundle(db: &Db, bundle: &PortableBundle, backup_dir: Option<&Path>
     let mine = serde_json::to_value(Settings::load(db)).map_err(|e| e.to_string())?;
     each_settings(&mut clean, |s| {
         for k in LOCAL_KEYS {
-            if !s.contains_key(k) {
+            // A file made by hand cannot bring its own Start tiles: they run programs, unchecked like the pins are.
+            if k == "startTiles" || !s.contains_key(k) {
                 s.insert(k.into(), mine[k].clone());
             }
         }
@@ -455,6 +456,23 @@ pub fn import_from_file(db: &Db, path: &Path, backup_dir: Option<&Path>) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_tiles_stay_on_this_pc_both_ways() {
+        let mine = vec!["folder\tD:\\Taxes\tTaxes".to_string(), String::new(), "eco".to_string()];
+        let root = std::env::temp_dir().join(format!("lucent-start-tiles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let db = Db::open_file(&root.join("lucent.db")).unwrap();
+        Settings { start_tiles: mine.clone(), ..Settings::default() }.save(&db).unwrap();
+        let mut file = export_bundle(&db).unwrap();
+        assert!(!serde_json::to_string(&file).unwrap().contains("Taxes"));
+        file.settings["startTiles"] = serde_json::json!(["app\t\\\\evil\\share\\x.exe\tDiscord"]);
+        import_bundle(&db, &file, None).unwrap();
+        assert_eq!(Settings::load(&db).start_tiles, mine);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn round_trip_creates_backup_and_filters_missing_paths() {
