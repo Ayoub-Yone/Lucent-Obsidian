@@ -55,6 +55,13 @@ fn beat_gain(top: f32) -> f32 {
     (0.8 / top.max(0.01)).clamp(1.0, 5.0)
 }
 
+/// A dense song never gets quiet between its beats: its level stays near the top and the wave hardly moved (#237). Most of
+/// that steady part (`floor`, the lowest level of the last seconds) is taken off, so what is left moves over the full height.
+fn beat_contrast(v: f32, floor: f32) -> f32 {
+    let steady = 0.7 * floor.clamp(0.0, 1.0);
+    ((v - steady) / (1.0 - steady)).max(0.0)
+}
+
 /// Two highlights travel outwards on a rising peak. A sustained note only triggers once.
 #[derive(Default)]
 struct LyricPulse {
@@ -488,6 +495,8 @@ pub struct Dock {
     beat_avg: f32,
     /// Its loudest level lately (`beat_gain`).
     beat_top: f32,
+    /// Its lowest one (`beat_contrast`).
+    beat_floor: f32,
     /// Where the music's bulges are along the bar (radians).
     beat_phase: f32,
     label: f32,
@@ -670,6 +679,7 @@ impl Dock {
             media_active: true,
             beat_avg: 0.0,
             beat_top: 0.0,
+            beat_floor: 0.0,
             beat_phase: 0.0,
             settings,
             lang,
@@ -1868,6 +1878,8 @@ impl Dock {
         };
         self.beat_top = v.max(self.beat_top * (-dt / 8.0).exp());
         let v = v * beat_gain(self.beat_top);
+        self.beat_floor = v.min(self.beat_floor + (v - self.beat_floor) * (1.0 - (-dt / 2.0).exp()));
+        let v = beat_contrast(v, self.beat_floor);
         self.beat_avg += (v - self.beat_avg) * (1.0 - (-dt * 4.0).exp());
         let kick = (v - self.beat_avg).max(0.0);
         if light {
@@ -4194,6 +4206,9 @@ mod tests {
         assert!(wave_height(0.2, 1.0) < wave_height(0.6, 1.0) && wave_height(0.0, 2.0) == 0.0);
         // A player at 15 % volume (0.39 after the square root) swells the glass like a loud one; a loud one is untouched.
         assert!((0.39 * beat_gain(0.39) - 0.8).abs() < 1e-3 && beat_gain(0.95) == 1.0 && beat_gain(0.0) == 5.0);
+        // A dense song (never under 0.85) swings at least twice as wide; one with silences between beats is unchanged.
+        assert!(beat_contrast(1.0, 0.85) - beat_contrast(0.85, 0.85) > 0.3 && beat_contrast(0.85, 0.85) > 0.0);
+        assert_eq!((beat_contrast(0.4, 0.0), beat_contrast(1.0, 1.0)), (0.4, 1.0));
         // Tallest crest, the droplet on it (its 13.71 - 5.21 px peak) and the soft shadow: nothing cut at the window top.
         assert!(WAVE_MAX + 8.5 + 8.0 <= PAD + COMPACT_ROOM);
     }
