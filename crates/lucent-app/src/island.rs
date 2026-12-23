@@ -158,6 +158,17 @@ pub fn default_pos(work: RECT, scale: f64) -> (i32, i32) {
     ((work.left + work.right - w) / 2, work.top + (16.0 * scale).round() as i32)
 }
 
+/// Where a lyrics line `full` px wide starts in its strip (`x`, `w`): in the middle. One wider than the strip slides
+/// across as it is sung (`t`, 0..1), held still at both ends.
+fn line_x(x: f32, w: f32, full: f32, rtl: bool, t: f32) -> f32 {
+    let over = full - w;
+    if over <= 0.0 {
+        return x - over / 2.0;
+    }
+    let off = over * ((t - 0.15) / 0.7).clamp(0.0, 1.0);
+    if rtl { x - over + off } else { x - off }
+}
+
 pub fn cover_key(src: &str) -> String {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     src.hash(&mut h);
@@ -557,17 +568,14 @@ impl Island {
             let gw = r[2] - CONTROLS;
             grip = [ui.at(r, 0.0, gw), r[1], gw, r[3]];
             if has_lyrics {
-                // The current line under the player, Liner's way: white, bold, one line (the instrumental gaps: ♪).
+                // The current line in the middle of the strip under the player: white, bold, one line (the instrumental gaps: ♪).
                 let lw = r[2] - 2.0 * (INSET + 2.0);
                 // Display face (Segoe UI Variable), Liner's look; the marker is stripped by the renderer.
                 let shown = if line_text.is_empty() { "\u{266A}".to_string() } else { format!("{}{line_text}", lucent_render::DISPLAY) };
-                let ly = r[1] + H + LYRIC_H / 2.0 - 6.0;
+                let ly = r[1] + H + LYRIC_H / 2.0;
                 let full = ui.measure(&shown, 14.0, 700);
                 let lx = ui.at(r, INSET + 2.0, lw);
-                // A line wider than the card slides from right to left as it is sung, held still at both ends.
-                let off = if full > lw { (full - lw) * ((line_p - 0.15) / 0.7).clamp(0.0, 1.0) } else { 0.0 };
-                let from_right = if full > lw { is_rtl(&line_text) } else { rtl };
-                let x = if from_right { lx + lw - full + off } else { lx - off };
+                let x = line_x(lx, lw, full, is_rtl(&line_text), line_p);
                 let lit = fill(ui, 14.0);
                 // The lyrics band: the old line slides down and fades out, the new one comes down from the top.
                 let band = [lx, r[1] + H, lw, LYRIC_H];
@@ -576,8 +584,10 @@ impl Island {
                 ui.clipped(band, |ui| {
                     if slide < 1.0 && !prev.is_empty() {
                         let a = (1.0 - slide_e) * lyric_alpha;
-                        let px = if rtl { lx + lw - ui.measure(&format!("{}{prev}", lucent_render::DISPLAY), 14.0, 700) } else { lx };
-                        ui.text(&format!("{}{prev}", lucent_render::DISPLAY), 14.0, 700, px.max(lx - 400.0), ly + slide_e * LYRIC_H * 0.8, [1.0, 1.0, 1.0, a]);
+                        let old = format!("{}{prev}", lucent_render::DISPLAY);
+                        // It was sung to its end: a long one leaves from where it slid to.
+                        let px = line_x(lx, lw, ui.measure(&old, 14.0, 700), is_rtl(&prev), 1.0);
+                        ui.text(&old, 14.0, 700, px, ly + slide_e * LYRIC_H * 0.8, [1.0, 1.0, 1.0, a]);
                     }
                     let y = ly - (1.0 - slide_e) * LYRIC_H * 0.8;
                     ui.karaoke(&shown, 14.0, 700, x, y, with_alpha(ink, slide_e * lyric_alpha), lit);
@@ -626,6 +636,16 @@ mod tests {
         assert_eq!(fade.sample(false, 2_140, false), (1.0, None));
         assert_eq!(fade.sample(true, 3_000, true).0, 1.0);
         assert_eq!(fade.sample(true, 3_500, true), (0.0, None));
+    }
+
+    #[test]
+    fn a_lyrics_line_sits_in_the_middle_and_a_long_one_slides_across() {
+        let at = |full: f32, rtl: bool| [0.0, 0.5, 1.0].map(|t| line_x(8.0, 100.0, full, rtl, t).round());
+        assert_eq!(at(40.0, false), [38.0; 3]);
+        assert_eq!(at(40.0, true), [38.0; 3]);
+        // 60 px too long: from its first word to its last one.
+        assert_eq!(at(160.0, false), [8.0, -22.0, -52.0]);
+        assert_eq!(at(160.0, true), [-52.0, -22.0, 8.0]);
     }
 
     #[test]
