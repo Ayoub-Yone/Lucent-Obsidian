@@ -883,7 +883,7 @@ mod tests {
     #[test]
     fn saved_icons_come_back_only_when_their_window_is_alive() {
         let now = Instant::now();
-        let make = |id: &str, hwnd: isize, dead: bool| Saved {
+        let make = |id: &str, hwnd: isize| Saved {
             id: id.into(),
             hwnd,
             uid: 1,
@@ -898,7 +898,7 @@ mod tests {
             repainted: true,
             at_ms: 1_000,
         };
-        let saved = vec![make("live:app.exe:1", 0x100, false), make("live:app.exe:2", 0x200, true)];
+        let saved = vec![make("live:app.exe:1", 0x100), make("live:app.exe:2", 0x200)];
         // Round trip through the cache text, as a restart does.
         let text = serde_json::to_string(&saved).unwrap();
         let back: Vec<Saved> = serde_json::from_str(&text).unwrap();
