@@ -8,6 +8,8 @@
 //! shows now (`tray:icon:<id>`). Plugged USB drives are listed under the grid. Icons are PNG data URLs, decoded into the
 //! dock's icon layers like app icons.
 
+use std::collections::HashMap;
+
 use lucent_core::win32::tray_icons::Action;
 use lucent_render::Quad;
 use serde_json::Value;
@@ -204,6 +206,26 @@ struct Tray {
     own_menu: Vec<[f32; 4]>,
     /// The last click on a kept icon, for double clicks.
     clicked: Option<(String, std::time::Instant)>,
+    /// The last loaded picture of each icon (id -> key).
+    drawn: HashMap<String, String>,
+    /// The card's first opening waits for its pictures (`FIRST_WAIT`), so they come up together; then never again.
+    first: Option<std::time::Instant>,
+    opened_once: bool,
+}
+
+/// Longest wait for the pictures of a card opened for the first time (s).
+const FIRST_WAIT: f32 = 0.4;
+
+/// The picture to draw for icon `id`, whose own is now `key`: until that one is loaded, the last one that was. An app
+/// that redraws its icon (a meter, a sync wheel) flashed an empty cell at every change.
+fn steady<'a>(drawn: &'a mut HashMap<String, String>, id: &str, key: &'a str, loaded: impl Fn(&str) -> bool) -> &'a str {
+    if loaded(key) {
+        if drawn.get(id).is_none_or(|k| k != key) {
+            drawn.insert(id.to_string(), key.to_string());
+        }
+        return key;
+    }
+    drawn.get(id).map(String::as_str).filter(|k| loaded(k)).unwrap_or(key)
 }
 
 /// `C:\…\UniKeyNT.exe` -> `unikeynt`, as `tray_pinned` stores it.
@@ -226,9 +248,14 @@ pub(crate) fn picture<'a>(data: &'a super::data::Data, icon: &'a Value) -> Optio
     live(text(icon, "id")).or_else(|| icon.get("iconPng").and_then(Value::as_str))
 }
 
-fn draw_icon(ui: &mut Ui, icon: &Value, r: [f32; 4]) {
+fn draw_icon(ui: &mut Ui, drawn: &mut HashMap<String, String>, icon: &Value, r: [f32; 4]) {
     let png = picture(ui.cx.data, icon);
-    if !png.is_some_and(|png| ui.tray_icon(png, r)) {
+    if let Some(png) = png {
+        // Asked for even while the last one stands in.
+        ui.icons.push(png.to_string());
+    }
+    let icons = ui.cx.icons;
+    if !png.is_some_and(|png| ui.tray_icon(steady(drawn, text(icon, "id"), png, |k| icons.peek(k).is_some()), r)) {
         let muted = ui.t().muted;
         ui.glyph(glyph::LAYERS, r[2] * 0.68, r[0] + r[2] / 2.0, r[1] + r[3] / 2.0, muted);
     }
@@ -380,7 +407,7 @@ impl DockWidget for Tray {
             }
             let ix = (b[0] + (slot - icon_w) / 2.0).round();
             let iy = (r[1] + (r[3] - icon_w) / 2.0).round();
-            draw_icon(ui, icon, [ix, iy, icon_w, icon_w]);
+            draw_icon(ui, &mut self.drawn, icon, [ix, iy, icon_w, icon_w]);
             let id = text(icon, "id").to_string();
             self.own_menu.push(b);
             if ui.clicked_with(b, Button::Right) {
@@ -409,6 +436,7 @@ impl DockWidget for Tray {
 
     fn opened(&mut self, _acts: &mut Vec<Act>) {
         self.menu = None;
+        self.first = (!std::mem::replace(&mut self.opened_once, true)).then(std::time::Instant::now);
     }
 
     fn flyout(&mut self, ui: &mut Ui, r: [f32; 4]) -> f32 {
@@ -429,6 +457,14 @@ impl DockWidget for Tray {
         // Tall content (many hidden icons or drive rows) scrolls inside the card, which never grows past
         // FLYOUT_MAX_H: the visible strip is the content capped at what the card can show.
         let view = [r[0], grid_top, r[2], view_height(&m, total)];
+        // The first opening: the pictures are still loading, and came up one after the other.
+        let waiting = self.first.is_some_and(|t| t.elapsed().as_secs_f32() < FIRST_WAIT)
+            && icons.iter().any(|i| picture(cx.data, i).is_some_and(|key| !key.is_empty() && cx.icons.peek(key).is_none()));
+        if waiting {
+            ui.wake_in(0.05);
+        } else if !icons.is_empty() {
+            self.first = None;
+        }
         let hovered_name = ui.scroll(SCROLL_N, view, total, |ui, off| {
             // Every y below is drawn at the scroll offset; the hover pill stays on the card's fixed top edge.
             let mut y = grid_top - off;
@@ -448,7 +484,12 @@ impl DockWidget for Tray {
                     ui.quad(Quad::new(b[0] - pad_px, b[1] - pad_px, b[2] + 2.0 * pad_px, b[3] + 2.0 * pad_px, hover_c).radius(8.0 * u));
                 }
                 let inner = [b[0] + pad_px, b[1] + pad_px, icon_px, icon_px];
-                draw_icon(ui, icon, inner);
+                let alpha = ui.alpha;
+                if waiting {
+                    ui.alpha = 0.0;
+                }
+                draw_icon(ui, &mut self.drawn, icon, inner);
+                ui.alpha = alpha;
                 if ui.clicked(b) {
                     // A press in the clipped-away part of a scrolled row does nothing.
                     if in_view {
@@ -722,6 +763,17 @@ mod tests {
                 assert_eq!(grid_cell(&medium, pref, false, hr, cols, 0, 0.0), first, "{pref}/{n}: hit test grid");
             }
         }
+    }
+
+    #[test]
+    fn a_changing_tray_icon_keeps_its_last_picture_until_the_new_one_is_loaded() {
+        let mut drawn = HashMap::new();
+        assert_eq!(steady(&mut drawn, "a", "one", |_| false), "one", "nothing drawn yet: its own, to be loaded");
+        assert_eq!(steady(&mut drawn, "a", "one", |k| k == "one"), "one");
+        assert_eq!(steady(&mut drawn, "a", "two", |k| k == "one"), "one", "still loading");
+        assert_eq!(steady(&mut drawn, "b", "two", |k| k == "one"), "two", "another icon's picture never stands in");
+        assert_eq!(steady(&mut drawn, "a", "two", |_| true), "two");
+        assert_eq!(steady(&mut drawn, "a", "three", |k| k == "one"), "three", "the last one left the cache");
     }
 
     #[test]
