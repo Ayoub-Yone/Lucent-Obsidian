@@ -327,6 +327,8 @@ pub struct Pinned {
     slot_h: f32,
     /// The page being dragged to another place in the open notch (its slot index now).
     drag_page: Option<usize>,
+    /// Carried by hand: where the cursor holds the card (cursor minus top-left), until the button comes up.
+    pub carry: Option<(i32, i32)>,
     /// The page clicked last (0 on a desktop card): while it has a text field, the keys are its. `typing`: the window has
     /// the keyboard for it.
     keys_page: Option<usize>,
@@ -436,7 +438,7 @@ impl Pinned {
         }
         let pages = saved.pages.iter().filter_map(|it| Some((it.clone(), widgets::make(&it.widget)?))).collect();
         let pc_battery = lucent_core::win32::power::has_battery();
-        let mut p = Pinned { panel, item: saved.item.clone(), widget, press: None, save_at: None, wake: None, cover: None, big: false, notch: false, desk: saved.desk, hover: false, clicked: false, grow: 0.0, step_at: Instant::now(), rest: (0.0, 0.0), pages, pc_battery, locked: saved.locked, padlock: None, tab: 0, shelf: widgets::make("shelf").expect("the shelf widget exists"), slots: Vec::new(), tile: (0.0, 0.0), slot_ws: Vec::new(), slot_h: SLOT_H, drag_page: None, keys_page: None, typing: false, keys: [0.0; 4], lyrics_asked: String::new(), sings: false, lyric_on: String::new(), lyric_prev: String::new(), lyric_at: None, vol: Default::default(), quiet: false, levels: Default::default(), call: None, call_key: [0.0; 4] };
+        let mut p = Pinned { panel, item: saved.item.clone(), widget, press: None, save_at: None, wake: None, cover: None, big: false, notch: false, desk: saved.desk, hover: false, clicked: false, grow: 0.0, step_at: Instant::now(), rest: (0.0, 0.0), pages, pc_battery, locked: saved.locked, padlock: None, tab: 0, shelf: widgets::make("shelf").expect("the shelf widget exists"), slots: Vec::new(), tile: (0.0, 0.0), slot_ws: Vec::new(), slot_h: SLOT_H, drag_page: None, carry: None, keys_page: None, typing: false, keys: [0.0; 4], lyrics_asked: String::new(), sings: false, lyric_on: String::new(), lyric_prev: String::new(), lyric_at: None, vol: Default::default(), quiet: false, levels: Default::default(), call: None, call_key: [0.0; 4] };
         if saved.desk {
             p.save_at = Some(Instant::now() + Duration::from_millis(80));
         }
@@ -739,7 +741,14 @@ impl Pinned {
                         self.panel.input.down = false;
                         self.panel.input.press_at = None;
                         self.panel.input.press = None;
-                        crate::overlay::drag_keeping_clip(&self.panel.window);
+                        // Carried by hand, not by Windows' move loop: the loop keeps the card at the size it had when it
+                        // started, puts that size back on release (a notch un-notched mid-drag came back cut), and
+                        // snaps a window dragged to a screen edge. `about_to_wait` moves the card with the cursor.
+                        if let Some((cx, cy)) = crate::overlay::cursor() {
+                            self.carry = Some((cx - self.panel.pos.0, cy - self.panel.pos.1));
+                        }
+                        self.panel.redraw();
+                        return Out::None;
                     }
                 }
                 self.panel.redraw();
