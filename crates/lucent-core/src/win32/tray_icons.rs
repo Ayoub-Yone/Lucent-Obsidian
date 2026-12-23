@@ -491,6 +491,18 @@ fn same_program(a: &str, b: &str, running: &HashSet<String>) -> bool {
     a == b || (!running.contains(a) && !running.contains(b) && name(a) == name(b))
 }
 
+/// Two programs (path, tooltip) Windows lists for what is one icon: same tooltip, and at least one hides its path
+/// (« NVIDIA Settings », from the display driver's container and from the NVIDIA app's, both running).
+fn one_icon(a: &(String, String), b: &(String, String), running: &HashSet<String>) -> bool {
+    a.0 != b.0 && !a.1.is_empty() && a.1 == b.1 && !(running.contains(&a.0) && running.contains(&b.0))
+}
+
+/// `e`, known from Windows' list only, repeats an icon already `shown`, or that of a more recent program of the list.
+fn repeated(e: &(String, String), shown: &[(String, String)], listed: &[(String, String)], running: &HashSet<String>) -> bool {
+    shown.iter().any(|s| one_icon(e, s, running))
+        || listed.iter().any(|o| one_icon(e, o, running) && newest([(&e.0).min(&o.0), (&e.0).max(&o.0)].into_iter()) == Some(&o.0))
+}
+
 static RUNNING: Lazy<Mutex<Option<(Instant, Vec<(u32, String)>)>>> = Lazy::new(|| Mutex::new(None));
 
 /// `processes()` cached for 2 s (the popup refreshes while open).
@@ -663,6 +675,7 @@ pub fn list() -> Vec<TrayIcon> {
     let seen = SEEN_NAMES.lock().clone();
     let now = Instant::now();
     let mut covered_exes: HashSet<String> = HashSet::new();
+    let mut shown: Vec<(String, String)> = Vec::new();
     let mut out = Vec::new();
 
     // First emit live icons tracked directly by `tray_host` so multi-icon apps and live `szTip` tooltips stay intact.
@@ -677,6 +690,7 @@ pub fn list() -> Vec<TrayIcon> {
             continue;
         }
         let reg = entries.iter().find(|e| same_program(&e.exe.to_ascii_lowercase(), &lower, &running));
+        shown.push((lower.clone(), reg.map(|r| r.tooltip.clone()).unwrap_or_default()));
         let tip = live.tip.as_deref().filter(|s| !s.is_empty());
         let name = tip
             .and_then(|t| candidates_for(&live.exe, t).into_iter().next())
@@ -704,9 +718,22 @@ pub fn list() -> Vec<TrayIcon> {
     }
 
     // Fall back to registry entries (`NotifyIconSettings` / `IconStreams`) for apps started before `tray_host` began listening.
-    for e in entries {
-        let lower = e.exe.to_ascii_lowercase();
-        if covered_exes.iter().any(|c| same_program(c, &lower, &running)) || ABSENT.lock().contains(&lower, now, ABSENT_TTL) {
+    let rest: Vec<Entry> = entries
+        .into_iter()
+        .filter(|e| {
+            let lower = e.exe.to_ascii_lowercase();
+            !covered_exes.iter().any(|c| same_program(c, &lower, &running)) && !ABSENT.lock().contains(&lower, now, ABSENT_TTL)
+        })
+        .collect();
+    let listed: Vec<(String, String)> = rest.iter().map(|e| (e.exe.to_ascii_lowercase(), e.tooltip.clone())).collect();
+    for (e, known) in rest.into_iter().zip(&listed) {
+        let lower = known.0.clone();
+        let has_menu = tray_host::clickable(&lower);
+        // Before the next check: the program left out may be the one that owns the icon.
+        if !has_menu && lower != own {
+            tray_host::ask_again(&pids(&lower));
+        }
+        if repeated(known, &shown, &listed, &running) {
             continue;
         }
         let name = seen
@@ -721,10 +748,6 @@ pub fn list() -> Vec<TrayIcon> {
                 IconSource::Snapshot => e.snapshot.as_ref().map(|png| format!("data:image/png;base64,{}", STANDARD.encode(png))),
             })
         });
-        let has_menu = tray_host::clickable(&lower);
-        if !has_menu && lower != own {
-            tray_host::ask_again(&pids(&lower));
-        }
         out.push(TrayIcon { id: e.id, name: apps_enum::tidy_name(&clean_name(&name)).to_string(), is_self: lower == own, exe: e.exe, icon_png, is_hidden_overflow: !e.promoted, has_menu });
     }
     // Taskbar-promoted icons first, then alphabetical (stable while apps come and go).
@@ -1632,6 +1655,20 @@ mod tests {
         assert!(unlisted(&HashSet::from([listed[0].clone()]), vec![listed[1].clone()], &hidden).is_empty());
         assert!(!same_program(&listed[0], &listed[1], &both), "two versions that both run are two programs");
         assert!(!same_program(r"c:\a\nv.exe", r"c:\a\other.exe", &hidden));
+
+        // Two programs for one icon: the announced one, else the last installed, never none.
+        let named = |exe: &String, tip: &str| (exe.clone(), tip.to_string());
+        let gone = dir.join("app").join("other.exe").to_string_lossy().to_ascii_lowercase();
+        let pair = [named(&listed[0], "NVIDIA Settings"), named(&gone, "NVIDIA Settings")];
+        let left = |shown: &[(String, String)], running: &HashSet<String>| pair.iter().filter(|e| !repeated(e, shown, &pair, running)).count();
+        let one_hides = HashSet::from(["nv.exe".to_string(), gone.clone()]);
+        assert_eq!(left(&[], &one_hides), 1);
+        assert!(!repeated(&pair[0], &[], &pair, &one_hides) && repeated(&pair[0], &pair[1..], &[], &one_hides));
+        assert_eq!(left(&[], &HashSet::from([listed[0].clone(), gone.clone()])), 2, "two apps that merely share a name");
+        let unnamed = [named(&listed[0], ""), named(&gone, "")];
+        assert!(!unnamed.iter().any(|e| repeated(e, &[], &unnamed, &one_hides)), "no tooltip says nothing");
+        let missing = [named(&listed[2], "a"), named(&gone, "a")];
+        assert_eq!(missing.iter().filter(|e| !repeated(e, &[], &missing, &one_hides)).count(), 1, "neither file can be read: still one");
         let _ = std::fs::remove_dir_all(dir);
     }
 
