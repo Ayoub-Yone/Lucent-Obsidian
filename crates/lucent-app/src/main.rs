@@ -877,6 +877,8 @@ impl Bar {
 
     fn hide(&mut self) {
         self.shown = false;
+        // Its timers still end on time (`App::unseen`).
+        self.wake_at = Some(Instant::now());
         overlay::hide(self.hwnd);
         if self.main() && self.live() {
             graphics::set_paused(true);
@@ -1663,6 +1665,11 @@ impl App {
         if on {
             self.toasts.dismiss_all();
             self.reset_toasts.dismiss_all();
+        } else {
+            // A timer that ended during the game says so now, on a bar that stays hidden too.
+            for bar in self.bars.iter_mut().filter(|b| !b.shown) {
+                bar.wake_at = Some(Instant::now());
+            }
         }
         lucent_core::win32::dock::set_gaming(on);
         lucent_core::win32::working_set::set_quiet(on);
@@ -2598,6 +2605,9 @@ impl App {
                     bar.hide();
                 } else if !bar.auto_hidden {
                     bar.show();
+                } else {
+                    // Still auto-hidden: a timer that ended behind the fullscreen app says so now.
+                    bar.wake_at = Some(Instant::now());
                 }
                 // The title-bar genie is refused behind a fullscreen app.
                 set_overlays_hidden(self.bars.iter().any(|b| b.full));
@@ -4086,6 +4096,22 @@ impl App {
     }
 
     /// Show a toast. Under « Ne pas déranger » only system ones; none over a fullscreen app.
+    /// A hidden bar draws no frame: the timers on it end here. Behind a fullscreen app or a game, where no toast shows,
+    /// they wait until it is over.
+    fn unseen(&mut self, event_loop: &ActiveEventLoop, now: Instant) {
+        let quiet = self.gaming.is_some() || self.bars.first().is_none_or(|b| b.full);
+        let mut acts = Vec::new();
+        for bar in self.bars.iter_mut().filter(|b| !b.shown && b.wake_at.is_some_and(|w| now >= w)) {
+            bar.wake_at = if quiet { None } else { bar.dock.unseen(&mut acts).map(|s| now + Duration::from_secs_f32(s)) };
+        }
+        for a in acts {
+            match a {
+                Act::Toast(t) => self.toast(event_loop, t),
+                a => self.runner.send(a),
+            }
+        }
+    }
+
     fn toast(&mut self, event_loop: &ActiveEventLoop, t: toast::Toast) {
         let Some(bar) = self.bars.first() else { return };
         if self.gaming.is_some() || bar.full || (bar.dock.settings.do_not_disturb && !t.is_system()) {
@@ -4763,6 +4789,8 @@ impl ApplicationHandler<UserEvent> for App {
                         changed = true;
                         if bar.visible() {
                             bar.redraw();
+                        } else if topic.starts_with("note:") {
+                            bar.wake_at = Some(Instant::now());
                         }
                     }
                 }
@@ -5167,6 +5195,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             *due = (*due + frames[*i].1).max(now);
         }
+        self.unseen(event_loop, now);
         // Hover delays that ended.
         for bar in &mut self.bars {
             if bar.wake_at.is_some_and(|w| now >= w) {

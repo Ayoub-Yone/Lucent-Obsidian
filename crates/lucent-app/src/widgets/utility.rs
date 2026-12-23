@@ -1,16 +1,15 @@
 //! Pomodoro, Stopwatch, Todos, Quick Notes and Quick Folders (UtilityWidgets.tsx; Clock and World Clocks are in
-//! clock.rs). Timers wake the dock only while they run; todos and notes live in the core's SQLite tables.
-//
-// shortcut: Pomodoro and Stopwatch keep their state in memory (the WebView used localStorage), so a restart drops a
-// running timer.
+//! clock.rs). Timers wake the dock only while they run; they, todos and notes live in the core's SQLite tables.
 
 use std::time::{Duration, Instant};
 
 use lucent_render::Quad;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::data::{flag, list, num, text};
 use super::format;
+use super::kept::Kept;
 use super::caret::Caret;
 use super::ui::{GREEN, KeyIn, RED, Ui, glyph};
 use super::{Act, Cx, DockWidget, Span};
@@ -38,7 +37,8 @@ pub(super) fn two_lines(ui: &mut Ui, r: [f32; 4], x: f32, w: f32, title: &str, s
 
 // ---------------------------------------------------------------- Pomodoro
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 enum Phase {
     Focus,
     Break,
@@ -52,36 +52,39 @@ fn next_phase(phase: Phase, round: u32) -> (Phase, u32) {
     }
 }
 
-#[derive(Debug)]
-struct Pomodoro {
+/// The rounds as they are stored (Unix ms and ms).
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+struct Rounds {
     phase: Phase,
     round: u32,
-    ends: Option<Instant>,
+    ends: Option<i64>,
     /// Left when paused; None = a full round of the current phase (its length follows Settings).
-    remaining: Option<Duration>,
+    remaining: Option<i64>,
 }
 
-impl Default for Pomodoro {
+impl Default for Rounds {
     fn default() -> Self {
-        Pomodoro { phase: Phase::Focus, round: 1, ends: None, remaining: None }
+        Rounds { phase: Phase::Focus, round: 1, ends: None, remaining: None }
     }
 }
 
-impl Pomodoro {
-    fn total(&self, cx: &Cx) -> Duration {
+impl Rounds {
+    fn total(&self, cx: &Cx) -> i64 {
         let m = if self.phase == Phase::Focus { cx.settings.pomodoro_focus_minutes } else { cx.settings.pomodoro_break_minutes };
-        Duration::from_secs(m.max(1) as u64 * 60)
+        m.max(1) as i64 * 60_000
     }
 
-    fn left(&self, cx: &Cx) -> Duration {
+    fn left(&self, cx: &Cx) -> i64 {
         match self.ends {
-            Some(e) => e.saturating_duration_since(Instant::now()),
+            Some(e) => (e - cx.now.timestamp_millis()).max(0),
             None => self.remaining.unwrap_or_else(|| self.total(cx)),
         }
     }
 
-    /// The running phase ran out: the next one waits for a click, as in the WebView.
+    /// The running phase ran out: the next one waits for a click, as in the WebView. The toast's id is the phase's
+    /// end: two docks showing this widget make one toast.
     fn finish(&mut self, cx: &Cx) -> crate::toast::Toast {
+        let id = format!("pomodoro-{}", self.ends.unwrap_or_default());
         let focus_done = self.phase == Phase::Focus;
         let title = if focus_done { cx.tf("pomodoro.focusDone", &[("round", &self.round.to_string())]) } else { cx.t("pomodoro.breakDone").to_string() };
         (self.phase, self.round) = next_phase(self.phase, self.round);
@@ -92,99 +95,139 @@ impl Pomodoro {
         } else {
             cx.tf("pomodoro.ready", &[("round", &self.round.to_string())])
         };
-        crate::toast::Toast::new(format!("pomodoro-{}", cx.now.timestamp_millis()), "system", title, Some(subtitle))
+        crate::toast::Toast::new(id, "system", title, Some(subtitle))
+    }
+}
+
+#[derive(Default)]
+struct Pomodoro {
+    now: Rounds,
+    kept: Kept,
+}
+
+impl Pomodoro {
+    fn set(&mut self, cx: &Cx, acts: &mut Vec<Act>, rounds: Rounds) {
+        self.now = rounds;
+        self.kept.save(cx, acts, "pomodoro", &rounds);
     }
 }
 
 impl DockWidget for Pomodoro {
     fn tile(&mut self, ui: &mut Ui, r: [f32; 4], span: Span) {
         let cx = ui.cx;
-        if self.ends.is_some_and(|e| Instant::now() >= e) {
-            let toast = self.finish(cx);
-            ui.act(Act::Toast(toast));
-        }
+        self.unseen(cx, ui.acts);
+        let ms = cx.now.timestamp_millis();
         ui.card(r, false);
-        let running = self.ends.is_some();
-        let left = self.left(cx);
-        let total = self.total(cx);
-        let color = if self.phase == Phase::Focus { RED } else { GREEN };
+        let state = self.now;
+        let running = state.ends.is_some();
+        let left = state.left(cx);
+        let total = state.total(cx);
+        let color = if state.phase == Phase::Focus { RED } else { GREEN };
         let cy = r[1] + r[3] / 2.0;
         let one = span == Span::One;
         // Buttons at the reading end: play / pause (28), reset (24) on 2x1.
         let play = [ui.at(r, r[2] - 8.0 - if one { 28.0 } else { 28.0 + 4.0 + 24.0 }, 28.0), cy - crate::widgets::ls(14.0), 28.0, 28.0];
         if ui.icon_button(play, if running { glyph::PAUSE } else { glyph::PLAY }, 12.0, crate::ui::theme::ink_on(color), Some(color)) {
-            if running {
-                self.remaining = Some(left);
-                self.ends = None;
-            } else {
-                self.ends = Some(Instant::now() + left);
-            }
+            let (ends, remaining) = if running { (None, Some(left)) } else { (Some(ms + left), state.remaining) };
+            self.set(cx, ui.acts, Rounds { ends, remaining, ..state });
         }
         let mut text_w = r[2] - 10.0 - 8.0 - 28.0 - 6.0;
         if !one {
             let reset = [ui.at(r, r[2] - 8.0 - 24.0, 24.0), cy - crate::widgets::ls(12.0), 24.0, 24.0];
             if ui.icon_button(reset, glyph::REFRESH, 12.0, cx.theme.text, None) {
-                *self = Pomodoro::default();
+                self.set(cx, ui.acts, Rounds::default());
             }
             text_w -= 28.0;
         }
-        let label = if self.phase == Phase::Focus { cx.tf("pomodoro.focus", &[("round", &self.round.to_string())]) } else { cx.t("pomodoro.break").to_string() };
+        let label = if state.phase == Phase::Focus { cx.tf("pomodoro.focus", &[("round", &state.round.to_string())]) } else { cx.t("pomodoro.break").to_string() };
         let big = cx.size.font + 4.0;
         let top = if one { cy - crate::widgets::ls(7.0) } else { cy - crate::widgets::ls(11.0) };
         ui.label(&label, cx.size.small, 400, ui.at(r, 10.0, text_w), text_w, top - 2.0, Align::Start, cx.theme.muted);
-        let clock = format::clock(left.as_secs_f64().ceil());
+        let clock = format::clock((left as f64 / 1000.0).ceil());
         ui.label_ltr(&clock, big, 600, ui.at(r, 10.0, text_w), text_w, top + big * 0.75, if cx.rtl { Align::End } else { Align::Start }, if running { color } else { cx.theme.text });
         if !one {
-            let frac = 1.0 - left.as_secs_f32() / total.as_secs_f32().max(1.0);
+            let frac = 1.0 - left as f32 / total as f32;
             ui.progress([ui.at(r, 10.0, text_w), top + big * 0.75 + 11.0, text_w, 3.0], frac.clamp(0.0, 1.0), color);
         }
     }
 
-    fn tick(&self, _cx: &Cx, _open: bool) -> Option<f32> {
+    fn unseen(&mut self, cx: &Cx, acts: &mut Vec<Act>) -> Option<f32> {
+        if let Some(rounds) = self.kept.sync(cx, acts, "pomodoro") {
+            self.now = rounds;
+        }
+        let left = self.now.ends? - cx.now.timestamp_millis();
+        if left > 0 {
+            return Some(left as f32 / 1000.0);
+        }
+        let mut next = self.now;
+        acts.push(Act::Toast(next.finish(cx)));
+        self.set(cx, acts, next);
+        None
+    }
+
+    fn tick(&self, cx: &Cx, _open: bool) -> Option<f32> {
         // The seconds while it runs (and its end on time); nothing while stopped.
-        self.ends.map(|e| e.saturating_duration_since(Instant::now()).as_secs_f32().fract().max(0.02) + 0.01)
+        self.now.ends.map(|_| ((self.now.left(cx) % 1000) as f32 / 1000.0).max(0.02) + 0.01)
     }
 }
 
 // ---------------------------------------------------------------- Stopwatch
 
-#[derive(Default, Debug)]
+/// The stopwatch as it is stored (Unix ms and ms): a running one also counts the time Lucent is closed.
+#[derive(Clone, Copy, Default, PartialEq, Debug, Serialize, Deserialize)]
+struct Lap {
+    started: Option<i64>,
+    accumulated: i64,
+}
+
+impl Lap {
+    fn elapsed(&self, now: i64) -> i64 {
+        self.accumulated + self.started.map_or(0, |s| (now - s).max(0))
+    }
+
+    fn toggled(self, now: i64) -> Lap {
+        Lap { started: if self.started.is_some() { None } else { Some(now) }, accumulated: self.elapsed(now) }
+    }
+}
+
+#[derive(Default)]
 struct Stopwatch {
-    started: Option<Instant>,
-    accumulated: Duration,
+    now: Lap,
+    kept: Kept,
 }
 
 impl Stopwatch {
-    fn elapsed(&self) -> Duration {
-        self.accumulated + self.started.map_or(Duration::ZERO, |s| s.elapsed())
+    fn set(&mut self, cx: &Cx, acts: &mut Vec<Act>, lap: Lap) {
+        self.now = lap;
+        self.kept.save(cx, acts, "stopwatch", &lap);
     }
 }
 
 impl DockWidget for Stopwatch {
     fn tile(&mut self, ui: &mut Ui, r: [f32; 4], span: Span) {
         let cx = ui.cx;
+        if let Some(lap) = self.kept.sync(cx, ui.acts, "stopwatch") {
+            self.now = lap;
+        }
         ui.card(r, false);
         let cy = r[1] + r[3] / 2.0;
-        let e = self.elapsed();
-        let running = self.started.is_some();
-        let show_reset = span != Span::One || (!running && e > Duration::ZERO);
+        let ms = cx.now.timestamp_millis();
+        let running = self.now.started.is_some();
+        let show_reset = span != Span::One || (!running && self.now.elapsed(ms) > 0);
         let mut end = r[2] - 8.0;
         if show_reset {
             let b = [ui.at(r, end - 24.0, 24.0), cy - crate::widgets::ls(12.0), 24.0, 24.0];
             if ui.icon_button(b, glyph::REFRESH, 11.0, cx.theme.text, None) {
-                *self = Stopwatch::default();
+                self.set(cx, ui.acts, Lap::default());
             }
             end -= 24.0 + 6.0;
         }
         let b = [ui.at(r, end - 24.0, 24.0), cy - crate::widgets::ls(12.0), 24.0, 24.0];
         if ui.icon_button(b, if running { glyph::PAUSE } else { glyph::PLAY }, 11.0, crate::ui::theme::ink_on(cx.theme.accent), Some(cx.theme.accent)) {
-            match self.started.take() {
-                Some(s) => self.accumulated += s.elapsed(),
-                None => self.started = Some(Instant::now()),
-            }
+            self.set(cx, ui.acts, self.now.toggled(ms));
         }
         end -= 24.0 + 6.0;
-        let e = self.elapsed();
+        let e = Duration::from_millis(self.now.elapsed(ms).max(0) as u64);
         let big = cx.size.font + 4.0;
         let main = format::clock(e.as_secs_f64());
         let tenths = format!(".{}", e.subsec_millis() / 100);
@@ -197,7 +240,7 @@ impl DockWidget for Stopwatch {
     }
 
     fn tick(&self, _cx: &Cx, _open: bool) -> Option<f32> {
-        self.started.map(|_| 0.1)
+        self.now.started.map(|_| 0.1)
     }
 }
 
@@ -616,9 +659,18 @@ mod tests {
         assert_eq!(next_phase(Phase::Focus, 4), (Phase::Break, 4));
         assert_eq!(next_phase(Phase::Break, 4), (Phase::Focus, 1));
         assert_eq!(next_phase(Phase::Break, 2), (Phase::Focus, 3));
-        let s = Stopwatch { started: None, accumulated: Duration::from_millis(65_400) };
-        assert_eq!(format::clock(s.elapsed().as_secs_f64()), "01:05");
-        assert_eq!(s.elapsed().subsec_millis() / 100, 4);
+    }
+
+    #[test]
+    fn a_running_stopwatch_counts_through_a_restart() {
+        let lap = Lap::default().toggled(1_000);
+        let back: Lap = serde_json::from_str(&serde_json::to_string(&lap).unwrap()).unwrap();
+        assert_eq!(back.elapsed(66_400), 65_400);
+        let paused = back.toggled(66_400);
+        assert_eq!((paused.started, paused.elapsed(900_000)), (None, 65_400));
+        assert_eq!(paused.toggled(900_000).elapsed(901_000), 66_400);
+        // The PC's clock set back does not run it backwards.
+        assert_eq!(back.elapsed(0), 0);
     }
 }
 

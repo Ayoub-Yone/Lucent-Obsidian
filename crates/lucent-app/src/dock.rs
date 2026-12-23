@@ -1931,6 +1931,13 @@ impl Dock {
         (self.has_music_backdrop() && !thumb.is_empty()).then(|| thumb.to_string())
     }
 
+    /// What the widgets do on time while no frame is drawn (the dock is hidden): seconds until the next.
+    pub fn unseen(&mut self, acts: &mut Vec<Act>) -> Option<f32> {
+        let card_radius = widgets::card_radius(self.radius(), &self.size);
+        let parts = CxParts { settings: &self.settings, theme: &self.theme, size: &self.size, lang: self.lang, now: chrono::Local::now(), card_radius, icons: &self.icons, pictures: &self.pictures };
+        self.widgets.unseen(&parts, acts)
+    }
+
     fn frame_inner(&mut self, dt: f32, m: &mut dyn Measure, s: f32, base_theme: &Theme) -> Frame {
         let rtl = self.rtl();
         let first = self.pill_w == 0.0;
