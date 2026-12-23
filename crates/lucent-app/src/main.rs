@@ -134,6 +134,8 @@ const APPS_POLL: Duration = Duration::from_millis(2500);
 const APPS_POLL_GAMING: Duration = Duration::from_secs(5);
 /// Idle desktop delay before trimming unused pages and extra cached icons.
 const IDLE_TRIM: Duration = Duration::from_secs(60);
+/// Periodic desktop trim interval so unused pages stay compact over long sessions.
+const PERIODIC_TRIM: Duration = Duration::from_secs(120);
 /// Shared flag so background polling threads back off immediately during fullscreen gameplay.
 static GAMING_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Give a live capture a moment to publish its first frame before showing the dock.
@@ -5528,7 +5530,7 @@ impl ApplicationHandler<UserEvent> for App {
             && self.idle_trim_due.is_some_and(|d| now >= d)
             && !self.bars.iter().any(|b| b.shared.menu_open.load(Ordering::Relaxed))
         {
-            self.idle_trim_due = None;
+            self.idle_trim_due = Some(now + PERIODIC_TRIM);
             while self.icon_cache.len() > lucent_render::ICON_LAYERS as usize {
                 self.icon_cache.pop_lru();
             }
