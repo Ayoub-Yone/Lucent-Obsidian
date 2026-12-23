@@ -6,7 +6,8 @@
 //! sent to the webviews.
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, NaiveDate, TimeZone, Timelike, Utc};
 use once_cell::sync::Lazy;
@@ -1516,12 +1517,55 @@ async fn refresh_impl(app: &HostRef, id: &str, manual: bool) -> ProviderResult {
 /// lucent a polite API citizen.
 pub async fn refresh_all(app: &HostRef) {
     for id in PROVIDERS {
-        refresh(app, id).await;
+        if *id == "weather" {
+            refresh_weather(app).await;
+        } else {
+            refresh(app, id).await;
+        }
     }
 }
 
-/// The poll loop: every provider now, then each `pollMinutes` (weather every 30 min). Runs forever on the caller's
-/// Tokio runtime (Tauri's async runtime, or the native app's own).
+/// A weather widget is on screen. The Tauri app never says, so there it always counts as shown.
+static WEATHER_SHOWN: AtomicBool = AtomicBool::new(true);
+
+/// The place last asked for and when to ask again. Held while asking, so two callers never ask twice.
+static WEATHER_NEXT: tokio::sync::Mutex<Option<(String, Instant)>> = tokio::sync::Mutex::const_new(None);
+
+/// Whether a weather widget is on screen: without one the poller never asks Open-Meteo.
+pub fn set_weather_shown(shown: bool) {
+    WEATHER_SHOWN.store(shown, Ordering::Relaxed);
+}
+
+/// A weather widget just came on screen: the last known weather at once, then a fresh one if it is due.
+pub async fn show_weather(app: HostRef) {
+    let known = CACHE.lock().get("weather").cloned().or_else(|| {
+        let data = serde_json::from_str(&app.db().kv_get(WEATHER_CACHE_KEY)?).ok()?;
+        Some(ProviderResult::new("weather", "refreshing", Some(data), None))
+    });
+    if let Some(known) = known {
+        app.emit("provider:update", serde_json::to_value(&known).unwrap_or_default());
+    }
+    refresh_weather(&app).await;
+}
+
+/// Weather has a default city, so unlike the other providers it is always configured: it waits for a widget on screen,
+/// then for a new place or a 30-minute-old answer.
+async fn refresh_weather(app: &HostRef) {
+    let mut last = WEATHER_NEXT.lock().await;
+    let s = app.settings();
+    let p = &s.providers;
+    let place = format!("{:?}", (&p.weather_city, p.weather_latitude, p.weather_longitude, p.weather_fahrenheit, s.simulation));
+    let fresh = last.as_ref().is_some_and(|(asked, next)| *asked == place && Instant::now() < *next);
+    if fresh || !WEATHER_SHOWN.load(Ordering::Relaxed) {
+        return;
+    }
+    // A failed ask (the PC started before its Wi-Fi) comes back at the pace of the other providers.
+    let minutes = if refresh(app, "weather").await.status == "ok" { 30 } else { p.poll_minutes.clamp(1, 30) };
+    *last = Some((place, Instant::now() + Duration::from_secs(60 * minutes as u64)));
+}
+
+/// The poll loop: every provider now, then each `pollMinutes` (weather every 30 min, while a widget shows it). Runs
+/// forever on the caller's Tokio runtime (Tauri's async runtime, or the native app's own).
 pub async fn run(app: HostRef) {
     {
         let mut minute: u64 = 0;
@@ -1536,10 +1580,64 @@ pub async fn run(app: HostRef) {
             // Simulation refreshes every minute so drifting values exercise the automations.
             if simulation || minute % poll == 0 {
                 refresh_all(&app).await;
-            } else if minute % 30 == 0 {
-                refresh(&app, "weather").await;
+            } else {
+                refresh_weather(&app).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod weather_tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::events::EventSink;
+    use crate::host::SimpleHost;
+    use crate::storage::db::Db;
+
+    /// The status of every weather answer sent to the widgets.
+    #[derive(Default)]
+    struct Seen(Mutex<Vec<String>>);
+
+    impl EventSink for Seen {
+        fn emit(&self, _: &str, v: Value) {
+            if v["id"] == "weather" {
+                self.0.lock().push(v["status"].as_str().unwrap().into());
+            }
+        }
+        fn emit_to(&self, _: &str, _: &str, _: Value) {}
+    }
+
+    /// Simulation takes the same decision and never touches the network.
+    #[test]
+    fn weather_is_asked_only_for_a_widget_on_screen() {
+        let seen = Arc::new(Seen::default());
+        let db = Db::open_file(":memory:".as_ref()).unwrap();
+        db.kv_set(WEATHER_CACHE_KEY, "{}").unwrap();
+        let settings = parking_lot::RwLock::new(Settings { simulation: true, ..Settings::default() });
+        let host: HostRef = Arc::new(SimpleHost { db, settings, sink: seen.clone() });
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let poll = || {
+            rt.block_on(refresh_all(&host));
+            std::mem::take(&mut *seen.0.lock())
+        };
+        let age = || rt.block_on(WEATHER_NEXT.lock()).as_mut().unwrap().1 = Instant::now();
+
+        set_weather_shown(false);
+        assert!(poll().is_empty(), "no widget on screen");
+        set_weather_shown(true);
+        rt.block_on(show_weather(host.clone()));
+        assert_eq!(poll(), ["refreshing", "simulated"], "the last known weather, then a single ask");
+        age();
+        assert_eq!(poll(), ["simulated"], "the answer is old");
+        let mut s = host.settings();
+        s.providers.weather_city = "Oslo".into();
+        host.set_settings(s);
+        assert_eq!(poll(), ["simulated"], "another place: at once");
+        age();
+        set_weather_shown(false);
+        assert!(poll().is_empty(), "the widget left");
     }
 }
 

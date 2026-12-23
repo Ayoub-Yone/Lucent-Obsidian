@@ -190,7 +190,7 @@ impl DockWidget for Weather {
     }
 
     fn needs(&self, _open: bool) -> Vec<Need> {
-        vec![Need::Providers]
+        vec![Need::Providers, Need::Weather]
     }
 }
 

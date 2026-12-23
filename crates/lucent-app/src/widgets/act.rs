@@ -285,7 +285,7 @@ fn poll_of(need: Need) -> Option<(&'static str, Option<Duration>)> {
         Need::Clipboard => ("clipboard:changed", None),
         // Local maths from the weather location, which Settings can change.
         Need::Sun => ("sun", Some(s(15 * 60))),
-        Need::Telemetry | Need::Media | Need::Providers | Need::AppIndex => return None,
+        Need::Telemetry | Need::Media | Need::Providers | Need::Weather | Need::AppIndex => return None,
     })
 }
 

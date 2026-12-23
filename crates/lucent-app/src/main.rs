@@ -1668,8 +1668,14 @@ impl App {
         }
         needs.sort();
         needs.dedup();
+        // Told on every pass, and before the poll loop below starts: until the app says so, weather counts as shown.
+        let weather = needs.contains(&Need::Weather);
+        api_poller::set_weather_shown(weather);
         if needs == self.demand {
             return;
+        }
+        if weather && !self.demand.contains(&Need::Weather) {
+            self.rt.spawn(api_poller::show_weather(self.host.clone()));
         }
         for &n in &needs {
             if self.started.insert(n) {

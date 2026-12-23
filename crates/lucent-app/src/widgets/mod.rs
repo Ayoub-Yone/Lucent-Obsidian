@@ -258,8 +258,10 @@ pub enum Need {
     Mixer,
     Media,
     Clipboard,
-    /// The HTTPS providers (weather, prayer, calendar, AI usage, socials…).
+    /// The HTTPS providers (prayer, calendar, AI usage, socials…).
     Providers,
+    /// Beside `Providers`: Open-Meteo is asked only while a weather widget is on screen.
+    Weather,
     Usb,
     Brightness,
     Mic,
