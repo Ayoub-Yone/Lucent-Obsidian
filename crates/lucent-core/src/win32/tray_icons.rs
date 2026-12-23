@@ -466,7 +466,19 @@ pub(crate) fn exe_of(pid: u32) -> Option<String> {
         return Some(path.to_ascii_lowercase());
     }
     let name = processes().into_iter().find(|(p, _)| *p == pid)?.1;
-    Some(read_entries().into_iter().map(|e| e.exe.to_ascii_lowercase()).find(|exe| is_exe(&name, exe)).unwrap_or(name))
+    let exes: Vec<String> = read_entries().into_iter().map(|e| e.exe.to_ascii_lowercase()).collect();
+    Some(newest(exes.iter().filter(|exe| is_exe(&name, exe))).cloned().unwrap_or(name))
+}
+
+/// Of the paths Windows lists for one program, the last installed: it keeps those of the versions an update left behind.
+fn newest<'a>(exes: impl Iterator<Item = &'a String>) -> Option<&'a String> {
+    exes.max_by_key(|exe| std::fs::metadata(exe).and_then(|m| m.modified()).ok())
+}
+
+/// An older version's path, there only because the running program hides its own (NVIDIA Settings, listed three times).
+fn left_behind(exe: &str, listed: &[String], running: &HashSet<String>) -> bool {
+    let name = |p: &str| p.rsplit('\\').next().map(str::to_string);
+    !running.contains(exe) && newest(listed.iter().filter(|p| name(p) == name(exe))).is_some_and(|p| p != exe)
 }
 
 static RUNNING: Lazy<Mutex<Option<(Instant, Vec<(u32, String)>)>>> = Lazy::new(|| Mutex::new(None));
@@ -530,11 +542,13 @@ fn remember_name(exe: &str, name: &str) {
 fn live_entries() -> Vec<Entry> {
     let running = running_exes(&running());
     let mut seen = HashSet::new();
-    let mut out: Vec<Entry> = read_entries()
+    let entries = read_entries();
+    let listed: Vec<String> = entries.iter().map(|e| e.exe.to_ascii_lowercase()).collect();
+    let mut out: Vec<Entry> = entries
         .into_iter()
         .filter(|e| {
             let lower = e.exe.to_ascii_lowercase();
-            runs(&running, &lower) && !is_shell_owned(&lower) && seen.insert(lower)
+            runs(&running, &lower) && !is_shell_owned(&lower) && !left_behind(&lower, &listed, &running) && seen.insert(lower)
         })
         .collect();
     // Icons the apps sent the tray host that Windows has not listed (yet): Windows writes NotifyIconSettings late, or
@@ -1471,6 +1485,24 @@ mod tests {
             let _ = GetCursorPos(&mut p);
             (tray, overflow_window().is_some(), legacy, (p.x, p.y))
         }
+    }
+
+    #[test]
+    fn a_program_that_hides_its_path_is_listed_once() {
+        let dir = std::env::temp_dir().join(format!("lucent-tray-{}", std::process::id()));
+        let listed: Vec<String> = ["new", "old", "gone"].map(|v| dir.join(v).join("nv.exe").to_string_lossy().to_ascii_lowercase()).to_vec();
+        for (path, age) in listed.iter().zip([10, 500]) {
+            std::fs::create_dir_all(Path::new(path).parent().unwrap()).unwrap();
+            let at = std::time::SystemTime::now() - Duration::from_secs(age);
+            std::fs::File::create(path).unwrap().set_modified(at).unwrap();
+        }
+        let shown = |running: &str| {
+            let running = HashSet::from([running.to_string()]);
+            listed.iter().filter(|e| runs(&running, e) && !left_behind(e, &listed, &running)).cloned().collect::<Vec<_>>()
+        };
+        assert_eq!(shown("nv.exe"), [listed[0].clone()], "hidden path: the last installed");
+        assert_eq!(shown(&listed[1]), [listed[1].clone()], "a path that is really running stays");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Real enumeration on this machine: silent (the shell UI and cursor are untouched), every

@@ -155,7 +155,7 @@ fn change_state(state: u32, wait: bool) {
     if get_state() & ABS_AUTOHIDE == state & ABS_AUTOHIDE {
         return;
     }
-    let icons = super::desktop_icons::snapshot();
+    let icons = super::desktop_icons::keep();
     set_state(state);
     let Some(icons) = icons else { return };
     if wait {
@@ -310,12 +310,22 @@ pub fn close_auto_hide_box() -> bool {
 /// Restore for good: the process is exiting.
 pub fn restore_for_exit() {
     QUITTING.store(true, Ordering::SeqCst);
-    if MODIFIED.load(Ordering::SeqCst) {
-        // A normal quit has time to keep the desktop icons in place; restore() below stays the plain, instant path.
+    let original = ORIGINAL_STATE.load(Ordering::SeqCst);
+    let modified = MODIFIED.load(Ordering::SeqCst);
+    let flips = modified && original != u32::MAX && get_state() & ABS_AUTOHIDE != original & ABS_AUTOHIDE;
+    if modified {
         show_all();
-        let original = ORIGINAL_STATE.load(Ordering::SeqCst);
-        if original != u32::MAX {
-            change_state(original, true);
+    }
+    // A normal quit has time to keep the desktop icons in place, for the taskbar and for the reserved band alike (#236);
+    // restore() below stays the plain, instant path.
+    if flips || super::appbar::reserving() {
+        let icons = super::desktop_icons::keep();
+        super::appbar::release_all();
+        if flips {
+            set_state(original);
+        }
+        if let Some(icons) = icons {
+            icons.settle(&[150, 450]);
         }
     }
     restore();
@@ -340,7 +350,7 @@ pub fn restore() {
     let flips = modified && original != u32::MAX && get_state() & ABS_AUTOHIDE != original & ABS_AUTOHIDE;
     // Both change the work area and Explorer re-flows the desktop icons: read where they are first (« Lucent is
     // messing up my desktop icons »). Not on the way out, where `restore_for_exit` already kept them.
-    let icons = if (reserved || flips) && !QUITTING.load(Ordering::SeqCst) { super::desktop_icons::snapshot() } else { None };
+    let icons = if (reserved || flips) && !QUITTING.load(Ordering::SeqCst) { super::desktop_icons::keep() } else { None };
     super::appbar::release_all();
     show_all();
     let mut applied = true;

@@ -280,7 +280,7 @@ pub(crate) fn sync() {
             let Some(band) = desired.get(i) else {
                 let hwnd = REGISTERED[i].swap(0, Ordering::SeqCst);
                 if hwnd != 0 {
-                    icons.get_or_init(super::desktop_icons::snapshot);
+                    icons.get_or_init(super::desktop_icons::keep);
                     remove(hwnd);
                     changed = true;
                 }
@@ -325,7 +325,7 @@ pub(crate) fn sync() {
             if slot.applied == Some(rect) && work_area_reserves(band, rect) {
                 continue;
             }
-            icons.get_or_init(super::desktop_icons::snapshot);
+            icons.get_or_init(super::desktop_icons::keep);
             abd.rc = rect;
             super::tray_host::bypass_for_shell(|| unsafe {
                 SHAppBarMessage(ABM_SETPOS, &mut abd);

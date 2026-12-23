@@ -5,6 +5,9 @@
 //! Through the shell's own desktop view (`IShellWindows` -> `IFolderView`), never Explorer's memory. With « Auto
 //! arrange icons » on, Explorer places them itself and nothing is written.
 
+use std::sync::{Arc, Weak};
+
+use parking_lot::Mutex;
 use windows::Win32::Foundation::POINT;
 use windows::Win32::System::Com::{
     CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
@@ -68,6 +71,26 @@ unsafe fn auto_arranged(view: &IFolderView) -> bool {
     unsafe {
         (Interface::vtable(view).GetAutoArrange)(view.as_raw()) == windows::Win32::Foundation::S_OK
     }
+}
+
+/// The layout being written back, while someone still holds it.
+static KEPT: Mutex<Weak<Layout>> = Mutex::new(Weak::new());
+
+/// Where the icons stand before a work area change. While an earlier change is still being settled, its layout and not a
+/// new one: Lucent hides the taskbar, then reserves its band a moment later, and a second reading in between took the
+/// icons Explorer had just shuffled for the user's own places and wrote those back (#236).
+pub fn keep() -> Option<Arc<Layout>> {
+    share(&KEPT, snapshot)
+}
+
+fn share(kept: &Mutex<Weak<Layout>>, read: impl FnOnce() -> Option<Layout>) -> Option<Arc<Layout>> {
+    let mut kept = kept.lock();
+    if let Some(layout) = kept.upgrade() {
+        return Some(layout);
+    }
+    let layout = Arc::new(read()?);
+    *kept = Arc::downgrade(&layout);
+    Some(layout)
 }
 
 /// Reads every desktop icon's position; `None` when auto-arrange is on or the desktop view is unreachable.
@@ -806,6 +829,17 @@ mod double_click {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_change_during_another_keeps_the_first_layout() {
+        let at = |x| Some(Layout { items: vec![(vec![0, 0], POINT { x, y: 0 })] });
+        let kept = Mutex::new(Weak::new());
+        let first = share(&kept, || at(1)).unwrap();
+        assert_eq!(share(&kept, || at(2)).unwrap().positions(), [(1, 0)], "the shuffled icons are not read");
+        drop(first);
+        assert_eq!(share(&kept, || at(3)).unwrap().positions(), [(3, 0)], "settled: the next change reads again");
+        assert!(share(&kept, || None).is_none(), "auto-arrange on");
+    }
 
     /// Live round trip on this PC's desktop: positions read, written back unchanged, read again (moves nothing).
     #[test]
