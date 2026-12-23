@@ -39,7 +39,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
 };
 
-use super::liner;
+use super::{cloudmusic, liner};
 
 /// How long Liner's renderer gets to acknowledge a transport command before media keys are sent.
 const ACK_TIMEOUT: Duration = Duration::from_millis(250);
@@ -219,6 +219,18 @@ pub fn media_key_for(command: MediaCommand) -> VIRTUAL_KEY {
         MediaCommand::Next => VK_MEDIA_NEXT_TRACK,
         MediaCommand::Previous => VK_MEDIA_PREV_TRACK,
     }
+}
+
+/// Should the `cloudmusic.exe` window/WASAPI fallback be presented instead of SMTC?
+///
+/// Steps aside when SMTC already exposes NetEase Cloud Music (Store build or SMTC plugin) or when
+/// another SMTC player is actively playing. Overrides a paused/stopped SMTC session only while
+/// `cloudmusic.exe` is actively playing audio, and shows whenever no SMTC session exists.
+pub fn prefer_cloudmusic(smtc_status: Option<Status>, smtc_is_cloudmusic: bool, cm_playing: bool) -> bool {
+    if smtc_is_cloudmusic || smtc_status == Some(Status::Playing) {
+        return false;
+    }
+    smtc_status.is_none() || cm_playing
 }
 
 /// Metadata to show for a Liner session: the session's own when it has a title, else the window
@@ -488,8 +500,38 @@ impl Poller {
         cover.data.clone().or_else(|| cover.carried.as_ref().filter(|(_, until)| *until > now).map(|(data, _)| data.clone()))
     }
 
+    /// NetEase Cloud Music (`cloudmusic.exe`) window + WASAPI fallback when it exposes no SMTC session.
+    fn cloudmusic_state() -> Option<(MediaState, bool)> {
+        let (_, title, artist) = cloudmusic::window_info()?;
+        let playing = cloudmusic::is_audio_active();
+        let state = MediaState {
+            available: true,
+            title,
+            artist,
+            status: if playing { Status::Playing } else { Status::Paused }.name().to_string(),
+            source_app: cloudmusic::EXE_NAME.into(),
+            can_next: true,
+            can_previous: true,
+            ..Default::default()
+        };
+        Some((state, playing))
+    }
+
     fn snapshot(&mut self, manager: &GlobalSystemMediaTransportControlsSessionManager) -> MediaState {
-        let Some((session, aumid)) = choose_session(manager) else {
+        let chosen = choose_session(manager);
+        let smtc_status = chosen.as_ref().map(|(s, _)| session_status(s));
+        let smtc_is_cm = chosen.as_ref().is_some_and(|(_, a)| cloudmusic::is_cloudmusic_aumid(a));
+        if !smtc_is_cm && smtc_status != Some(Status::Playing) {
+            if let Some((cm_state, cm_playing)) = Self::cloudmusic_state() {
+                if prefer_cloudmusic(smtc_status, smtc_is_cm, cm_playing) {
+                    self.cover = None;
+                    self.idle_polls = 0;
+                    self.windowed = None;
+                    return cm_state;
+                }
+            }
+        }
+        let Some((session, aumid)) = chosen else {
             self.cover = None;
             return self.window_only_state();
         };
@@ -588,7 +630,18 @@ pub fn try_transport(session: &GlobalSystemMediaTransportControlsSession, comman
 }
 
 fn execute(manager: &GlobalSystemMediaTransportControlsSessionManager, command: MediaCommand) -> Result<(), String> {
-    let Some((session, aumid)) = choose_session(manager) else {
+    let chosen = choose_session(manager);
+    let smtc_status = chosen.as_ref().map(|(s, _)| session_status(s));
+    let smtc_is_cm = chosen.as_ref().is_some_and(|(_, a)| cloudmusic::is_cloudmusic_aumid(a));
+    if !smtc_is_cm && smtc_status != Some(Status::Playing) {
+        if let Some((hwnd, _, _)) = cloudmusic::window_info() {
+            let playing = cloudmusic::is_audio_active();
+            if prefer_cloudmusic(smtc_status, smtc_is_cm, playing) {
+                return cloudmusic::send_command(hwnd, command, playing);
+            }
+        }
+    }
+    let Some((session, aumid)) = chosen else {
         // No session: a running Liner still answers hardware media keys.
         if liner::windows().is_empty() {
             return Err("nothing is playing".into());
@@ -1026,5 +1079,20 @@ mod tests {
 
         let nothing = resolve_metadata(("", "", ""), None, None);
         assert_eq!(nothing.0, "");
+    }
+
+    #[test]
+    fn cloudmusic_fallback_yields_to_playing_smtc_and_native_cloudmusic_smtc() {
+        // No SMTC session: cloudmusic shows whether playing or paused.
+        assert!(prefer_cloudmusic(None, false, true));
+        assert!(prefer_cloudmusic(None, false, false));
+        // Paused SMTC session (e.g. idle browser tab): cloudmusic wins only when actively playing.
+        assert!(prefer_cloudmusic(Some(Status::Paused), false, true));
+        assert!(!prefer_cloudmusic(Some(Status::Paused), false, false));
+        // Playing SMTC session always wins.
+        assert!(!prefer_cloudmusic(Some(Status::Playing), false, true));
+        // If NetEase Cloud Music already exposes SMTC (Store build / plugin), let SMTC handle it.
+        assert!(!prefer_cloudmusic(Some(Status::Paused), true, true));
+        assert!(!prefer_cloudmusic(Some(Status::Playing), true, true));
     }
 }
