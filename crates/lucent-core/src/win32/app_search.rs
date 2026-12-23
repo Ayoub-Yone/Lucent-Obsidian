@@ -340,6 +340,8 @@ fn is_noise(name_f: &str) -> bool {
         "uninstall", "desinstall", "readme", "read me", "release notes", "license", "licence", "documentation", "help", "aide",
         "website", "site web", "manual", "changelog",
     ];
+    // "HiBit Uninstaller" and "Revo Uninstaller" are programs; "Uninstall Discord" is not.
+    let name_f = name_f.replace(" uninstaller", "");
     NOISE.iter().any(|n| name_f.contains(n))
 }
 
@@ -969,7 +971,10 @@ mod tests {
     fn noise_shortcuts_are_filtered() {
         assert!(is_noise(&fold("Uninstall Discord")));
         assert!(is_noise(&fold("Désinstaller VLC")));
+        assert!(is_noise(&fold("Uninstaller")));
         assert!(!is_noise(&fold("VALORANT")));
+        assert!(!is_noise(&fold("HiBit Uninstaller")));
+        assert!(!is_noise(&fold("Revo Uninstaller Pro")));
     }
 
     #[test]
