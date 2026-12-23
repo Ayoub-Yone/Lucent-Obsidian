@@ -1422,6 +1422,7 @@ fn build() -> Table {
     b.sec(K("settings.dock"), None);
     b.row(K("settings.lockWidgets"), Some("settings.lockWidgetsHint"), toggle!(lock_widgets));
     b.row(K("settings.lockBarSize"), Some("settings.lockBarSizeHint"), toggle!(lock_bar_size));
+    b.row(K("settings.aiSymbols"), Some("settings.aiSymbolsHint"), toggle!(ai_symbols));
     b.row(K("settings.dynamicNotch"), Some("settings.dynamicNotchHint"), toggle!(dynamic_notch));
     b.row(Label::Bi("Verrouiller l'encoche (seuls le cadenas et les boutons de musique restent cliquables)", "Lock the notch (only its padlock and music buttons stay clickable)"), None, toggle!(notch_locked)).show = |s| s.dynamic_notch;
     b.row(Label::Bi("Encoche en verre dans les jeux", "Glass notch over games"), None, toggle!(notch_game_glass)).show = |s| s.dynamic_notch && matches!(s.theme.as_str(), "liquid-glass" | "matte-glass");

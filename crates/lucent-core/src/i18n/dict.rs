@@ -231,6 +231,8 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ("startbtn.windows", "Use Windows logo", "Utiliser le logo Windows"),
     ("settings.lockBarSize", "Lock the bar size", "Verrouiller la taille de la barre"),
     ("settings.lockBarSizeHint", "Dragging the ends or the edge of the bar no longer resizes it. The size slider still works.", "Tirer les bouts ou le bord de la barre ne la redimensionne plus. Le curseur de taille fonctionne toujours."),
+    ("settings.aiSymbols", "Plain AI logos", "Logos d'IA simples"),
+    ("settings.aiSymbolsHint", "On the AI usage tiles, the logo alone, without its colored square.", "Sur les tuiles d'utilisation des IA, le logo seul, sans son carré coloré."),
     ("settings.lockWidgetsHint", "Widgets on the bar can no longer be moved, resized or removed by accident.", "Les widgets de la barre ne peuvent plus être déplacés, redimensionnés ou retirés par erreur."),
     ("settings.oldThemes", "Old themes", "Anciens thèmes"),
     ("settings.legacy", "Legacy mode", "Mode Legacy"),

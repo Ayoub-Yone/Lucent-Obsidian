@@ -315,6 +315,8 @@ const en = {
 
   "widget.apps.name": "Pinned & Running Apps",
   "widget.apps.desc": "Taskbar pins and open windows with focus dots",
+  "widget.ai-usage.name": "AI Usage",
+  "widget.ai-usage.desc": "Claude and ChatGPT limits in one tile",
   "widget.claude.name": "Claude",
   "widget.claude.desc": "Session, weekly and Opus usage limits",
   "widget.chatgpt.name": "ChatGPT",
@@ -894,6 +896,7 @@ const en = {
   "ai.planUnknown": "Plan not reported",
   "ai.sourceCaption": "Read from your {name} sign-in or API key.",
   "ai.refresh": "Refresh",
+  "ai.cantUpdate": "Can’t update",
   "prayer.name": "Prayer times",
   "prayer.setup": "Choose a mosque or a city",
   "prayer.fajr": "Fajr",
@@ -1375,6 +1378,8 @@ const fr: Dictionary = {
 
   "widget.apps.name": "Applications épinglées et ouvertes",
   "widget.apps.desc": "Épingles de la barre des tâches et fenêtres ouvertes, avec indicateurs d'activité",
+  "widget.ai-usage.name": "Utilisation de l'IA",
+  "widget.ai-usage.desc": "Limites de Claude et ChatGPT dans une seule tuile",
   "widget.claude.name": "Claude",
   "widget.claude.desc": "Limites de session, hebdomadaires et Opus",
   "widget.chatgpt.name": "ChatGPT",
@@ -1954,6 +1959,7 @@ const fr: Dictionary = {
   "ai.planUnknown": "Offre non communiquée",
   "ai.sourceCaption": "Lu depuis votre connexion ou clé {name}.",
   "ai.refresh": "Actualiser",
+  "ai.cantUpdate": "Non actualisé",
   "prayer.name": "Heures de prière",
   "prayer.setup": "Choisir une mosquée ou une ville",
   "prayer.fajr": "Fajr",

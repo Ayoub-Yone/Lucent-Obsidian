@@ -5,7 +5,7 @@ use lucent_render::{Quad, Rgba};
 
 use super::ui::{Ui, glyph};
 use crate::ui::paint::Align;
-use crate::ui::theme::rgba;
+use crate::ui::theme::{Theme, contrast, rgba};
 
 /// A round-capped line from `a` to `b`, `w` px wide.
 pub fn stroke(ui: &mut Ui, a: (f32, f32), b: (f32, f32), w: f32, color: Rgba) {
@@ -192,6 +192,27 @@ pub fn brand(ui: &mut Ui, id: &str, x: f32, y: f32, s: f32) {
     }
 }
 
+/// An AI service's logo on its usage tile and flyout: the bare symbol with « Plain AI logos » on, else its tile, as
+/// for a service without artwork (Antigravity).
+pub fn ai_logo(ui: &mut Ui, id: &str, x: f32, y: f32, s: f32) {
+    let draw = if ui.cx.settings.ai_symbols && SVG_IDS.contains(&id) { symbol } else { brand };
+    draw(ui, id, x, y, s);
+}
+
+/// The bare symbol of `id` at `(x, y)`, `s` px square, without its tile; nothing until its icon layer is loaded.
+/// For the marks drawn in white alone: it is a mask.
+fn symbol(ui: &mut Ui, id: &str, x: f32, y: f32, s: f32) {
+    let ink = symbol_ink(ui.t(), id);
+    ui.loaded_mask(&symbol_key(id), [x, y, s, s], ink);
+}
+
+/// Claude's coral where it stands out from the bar (3:1), else the text colour, as for every other symbol.
+fn symbol_ink(t: &Theme, id: &str) -> Rgba {
+    const CORAL: Rgba = rgba(0xD9, 0x77, 0x57, 1.0);
+    // What is behind a see-through bar is unknown: those themes are dark.
+    if id == "claude" && (t.surface[3] < 1.0 || contrast(CORAL, t.surface) >= 3.0) { CORAL } else { t.text }
+}
+
 // ------------------------------------------------------------------ SVG artwork (ui.tsx `BrandGlyph`)
 
 /// The tile of `id` as an SVG document on a 24-unit square: ui.tsx's `Tile` (radius 7 at 22 px) with its inner
@@ -213,6 +234,13 @@ pub fn svg(id: &str) -> Option<String> {
     Some(format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><defs>{defs}</defs><rect width="24" height="24" rx="{r:.3}" fill="{bg}"/><g transform="translate({o:.2} {o:.2}) scale(0.64)">{inner}</g></svg>"#
     ))
+}
+
+/// The artwork of `id` alone, filling the 24-unit square.
+fn symbol_svg(id: &str) -> Option<String> {
+    let logos: serde_json::Value = serde_json::from_str(include_str!("../../assets/brandLogos.json")).ok()?;
+    let art = logos.get(id)?["art"].as_str()?;
+    Some(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">{art}</svg>"#))
 }
 
 /// The Lucent capsule of an app-icon theme (`assets/capsules/<id>-capsule.png`, scripts/gen_obsidian.py): the Start button draws it centred over the theme's own tile, like SystemMenu.tsx.
@@ -289,11 +317,17 @@ pub fn icon_key(id: &str) -> String {
     format!("brand:{id}")
 }
 
-/// `brand:<id>` -> one icon layer: every mip level rasterized on its own (premultiplied RGBA8, `ICON_SIZE >> k` px),
+/// The icon-array key of a provider's bare symbol.
+fn symbol_key(id: &str) -> String {
+    format!("brand:{id}/symbol")
+}
+
+/// `brand:<id>` (or its `/symbol`) -> one icon layer: every mip level rasterized on its own (premultiplied RGBA8, `ICON_SIZE >> k` px),
 /// so the tile stays crisp at any DPI instead of a box-filtered 64 px copy.
 pub fn icon_mips(key: &str) -> Option<Vec<Vec<u8>>> {
     use resvg::{tiny_skia, usvg};
-    let doc = svg(key.strip_prefix("brand:")?)?;
+    let id = key.strip_prefix("brand:")?;
+    let doc = id.strip_suffix("/symbol").map_or_else(|| svg(id), symbol_svg)?;
     let tree = usvg::Tree::from_str(&doc, &usvg::Options::default()).ok()?;
     (0..lucent_render::ICON_MIPS)
         .map(|k| {
@@ -308,6 +342,36 @@ pub fn icon_mips(key: &str) -> Option<Vec<Vec<u8>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The AI services with artwork.
+    const AI: [&str; 6] = ["claude", "chatgpt", "gemini", "grok", "deepseek", "glm"];
+
+    #[test]
+    fn a_symbol_is_a_white_mask_without_a_tile() {
+        for id in AI {
+            assert!(SVG_IDS.contains(&id), "{id} would keep its tile");
+            let mips = icon_mips(&symbol_key(id)).unwrap();
+            assert_eq!(mips.len(), lucent_render::ICON_MIPS as usize, "{id}");
+            // Premultiplied white: every channel equals the alpha.
+            assert!(mips[0].chunks(4).all(|p| p[..3].iter().all(|&c| c == p[3])), "{id} has a colour");
+            let clear = mips[0].chunks(4).filter(|p| p[3] == 0).count() * 4 * 100 / mips[0].len();
+            assert!((30..90).contains(&clear), "{id}: {clear} % clear");
+        }
+        assert!(!SVG_IDS.contains(&"antigravity") && icon_mips(&symbol_key("antigravity")).is_none(), "no artwork: it keeps its tile");
+    }
+
+    #[test]
+    fn a_symbol_stands_out_on_every_theme() {
+        use crate::ui::theme::theme;
+        for id in ["black", "obsidian", "beige", "cobalt", "purple", "teal", "frost", "rose", "orange", "cerulean", "old-beige", "old-obsidian", "old-cobalt", "old-purple", "old-teal", "old-frost", "old-rose", "old-orange", "old-cerulean"] {
+            let t = theme(id, "#0A84FF");
+            for brand in AI {
+                let c = contrast(symbol_ink(&t, brand), t.surface);
+                assert!(c >= 3.0, "{brand} on {id}: {c}");
+            }
+        }
+        assert_ne!(symbol_ink(&theme("black", "#0A84FF"), "claude"), theme("black", "#0A84FF").text);
+    }
 
     #[test]
     fn every_svg_tile_rasterizes_its_full_mip_chain() {

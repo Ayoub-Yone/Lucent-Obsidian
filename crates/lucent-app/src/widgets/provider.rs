@@ -27,6 +27,8 @@ pub fn view<'a>(cx: &Cx<'a>, id: &str) -> View<'a> {
 pub enum Mark<'a> {
     Glyph(char),
     Brand(&'a str),
+    /// An AI service's logo, as « Plain AI logos » wants it.
+    Ai(&'a str),
 }
 
 impl View<'_> {
@@ -55,9 +57,10 @@ pub fn state_tile(ui: &mut Ui, r: [f32; 4], span: Span, id: &str, mark: Mark, na
             ui.glyph(g, 18.0, ui.at(r, 10.0, 18.0) + 9.0, cy, text_c);
             18.0
         }
-        Mark::Brand(b) => {
+        Mark::Brand(b) | Mark::Ai(b) => {
             let s = 22.0_f32.min(r[3] - 8.0);
-            super::brand::brand(ui, b, ui.at(r, 10.0, s), cy - s / 2.0, s);
+            let draw = if matches!(mark, Mark::Ai(_)) { super::brand::ai_logo } else { super::brand::brand };
+            draw(ui, b, ui.at(r, 10.0, s), cy - s / 2.0, s);
             s
         }
     };
