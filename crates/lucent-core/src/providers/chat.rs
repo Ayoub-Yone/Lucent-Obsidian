@@ -2,8 +2,9 @@
 //! user's own account. Lucent keeps the conversation and hands the whole of it to whichever AI is picked, so the AI can
 //! change between two messages. Never Lucent's own OAuth client: the CLIs sign in and talk to their servers.
 //!
-//! Gemini and DeepSeek have no CLI that signs in with a free account: they answer through a free key the user pastes in
-//! Settings › Accounts (Google AI Studio, OpenRouter), stored with DPAPI like every other secret.
+//! Gemini, DeepSeek and MiniMax keys are pasted in Settings › Accounts (Google AI Studio / OpenRouter, DeepSeek,
+//! MiniMax M Plan) and stored with DPAPI like every other secret. MiniMax uses its China or international endpoint
+//! according to Settings › Accounts › MiniMax region.
 //!
 //! Each run is read-only: no file, shell or web tools (`claude --tools ""`, `codex --sandbox read-only`, `agy --mode plan`), in an empty folder of
 //! its own, no saved session.
@@ -16,7 +17,7 @@ use serde_json::Value;
 use super::accounts;
 
 /// The AIs the chat can use, best first (`ARENA`).
-pub const CHAT_AIS: &[&str] = &["antigravity", "gemini", "glm", "chatgpt", "claude", "gemma", "deepseek", "nemotron"];
+pub const CHAT_AIS: &[&str] = &["antigravity", "gemini", "glm", "chatgpt", "claude", "minimax", "gemma", "deepseek", "nemotron"];
 
 /// Day the `ARENA` scores were read.
 pub const ARENA_DATE: &str = "2026-12-17";
@@ -30,6 +31,7 @@ pub const ARENA: &[(&str, &str, u16)] = &[
     ("glm", "GLM-5.3", 1482),
     ("chatgpt", "GPT-5.5 Instant", 1474),
     ("claude", "Claude Sonnet 5.5", 1473),
+    ("minimax", "MiniMax-M4", 1458),
     ("gemma", "Gemma 4 31B", 1453),
     ("deepseek", "DeepSeek-V4-Flash", 1436),
     ("nemotron", "Nemotron 3 Ultra", 1427),
@@ -56,6 +58,9 @@ pub fn chat_name(who: &str) -> &str {
         _ => accounts::ai(who).map_or(who.strip_prefix(super::local_ai::PREFIX).unwrap_or(who), |p| p.name),
     }
 }
+
+/// MiniMax's default chat model (API model id).
+pub const MINIMAX_MODEL: &str = "MiniMax-M4";
 
 /// A reply that takes longer is given up.
 const TIMEOUT: Duration = Duration::from_secs(240);
@@ -195,6 +200,7 @@ pub fn keys(provider: &str) -> &'static [&'static str] {
         // OpenRouter had DeepSeek for free until December 2026: a DeepSeek key first, then OpenRouter in case they come back.
         "deepseek" => &["deepseek_api_key", "openrouter_api_key"],
         "glm" | "gemma" | "nemotron" => &["openrouter_api_key"],
+        "minimax" => &["minimax_api_key"],
         _ => &[],
     }
 }
@@ -220,26 +226,41 @@ fn openrouter_free(provider: &str) -> &'static [&'static str] {
     }
 }
 
-/// One reply through a stored key (`keys`): the Gemini API or an OpenAI-style chat endpoint.
-pub async fn reply_with_key(provider: &str, turns: &[Turn], secret: impl Fn(&str) -> Option<String>) -> Result<String, String> {
+/// The endpoint a stored key posts to; MiniMax follows the Settings › Accounts region.
+fn key_url(key_name: &str, minimax_region: &str) -> String {
+    match key_name {
+        "gemini_api_key" => "https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent".into(),
+        "openrouter_api_key" => "https://openrouter.ai/api/v1/chat/completions".into(),
+        "minimax_api_key" => format!("{}/v1/chat/completions", accounts::minimax_base(minimax_region)),
+        _ => "https://api.deepseek.com/chat/completions".into(),
+    }
+}
+
+/// One reply through a stored key (`keys`): Gemini, OpenRouter, DeepSeek or MiniMax (OpenAI-style chat endpoint).
+pub async fn reply_with_key(provider: &str, turns: &[Turn], minimax_region: &str, secret: impl Fn(&str) -> Option<String>) -> Result<String, String> {
     let name = name(provider).to_string();
     let (key_name, key) = keys(provider)
         .iter()
         .find_map(|n| secret(n).map(|k| (*n, k)))
-        .ok_or_else(|| format!("{name}: add its free key in Settings › Accounts"))?;
+        .ok_or_else(|| format!("{name}: add its key in Settings › Accounts"))?;
     let prompt = transcript(turns, 400_000);
     let client = reqwest::Client::builder().timeout(TIMEOUT).build().map_err(|e| e.to_string())?;
+    let url = key_url(key_name, minimax_region);
     let req = match key_name {
         "gemini_api_key" => client
-            .post("https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent")
+            .post(url.as_str())
             .header("x-goog-api-key", key)
             .json(&serde_json::json!({ "contents": [{ "role": "user", "parts": [{ "text": prompt }] }] })),
         "openrouter_api_key" => client
-            .post("https://openrouter.ai/api/v1/chat/completions")
+            .post(url.as_str())
             .bearer_auth(key)
             .json(&serde_json::json!({ "models": openrouter_free(provider), "messages": [{ "role": "user", "content": prompt }] })),
+        "minimax_api_key" => client
+            .post(url.as_str())
+            .bearer_auth(key)
+            .json(&serde_json::json!({ "model": MINIMAX_MODEL, "messages": [{ "role": "user", "content": prompt }] })),
         _ => client
-            .post("https://api.deepseek.com/chat/completions")
+            .post(url.as_str())
             .bearer_auth(key)
             .json(&serde_json::json!({ "model": "deepseek-chat", "messages": [{ "role": "user", "content": prompt }] })),
     };
@@ -254,6 +275,12 @@ pub async fn reply_with_key(provider: &str, turns: &[Turn], secret: impl Fn(&str
 pub fn parse_api(key_name: &str, status: u16, body: &[u8]) -> Result<String, String> {
     let ok = (200..300).contains(&status);
     let v: Value = serde_json::from_slice(body).map_err(|_| format!("HTTP {status}"))?;
+    // MiniMax answers HTTP 200 even for auth errors: the real status is base_resp.status_code.
+    if key_name == "minimax_api_key" {
+        if let Some(code) = v.pointer("/base_resp/status_code").and_then(Value::as_i64).filter(|c| *c != 0) {
+            return Err(accounts::minimax_error(code));
+        }
+    }
     let reply = if key_name == "gemini_api_key" {
         v.pointer("/candidates/0/content/parts")
             .and_then(Value::as_array)
@@ -358,8 +385,19 @@ mod tests {
         assert_eq!(parse_api("openrouter_api_key", 200, br#"{"choices":[{"message":{"content":"hi"}}]}"#), Ok("hi".into()));
         assert_eq!(parse_api("gemini_api_key", 400, br#"{"error":{"message":"API key not valid"}}"#), Err("API key not valid (HTTP 400)".into()));
         assert_eq!(parse_api("deepseek_api_key", 502, b"<html>"), Err("HTTP 502".into()));
+        assert_eq!(
+            parse_api("minimax_api_key", 200, br#"{"choices":[{"message":{"content":" pong "}}],"base_resp":{"status_code":0,"status_msg":"success"}}"#),
+            Ok("pong".into())
+        );
+        assert!(parse_api("minimax_api_key", 200, br#"{"base_resp":{"status_code":1016,"status_msg":"bad key"}}"#).unwrap_err().contains("subscription key is invalid"));
+        assert!(parse_api("minimax_api_key", 200, br#"{"base_resp":{"status_code":1003,"status_msg":"region"}}"#).unwrap_err().contains("region"));
+        assert!(parse_api("minimax_api_key", 200, br#"{"base_resp":{"status_code":9999,"status_msg":"secret detail"}}"#).unwrap_err().contains("9999"));
+        assert_eq!(key_url("minimax_api_key", "cn"), "https://api.minimaxi.com/v1/chat/completions");
+        assert_eq!(key_url("minimax_api_key", "global"), "https://api.minimax.io/v1/chat/completions");
         assert!(available("gemini", |n| (n == "gemini_api_key").then(|| "k".to_string())) && !available("deepseek", |_| None));
         assert!(available("gemma", |n| (n == "openrouter_api_key").then(|| "k".to_string())));
+        assert!(available("minimax", |n| (n == "minimax_api_key").then(|| "k".to_string())) && !available("minimax", |_| None));
+        assert_eq!(keys("minimax"), &["minimax_api_key"]);
         assert_eq!(parse_reply("chatgpt", br#"{"type":"turn.failed","error":{"message":"usage limit reached"}}"#), Err("usage limit reached".into()));
     }
 }

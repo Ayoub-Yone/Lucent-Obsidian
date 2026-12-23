@@ -102,7 +102,7 @@ impl Automations {
         if text(event, "status") != "ok" || settings.simulation { return; }
         let Some((id, provider)) = ai::provider(id) else { return };
         let data = &event["data"];
-        if !matches!(id, "claude" | "chatgpt" | "gemini" | "glm" | "antigravity") { return; }
+        if !matches!(id, "claude" | "chatgpt" | "gemini" | "glm" | "antigravity" | "minimax") { return; }
         let name = if id == "chatgpt" { "Codex" } else { provider };
         for t in list(data, "tiers") {
             let key = text(t, "key");
@@ -492,6 +492,24 @@ mod tests {
         assert!(out.pause && out.toasts.len() == 1);
         assert_eq!(out.toasts[0].action, Some(ToastAction::Open { target: "https://meet.example/x".into() }));
         assert!(!a.calendar(&data, &s, Lang::En, true, now).pause, "once per event");
+    }
+
+    #[test]
+    fn minimax_quota_reset_fires_and_can_be_disabled() {
+        let mut s = Settings::default();
+        assert!(s.automations.ai_reset.allows("minimax"));
+        let end = 3_600_000;
+        let mut a = fresh();
+        a.observe_reset("minimax", &usage("minimax", 30.0, end), &s, Lang::Zh, 1);
+        a.observe_reset("minimax", &usage("minimax", 0.0, 12 * end), &s, Lang::Zh, 10 * end);
+        let t = a.take_reset(&s, Lang::Zh).expect("MiniMax reset toast");
+        let sub = t.subtitle.unwrap_or_default();
+        assert!(sub.contains("MiniMax") && sub.contains("100%"), "{sub}");
+        s.automations.ai_reset.minimax = false;
+        let mut a = fresh();
+        a.observe_reset("minimax", &usage("minimax", 30.0, end), &s, Lang::Zh, 1);
+        a.observe_reset("minimax", &usage("minimax", 0.0, 12 * end), &s, Lang::Zh, 10 * end);
+        assert!(a.take_reset(&s, Lang::Zh).is_none());
     }
 
     #[test]

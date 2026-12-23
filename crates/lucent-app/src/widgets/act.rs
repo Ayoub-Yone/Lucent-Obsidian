@@ -892,10 +892,11 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
         }
         Act::Chat(id, who, turns) if !lucent_core::providers::chat::keys(&who).is_empty() => {
             let host = host.clone();
+            let region = host.settings().providers.minimax_region;
             rt.spawn(async move {
                 use lucent_core::{providers::chat, storage::secrets};
                 let turns: Vec<chat::Turn> = turns.into_iter().map(|(who, text)| chat::Turn { who, text }).collect();
-                let answer = match chat::reply_with_key(&who, &turns, |n| secrets::get(host.db(), n)).await {
+                let answer = match chat::reply_with_key(&who, &turns, &region, |n| secrets::get(host.db(), n)).await {
                     Ok(text) => serde_json::json!({ "id": id, "who": who, "text": text }),
                     Err(error) => serde_json::json!({ "id": id, "who": who, "error": error }),
                 };

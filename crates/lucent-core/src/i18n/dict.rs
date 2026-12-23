@@ -303,7 +303,7 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ("settings.launcher", "Launcher", "Lanceur"),
     ("settings.keywordsPlaceholder", "renewal, subscription", "renouvellement, abonnement"),
     ("widget.ai-chat.name", "AI Chat", "Chat IA"),
-    ("widget.ai-chat.desc", "Talk to Claude or Antigravity with your own sign-in, and switch AI mid-conversation", "Discutez avec Claude ou Antigravity avec votre compte, et changez d'IA en pleine conversation"),
+    ("widget.ai-chat.desc", "Talk to Claude, ChatGPT, Gemini, DeepSeek, Antigravity or MiniMax and switch AI mid-conversation", "Discutez avec Claude, ChatGPT, Gemini, DeepSeek, Antigravity ou MiniMax et changez d'IA en pleine conversation"),
     ("chat.ask", "Ask an AI", "Demander à une IA"),
     ("chat.you", "You", "Vous"),
     ("chat.new", "New chat", "Nouvelle discussion"),
@@ -326,6 +326,7 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ("chat.keyGemini", "Free key from Google AI Studio: get it, then paste it here.", "Clé gratuite de Google AI Studio : récupérez-la, puis collez-la ici."),
     ("chat.keyOpenRouter", "One free OpenRouter key adds GLM, Gemma and Nemotron: get it, then paste it here.", "Une seule clé OpenRouter gratuite ajoute GLM, Gemma et Nemotron : récupérez-la, puis collez-la ici."),
     ("chat.keyDeepSeek", "DeepSeek is no longer free: it needs a DeepSeek API key (paid). Paste it here.", "DeepSeek n'est plus gratuit : il faut une clé API DeepSeek (payante). Collez-la ici."),
+    ("chat.keyMinimax", "Paste your MiniMax M Plan subscription key here. Pick its region (China or International) in Settings › Accounts.", "Collez ici votre clé d'abonnement MiniMax M Plan. Choisissez sa région (Chine ou International) dans Paramètres › Comptes."),
     ("chat.cliSignIn", "Signs in with your own {ai} account, in its official app.", "Connexion avec votre propre compte {ai}, dans son application officielle."),
     ("aichat.ranked", "Ranked best to worst by LMArena text score ({date}).", "Classées de la meilleure à la moins bonne selon le score texte LMArena ({date})."),
     ("aichat.ready", "Ready", "Prête"),
@@ -334,6 +335,7 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ("aichat.viaGemini", "free Google AI Studio key", "clé Google AI Studio gratuite"),
     ("aichat.viaOpenRouter", "free OpenRouter key", "clé OpenRouter gratuite"),
     ("aichat.getKey", "Get a free key", "Obtenir une clé gratuite"),
+    ("aichat.addKey", "Add key", "Ajouter une clé"),
     ("aichat.keys", "Free keys", "Clés gratuites"),
     ("local.title", "Models on this PC", "Modèles sur ce PC"),
     ("local.desc", "Runs through Ollama, a free app. Once a model is downloaded, its answers never leave your PC.", "Fonctionne avec Ollama, une app gratuite. Une fois un modèle téléchargé, ses réponses ne quittent jamais votre PC."),
@@ -470,5 +472,19 @@ mod tests {
         assert_eq!(unescape(r#"a\"b\\cé\u{1F600}\n"#), "a\"b\\cé😀\n");
         let filled = ui_fill(Lang::En, "storage.freeOf", &[("free", "12 GB"), ("total", "1 TB")]);
         assert!(filled.contains("12 GB") && filled.contains("1 TB") && !filled.contains('{'), "{filled}");
+    }
+
+    #[test]
+    fn the_ai_chat_description_and_minimax_hints_are_translated_in_every_language() {
+        // v3.0.25: `chat.none` sends the user to Settings › AI Chat (which lists every CHAT_AI); the MiniMax connect
+        // step and the AI Chat settings action still need their own wording in every language.
+        for code in ["en", "fr", "es", "de", "tr", "ar", "ja", "pt", "it", "ru", "ko", "zh", "nl", "fa", "uk", "pl", "he"] {
+            let lang = Lang::parse(code);
+            assert!(ui(lang, "widget.ai-chat.desc").contains("MiniMax"), "{code}: ai-chat description does not name MiniMax");
+            assert!(ui(lang, "chat.none") != "chat.none" && !ui(lang, "chat.none").is_empty(), "{code}: chat.none missing");
+            assert!(ui(lang, "chat.keyMinimax").contains("MiniMax"), "{code}: MiniMax connect hint missing");
+            assert_ne!(ui(lang, "aichat.addKey"), "aichat.addKey", "{code}: Add key action missing");
+            assert_ne!(ui(lang, "chat.keyMinimax"), "chat.keyMinimax", "{code}: MiniMax key hint missing");
+        }
     }
 }

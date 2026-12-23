@@ -135,10 +135,25 @@ pub const AI_PROVIDERS: &[AiProvider] = &[
     AiProvider { id: "grok", name: "Grok", login: None, manual_secrets: &["xai_management_key"], usage: Usage::Builtin },
     AiProvider { id: "deepseek", name: "DeepSeek", login: None, manual_secrets: &["deepseek_api_key"], usage: Usage::Builtin },
     AiProvider { id: "glm", name: "GLM", login: None, manual_secrets: &["glm_api_key"], usage: Usage::Builtin },
+    AiProvider { id: "minimax", name: "MiniMax", login: None, manual_secrets: &["minimax_api_key"], usage: Usage::Builtin },
 ];
 
 pub fn ai(id: &str) -> Option<&'static AiProvider> {
     AI_PROVIDERS.iter().find(|p| p.id == id)
+}
+
+/// Base URL of MiniMax's API for the Settings › Accounts region (`cn` default, `global` for api.minimax.io).
+pub fn minimax_base(region: &str) -> &'static str {
+    if region.eq_ignore_ascii_case("global") { "https://api.minimax.io" } else { "https://api.minimaxi.com" }
+}
+
+/// A readable error for MiniMax's in-band `base_resp.status_code` (never exposes upstream text).
+pub fn minimax_error(code: i64) -> String {
+    match code {
+        1003 => "MiniMax key is not allowed for this region (check Settings › Accounts › MiniMax region)".into(),
+        1004 | 1016 | 2049 => "MiniMax subscription key is invalid or expired (use an M Plan key)".into(),
+        other => format!("MiniMax API error {other}"),
+    }
 }
 
 /// Serializes refreshes: two concurrent refreshes would burn the single-use refresh token.
@@ -604,6 +619,20 @@ mod tests {
         assert_eq!(login_command("antigravity", Some(&agy), false).unwrap(), r#""C:\Users\me\AppData\Local\agy\bin\agy.exe" login"#);
         assert!(login_command("antigravity", None, true).is_none());
         assert!(login_command("glm", None, true).is_none());
+    }
+
+    #[test]
+    fn minimax_is_a_key_provider_with_regional_endpoints() {
+        let p = ai("minimax").expect("MiniMax provider");
+        assert_eq!((p.name, p.manual_secrets), ("MiniMax", &["minimax_api_key"][..]));
+        assert!(p.login.is_none());
+        assert_eq!(minimax_base("cn"), "https://api.minimaxi.com");
+        assert_eq!(minimax_base("global"), "https://api.minimax.io");
+        assert_eq!(minimax_base("GLOBAL"), "https://api.minimax.io");
+        assert_eq!(minimax_base(""), "https://api.minimaxi.com");
+        assert!(minimax_error(1016).contains("invalid or expired"));
+        assert!(minimax_error(1003).contains("region"));
+        assert!(minimax_error(4321).contains("4321"));
     }
 
     #[test]

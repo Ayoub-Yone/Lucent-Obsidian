@@ -90,12 +90,14 @@ struct Chat {
 }
 
 /// The secret a key AI is connected with (its first one: a DeepSeek key for DeepSeek, OpenRouter's for the free
-/// OpenRouter AIs), and where to get it.
+/// OpenRouter AIs, MiniMax's M Plan key for MiniMax), and where to get a free key (empty when there is none).
 fn key_of(id: &str) -> Option<(&'static str, &'static str)> {
     let name = *chat::keys(id).first()?;
     let url = match name {
         "gemini_api_key" => crate::settings::GEMINI_KEY_URL,
         "openrouter_api_key" => crate::settings::OPENROUTER_KEY_URL,
+        // MiniMax has no free key: its M Plan key is pasted below, and its region chosen in Settings › Accounts.
+        "minimax_api_key" => "",
         _ => DEEPSEEK_KEY_URL,
     };
     Some((name, url))
@@ -106,6 +108,7 @@ fn connect_hint(cx: &Cx, id: &str) -> String {
     match key_of(id).map(|k| k.0) {
         Some("gemini_api_key") => cx.t("chat.keyGemini").to_string(),
         Some("openrouter_api_key") => cx.t("chat.keyOpenRouter").to_string(),
+        Some("minimax_api_key") => cx.t("chat.keyMinimax").to_string(),
         Some(_) => cx.t("chat.keyDeepSeek").to_string(),
         None => cx.tf("chat.cliSignIn", &[("ai", ai_name(id))]),
     }
@@ -232,11 +235,13 @@ impl Chat {
         let y = top + hint_h + 10.0;
         match key_of(id) {
             Some((_, url)) => {
-                let (_, hit) = ui.pill_button(ui.at(r, x, 0.0), y + 14.0, cx.t("aichat.getKey"), 11.5, false);
-                if hit {
-                    ui.act(Act::Open(url.into()));
+                if !url.is_empty() {
+                    let (_, hit) = ui.pill_button(ui.at(r, x, 0.0), y + 14.0, cx.t("aichat.getKey"), 11.5, false);
+                    if hit {
+                        ui.act(Act::Open(url.into()));
+                    }
                 }
-                let fy = y + 32.0;
+                let fy = if url.is_empty() { y + 14.0 } else { y + 32.0 };
                 let save = cx.t("common.save");
                 let sw = ui.measure(save, 11.5, 600) + 24.0;
                 let fw = w - sw - 8.0;
@@ -639,9 +644,14 @@ mod tests {
             assert_eq!(key_of(a), Some(("openrouter_api_key", crate::settings::OPENROUTER_KEY_URL)), "{a}");
         }
         assert_eq!(key_of("deepseek"), Some(("deepseek_api_key", DEEPSEEK_KEY_URL)));
+        assert_eq!(key_of("minimax"), Some(("minimax_api_key", "")));
+        assert_eq!(step_h("minimax"), KEY_STEP);
         for a in ["claude", "chatgpt", "antigravity"] {
             assert!(key_of(a).is_none(), "{a} signs in through its CLI");
             assert_eq!(step_h(a), CLI_STEP);
+        }
+        for a in chat::CHAT_AIS {
+            assert!(key_of(a).is_some() || matches!(*a, "claude" | "chatgpt" | "antigravity"), "{a} has no way to connect");
         }
         let mut ranked_ids = ranked(&["local:gemma3:1b".to_string()]);
         assert_eq!(ranked_ids.len(), chat::CHAT_AIS.len() + 1);

@@ -21,7 +21,7 @@ use crate::storage::secrets;
 use crate::storage::settings::Settings;
 
 pub const PROVIDERS: &[&str] = &[
-    "claude", "chatgpt", "gemini", "antigravity", "grok", "deepseek", "glm", "stripe", "polar", "dodo", "datafast", "gmail", "x",
+    "claude", "chatgpt", "gemini", "antigravity", "grok", "deepseek", "glm", "minimax", "stripe", "polar", "dodo", "datafast", "gmail", "x",
     "youtube", "instagram", "tiktok", "github", "leetcode", "api_counter", "weather", "calendar", "prayer",
 ];
 
@@ -461,6 +461,80 @@ async fn fetch_glm(ctx: &Ctx) -> R<Outcome> {
     }
     let plan = path(&v, "data.level").and_then(|l| l.as_str()).map(String::from);
     Ok(Outcome::Data(json!({ "provider": "GLM", "plan": plan, "tiers": tiers })))
+}
+
+fn minimax_percent(v: Option<&Value>) -> Option<f64> {
+    let p = match v? {
+        Value::Number(n) => n.as_f64()?,
+        Value::String(s) => s.trim().trim_end_matches('%').trim().parse::<f64>().ok()?,
+        _ => return None,
+    };
+    p.is_finite().then_some(p)
+}
+
+fn epoch_ms_to_iso(ms: Option<f64>) -> Option<String> {
+    let ms = ms.filter(|v| v.is_finite() && *v > 0.0)?;
+    Utc.timestamp_millis_opt(ms as i64).single().map(|d| d.to_rfc3339())
+}
+
+/// MiniMax M Plan / Token Plan quota (`remains_percent`: percentages are what was used, `status == 3` means the
+/// window does not apply to this plan). Pure.
+fn parse_minimax_usage(v: &Value) -> R<Value> {
+    let base = v.get("base_resp").ok_or("MiniMax response missing base_resp")?;
+    let code = base.get("status_code").and_then(num).ok_or("MiniMax response missing base_resp.status_code")? as i64;
+    if code != 0 {
+        return Err(accounts::minimax_error(code));
+    }
+    let rows = v.get("model_remains").and_then(Value::as_array).ok_or("MiniMax response has no model_remains")?;
+    let row = rows
+        .iter()
+        .find(|r| r.get("model_name").and_then(Value::as_str) == Some("general"))
+        .or_else(|| rows.first())
+        .ok_or("MiniMax response has no quota row")?;
+    let present = |key: &str| row.get(key).is_some_and(|x| !x.is_null());
+    let status = |key: &str| row.get(key).and_then(num).map(|n| n as i64);
+    let mut tiers = Vec::new();
+    let interval_status = status("current_interval_status");
+    if interval_status != Some(3) && (interval_status.is_some() || present("current_interval_used_percent") || present("end_time")) {
+        tiers.push(usage_tier(
+            "tokens",
+            "5h",
+            minimax_percent(row.get("current_interval_used_percent")),
+            epoch_ms_to_iso(row.get("end_time").and_then(num)),
+            Some(5.0 * 3600.0),
+        ));
+    }
+    let weekly_status = status("current_weekly_status");
+    if weekly_status != Some(3) && (weekly_status.is_some() || present("current_weekly_used_percent") || present("weekly_end_time")) {
+        tiers.push(usage_tier(
+            "weekly",
+            "Weekly",
+            minimax_percent(row.get("current_weekly_used_percent")),
+            epoch_ms_to_iso(row.get("weekly_end_time").and_then(num)),
+            Some(7.0 * 86400.0),
+        ));
+    }
+    if tiers.is_empty() {
+        return Err("MiniMax response has no active quota window".into());
+    }
+    Ok(json!({ "provider": "MiniMax", "plan": Value::Null, "tiers": tiers }))
+}
+
+async fn fetch_minimax(ctx: &Ctx) -> R<Outcome> {
+    let Some(key) = ctx.secret("minimax_api_key") else {
+        return Ok(Outcome::Unconfigured("Add a MiniMax M Plan subscription key in Settings › Accounts".into()));
+    };
+    let base = accounts::minimax_base(&ctx.settings.providers.minimax_region);
+    let url = format!("{base}/backend/account/token_plan/remains_percent");
+    let resp = CLIENT.get(&url).bearer_auth(key).send().await.map_err(|e| format!("network error: {e}"))?;
+    let status = resp.status().as_u16();
+    let text = resp.text().await.map_err(|e| e.to_string())?;
+    let v: Value = serde_json::from_str(&text).map_err(|_| format!("HTTP {status}: invalid MiniMax response"))?;
+    match parse_minimax_usage(&v) {
+        Ok(data) if (200..300).contains(&status) => Ok(Outcome::Data(data)),
+        Ok(_) => Err(format!("HTTP {status}")),
+        Err(e) => Err(e),
+    }
 }
 
 /// A CLI that prints its own quota (`Usage::CliJson`): run it signed in as the user, parse stdout. No token is read.
@@ -1252,6 +1326,10 @@ fn simulate(id: &str, settings: &Settings) -> Option<Value> {
             tier("tokens", "5h", 24.0 + 10.0 * wave(2000.0, 0.0), sim_reset(4), Some(18000.0)),
             tier("mcp", "MCP", 12.0, Some((Utc::now() + ChronoDuration::days(12)).to_rfc3339()), None),
         ]}),
+        "minimax" => json!({ "provider": "MiniMax", "plan": Value::Null, "tiers": [
+            tier("tokens", "5h", 28.0 + 11.0 * wave(2200.0, 0.0), sim_reset(3), Some(18000.0)),
+            tier("weekly", "Weekly", 44.0, Some((Utc::now() + ChronoDuration::days(4)).to_rfc3339()), Some(604800.0)),
+        ]}),
         "stripe" => sim_revenue("Stripe", 3012.0, goal),
         "polar" => sim_revenue("Polar", 8551.0, goal),
         "dodo" => sim_revenue("Dodo Payments", 1180.0, goal),
@@ -1321,6 +1399,7 @@ async fn fetch_one(ctx: &Ctx, id: &str) -> R<Outcome> {
                 "grok" => fetch_grok(ctx).await,
                 "deepseek" => fetch_deepseek(ctx).await,
                 "glm" => fetch_glm(ctx).await,
+                "minimax" => fetch_minimax(ctx).await,
                 other => Err(format!("no usage flow for '{other}'")),
             },
         };
@@ -1461,6 +1540,71 @@ pub async fn run(app: HostRef) {
                 refresh(&app, "weather").await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod minimax_tests {
+    use super::*;
+
+    fn sample() -> Value {
+        json!({
+            "model_remains": [{
+                "model_name": "general",
+                "current_interval_used_percent": "8%",
+                "current_interval_total_percent": "100%",
+                "current_interval_status": 1,
+                "end_time": 1796731215319i64,
+                "remains_time": 1553506,
+                "current_weekly_used_percent": "19%",
+                "current_weekly_total_percent": "100%",
+                "current_weekly_status": 1,
+                "weekly_end_time": 1797274352477i64,
+                "weekly_remains_time": 544690664
+            }],
+            "base_resp": { "status_code": 0, "status_msg": "success" }
+        })
+    }
+
+    #[test]
+    fn parses_five_hour_and_weekly_used_percentages() {
+        let data = parse_minimax_usage(&sample()).unwrap();
+        assert_eq!(data["provider"], "MiniMax");
+        assert!(data["plan"].is_null());
+        let tiers = data["tiers"].as_array().unwrap();
+        assert_eq!(tiers.len(), 2);
+        assert_eq!((tiers[0]["key"].as_str(), tiers[0]["percent"].as_f64(), tiers[0]["windowSeconds"].as_f64()), (Some("tokens"), Some(8.0), Some(18000.0)));
+        assert_eq!(tiers[0]["resetsAt"], Utc.timestamp_millis_opt(1796731215319).unwrap().to_rfc3339());
+        assert!(tiers[0].get("usageMissing").is_none());
+        assert_eq!((tiers[1]["key"].as_str(), tiers[1]["percent"].as_f64(), tiers[1]["windowSeconds"].as_f64()), (Some("weekly"), Some(19.0), Some(604800.0)));
+        assert_eq!(tiers[1]["resetsAt"], Utc.timestamp_millis_opt(1797274352477).unwrap().to_rfc3339());
+    }
+
+    #[test]
+    fn scale_plan_omits_the_five_hour_window_and_bad_values_are_missing() {
+        let mut v = sample();
+        v["model_remains"][0]["current_interval_status"] = json!(3);
+        v["model_remains"][0]["current_weekly_used_percent"] = json!("not-a-number");
+        let data = parse_minimax_usage(&v).unwrap();
+        let tiers = data["tiers"].as_array().unwrap();
+        assert_eq!(tiers.len(), 1);
+        assert_eq!(tiers[0]["key"], "weekly");
+        assert_eq!(tiers[0]["usageMissing"], true);
+        // Without any usable window the error is explicit.
+        v["model_remains"][0]["current_weekly_status"] = json!(3);
+        assert!(parse_minimax_usage(&v).is_err());
+    }
+
+    #[test]
+    fn api_errors_are_readable_and_do_not_echo_upstream_text() {
+        for (code, needle) in [(1016, "invalid or expired"), (1003, "region"), (9999, "9999")] {
+            let mut v = sample();
+            v["base_resp"] = json!({ "status_code": code, "status_msg": "secret upstream detail" });
+            let err = parse_minimax_usage(&v).unwrap_err();
+            assert!(err.contains(needle), "{err}");
+            assert!(!err.contains("secret upstream detail"));
+        }
+        assert!(parse_minimax_usage(&json!({ "model_remains": [] })).is_err());
     }
 }
 

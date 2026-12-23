@@ -5,7 +5,7 @@ use lucent_render::{Quad, Rgba};
 
 use super::ui::{Ui, glyph};
 use crate::ui::paint::Align;
-use crate::ui::theme::{Theme, contrast, rgba};
+use crate::ui::theme::{self, Theme, contrast, rgba};
 
 /// A round-capped line from `a` to `b`, `w` px wide.
 pub fn stroke(ui: &mut Ui, a: (f32, f32), b: (f32, f32), w: f32, color: Rgba) {
@@ -58,12 +58,16 @@ fn letter(ui: &mut Ui, x: f32, y: f32, s: f32, bg: Rgba, l: &str, ink: Rgba) {
 }
 
 /// Provider tiles drawn from their SVG artwork (`svg`); the rest are letter / glyph tiles.
-const SVG_IDS: [&str; 15] = ["claude", "gemini", "chatgpt", "grok", "deepseek", "glm", "stripe", "dodo", "x", "gmail", "youtube", "instagram", "tiktok", "github", "leetcode"];
+const SVG_IDS: [&str; 16] = ["claude", "gemini", "chatgpt", "grok", "deepseek", "glm", "stripe", "dodo", "x", "gmail", "youtube", "instagram", "tiktok", "github", "leetcode", "minimax"];
+
+/// Tiles with a second artwork for dark themes (`svgBgDark` in brandLogos.json).
+const DUAL_TONE_IDS: [&str; 1] = ["minimax"];
 
 /// The provider's tile at `(x, y)`, `s` px square: the rasterized SVG once its icon layer is loaded, the quad
 /// drawing below until then (first frame) and for the letter tiles.
 pub fn brand(ui: &mut Ui, id: &str, x: f32, y: f32, s: f32) {
-    if SVG_IDS.contains(&id) && ui.loaded_icon(&icon_key(id), [x, y, s, s]) {
+    let dark = theme::is_dark(ui.t());
+    if SVG_IDS.contains(&id) && ui.loaded_icon(&icon_key_for(id, dark), [x, y, s, s]) {
         return;
     }
     let white = [1.0; 4];
@@ -128,6 +132,15 @@ pub fn brand(ui: &mut Ui, id: &str, x: f32, y: f32, s: f32) {
         "glm" => {
             tile(ui, x, y, s, rgba(0x1F, 0x2A, 0x44, 1.0));
             polyline(ui, &[p(6.0, 6.0), p(18.0, 6.0), p(6.0, 18.0), p(18.0, 18.0)], 2.4 * k, rgba(0x8A, 0xB4, 0xFF, 1.0));
+        }
+        "minimax" => {
+            // First frame before the official waveform SVG is rasterized: its tile tone with a plain wave.
+            tile(ui, x, y, s, if dark { rgba(0x18, 0x1E, 0x25, 1.0) } else { white });
+            let wave: Vec<(f32, f32)> = (0..=24).map(|i| {
+                let u = 1.0 + i as f32;
+                p(u, 12.0 + 6.0 * (u / 24.0 * std::f32::consts::TAU * 1.5).sin())
+            }).collect();
+            polyline(ui, &wave, 1.4 * k, rgba(0xF0, 0x50, 0x5D, 1.0));
         }
         "stripe" => letter(ui, x, y, s, rgba(0x63, 0x5B, 0xFF, 1.0), "S", white),
         "polar" => {
@@ -217,16 +230,23 @@ fn symbol_ink(t: &Theme, id: &str) -> Rgba {
 
 /// The tile of `id` as an SVG document on a 24-unit square: ui.tsx's `Tile` (radius 7 at 22 px) with its inner
 /// 24-unit artwork scaled to 64 % and centred, exactly as the React component draws it. None for ids without an
-/// official mark (Polar, DataFast, unknown ids): those stay drawn with quads.
-pub fn svg(id: &str) -> Option<String> {
+/// official mark (Polar, DataFast, unknown ids): those stay drawn with quads. `dark`: on a dark theme, the logo's
+/// `svgBgDark` when it has one (MiniMax).
+pub fn svg_variant(id: &str, dark: bool) -> Option<String> {
     // Official marks (Simple Icons / LobeHub), the same file BrandGlyph in components/ui.tsx renders.
     let logos: serde_json::Value = serde_json::from_str(include_str!("../../assets/brandLogos.json")).ok()?;
     let logo = logos.get(id)?;
-    let (bg, inner) = (logo["svgBg"].as_str()?, logo["art"].as_str()?);
+    let bg = match logo.get("svgBgDark").and_then(|v| v.as_str()) {
+        Some(dark_bg) if dark => dark_bg,
+        _ => logo["svgBg"].as_str()?,
+    };
+    let inner = logo["art"].as_str()?;
     // CSS `linear-gradient(135deg, …)` runs top-left -> bottom-right, `45deg` bottom-left -> top-right.
     let defs = match id {
         "gemini" => r##"<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#4F8DF7"/><stop offset="0.6" stop-color="#9B72F2"/><stop offset="1" stop-color="#D96570"/></linearGradient>"##,
         "instagram" => r##"<linearGradient id="bg" x1="0" y1="1" x2="1" y2="0"><stop offset="0" stop-color="#FEDA75"/><stop offset="0.3" stop-color="#FA7E1E"/><stop offset="0.6" stop-color="#D62976"/><stop offset="0.85" stop-color="#962FBF"/><stop offset="1" stop-color="#4F5BD5"/></linearGradient>"##,
+        // Official MiniMax Brand VI waveform gradient, left to right across the mark.
+        "minimax" => r##"<linearGradient id="minimax" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#E21680"/><stop offset="1" stop-color="#FF633A"/></linearGradient>"##,
         _ => "",
     };
     let r = 24.0 * 7.0 / 22.0;
@@ -239,7 +259,8 @@ pub fn svg(id: &str) -> Option<String> {
 /// The artwork of `id` alone, filling the 24-unit square.
 fn symbol_svg(id: &str) -> Option<String> {
     let logos: serde_json::Value = serde_json::from_str(include_str!("../../assets/brandLogos.json")).ok()?;
-    let art = logos.get(id)?["art"].as_str()?;
+    // White like the others: the colours of MiniMax's gradient are its tile's.
+    let art = logos.get(id)?["art"].as_str()?.replace("url(#minimax)", "#FFFFFF");
     Some(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">{art}</svg>"#))
 }
 
@@ -322,12 +343,27 @@ fn symbol_key(id: &str) -> String {
     format!("brand:{id}/symbol")
 }
 
-/// `brand:<id>` (or its `/symbol`) -> one icon layer: every mip level rasterized on its own (premultiplied RGBA8, `ICON_SIZE >> k` px),
-/// so the tile stays crisp at any DPI instead of a box-filtered 64 px copy.
+/// The icon key for the current theme tone: tiles with a dual-tone artwork (`DUAL_TONE_IDS`) get a `:dark` layer.
+pub fn icon_key_for(id: &str, dark: bool) -> String {
+    if dark && DUAL_TONE_IDS.contains(&id) {
+        format!("brand:{id}:dark")
+    } else {
+        icon_key(id)
+    }
+}
+
+/// `brand:<id>` (or its `:dark` tile, or its bare `/symbol`) -> one icon layer: every mip level rasterized on its own (premultiplied RGBA8,
+/// `ICON_SIZE >> k` px), so the tile stays crisp at any DPI instead of a box-filtered 64 px copy.
 pub fn icon_mips(key: &str) -> Option<Vec<Vec<u8>>> {
     use resvg::{tiny_skia, usvg};
     let id = key.strip_prefix("brand:")?;
-    let doc = id.strip_suffix("/symbol").map_or_else(|| svg(id), symbol_svg)?;
+    let doc = if let Some(id) = id.strip_suffix("/symbol") {
+        symbol_svg(id)
+    } else if let Some(id) = id.strip_suffix(":dark") {
+        svg_variant(id, true)
+    } else {
+        svg_variant(id, false)
+    }?;
     let tree = usvg::Tree::from_str(&doc, &usvg::Options::default()).ok()?;
     (0..lucent_render::ICON_MIPS)
         .map(|k| {
@@ -344,7 +380,7 @@ mod tests {
     use super::*;
 
     /// The AI services with artwork.
-    const AI: [&str; 6] = ["claude", "chatgpt", "gemini", "grok", "deepseek", "glm"];
+    const AI: [&str; 7] = ["claude", "chatgpt", "gemini", "grok", "deepseek", "glm", "minimax"];
 
     #[test]
     fn a_symbol_is_a_white_mask_without_a_tile() {
@@ -374,6 +410,58 @@ mod tests {
     }
 
     #[test]
+    fn minimax_tile_follows_the_theme_tone_with_the_official_waveform() {
+        let light = icon_mips(&icon_key("minimax")).expect("light MiniMax tile");
+        let dark = icon_mips(&icon_key_for("minimax", true)).expect("dark MiniMax tile");
+        assert_eq!(icon_key_for("minimax", false), "brand:minimax");
+        assert_eq!(icon_key_for("minimax", true), "brand:minimax:dark");
+        // Tiles without a dark artwork keep their single layer.
+        assert_eq!(icon_key_for("claude", true), "brand:claude");
+        let n = lucent_render::ICON_SIZE as usize;
+        let px = |mips: &[Vec<u8>], x: usize, y: usize| {
+            let i = (y * n + x) * 4;
+            [mips[0][i], mips[0][i + 1], mips[0][i + 2], mips[0][i + 3]]
+        };
+        // A corner of the rounded tile, clear of the centred waveform: white on light themes, brand dark on dark ones.
+        let corner = (n * 5 / 24, n * 5 / 24);
+        assert_eq!(px(&light, corner.0, corner.1), [255, 255, 255, 255]);
+        assert_eq!(px(&dark, corner.0, corner.1), [0x18, 0x1E, 0x25, 255]);
+        // The waveform itself is drawn in the pink-to-orange gradient across the middle band.
+        for mips in [&light, &dark] {
+            let mid = n / 2;
+            let mut warm = 0;
+            for x in n * 3 / 24..n * 21 / 24 {
+                let [r, g, b, a] = px(mips, x, mid).map(i32::from);
+                if a == 255 && r > 200 && r - g > 60 && r - b > 60 {
+                    warm += 1;
+                }
+            }
+            assert!(warm > n / 8, "MiniMax waveform gradient missing at the centre band");
+        }
+        // Left side of the waveform is pinker (more blue), right side more orange (less blue).
+        let mut blue = [0i32; 2];
+        let mut count = [0i32; 2];
+        for x in n * 3 / 24..n * 21 / 24 {
+            let [r, g, b, a] = px(&light, x, n / 2).map(i32::from);
+            if a == 255 && r > 200 && r - g > 60 {
+                let side = usize::from(x >= n / 2);
+                blue[side] += b;
+                count[side] += 1;
+            }
+        }
+        assert!(count[0] > 0 && count[1] > 0, "both halves of the waveform should cross the middle: {count:?}");
+        assert!(
+            blue[0] / count[0] > blue[1] / count[1] + 20,
+            "gradient should run left (pink) to right (orange): {:?}",
+            [blue[0] / count[0], blue[1] / count[1]]
+        );
+        assert!(svg_variant("minimax", false).is_some_and(|s| !s.contains("#181E25") && s.contains("#FFFFFF") && s.contains("#E21680") && s.contains("#FF633A")));
+        assert!(svg_variant("minimax", true).is_some_and(|s| s.contains("#181E25") && s.contains("#E21680") && s.contains("#FF633A")));
+        // Other logos have no dark artwork: their SVG is unchanged between tones.
+        assert_eq!(svg_variant("claude", true), svg_variant("claude", false));
+    }
+
+    #[test]
     fn every_svg_tile_rasterizes_its_full_mip_chain() {
         for id in SVG_IDS {
             let mips = icon_mips(&icon_key(id)).unwrap_or_else(|| panic!("{id} did not rasterize"));
@@ -390,7 +478,7 @@ mod tests {
             assert!(top.chunks(4).any(|p| p[3] == 255 && p != first), "{id} has no artwork");
         }
         for id in ["polar", "datafast", "api_counter"] {
-            assert!(svg(id).is_none(), "{id} is a letter / glyph tile");
+            assert!(svg_variant(id, false).is_none(), "{id} is a letter / glyph tile");
         }
     }
 }

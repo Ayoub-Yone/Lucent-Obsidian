@@ -98,6 +98,12 @@ pub fn ink_on(fill: Rgba) -> Rgba {
     if 0.2126 * fill[0] + 0.7152 * fill[1] + 0.0722 * fill[2] > 0.72 { [0.07, 0.07, 0.075, 1.0] } else { [1.0; 4] }
 }
 
+/// How a theme reads for provider tiles: light ink on a dark surface (`obsidian`, `black`, glass), or dark ink on a
+/// light one (`frost`, `old-beige`, …). Uses the theme's text colour, which is the theme's own ink.
+pub fn is_dark(t: &Theme) -> bool {
+    0.2126 * t.text[0] + 0.7152 * t.text[1] + 0.0722 * t.text[2] > 0.5
+}
+
 pub fn with_alpha(c: Rgba, a: f32) -> Rgba {
     [c[0], c[1], c[2], c[3] * a]
 }
@@ -384,5 +390,8 @@ mod tests {
         assert!(dark_ink.text[0] < 0.1 && dark_ink.text[1] < 0.1 && dark_ink.text[2] < 0.1);
         assert_eq!(dark_ink.menu, glass.menu);
         assert_eq!(adapt_glass_ink(&theme("cobalt", "#0A84FF"), 1.0).text, theme("cobalt", "#0A84FF").text);
+        // Light themes carry dark ink; dark themes (and glass) carry light ink.
+        assert!(!is_dark(&theme("frost", "#0A84FF")) && !is_dark(&theme("old-beige", "#0A84FF")) && !is_dark(&theme("old-rose", "#0A84FF")));
+        assert!(is_dark(&theme("obsidian", "#0A84FF")) && is_dark(&theme("black", "#0A84FF")) && is_dark(&glass));
     }
 }
