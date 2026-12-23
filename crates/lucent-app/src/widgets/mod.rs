@@ -328,7 +328,7 @@ pub fn opt<'a>(s: &'a Settings, instance: &str, key: &str) -> Option<&'a str> {
 
 /// Widgets with a « Paramètres du widget » panel (`DockWidget::options`).
 pub fn has_options(widget: &str) -> bool {
-    matches!(widget, "quick-toggles" | "cpu" | "ram" | "gpu" | "cpu-temp" | "storage" | "clock")
+    matches!(widget, "quick-toggles" | "cpu" | "ram" | "gpu" | "cpu-temp" | "storage" | "clock" | "ai-usage")
 }
 
 /// Width of the options panel.

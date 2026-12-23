@@ -233,6 +233,8 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ("settings.lockBarSizeHint", "Dragging the ends or the edge of the bar no longer resizes it. The size slider still works.", "Tirer les bouts ou le bord de la barre ne la redimensionne plus. Le curseur de taille fonctionne toujours."),
     ("settings.aiSymbols", "Plain AI logos", "Logos d'IA simples"),
     ("settings.aiSymbolsHint", "On the AI usage tiles, the logo alone, without its colored square.", "Sur les tuiles d'utilisation des IA, le logo seul, sans son carré coloré."),
+    ("settings.aiColors", "Service colors on usage bars", "Couleurs des services sur les barres d'utilisation"),
+    ("settings.aiColorsHint", "Each AI usage bar takes its service's own color, then turns amber and red near the limit.", "Chaque barre d'utilisation des IA prend la couleur de son service, puis vire à l'ambre et au rouge près de la limite."),
     ("settings.lockWidgetsHint", "Widgets on the bar can no longer be moved, resized or removed by accident.", "Les widgets de la barre ne peuvent plus être déplacés, redimensionnés ou retirés par erreur."),
     ("settings.oldThemes", "Old themes", "Anciens thèmes"),
     ("settings.legacy", "Legacy mode", "Mode Legacy"),
