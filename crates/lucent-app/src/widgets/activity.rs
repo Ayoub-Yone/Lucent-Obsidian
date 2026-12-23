@@ -58,9 +58,13 @@ impl DockWidget for ScreenTime {
         let day = cx.data.get("screen-time");
         let (text_c, muted, accent) = (cx.theme.text, cx.theme.muted, cx.theme.accent);
         let cy = r[1] + r[3] / 2.0;
+        let total = if day.is_null() { "–".to_string() } else { format::duration(cx.lang, num(day, "totalSeconds").unwrap_or(0.0)) };
+        if let Some((x, y)) = ui.stacked(r, span, &total, text_c) {
+            ui.glyph(glyph::HISTORY, 16.0, x, y, accent);
+            return;
+        }
         ui.glyph(glyph::HISTORY, 18.0, ui.at(r, 10.0, 18.0) + 9.0, cy, accent);
         let x = 10.0 + 18.0 + 8.0;
-        let total = if day.is_null() { "–".to_string() } else { format::duration(cx.lang, num(day, "totalSeconds").unwrap_or(0.0)) };
         let label = cx.t(if span == Span::One { "screenTime.short" } else { "screenTime.label" });
         let big = cx.size.font + 2.0;
         // The text column is as wide as its longest line; the histogram takes the rest.

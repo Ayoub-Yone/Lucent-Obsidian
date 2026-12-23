@@ -154,6 +154,10 @@ impl DockWidget for Prayer {
             if v.status == "unconfigured" {
                 ui.card(r, false);
                 let cy = r[1] + r[3] / 2.0;
+                if span == Span::One && cx.settings.side() {
+                    ui.glyph(glyph::MOON, 18.0, r[0] + r[2] / 2.0, cy, cx.theme.text);
+                    return;
+                }
                 ui.glyph(glyph::MOON, 18.0, ui.at(r, 10.0, 18.0) + 9.0, cy, cx.theme.text);
                 let w = r[2] - 44.0;
                 ui.label(cx.t("prayer.name"), cx.size.font, 600, ui.at(r, 36.0, w), w, cy - crate::widgets::ls(7.0), Align::Start, cx.theme.text);
@@ -172,8 +176,14 @@ impl DockWidget for Prayer {
         tinted(ui, r, tint(&all, now), cx.card_radius);
         let cy = r[1] + r[3] / 2.0;
         let (text_c, muted) = (cx.theme.text, cx.theme.muted);
+        let gold = oklch(0.84, 0.1, 85.0, 1.0);
+        let at = nx.as_ref().map_or_else(|| "–".to_string(), |n| format::time(cx.lang, &cx.settings.time_format, &n.at));
+        if let Some((x, y)) = ui.stacked(r, span, &at, text_c) {
+            ui.glyph(glyph::MOON, 16.0, x, y, gold);
+            return;
+        }
         let gs = if span == Span::One { 18.0 } else { 20.0 };
-        ui.glyph(glyph::MOON, gs, ui.at(r, 10.0, gs) + gs / 2.0, cy, oklch(0.84, 0.1, 85.0, 1.0));
+        ui.glyph(glyph::MOON, gs, ui.at(r, 10.0, gs) + gs / 2.0, cy, gold);
         let x = 10.0 + gs + 8.0;
         let place = match text(d, "name") {
             "" => text(d, "city"),

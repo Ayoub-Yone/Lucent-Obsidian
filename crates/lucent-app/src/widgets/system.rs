@@ -403,11 +403,21 @@ impl DockWidget for Metric {
             return;
         }
         if span == Span::One {
-            self.kind.icon(ui, last, ui.at(r, 8.0, 16.0) + 8.0, cy, icon_c);
-            if self.kind == Kind::Network {
+            let net = (self.kind == Kind::Network).then(|| {
                 let s = last.cloned().unwrap_or_default();
-                let down = format!("↓ {}", format::bps(cx.lang, num(&s, "netDownBps").unwrap_or(0.0)));
-                let up = format!("↑ {}", format::bps(cx.lang, num(&s, "netUpBps").unwrap_or(0.0)));
+                let of = |arrow: &str, key: &str| format!("{arrow} {}", format::bps(cx.lang, num(&s, key).unwrap_or(0.0)));
+                (of("↓", "netDownBps"), of("↑", "netUpBps"))
+            });
+            // On a side bar the two speeds take the whole tile: their arrows say enough without the icon.
+            if let (Some((down, up)), true) = (&net, cx.settings.side()) {
+                let w = r[2] - 4.0;
+                let size = (small * w / ui.measure(down, small, 600).max(ui.measure(up, small, 600)).max(1.0)).clamp(small * 0.75, small);
+                ui.label_ltr(down, size, 600, r[0] + 2.0, w, cy - small * 0.6, Align::Center, text_c);
+                ui.label_ltr(up, size, 400, r[0] + 2.0, w, cy + small * 0.6, Align::Center, muted);
+                return;
+            }
+            self.kind.icon(ui, last, ui.at(r, 8.0, 16.0) + 8.0, cy, icon_c);
+            if let Some((down, up)) = net {
                 let w = r[2] - 40.0;
                 let x = ui.at(r, 32.0, w);
                 ui.label_ltr(&down, small, 600, x, w, cy - small * 0.6, Align::End, text_c);
@@ -541,7 +551,12 @@ impl DockWidget for Top {
         let (font, small) = (cx.size.font, cx.size.small);
         let cy = r[1] + r[3] / 2.0;
         let pad = 10.0;
-        ui.glyph(if self.cpu { glyph::CPU } else { glyph::RAM }, 16.0, ui.at(r, pad, 16.0) + 8.0, cy, color);
+        let icon = if self.cpu { glyph::CPU } else { glyph::RAM };
+        if let Some((x, y)) = ui.stacked(r, span, rows.first().map_or("–", |p| &p.1), text_c) {
+            ui.glyph(icon, 16.0, x, y, color);
+            return;
+        }
+        ui.glyph(icon, 16.0, ui.at(r, pad, 16.0) + 8.0, cy, color);
         let label = cx.t(if self.cpu { "widget.top-cpu.name" } else { "widget.top-ram.name" });
         let mut w = r[2] - pad * 2.0 - 24.0;
         if shown.is_empty() {

@@ -52,6 +52,7 @@ pub fn state_tile(ui: &mut Ui, r: [f32; 4], span: Span, id: &str, mark: Mark, na
     }
     let cy = r[1] + r[3] / 2.0;
     let (text_c, muted) = (cx.theme.text, cx.theme.muted);
+    let r = if span == Span::One && cx.settings.side() { alone(r, if matches!(mark, Mark::Glyph(_)) { 18.0 } else { 22.0 }) } else { r };
     let gs = match mark {
         Mark::Glyph(g) => {
             ui.glyph(g, 18.0, ui.at(r, 10.0, 18.0) + 9.0, cy, text_c);
@@ -103,6 +104,19 @@ pub fn parts(ui: &mut Ui, r: [f32; 4], x: f32, w: f32, cy: f32, size: f32, weigh
         }
         off += ui.label(t, size, weight, ui.at(r, x + off, room), room, cy, Align::Start, *c) + space;
     }
+}
+
+/// The part of `r` where a `s` px mark at offset 10 sits in the middle: a side bar's tile with a mark and no text.
+pub fn alone(r: [f32; 4], s: f32) -> [f32; 4] {
+    [r[0] + (r[2] - s) / 2.0 - 10.0, r[1], s + 20.0, r[3]]
+}
+
+/// The provider's brand tile, 16 px over its figure: a side bar's small tile. False when the tile keeps its row.
+pub fn stacked(ui: &mut Ui, r: [f32; 4], span: Span, id: &str, value: &str, color: lucent_render::Rgba) -> bool {
+    let Some((x, y)) = ui.stacked(r, span, value, color) else { return false };
+    let s = crate::widgets::ls(16.0);
+    super::brand::brand(ui, id, x - s / 2.0, y - s / 2.0, s);
+    true
 }
 
 /// The provider's brand tile at the reading start of `r`, `s` px, vertically centred; returns the offset after it.

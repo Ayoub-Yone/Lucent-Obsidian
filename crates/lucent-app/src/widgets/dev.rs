@@ -54,10 +54,16 @@ impl DockWidget for Github {
             let to = if notifications > 0.0 { "https://github.com/notifications".to_string() } else { format!("https://github.com/{}", text(d, "login")) };
             ui.act(Act::OpenTarget(to));
         }
+        // No room for the squares on a side bar: the logo in the middle, with its badge.
+        let alone = span == Span::One && cx.settings.side();
+        let r = if alone { provider::alone(r, 22.0) } else { r };
         let x = provider::mark(ui, r, "github", 22.0);
         if notifications > 0.0 {
             let label = if flag(d, "notificationsMore") { "50+".to_string() } else { (notifications as i64).to_string() };
             provider::badge(ui, r, 22.0, &label, cx.theme.accent);
+        }
+        if alone {
+            return;
         }
         let all: Vec<Vec<f64>> = list(d, "weeks").iter().map(|w| w.as_array().map_or_else(Vec::new, |days| days.iter().map(|c| c.as_f64().unwrap_or(0.0)).collect())).collect();
         let max = all.iter().flatten().copied().fold(1.0, f64::max);
@@ -105,12 +111,15 @@ impl DockWidget for Leetcode {
         if ui.card(r, true) {
             ui.act(Act::OpenTarget(format!("https://leetcode.com/u/{}/", text(d, "username"))));
         }
+        let solved = format::count(cx.lang, num(d, "solved").unwrap_or(0.0));
+        if provider::stacked(ui, r, span, "leetcode", &solved, cx.theme.text) {
+            return;
+        }
         let x = provider::mark(ui, r, "leetcode", 22.0);
         let cy = r[1] + r[3] / 2.0;
         let one = span == Span::One;
         let bar = if one { 0.0 } else { 44.0 + 8.0 };
         let w = r[2] - x - 10.0 - bar;
-        let solved = format::count(cx.lang, num(d, "solved").unwrap_or(0.0));
         let (text_c, muted, small) = (cx.theme.text, cx.theme.muted, cx.size.small);
         if one {
             parts(ui, r, x, w, cy - crate::widgets::ls(7.0), cx.size.font, 600, &[(&solved, text_c)]);
@@ -155,10 +164,13 @@ impl DockWidget for ApiCounter {
             return;
         };
         ui.card(r, false);
+        let value = format::count(cx.lang, num(d, "value").unwrap_or(0.0));
+        if provider::stacked(ui, r, span, "api_counter", &value, cx.theme.text) {
+            return;
+        }
         let x = provider::mark(ui, r, "api_counter", 22.0);
         let cy = r[1] + r[3] / 2.0;
         let w = r[2] - x - 10.0;
-        let value = format::count(cx.lang, num(d, "value").unwrap_or(0.0));
         ui.label_ltr(&value, cx.size.font + 5.0, 600, ui.at(r, x, w), w, cy - crate::widgets::ls(6.0), if cx.rtl { Align::End } else { Align::Start }, cx.theme.text);
         let delta = format::signed(cx.lang, num(d, "deltaToday").unwrap_or(0.0));
         let label = text(d, "label");

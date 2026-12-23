@@ -969,6 +969,59 @@ pub enum StripEntry {
 mod tests {
     use super::*;
 
+    /// A left / right bar: every tile is `SIDE_TILE` wide, so what it shows must fit there whole and in the middle.
+    #[test]
+    fn small_tiles_fit_a_side_bar() {
+        struct Fixed;
+        impl crate::dock::Measure for Fixed {
+            fn measure(&mut self, s: &str, st: lucent_render::TextStyle) -> [f32; 2] {
+                [s.chars().count() as f32 * st.size * 0.56, st.size * 1.3]
+            }
+            fn has_icons(&self) -> bool {
+                true
+            }
+        }
+        use serde_json::json;
+        let settings = lucent_core::storage::settings::Settings { position: "left".into(), ..Default::default() };
+        let (theme, size) = (crate::ui::theme::theme("dark", ""), crate::ui::theme::size("medium"));
+        let parts = CxParts { settings: &settings, theme: &theme, size: &size, lang: lucent_core::i18n::Lang::En, now: chrono::Local::now(), card_radius: 14.0, icons: &Default::default(), pictures: &Default::default() };
+        let mut data = Data::default();
+        let mut provider = |id: &str, d: serde_json::Value| data.apply(&format!("provider:{id}"), json!({ "status": "ok", "data": d }));
+        provider("weather", json!({ "current": -12.0, "code": 3, "isDay": true, "city": "Paris" }));
+        provider("gmail", json!({ "unread": 1234 }));
+        provider("youtube", json!({ "followers": 123_456, "deltaToday": 12 }));
+        provider("stripe", json!({ "currency": "USD", "total30d": 12_345.0 }));
+        provider("leetcode", json!({ "solved": 321, "streak": 4 }));
+        provider("api_counter", json!({ "value": 98_765, "deltaToday": 3 }));
+        provider("github", json!({ "notifications": 3, "weeks": [[1, 2, 3, 4, 5, 6, 7]] }));
+        data.apply("screen-time", json!({ "totalSeconds": 12_300.0 }));
+        data.apply("top", json!({ "cpu": [{ "name": "chrome", "percent": 12.0 }], "memory": [{ "name": "chrome", "bytes": 3.2e9 }] }));
+        let r = [20.0, 20.0, SIDE_TILE, tile_height(&size)];
+        // (widget, what it writes): with data, without any (`x`, `polar`: a logo alone), and counts of nothing.
+        for (id, wanted) in [
+            ("weather", Some("-12")), ("gmail", None), ("youtube", None), ("stripe", Some("$")), ("leetcode", Some("321")), ("api-counter", None), ("github", Some("3")),
+            ("screen-time", Some("3")), ("top-cpu", Some("12")), ("top-ram", Some("GB")), ("network", Some("↓")), ("todos", Some("0")), ("clipboard", Some("0")),
+            ("notifications", Some("0")), ("pomodoro", Some("25:00")), ("stopwatch", Some("0:00")), ("calendar", None), ("notes", None), ("prayer", None), ("x", None), ("polar", None),
+        ] {
+            let cx = parts.cx(&data, id);
+            let mut p = crate::ui::paint::Painter::new(1.0, (200.0, 200.0));
+            let mut input = ui::Input { cursor: (-50.0, -50.0), ..Default::default() };
+            let (mut acts, mut fixed) = (Vec::new(), Fixed);
+            make(id).unwrap().tile(&mut Ui::new(&mut p, &mut fixed, &mut input, &mut acts, &cx, 1.0), r, Span::One);
+            for t in &p.texts {
+                let w = Fixed.measure(&t.text, t.style)[0];
+                assert!(!t.text.contains('…'), "{id}: {:?} is cut", t.text);
+                assert!(t.x >= r[0] - 0.5 && t.x + w <= r[0] + r[2] + 0.5, "{id}: {:?} leaves the tile ({} + {w})", t.text, t.x);
+            }
+            for q in &p.quads {
+                assert!(q.rect[0] >= r[0] - 0.5 && q.rect[0] + q.rect[2] <= r[0] + r[2] + 0.5, "{id}: a shape leaves the tile {:?}", q.rect);
+            }
+            if let Some(s) = wanted {
+                assert!(p.texts.iter().any(|t| t.text.replace('−', "-").contains(s)), "{id}: no {s:?} in {:?}", p.texts.iter().map(|t| &t.text).collect::<Vec<_>>());
+            }
+        }
+    }
+
     #[test]
     fn every_known_widget_has_a_native_implementation() {
         // "apps" is the dock's own icon strip (dock.rs), not a widget instance; "battery" has no implementation on

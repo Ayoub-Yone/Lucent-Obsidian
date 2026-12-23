@@ -55,8 +55,11 @@ impl DockWidget for Revenue {
         let color = if change >= 0.0 { GREEN } else { RED };
         let cy = r[1] + r[3] / 2.0;
         let (text_c, muted, small) = (cx.theme.text, cx.theme.muted, cx.size.small);
-        let x = provider::mark(ui, r, self.id, 22.0);
         let big = format::money(cx.lang, total, cur, true);
+        if provider::stacked(ui, r, span, self.id, &big, text_c) {
+            return;
+        }
+        let x = provider::mark(ui, r, self.id, 22.0);
         let sub = match span {
             Span::One => cx.t("revenue.days30").to_string(),
             Span::Three => cx.tf("revenue.providerDaysShort", &[("name", self.name)]),

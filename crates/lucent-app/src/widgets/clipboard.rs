@@ -52,6 +52,10 @@ impl DockWidget for Clipboard {
         let cy = r[1] + r[3] / 2.0;
         let (text_c, muted, accent) = (cx.theme.text, cx.theme.muted, cx.theme.accent);
         let font = cx.size.font;
+        if let Some((x, y)) = ui.stacked(r, span, &list.len().to_string(), text_c) {
+            ui.glyph(glyph::PASTE, 16.0, x, y, accent);
+            return;
+        }
         if span == Span::One {
             ui.glyph(glyph::PASTE, 17.0, ui.at(r, 8.0, 17.0) + 8.5, cy, accent);
             let w = r[2] - 31.0 - 8.0;

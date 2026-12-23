@@ -125,6 +125,14 @@ impl DockWidget for Pomodoro {
         let color = if state.phase == Phase::Focus { RED } else { GREEN };
         let cy = r[1] + r[3] / 2.0;
         let one = span == Span::One;
+        let clock = format::clock((left as f64 / 1000.0).ceil());
+        if let Some((x, y)) = ui.stacked(r, span, &clock, if running { color } else { cx.theme.text }) {
+            if ui.icon_button([x - 9.0, y - 11.0, 18.0, 18.0], if running { glyph::PAUSE } else { glyph::PLAY }, 9.0, crate::ui::theme::ink_on(color), Some(color)) {
+                let (ends, remaining) = if running { (None, Some(left)) } else { (Some(ms + left), state.remaining) };
+                self.set(cx, ui.acts, Rounds { ends, remaining, ..state });
+            }
+            return;
+        }
         // Buttons at the reading end: play / pause (28), reset (24) on 2x1.
         let play = [ui.at(r, r[2] - 8.0 - if one { 28.0 } else { 28.0 + 4.0 + 24.0 }, 28.0), cy - crate::widgets::ls(14.0), 28.0, 28.0];
         if ui.icon_button(play, if running { glyph::PAUSE } else { glyph::PLAY }, 12.0, crate::ui::theme::ink_on(color), Some(color)) {
@@ -143,7 +151,6 @@ impl DockWidget for Pomodoro {
         let big = cx.size.font + 4.0;
         let top = if one { cy - crate::widgets::ls(7.0) } else { cy - crate::widgets::ls(11.0) };
         ui.label(&label, cx.size.small, 400, ui.at(r, 10.0, text_w), text_w, top - 2.0, Align::Start, cx.theme.muted);
-        let clock = format::clock((left as f64 / 1000.0).ceil());
         ui.label_ltr(&clock, big, 600, ui.at(r, 10.0, text_w), text_w, top + big * 0.75, if cx.rtl { Align::End } else { Align::Start }, if running { color } else { cx.theme.text });
         if !one {
             let frac = 1.0 - left as f32 / total as f32;
@@ -214,6 +221,18 @@ impl DockWidget for Stopwatch {
         let ms = cx.now.timestamp_millis();
         let running = self.now.started.is_some();
         let show_reset = span != Span::One || (!running && self.now.elapsed(ms) > 0);
+        let main = format::clock(Duration::from_millis(self.now.elapsed(ms).max(0) as u64).as_secs_f64());
+        if let Some((x, y)) = ui.stacked(r, span, &main, cx.theme.text) {
+            let at = |i: f32| [x - 9.0 + i * 11.0, y - 11.0, 18.0, 18.0];
+            let (play, reset) = if show_reset { (at(-1.0), at(1.0)) } else { (at(0.0), at(0.0)) };
+            if ui.icon_button(play, if running { glyph::PAUSE } else { glyph::PLAY }, 9.0, crate::ui::theme::ink_on(cx.theme.accent), Some(cx.theme.accent)) {
+                self.set(cx, ui.acts, self.now.toggled(ms));
+            }
+            if show_reset && ui.icon_button(reset, glyph::REFRESH, 9.0, cx.theme.text, None) {
+                self.set(cx, ui.acts, Lap::default());
+            }
+            return;
+        }
         let mut end = r[2] - 8.0;
         if show_reset {
             let b = [ui.at(r, end - 24.0, 24.0), cy - crate::widgets::ls(12.0), 24.0, 24.0];
@@ -229,7 +248,6 @@ impl DockWidget for Stopwatch {
         end -= 24.0 + 6.0;
         let e = Duration::from_millis(self.now.elapsed(ms).max(0) as u64);
         let big = cx.size.font + 4.0;
-        let main = format::clock(e.as_secs_f64());
         let tenths = format!(".{}", e.subsec_millis() / 100);
         let w = end - 10.0;
         // Never mirrored (a clock); fixed slots so the digits never push the tenths around.
@@ -274,6 +292,10 @@ impl DockWidget for Todos {
         let pending: Vec<&Value> = items.iter().filter(|t| !flag(t, "done")).collect();
         let cy = r[1] + r[3] / 2.0;
         let accent = cx.theme.accent;
+        if let Some((x, y)) = ui.stacked(r, span, &pending.len().to_string(), cx.theme.text) {
+            ui.glyph(glyph::LIST, 16.0, x, y, accent);
+            return;
+        }
         ui.glyph(glyph::LIST, 17.0, ui.at(r, 10.0, 17.0) + 8.5, cy, accent);
         let x = 10.0 + 17.0 + 8.0;
         let w = r[2] - x - 10.0;
@@ -444,7 +466,7 @@ impl Notes {
 }
 
 impl DockWidget for Notes {
-    fn tile(&mut self, ui: &mut Ui, r: [f32; 4], _span: Span) {
+    fn tile(&mut self, ui: &mut Ui, r: [f32; 4], span: Span) {
         let cx = ui.cx;
         if !self.asked {
             self.asked = true;
@@ -461,6 +483,10 @@ impl DockWidget for Notes {
             ui.toggle_flyout = true;
         }
         let cy = r[1] + r[3] / 2.0;
+        if span == Span::One && cx.settings.side() {
+            ui.glyph(glyph::NOTE, 17.0, r[0] + r[2] / 2.0, cy, super::ui::AMBER);
+            return;
+        }
         ui.glyph(glyph::NOTE, 17.0, ui.at(r, 10.0, 17.0) + 8.5, cy, super::ui::AMBER);
         let x = 10.0 + 17.0 + 8.0;
         let w = r[2] - x - 8.0;

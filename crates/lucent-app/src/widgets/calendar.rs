@@ -223,11 +223,17 @@ impl DockWidget for Calendar {
         let (text_c, muted) = (cx.theme.text, cx.theme.muted);
         // Weekday over day number.
         let bs = r[3] - 8.0;
-        let b = [ui.at(r, 4.0, bs), r[1] + 4.0, bs, bs];
+        // Alone in the middle of a side bar's tile, where no title fits next to it.
+        let alone = span == Span::One && cx.settings.side();
+        let b = [if alone { r[0] + (r[2] - bs) / 2.0 } else { ui.at(r, 4.0, bs) }, r[1] + 4.0, bs, bs];
         ui.quad(Quad::new(b[0], b[1], bs, bs, cx.theme.card_hover).radius(9.0));
         let wd = format::weekday_short(cx.lang, cx.now.weekday().num_days_from_monday()).to_uppercase();
         ui.label(&wd, cx.size.small - 1.0, 700, b[0], bs, b[1] + bs * 0.3, Align::Center, RED);
         ui.label_ltr(&cx.now.day().to_string(), cx.size.font + 5.0, 700, b[0], bs, b[1] + bs * 0.66, Align::Center, text_c);
+
+        if alone {
+            return;
+        }
 
         let x = 4.0 + bs + 8.0;
         let w = (r[2] - x - 10.0).max(0.0);

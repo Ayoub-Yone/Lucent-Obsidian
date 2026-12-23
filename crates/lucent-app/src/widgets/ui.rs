@@ -986,6 +986,20 @@ impl<'a> Ui<'a> {
         (r, self.clicked(r))
     }
 
+    /// A side bar's tile is too narrow for a mark and its figure in a row: the figure goes under the mark. Draws `value`
+    /// and gives the centre for a 16 px mark, or None when the tile keeps its row.
+    pub fn stacked(&mut self, r: [f32; 4], span: super::Span, value: &str, color: Rgba) -> Option<(f32, f32)> {
+        if span != super::Span::One || !self.cx.settings.side() {
+            return None;
+        }
+        let (cy, w) = (r[1] + r[3] / 2.0, r[2] - 4.0);
+        let small = self.cx.size.small;
+        // A long figure gets smaller before it is cut.
+        let size = (small * w / self.measure(value, small, 600).max(1.0)).clamp(small * 0.8, small);
+        self.label_ltr(value, size, 600, r[0] + 2.0, w, cy + super::ls(8.0), Align::Center, color);
+        Some((r[0] + r[2] / 2.0, cy - super::ls(6.0)))
+    }
+
     /// `Sparkline`: an area chart (the newest sample at the right, never mirrored: time runs left to right like the
     /// WebView's SVG), straight segments from sample to sample as a 1.5 px line, and a fill under it fading to nothing.
     pub fn spark(&mut self, r: [f32; 4], values: &[f32], max: Option<f32>, color: Rgba) {
