@@ -22,6 +22,13 @@ fn to_linear(c: f32) -> f32 {
     if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
 }
 
+/// WCAG contrast ratio of two opaque colours, 1 to 21.
+pub fn contrast(a: Rgba, b: Rgba) -> f32 {
+    let l = |c: Rgba| 0.2126 * to_linear(c[0]) + 0.7152 * to_linear(c[1]) + 0.0722 * to_linear(c[2]) + 0.05;
+    let (a, b) = (l(a), l(b));
+    a.max(b) / a.min(b)
+}
+
 fn to_gamma(c: f32) -> f32 {
     let c = c.clamp(0.0, 1.0);
     if c <= 0.0031308 { 12.92 * c } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }

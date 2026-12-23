@@ -297,7 +297,7 @@ impl DockWidget for AiUsage {
         let cx = ui.cx;
         let v = provider::view(cx, self.id);
         let Some(d) = v.data else {
-            provider::state_tile(ui, r, span, self.id, Mark::Brand(self.id), self.name, &v);
+            provider::state_tile(ui, r, span, self.id, Mark::Ai(self.id), self.name, &v);
             return;
         };
         let now = cx.now.timestamp_millis();
@@ -315,8 +315,9 @@ impl DockWidget for AiUsage {
         // toasts still warn at the thresholds.
         let one = span == Span::One;
         let s = if one { 26.0 } else { 24.0 };
-        let x = provider::mark(ui, r, self.id, s);
         let cy = r[1] + r[3] / 2.0;
+        brand::ai_logo(ui, self.id, ui.at(r, 10.0, s), cy - s / 2.0, s);
+        let x = 10.0 + s + 8.0;
         let w = r[2] - x - 10.0;
         let (text_c, muted, small) = (cx.theme.text, cx.theme.muted, cx.size.small);
         if one {
@@ -381,7 +382,7 @@ impl DockWidget for AiUsage {
         let mut y = r[1];
         // Header: brand, name, plan, close.
         let hcy = y + 14.0;
-        brand::brand(ui, self.id, ui.at(r, 0.0, 26.0), y + 1.0, 26.0);
+        brand::ai_logo(ui, self.id, ui.at(r, 0.0, 26.0), y + 1.0, 26.0);
         let nw = ui.measure(self.name, 14.0, 700) + 2.0;
         ui.label(self.name, 14.0, 700, ui.at(r, 34.0, nw), nw, hcy, Align::Start, text_c);
         let plan = text(d, "plan");
@@ -443,7 +444,7 @@ fn service_row(ui: &mut Ui, r: [f32; 4], span: Span, cy: f32, (id, name): (&'sta
     // A side bar's tile has just the room for the mark and « 100% ».
     let (pad, gap) = if one && r[2] < 70.0 { (4.0, 4.0) } else { (10.0, 8.0) };
     let s = crate::widgets::ls(14.0);
-    brand::brand(ui, id, ui.at(r, pad, s), cy - s / 2.0, s);
+    brand::ai_logo(ui, id, ui.at(r, pad, s), cy - s / 2.0, s);
     let x = pad + s + gap;
     let w = r[2] - x - pad;
     let pw = w.min(34.0);
@@ -549,7 +550,7 @@ impl DockWidget for AiUsageAll {
             gap = 16.0;
             let v = provider::view(cx, id);
             let hcy = y + 14.0;
-            brand::brand(ui, id, ui.at(r, 0.0, 20.0), hcy - 10.0, 20.0);
+            brand::ai_logo(ui, id, ui.at(r, 0.0, 20.0), hcy - 10.0, 20.0);
             let nw = ui.measure(name, 13.0, 600) + 2.0;
             ui.label(name, 13.0, 600, ui.at(r, 28.0, nw), nw, hcy, Align::Start, text_c);
             // Before the plan: a button is read out by the text drawn last, here the service's name.
