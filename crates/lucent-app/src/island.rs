@@ -7,7 +7,7 @@
 //! lyrics (`Act::Lyrics`, LRCLIB), following the play position.
 //!
 //! Driven by `media:state` (media_smtc). Shown while a session has a track, over every app but a game or fullscreen app in front (it goes behind those: `overlay::start_float_keeper`). Drawn
-//! on change, at each new lyrics line, and at 240 fps only while a long line slides.
+//! on change, at each new lyrics line, at 60 fps while its words light up, and at 240 fps only while a long line slides.
 
 use std::hash::{Hash, Hasher};
 use std::time::Instant;
@@ -22,10 +22,12 @@ use crate::panel::{Frame, Panel, Style};
 use crate::ui::paint::Align;
 use crate::widgets::Act;
 use crate::widgets::act::lyrics_key;
+use crate::widgets::caret::is_rtl;
 use crate::widgets::data::{Data, flag, num, text};
 use crate::widgets::ui::{Ui, glyph};
 use crate::ui::theme::with_alpha;
 use lucent_core::i18n::Lang;
+use lucent_core::providers::lyrics::{Line, current, progress, sung};
 use lucent_core::win32::media_smtc::MediaCommand;
 use lucent_render::Gpu;
 
@@ -127,7 +129,7 @@ pub struct Island {
     line_prev: String,
     line_at: Option<Instant>,
     lyrics_pause: PauseFade,
-    lyrics: Vec<(i64, String)>,
+    lyrics: Vec<Line>,
 }
 
 /// Is there a track to show? A new one still loading (no title yet) keeps the last one, `shown`, on screen, but only in
@@ -358,15 +360,17 @@ impl Island {
         let recheck = recheck.into_iter().chain(lyric_wake.filter(|_| self.panel.shown)).reduce(f32::min);
         self.panel.resize(if self.big { (BIG.0, if has_lyrics { BIG.1 + LYRIC_BIG } else { BIG.1 }) } else { (W, if has_lyrics { H + LYRIC_H } else { H }) });
         let pos = Self::position(&m);
-        let line = lucent_core::providers::lyrics::current(lyrics, pos);
+        let line = current(lyrics, pos);
         let next_at = lyrics.get(line.map_or(0, |i| i + 1)).map(|l| l.0);
-        // The current line lit whole once it starts (`sung`); a line wider than the card scrolls over its time.
-        let line_t = line.map_or(0.0, |i| lucent_core::providers::lyrics::sung(lyrics, i, pos));
-        let line_p = line.map_or(0.0, |i| lucent_core::providers::lyrics::progress(lyrics, i, pos));
+        // The current line lit word by word, or whole once it starts (`sung`); a line wider than the card scrolls over its time.
+        let line_p = line.map_or(0.0, |i| progress(lyrics, i, pos));
         let line_text = line.map(|i| lyrics[i].1.clone()).unwrap_or_default();
+        let filling = line.is_some_and(|i| lyrics[i].filling(pos));
         // The ♪ of an instrumental gap is not sung: drawn whole.
-        let fill = if line_text.is_empty() { 1.0 } else { line_t };
-        let filling = !line_text.is_empty() && line_t < 1.0;
+        let fill = |ui: &mut Ui, size: f32| match line.filter(|_| !line_text.is_empty()) {
+            Some(i) => sung(&lyrics[i], pos, |s| ui.measure(&format!("{}{s}", lucent_render::DISPLAY), size, 700)),
+            None => 1.0,
+        };
         let next_text = lyrics.get(line.map_or(0, |i| i + 1)).map(|l| l.1.clone()).unwrap_or_default();
         if line != self.line_on {
             self.line_prev = self.line_on.and_then(|i| lyrics.get(i)).map(|l| l.1.clone()).unwrap_or_default();
@@ -419,7 +423,9 @@ impl Island {
                     let full = ui.measure(&shown, 15.0, 700);
                     let off = if full > lw { (full - lw) * ((line_p - 0.15) / 0.7).clamp(0.0, 1.0) } else { 0.0 };
                     let rtl = ui.rtl();
-                    let x = if rtl { lx + lw - full + off } else { lx - off };
+                    let from_right = if full > lw { is_rtl(&line_text) } else { rtl };
+                    let x = if from_right { lx + lw - full + off } else { lx - off };
+                    let lit = fill(ui, 15.0);
                     let ly = band[1] + 14.0; // cy: the line's centre
                     scrolling = playing && full > lw;
                     ui.clipped(band, |ui| {
@@ -429,7 +435,7 @@ impl Island {
                             ui.text(&p, 15.0, 700, px.max(lx - 400.0), ly + slide_e * 22.0, [1.0, 1.0, 1.0, (1.0 - slide_e) * lyric_alpha]);
                         }
                         let ink = if line_text.is_empty() { 0.62 } else { 1.0 };
-                        ui.karaoke(&shown, 15.0, 700, x, ly - (1.0 - slide_e) * 22.0, [1.0, 1.0, 1.0, ink * slide_e * lyric_alpha], fill);
+                        ui.karaoke(&shown, 15.0, 700, x, ly - (1.0 - slide_e) * 22.0, [1.0, 1.0, 1.0, ink * slide_e * lyric_alpha], lit);
                         if !next_text.is_empty() {
                             ui.label(&next_text, 12.5, 500, lx, lw, ly + 23.0, Align::Start, [1.0, 1.0, 1.0, 0.5 * slide_e * lyric_alpha]);
                         }
@@ -560,7 +566,9 @@ impl Island {
                 let lx = ui.at(r, INSET + 2.0, lw);
                 // A line wider than the card slides from right to left as it is sung, held still at both ends.
                 let off = if full > lw { (full - lw) * ((line_p - 0.15) / 0.7).clamp(0.0, 1.0) } else { 0.0 };
-                let x = if rtl { lx + lw - full + off } else { lx - off };
+                let from_right = if full > lw { is_rtl(&line_text) } else { rtl };
+                let x = if from_right { lx + lw - full + off } else { lx - off };
+                let lit = fill(ui, 14.0);
                 // The lyrics band: the old line slides down and fades out, the new one comes down from the top.
                 let band = [lx, r[1] + H, lw, LYRIC_H];
                 let ink = if line_text.is_empty() { muted } else { white };
@@ -572,7 +580,7 @@ impl Island {
                         ui.text(&format!("{}{prev}", lucent_render::DISPLAY), 14.0, 700, px.max(lx - 400.0), ly + slide_e * LYRIC_H * 0.8, [1.0, 1.0, 1.0, a]);
                     }
                     let y = ly - (1.0 - slide_e) * LYRIC_H * 0.8;
-                    ui.karaoke(&shown, 14.0, 700, x, y, with_alpha(ink, slide_e * lyric_alpha), fill);
+                    ui.karaoke(&shown, 14.0, 700, x, y, with_alpha(ink, slide_e * lyric_alpha), lit);
                 });
             }
         });

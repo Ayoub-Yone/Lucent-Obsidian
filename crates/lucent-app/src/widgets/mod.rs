@@ -926,7 +926,8 @@ impl Widgets {
 pub struct Frame<'p> {
     pub painter: &'p mut crate::ui::paint::Painter,
     pub acts: Vec<Act>,
-    pub lyric: Option<(f32, String)>,
+    /// The sung line outside the bar: where its middle goes, the line and the play position (ms).
+    pub lyric: Option<(f32, lucent_core::providers::lyrics::Line, i64)>,
     pub moving: bool,
     pub wake: Option<f32>,
 }

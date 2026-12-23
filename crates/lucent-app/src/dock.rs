@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use lucent_core::i18n::{self, Dock as Str, Lang};
+use lucent_core::providers::lyrics::{Line, sung};
 use lucent_core::storage::settings::{DockAnchor, Settings};
 use lucent_core::win32::apps_enum::AppEntry;
 use lucent_core::win32::jump_list;
@@ -2337,8 +2338,8 @@ impl Dock {
         let lyric = lyric.filter(|_| calm && !self.tray_dragging() && self.menu.is_none() && self.preview.is_none()
             && self.widgets.flyout.is_none() && self.label < 0.003 && self.volume.is_none());
         let wave_wake = self.step_beat(dt, lyric.is_some());
-        if let Some((center, line)) = lyric {
-            self.paint_lyric(&mut p, m, center, &line);
+        if let Some((center, line, ms)) = lyric {
+            self.paint_lyric(&mut p, m, center, &line, ms);
         }
         if !self.tray_dragging() { self.paint_label(&mut p, m, &slots); }
         self.paint_preview(&mut p, m);
@@ -2583,10 +2584,10 @@ impl Dock {
     }
 
     // A non-interactive caption in the existing tooltip space. No extra window or hit area.
-    fn paint_lyric(&mut self, p: &mut Painter, m: &mut dyn Measure, center: f32, line: &str) {
+    fn paint_lyric(&mut self, p: &mut Painter, m: &mut dyn Measure, center: f32, line: &Line, ms: i64) {
         let font = self.size.font.clamp(12.0, 18.0);
         let style = TextStyle { size: font * p.s, weight: 600, icons: false };
-        let [tw, th] = m.measure(line, style);
+        let [tw, th] = m.measure(&line.1, style);
         let w = (tw / p.s + 24.0).min(540.0).min(self.window.0 - 8.0);
         let h = th / p.s + 10.0;
         if w <= 24.0 { return; }
@@ -2612,7 +2613,17 @@ impl Dock {
                 p.quad(Quad::new(cx - width * 0.4, edge - 1.0, width * 0.8, 2.0, with_alpha(t.text, a)).radius(1.0));
             }
         }
-        p.label(m, line, font, 600, x + 12.0, w - 24.0, y + h / 2.0, crate::ui::paint::Align::Center, t.text);
+        // Dimmed, its sung share over it (`Ui::karaoke`).
+        let lit = sung(line, ms, |s| m.measure(s, style)[0]);
+        let mut text = |p: &mut Painter, color| p.label(m, &line.1, font, 600, x + 12.0, w - 24.0, y + h / 2.0, crate::ui::paint::Align::Center, color);
+        if lit < 1.0 {
+            text(p, with_alpha(t.text, 0.38));
+            let done = tw / p.s * lit;
+            let from = if widgets::caret::is_rtl(&line.1) { x + w - 12.0 - done } else { x + 12.0 };
+            p.clipped([from, y, done, h], |p| text(p, t.text));
+        } else {
+            text(p, t.text);
+        }
     }
 
     fn paint_label(&self, p: &mut Painter, m: &mut dyn Measure, slots: &[(usize, f32, f32)]) {
@@ -4165,6 +4176,34 @@ mod tests {
             d.settings.show_lyrics = true;
             d.widgets.data.apply("lyrics", serde_json::json!({"key":"old", "lines":[[0,"Old"]]}));
             assert!(!d.frame(1.0, &mut Fixed, 1.0).texts.iter().any(|t| t.text == "Old"));
+        }
+    }
+
+    #[test]
+    fn the_caption_lights_up_word_by_word_from_where_its_text_starts() {
+        for (text, first, rtl) in [("one two", "one", false), ("مرحبا بك", "مرحبا", true)] {
+            let mut d = dock(Lang::En);
+            d.apply_settings(Settings { show_lyrics: true, lyrics_placement: "outside".into(), ..d.settings.clone() }, Lang::En);
+            d.set_layout(vec![Item { instance: "song".into(), widget: "media".into(), span: Span::Two }]);
+            let key = widgets::act::lyrics_key("Artist", "Title");
+            d.widgets.data.apply("lyrics", serde_json::json!({"key":key, "lines":[[1000, text, [[1000, 0], [2000, first.len()], [3000, text.len()]]]]}));
+            let mut at = |ms: i64| {
+                d.widgets.data.apply("media:state", serde_json::json!({
+                    "available":true, "artist":"Artist", "title":"Title", "status":"Paused", "durationMs":10000, "positionMs":ms
+                }));
+                for _ in 0..5 { d.frame(1.0, &mut Fixed, 1.0); }
+                let texts = d.frame(1.0, &mut Fixed, 1.0).texts;
+                texts.into_iter().filter(|t| t.text == text).collect::<Vec<_>>()
+            };
+            // The first word is sung, the second one starts.
+            let [dim, lit] = &at(2000)[..] else { panic!("dimmed, then its sung part") };
+            assert!(dim.color[3] < lit.color[3] * 0.5 && dim.x == lit.x);
+            let char_w = lit.style.size * 0.5;
+            let (start, end) = (lit.x, lit.x + text.chars().count() as f32 * char_w);
+            let done = first.chars().count() as f32 * char_w;
+            let want = if rtl { [end - done, end] } else { [start, start + done] };
+            assert!((lit.clip[0] - want[0]).abs() <= 1.0 && (lit.clip[2] - want[1]).abs() <= 1.0, "{text}: {:?}, not {want:?}", lit.clip);
+            assert_eq!(at(3000).len(), 1, "sung: drawn once, whole");
         }
     }
 
