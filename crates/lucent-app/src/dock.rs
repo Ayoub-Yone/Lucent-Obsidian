@@ -3337,11 +3337,14 @@ impl Dock {
                         return None;
                     }
                 }
-                // Shift + right click on an icon: the shell's own menu, in the bar's style.
+                // Shift + right click on an icon: the shell's own menu, in the bar's style. A tray icon's pin is
+                // not a program: Shift + right click there is Lucent's own tray menu (pin rows, Open, Settings, Quit).
                 if self.shift {
                     if let Some(Key::App(id)) = press.key.clone() {
-                        self.open_shell_menu(&id, p, m, s);
-                        return None;
+                        if !id.starts_with(tray_pins::PREFIX) {
+                            self.open_shell_menu(&id, p, m, s);
+                            return None;
+                        }
                     }
                 }
                 self.open_menu(press.key, p, m, s);

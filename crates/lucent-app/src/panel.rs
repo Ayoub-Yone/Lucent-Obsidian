@@ -290,8 +290,7 @@ impl Panel {
         // The pointer did not move, the window did: what the card thinks where the cursor is inside it has to follow
         // (`CursorMoved` never comes while the window follows the cursor).
         if let Some((cx, cy)) = overlay::cursor() {
-            let s = self.scale as f32;
-            self.input.cursor = ((cx - pos.0) as f32 / s, (cy - pos.1) as f32 / s);
+            self.input.cursor = ((cx - pos.0) as f32 / self.sx() as f32, (cy - pos.1) as f32 / self.scale as f32);
         }
     }
 

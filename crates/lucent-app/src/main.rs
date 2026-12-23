@@ -382,6 +382,12 @@ fn key_down(vk: u16) -> bool {
     unsafe { GetAsyncKeyState(vk as i32) as u16 & 0x8000 != 0 }
 }
 
+/// The main mouse button is down. Windows answers for the physical one, the right when the user swapped them.
+fn left_held() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+    key_down(if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0 { VK_RBUTTON.0 } else { VK_LBUTTON.0 })
+}
+
 /// Down now, or pressed and already let go since the last look: a touchpad tap is shorter than the poll.
 fn key_pressed(vk: u16) -> bool {
     unsafe { GetAsyncKeyState(vk as i32) as u16 & 0x8001 != 0 }
@@ -429,7 +435,7 @@ fn start_cursor_thread(index: usize, proxy: EventLoopProxy<UserEvent>, shared: A
             // pointer working just above it. All of it before the first layout, and while something is dragged off the bar.
             let is_near = in_window && p.is_some_and(|p| {
                 let shape = shared.shape.lock();
-                shape.pill[2] <= 0.0 || shape.near(p, NEAR_PX) || (was_near && key_down(VK_LBUTTON.0))
+                shape.pill[2] <= 0.0 || shape.near(p, NEAR_PX) || (was_near && left_held())
             });
             if let Some(p) = p {
                 if p != last && (is_near || was_near) {
@@ -3160,7 +3166,7 @@ impl App {
             let top = self.bars.get(i).map(|b| b.dock.top());
             if let (Some(p), Some((cx, cy))) = (self.pinned.last_mut(), cursor) {
                 let s = p.panel.scale as f32;
-                let (w, h) = (p.panel.card.0 * s, p.panel.card.1 * s);
+                let (w, h) = (p.panel.card.0 * p.panel.sx() as f32, p.panel.card.1 * s);
                 let inset = (20.0 * s).round() as i32;
                 let gx = inset.min((w as i32 - inset).max(1));
                 let gy = if top.unwrap_or(false) { inset } else { (h as i32 - inset).max(1) };
@@ -5238,7 +5244,7 @@ impl ApplicationHandler<UserEvent> for App {
         // let go where the button comes up: `save_at` then hands it to the docking check below.
         if self.pinned.iter().any(|p| p.carry.is_some()) {
             if let Some((cx, cy)) = overlay::cursor() {
-                let held = key_down(VK_LBUTTON.0);
+                let held = left_held();
                 for p in &mut self.pinned {
                     if let Some((gx, gy)) = p.carry {
                         p.panel.shift((cx - gx, cy - gy));
@@ -5250,11 +5256,10 @@ impl ApplicationHandler<UserEvent> for App {
                 if held {
                     self.update_lures();
                 }
-                event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(8)));
             }
         }
         // Still dragging (Windows move loop): look again shortly, dock it the moment the button is let go.
-        if key_down(VK_LBUTTON.0) && self.pinned.iter().any(|p| p.save_at.is_some_and(|t| now >= t)) {
+        if left_held() && self.pinned.iter().any(|p| p.save_at.is_some_and(|t| now >= t)) {
             for p in self.pinned.iter_mut().filter(|p| p.save_at.is_some()) {
                 p.save_at = Some(now + Duration::from_millis(40));
             }
@@ -5274,7 +5279,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.save_pinned();
         }
         // The notch was carried away or closed: the setting goes off with it.
-        if self.settings.dynamic_notch && self.pinned_pending.is_empty() && !self.bars.is_empty() && !key_down(VK_LBUTTON.0) && !self.pinned.iter().any(|p| p.notch) {
+        if self.settings.dynamic_notch && self.pinned_pending.is_empty() && !self.bars.is_empty() && !left_held() && !self.pinned.iter().any(|p| p.notch) {
             let mut s = self.settings.clone();
             s.dynamic_notch = false;
             self.apply_settings(event_loop, s, true);
@@ -5341,7 +5346,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
         }
         // Still carried (Windows move loop): dock it the moment the button is let go.
-        if key_down(VK_LBUTTON.0) {
+        if left_held() {
             if let Some(is) = self.island.as_mut().filter(|is| is.save_at.is_some_and(|t| now >= t)) {
                 is.save_at = Some(now + Duration::from_millis(40));
             }

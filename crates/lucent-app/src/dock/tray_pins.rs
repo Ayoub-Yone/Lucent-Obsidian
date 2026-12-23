@@ -220,7 +220,10 @@ impl Dock {
     pub(super) fn tray_menu(&mut self, key: &str, m: &mut dyn Measure, s: f32) -> bool {
         let Some(pin) = key.strip_prefix(PREFIX) else { return false };
         if let Some(icon) = pinned(&self.widgets.data, pin) {
-            self.open_popup(Act::TrayMenu(text(icon, "id").to_owned(), tray::pin_name(icon), true, flag(icon, "hasMenu")), m, s);
+            match tray::right_click(icon, true, self.shift) {
+                own @ Act::Tray(..) => self.pending_acts.push(own),
+                lucent => self.open_popup(lucent, m, s),
+            }
         }
         true
     }

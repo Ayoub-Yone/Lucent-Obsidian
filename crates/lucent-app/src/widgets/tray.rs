@@ -1,14 +1,17 @@
 //! Hidden icons (HiddenTrayButton.tsx) and USB Eject (UsbEjectWidget.tsx).
 //!
 //! Hidden icons: a chevron tile; its card is a grid of compact tiles of the notification-area apps (lucent-core
-//! `tray_icons`, never the Windows tray itself). Click = Open, right click = Lucent's own Open / Settings / Quit menu,
-//! hover = the app's name. Icons kept on the bar (`tray_pinned`) sit before the chevron and answer like on Windows'
-//! taskbar: click, double click, the app's own right-click menu. An icon is what the app shows now (`tray:icon:<id>`). Plugged USB drives are listed under the grid. Icons are PNG data URLs, decoded into the
+//! `tray_icons`, never the Windows tray itself). Click = Open, right click = the app's own menu, in the app's own
+//! style (the same one Windows shows for a kept icon; Shift + right click gets Lucent's own Open / Settings / Quit
+//! menu), hover = the app's name. Icons kept on the bar (`tray_pinned`) sit before the chevron
+//! and answer like on Windows' taskbar: click, double click, the app's own right-click menu. An icon is what the app
+//! shows now (`tray:icon:<id>`). Plugged USB drives are listed under the grid. Icons are PNG data URLs, decoded into the
 //! dock's icon layers like app icons.
 
 use lucent_core::win32::tray_icons::Action;
 use lucent_render::Quad;
 use serde_json::Value;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
 
 use super::data::{flag, num, text};
 use super::format;
@@ -197,7 +200,7 @@ struct Tray {
     menu: Option<String>,
     /// Some icon is kept on the bar.
     pinned: bool,
-    /// Those that open their app's own menu, as drawn.
+    /// Those drawn: they answer the right click themselves.
     own_menu: Vec<[f32; 4]>,
     /// The last click on a kept icon, for double clicks.
     clicked: Option<(String, std::time::Instant)>,
@@ -345,6 +348,18 @@ fn pin_size(size: &Size) -> (f32, f32) {
     (icon, icon + 8.0)
 }
 
+/// Shift is held: a right click on a tray icon then opens Lucent's own tray menu instead of the app's.
+fn shift_down() -> bool {
+    unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000 != 0 }
+}
+
+/// Right click on a tray icon: the app's own menu, or Lucent's (Pin, Open, Settings, Quit) with Shift held or when the
+/// app has none, so the click always answers. `on`: the icon is kept on the bar.
+pub(crate) fn right_click(icon: &Value, on: bool, shift: bool) -> Act {
+    let (id, has_menu) = (text(icon, "id").to_owned(), flag(icon, "hasMenu"));
+    if has_menu && !shift { Act::Tray(id, Action::Menu) } else { Act::TrayMenu(id, pin_name(icon), on, has_menu) }
+}
+
 impl DockWidget for Tray {
     fn width(&mut self, cx: &Cx, _m: &mut dyn Measure, _span: Span, size: &Size) -> f32 {
         self.pinned = !cx.settings.tray_pinned.is_empty();
@@ -367,11 +382,9 @@ impl DockWidget for Tray {
             let iy = (r[1] + (r[3] - icon_w) / 2.0).round();
             draw_icon(ui, icon, [ix, iy, icon_w, icon_w]);
             let id = text(icon, "id").to_string();
-            if flag(icon, "hasMenu") {
-                self.own_menu.push(b);
-                if ui.clicked_with(b, Button::Right) {
-                    ui.act(Act::Tray(id.clone(), Action::Menu));
-                }
+            self.own_menu.push(b);
+            if ui.clicked_with(b, Button::Right) {
+                ui.act(right_click(icon, true, shift_down()));
             }
             if ui.clicked_with(b, Button::Middle) {
                 ui.act(Act::Tray(id.clone(), Action::Quit));
@@ -448,10 +461,8 @@ impl DockWidget for Tray {
                         }
                     }
                 } else if in_view && ui.clicked_with(b, Button::Right) {
-                    // The dock's glass menu, at the cursor, over this card (Pin · App menu · Open · Settings · Quit).
-                    let pin = pin_name(icon);
-                    let on = cx.settings.tray_pinned.contains(&pin);
-                    ui.act(Act::TrayMenu(id, pin, on, flag(icon, "hasMenu")));
+                    let on = cx.settings.tray_pinned.contains(&pin_name(icon));
+                    ui.act(right_click(icon, on, shift_down()));
                 } else if in_view && ui.clicked_with(b, Button::Middle) {
                     // Middle click: quit the app (its windows closed, leftovers ended), like the menu's « Quitter ».
                     ui.act(Act::Tray(id, Action::Quit));

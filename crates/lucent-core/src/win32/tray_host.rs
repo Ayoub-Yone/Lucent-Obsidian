@@ -14,8 +14,10 @@
 //! Nothing is read from another process: the data is what the app itself sent.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -135,6 +137,136 @@ impl Live {
 
 }
 
+/// What is kept between runs. An app that never hears `TaskbarCreated` (Bloody7, nvcontainer, SecurityHealthSystray)
+/// is known only from the registration it sent while Lucent ran, and a restart of Lucent would lose its icon — and
+/// with it the app's own right-click menu — until the app itself restarts. The window, the icon id and the callback
+/// message stay valid as long as the app runs, so they are written down and taken back at the next start once the
+/// window is checked to be alive.
+#[derive(Clone, Serialize, Deserialize)]
+struct Saved {
+    id: String,
+    hwnd: isize,
+    uid: u32,
+    guid: Option<[u8; 16]>,
+    pid: u32,
+    exe: String,
+    callback: u32,
+    version: u32,
+    hidden: bool,
+    #[serde(default)]
+    tip: Option<String>,
+    #[serde(default)]
+    png: Option<String>,
+    #[serde(default)]
+    repainted: bool,
+    /// Unix milliseconds of the last change (`changed`).
+    at_ms: i64,
+}
+
+static DIRTY: AtomicBool = AtomicBool::new(false);
+static SAVED_AT: Lazy<Mutex<Option<Instant>>> = Lazy::new(|| Mutex::new(None));
+/// Writes are at least this far apart.
+const SAVE_EVERY: Duration = Duration::from_secs(3);
+
+fn cache_path() -> std::path::PathBuf {
+    crate::storage::db::data_dir().join("tray-icons.json")
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+fn saved_of(l: &Live) -> Saved {
+    Saved {
+        id: l.id.clone(),
+        hwnd: l.hwnd,
+        uid: l.uid,
+        guid: l.guid,
+        pid: l.pid,
+        exe: l.exe.clone(),
+        callback: l.callback,
+        version: l.version,
+        hidden: l.hidden,
+        tip: l.tip.clone(),
+        png: l.png.clone(),
+        repainted: l.repainted,
+        at_ms: now_ms().saturating_sub(l.changed.elapsed().as_millis() as i64),
+    }
+}
+
+/// Clickable icons only: the rest the registry covers anyway.
+fn save_cache() {
+    let path = cache_path();
+    let saved: Vec<Saved> = {
+        let live = LIVE.lock();
+        live.iter().filter(|l| l.callback != 0).take(64).map(saved_of).collect()
+    };
+    let Some(dir) = path.parent() else { return };
+    let _ = std::fs::create_dir_all(dir);
+    if let Ok(text) = serde_json::to_string(&saved) {
+        let _ = std::fs::write(&path, text);
+    }
+}
+
+/// Write the cache out if anything changed, at most once per `SAVE_EVERY`.
+fn flush_cache(now: Instant) {
+    if !DIRTY.load(Ordering::SeqCst) {
+        return;
+    }
+    let mut at = SAVED_AT.lock();
+    if at.is_some_and(|t| now.duration_since(t) < SAVE_EVERY) {
+        return;
+    }
+    *at = Some(now);
+    DIRTY.store(false, Ordering::SeqCst);
+    drop(at);
+    save_cache();
+}
+
+/// Saved entries whose window is still that of the same executable, as live icons.
+fn restore_saved(saved: Vec<Saved>, now: Instant, now_ms: i64, alive: impl Fn(&Saved) -> bool) -> Vec<Live> {
+    saved
+        .into_iter()
+        .filter(|s| s.callback != 0 && alive(s))
+        .map(|s| {
+            let age = (now_ms - s.at_ms).max(0) as u64;
+            Live {
+                id: s.id,
+                hwnd: s.hwnd,
+                uid: s.uid,
+                guid: s.guid,
+                pid: s.pid,
+                exe: s.exe,
+                callback: s.callback,
+                version: s.version,
+                hidden: s.hidden,
+                tip: s.tip,
+                png: s.png,
+                repainted: s.repainted,
+                changed: now.checked_sub(Duration::from_millis(age)).unwrap_or(now),
+            }
+        })
+        .collect()
+}
+
+fn restore_cache() {
+    let path = cache_path();
+    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    let Ok(saved) = serde_json::from_str::<Vec<Saved>>(&text) else { return };
+    let restored = restore_saved(saved, Instant::now(), now_ms(), |s| {
+        let hwnd = HWND(s.hwnd as usize as *mut c_void);
+        unsafe { IsWindow(Some(hwnd)) }.as_bool()
+            && apps_enum::window_pid(hwnd) == s.pid
+            && super::tray_icons::exe_of(s.pid).as_deref() == Some(s.exe.as_str())
+    });
+    let mut live = LIVE.lock();
+    for l in restored {
+        if !live.iter().any(|o| o.id == l.id) {
+            live.push(l);
+        }
+    }
+}
+
 /// The same from one run of the app to the next (no window handle, no version folder), so a pin on the bar still finds it.
 /// A second copy of the app with the same icon number gets the next suffix.
 fn icon_id(exe: &str, uid: u32, guid: Option<[u8; 16]>, taken: &[Live]) -> String {
@@ -164,6 +296,7 @@ fn record(n: &Notify) {
             live.iter().position(|l| l.is(n)).map(|i| live.remove(i))
         };
         if let Some(l) = removed {
+            DIRTY.store(true, Ordering::SeqCst);
             announce_change(&l.id, None);
         }
         return;
@@ -211,6 +344,8 @@ fn record(n: &Notify) {
             });
         }
         let Some(l) = live.iter_mut().find(|l| l.is(n)) else { return };
+        let kept = |l: &Live| (l.hwnd, l.callback, l.version, l.hidden, l.tip.is_some(), l.png.is_some());
+        let before = kept(l);
         // An icon added again by GUID may come from a new window.
         if n.hwnd != 0 {
             l.hwnd = n.hwnd as isize;
@@ -227,14 +362,19 @@ fn record(n: &Notify) {
         if let Some(tip) = &n.tip {
             l.tip = (!tip.is_empty()).then(|| tip.clone());
         }
-        if png.is_some() && png != l.png {
+        let event = if png.is_some() && png != l.png {
             l.repainted |= l.png.is_some();
             l.png = png.clone();
             l.changed = Instant::now();
             png.map(|png| (l.id.clone(), l.exe.clone(), png, l.repainted))
         } else {
             None
+        };
+        // Not for a new picture or tooltip: an icon that repaints all day (a meter) would write to the disk all day.
+        if kept(l) != before {
+            DIRTY.store(true, Ordering::SeqCst);
         }
+        event
     };
     if let Some((id, exe, png, repainted)) = event {
         announce_change(&id, Some(super::tray_icons::sharpest(png, &exe, repainted)));
@@ -523,6 +663,7 @@ fn create_host(real: HWND) {
                 let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, None);
             }
             HOST.store(hwnd.0 as isize, Ordering::SeqCst);
+            restore_cache();
             raise(hwnd, real);
             ask_for_icons(real);
         }
@@ -601,9 +742,13 @@ fn tick() {
                 live.retain(|l| !dead(l));
                 gone
             };
+            if !gone.is_empty() {
+                DIRTY.store(true, Ordering::SeqCst);
+            }
             for id in gone {
                 announce_change(&id, None);
             }
+            flush_cache(Instant::now());
         }
         None if alive => {
             unsafe {
@@ -733,5 +878,41 @@ mod tests {
         assert_eq!(click_params(3, 7, Click::Right, 10, 20).last(), Some(&(7, 0x7B)));
         // Version 4: cursor in wParam (negative x on a left screen), icon id in lParam's high word.
         assert_eq!(click_params(4, 7, Click::Left, -5, 20).last(), Some(&((20 << 16) | 0xFFFB, (7 << 16) | 0x400)));
+    }
+
+    #[test]
+    fn saved_icons_come_back_only_when_their_window_is_alive() {
+        let now = Instant::now();
+        let make = |id: &str, hwnd: isize, dead: bool| Saved {
+            id: id.into(),
+            hwnd,
+            uid: 1,
+            guid: None,
+            pid: 42,
+            exe: r"c:\x\app.exe".into(),
+            callback: 0x8001,
+            version: 4,
+            hidden: false,
+            tip: Some("tip".into()),
+            png: Some("data:image/png;base64,AAAA".into()),
+            repainted: true,
+            at_ms: 1_000,
+        };
+        let saved = vec![make("live:app.exe:1", 0x100, false), make("live:app.exe:2", 0x200, true)];
+        // Round trip through the cache text, as a restart does.
+        let text = serde_json::to_string(&saved).unwrap();
+        let back: Vec<Saved> = serde_json::from_str(&text).unwrap();
+        let live = restore_saved(back, now, 1_500, |s| s.hwnd == 0x100);
+        assert_eq!(live.len(), 1);
+        let l = &live[0];
+        assert_eq!((l.id.as_str(), l.hwnd, l.uid, l.callback, l.version), ("live:app.exe:1", 0x100, 1, 0x8001, 4));
+        assert_eq!((l.tip.as_deref(), l.repainted), (Some("tip"), true));
+        assert!(now.duration_since(l.changed) >= Duration::from_millis(500) && now.duration_since(l.changed) < Duration::from_millis(600));
+        // An icon without a callback cannot be clicked: nothing to keep.
+        let mut no_cb = saved.clone();
+        for s in &mut no_cb {
+            s.callback = 0;
+        }
+        assert!(restore_saved(no_cb, now, 1_500, |_| true).is_empty());
     }
 }

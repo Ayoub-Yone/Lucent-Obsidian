@@ -134,6 +134,14 @@ fn tray_pin_tracks_live_icon_reorders_and_unpins_without_becoming_a_launcher() {
     click(&mut d, Button::Left, p);
     assert!(matches!(d.pending_acts.as_slice(), [Act::Tray(a, TrayAction::Click), Act::Tray(b, TrayAction::DoubleClick)] if a == "notify-7" && a == b));
     click(&mut d, Button::Right, p);
+    // The app's own menu opens right away, in the app's own style: nothing for Lucent to draw, even though the
+    // icon is known to have a menu of its own.
+    assert!(matches!(d.pending_acts.last(), Some(Act::Tray(id, TrayAction::Menu)) if id == "notify-7"));
+    assert!(d.menu.is_none(), "a plain right click leaves the glass closed");
+    // Shift + right click: Lucent's own tray menu (pin rows, App menu, Open, Settings, Quit) as before.
+    d.set_shift(true);
+    click(&mut d, Button::Right, p);
+    d.set_shift(false);
     let menu = d.menu.as_ref().unwrap();
     assert!(menu.entries.iter().any(|e| e.action == Action::AppMenu));
     let row = menu.rows[menu.entries.iter().position(|e| e.action == Action::Unpin).unwrap()];
@@ -168,6 +176,27 @@ fn a_tray_item_removed_while_dragging_cannot_pin_the_next_item() {
     d.widgets.data.apply("tray", serde_json::json!([{"id":"other","name":"Other"}]));
     assert_eq!(d.pointer_up(Button::Left, gap, &mut Fixed, 1.0), None);
     assert!(!d.holds_pointer() && d.pin_slot.is_none() && d.pending_acts.is_empty());
+}
+
+#[test]
+fn a_right_click_in_the_hidden_icons_card_opens_the_apps_own_menu() {
+    let (mut d, start, _) = tray_dock("bottom", Lang::En);
+    // "Chat" has a menu of its own: a plain right click asks for it directly, in the app's own style.
+    click(&mut d, Button::Right, start);
+    let frame = d.frame(1.0, &mut Fixed, 1.0);
+    assert!(frame.acts.iter().any(|a| matches!(a, Act::Tray(id, TrayAction::Menu) if id == "notify-7")));
+    assert!(d.menu.is_none(), "no glass menu when the app brings its own");
+    // An icon without a known menu gets Lucent's, so the click always answers.
+    let (mut d, _, _) = tray_dock("bottom", Lang::En);
+    d.widgets.data.apply("tray", serde_json::json!([{"id":"notify-8","name":"Chat status","exe":"C:\\Chat.exe"}]));
+    for _ in 0..3 { d.frame(1.0, &mut Fixed, 1.0); }
+    let frame = d.frame(1.0, &mut Fixed, 1.0);
+    let cell = frame.texts.iter().find(|t| t.text == widgets::ui::glyph::LAYERS.to_string()).expect("icon cell");
+    let [w, h] = Fixed.measure(&cell.text, cell.style);
+    click(&mut d, Button::Right, (cell.x + w / 2.0, cell.y + h / 2.0));
+    d.frame(1.0, &mut Fixed, 1.0);
+    let menu = d.menu.as_ref().expect("Lucent's menu");
+    assert!(menu.entries.iter().any(|e| e.action == Action::Pin) && !menu.entries.iter().any(|e| e.action == Action::AppMenu));
 }
 
 #[test]
