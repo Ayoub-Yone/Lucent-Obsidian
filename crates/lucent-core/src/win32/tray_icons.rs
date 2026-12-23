@@ -484,6 +484,13 @@ fn left_behind(exe: &str, listed: &[String], running: &HashSet<String>) -> bool 
     !running.contains(exe) && newest(listed.iter().filter(|p| name(p) == name(exe))).is_some_and(|p| p != exe)
 }
 
+/// One program under two paths: it hides its own, and Windows listed the new version after the icon was announced, so the
+/// announced icon still carries the old one (NVIDIA Settings after a driver update).
+fn same_program(a: &str, b: &str, running: &HashSet<String>) -> bool {
+    let name = |p: &str| p.rsplit('\\').next().map(str::to_string);
+    a == b || (!running.contains(a) && !running.contains(b) && name(a) == name(b))
+}
+
 static RUNNING: Lazy<Mutex<Option<(Instant, Vec<(u32, String)>)>>> = Lazy::new(|| Mutex::new(None));
 
 /// `processes()` cached for 2 s (the popup refreshes while open).
@@ -577,7 +584,7 @@ fn runs(running: &HashSet<String>, exe_lower: &str) -> bool {
 
 /// The live tray apps still running that the registry list left out.
 fn unlisted(listed: &HashSet<String>, live: Vec<String>, running: &HashSet<String>) -> Vec<String> {
-    live.into_iter().filter(|exe| !listed.contains(exe) && runs(running, exe) && !is_shell_owned(exe)).collect()
+    live.into_iter().filter(|exe| !listed.iter().any(|l| same_program(l, exe, running)) && runs(running, exe) && !is_shell_owned(exe)).collect()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -669,7 +676,7 @@ pub fn list() -> Vec<TrayIcon> {
         if live.hidden {
             continue;
         }
-        let reg = entries.iter().find(|e| e.exe.to_ascii_lowercase() == lower);
+        let reg = entries.iter().find(|e| same_program(&e.exe.to_ascii_lowercase(), &lower, &running));
         let tip = live.tip.as_deref().filter(|s| !s.is_empty());
         let name = tip
             .and_then(|t| candidates_for(&live.exe, t).into_iter().next())
@@ -699,7 +706,7 @@ pub fn list() -> Vec<TrayIcon> {
     // Fall back to registry entries (`NotifyIconSettings` / `IconStreams`) for apps started before `tray_host` began listening.
     for e in entries {
         let lower = e.exe.to_ascii_lowercase();
-        if covered_exes.contains(&lower) || ABSENT.lock().contains(&lower, now, ABSENT_TTL) {
+        if covered_exes.iter().any(|c| same_program(c, &lower, &running)) || ABSENT.lock().contains(&lower, now, ABSENT_TTL) {
             continue;
         }
         let name = seen
@@ -1620,6 +1627,11 @@ mod tests {
         };
         assert_eq!(shown("nv.exe"), [listed[0].clone()], "hidden path: the last installed");
         assert_eq!(shown(&listed[1]), [listed[1].clone()], "a path that is really running stays");
+        // The icon was announced before Windows listed the new version: still one program.
+        let (hidden, both) = (HashSet::from(["nv.exe".to_string()]), HashSet::from([listed[0].clone(), listed[1].clone()]));
+        assert!(unlisted(&HashSet::from([listed[0].clone()]), vec![listed[1].clone()], &hidden).is_empty());
+        assert!(!same_program(&listed[0], &listed[1], &both), "two versions that both run are two programs");
+        assert!(!same_program(r"c:\a\nv.exe", r"c:\a\other.exe", &hidden));
         let _ = std::fs::remove_dir_all(dir);
     }
 
