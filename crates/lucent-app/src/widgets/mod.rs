@@ -429,6 +429,10 @@ pub const FLYOUT_GAP: f32 = 10.0;
 pub const EDGE: f32 = 8.0;
 /// Inner padding of a flyout card.
 pub const FLYOUT_PAD: f32 = 12.0;
+/// Room kept above a flyout card for a label riding on its top edge (the Hidden Icons hover name), CSS px: half of
+/// the tallest such pill (24 px at the largest icon scale). It also lets the window grow enough that the label is
+/// never cut at the work area's top edge.
+pub const FLYOUT_OVERHANG: f32 = 12.0;
 /// A flyout never grows taller than this (its content scrolls).
 pub const FLYOUT_MAX_H: f32 = 620.0;
 
@@ -439,6 +443,17 @@ pub fn place_flyout(anchor: [f32; 4], w: f32, h: f32, window_w: f32, below: bool
     // A top dock opens its flyouts under the tile.
     let y = if below { anchor[1] + anchor[3] + FLYOUT_GAP } else { anchor[1] - FLYOUT_GAP - h };
     [x, y, w, h]
+}
+
+/// Whether a card whose top is `placed_y` and height `h` fits the window of height `window_h`, and how much taller
+/// the window must grow for it (0 when it fits). A card above its tile keeps `FLYOUT_OVERHANG` above its top edge
+/// for the hover pill; one below needs only `EDGE` under its bottom.
+fn flyout_fit(placed_y: f32, h: f32, window_h: f32, below: bool) -> (bool, f32) {
+    if below {
+        (placed_y + h <= window_h - EDGE + 0.5, (placed_y + h + EDGE - window_h).max(0.0))
+    } else {
+        (placed_y >= EDGE + FLYOUT_OVERHANG - 0.5, (EDGE + FLYOUT_OVERHANG - placed_y).max(0.0))
+    }
 }
 
 pub struct Flyout {
@@ -812,7 +827,9 @@ impl Widgets {
             let input = &mut self.input;
             let want = &mut self.want_icons;
             let want_pics = &mut self.want_pictures;
-            let (h, moving, close, wake) = sub.clipped([origin[0], origin[1], w, FLYOUT_MAX_H], |p| {
+            // Clipped to the window sideways (widgets stay inside their card; the Hidden Icons hover pill may ride
+            // past a narrow card's edge) and `FLYOUT_OVERHANG` above the card's top edge.
+            let (h, moving, close, wake) = sub.clipped([0.0, origin[1] - FLYOUT_OVERHANG, window.0, FLYOUT_MAX_H + FLYOUT_OVERHANG], |p| {
                 // While sliding, the new content fades in over the first 60 %.
                 let fade = slide.map_or(1.0, |(_, t)| (t / 0.6).min(1.0));
                 let mut ui = Ui::new(p, m, input, acts, &c, alpha * fade);
@@ -884,13 +901,7 @@ impl Widgets {
             }
             f.rect = placed;
             // A side bar's flyout goes beside the column (ui/fold.rs): the strip's window never has to grow for it.
-            (f.fits, f.need) = if cx.settings.side() {
-                (true, 0.0)
-            } else if below {
-                (placed[1] + h <= window.1 - EDGE + 0.5, (placed[1] + h + EDGE - window.1).max(0.0))
-            } else {
-                (placed[1] >= EDGE - 0.5, (EDGE - placed[1]).max(0.0))
-            };
+            (f.fits, f.need) = if cx.settings.side() { (true, 0.0) } else { flyout_fit(placed[1], h, window.1, below) };
         }
     }
 
@@ -998,6 +1009,22 @@ mod tests {
         assert_eq!(place_flyout([4.0, 300.0, 36.0, 38.0], 320.0, 100.0, 1920.0, false)[0], EDGE);
         // Wider than the window: pinned to the start edge.
         assert_eq!(place_flyout([4.0, 300.0, 36.0, 38.0], 400.0, 100.0, 300.0, false)[0], EDGE);
+    }
+
+    #[test]
+    fn flyout_fit_keeps_room_above_for_the_hover_pill() {
+        // Below the tile: EDGE under the bottom is enough.
+        assert_eq!(flyout_fit(300.0, 52.0, 400.0, true), (true, 0.0));
+        assert_eq!(flyout_fit(340.0, 52.0, 400.0, true), (true, 0.0), "bottom at 392, EDGE is 8");
+        assert_eq!(flyout_fit(341.0, 52.0, 400.0, true), (false, 1.0), "1 px past the EDGE");
+        assert_eq!(flyout_fit(380.0, 52.0, 400.0, true), (false, 40.0));
+        // Above the tile: the top must clear EDGE + FLYOUT_OVERHANG (the pill rides on the card's top edge).
+        let top = EDGE + FLYOUT_OVERHANG;
+        assert_eq!(flyout_fit(top, 52.0, 400.0, false), (true, 0.0));
+        assert_eq!(flyout_fit(top - 0.5, 52.0, 400.0, false), (true, 0.5), "half-pixel tolerance");
+        assert_eq!(flyout_fit(top - 1.0, 52.0, 400.0, false), (false, 1.0));
+        assert_eq!(flyout_fit(EDGE, 52.0, 400.0, false), (false, FLYOUT_OVERHANG), "the old EDGE would cut the pill");
+        assert_eq!(flyout_fit(-20.0, 52.0, 400.0, false), (false, top + 20.0));
     }
 
     #[test]
