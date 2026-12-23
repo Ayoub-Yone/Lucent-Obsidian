@@ -319,7 +319,7 @@ export const he: Dictionary = {
   "widget.ram.name": "זיכרון",
   "widget.ram.desc": "זיכרון RAM בשימוש",
   "widget.cpu-temp.name": "טמפרטורת המעבד",
-  "widget.cpu-temp.desc": "ברוב המחשבים צריך ש-LibreHardwareMonitor יהיה פתוח",
+  "widget.cpu-temp.desc": "צריך MSI Afterburner, או HWiNFO עם “Report value in Gadget” מופעל עבור טמפרטורת המעבד, ברוב המחשבים",
   "widget.network.name": "רשת",
   "widget.network.desc": "קצב העלאה והורדה",
   "widget.battery.name": "סוללה",

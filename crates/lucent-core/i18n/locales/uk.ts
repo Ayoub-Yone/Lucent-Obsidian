@@ -337,7 +337,7 @@ export const uk: Dictionary = {
   "widget.ram.name": "Пам'ять",
   "widget.ram.desc": "Використана ОЗП",
   "widget.cpu-temp.name": "Темп. ЦП",
-  "widget.cpu-temp.desc": "На більшості ПК потрібен запущений LibreHardwareMonitor",
+  "widget.cpu-temp.desc": "Потрібен MSI Afterburner або HWiNFO з увімкненою опцією «Report value in Gadget» для температури ЦП (на більшості ПК)",
   "widget.network.name": "Мережа",
   "widget.network.desc": "Швидкість вивантаження та завантаження",
   "widget.battery.name": "Акумулятор",

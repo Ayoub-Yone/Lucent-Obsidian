@@ -337,7 +337,7 @@ export const ja: Dictionary = {
   "widget.ram.name": "メモリ",
   "widget.ram.desc": "使用中のメモリ",
   "widget.cpu-temp.name": "CPU 温度",
-  "widget.cpu-temp.desc": "多くの PC で LibreHardwareMonitor の起動が必要",
+  "widget.cpu-temp.desc": "MSI Afterburner、または HWiNFO（CPU 温度の「Report value in Gadget」をオン）が必要（多くの PC）",
   "widget.network.name": "ネットワーク",
   "widget.network.desc": "アップロードとダウンロードの速度",
   "widget.battery.name": "バッテリー",

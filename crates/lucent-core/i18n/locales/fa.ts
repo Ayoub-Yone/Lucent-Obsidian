@@ -337,7 +337,7 @@ export const fa: Dictionary = {
   "widget.ram.name": "حافظه",
   "widget.ram.desc": "RAM در حال استفاده",
   "widget.cpu-temp.name": "دمای CPU",
-  "widget.cpu-temp.desc": "در بیشتر رایانه‌ها LibreHardwareMonitor باید باز باشد",
+  "widget.cpu-temp.desc": "به MSI Afterburner یا HWiNFO با «Report value in Gadget» روشن برای دمای CPU نیاز دارد (در بیشتر رایانه‌ها)",
   "widget.network.name": "شبکه",
   "widget.network.desc": "سرعت آپلود و دانلود",
   "widget.battery.name": "باتری",

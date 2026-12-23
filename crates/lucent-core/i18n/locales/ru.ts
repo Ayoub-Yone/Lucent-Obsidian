@@ -337,7 +337,7 @@ export const ru: Dictionary = {
   "widget.ram.name": "Память",
   "widget.ram.desc": "Занятая ОЗУ",
   "widget.cpu-temp.name": "Темп. ЦП",
-  "widget.cpu-temp.desc": "На большинстве ПК нужен запущенный LibreHardwareMonitor",
+  "widget.cpu-temp.desc": "Нужен MSI Afterburner или HWiNFO с включённой опцией «Report value in Gadget» для температуры ЦП (на большинстве ПК)",
   "widget.network.name": "Сеть",
   "widget.network.desc": "Скорость отдачи и загрузки",
   "widget.battery.name": "Батарея",

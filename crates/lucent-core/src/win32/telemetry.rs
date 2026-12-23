@@ -38,6 +38,7 @@ use windows::Win32::System::Performance::{
 };
 use windows::core::PCWSTR;
 
+use super::sensors::CpuSensors;
 use super::{from_wide, last_external_foreground};
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -354,9 +355,10 @@ fn hottest_zone(tenths: &[(String, f64)], kelvin: &[(String, f64)]) -> Option<f6
         .reduce(f64::max)
 }
 
-/// CPU temperature from LibreHardwareMonitor / OpenHardwareMonitor while one runs: desktop Ryzen and most
-/// desktop boards expose no ACPI thermal zone, and their sensors need a kernel driver Lucent does not ship.
-fn sensor_cpu_temp() -> Option<f64> {
+/// CPU temperature from a hardware monitor while one runs: desktop Ryzen and most desktop boards expose no ACPI
+/// thermal zone, and their sensors need a kernel driver Lucent does not ship. WMI first (OpenHardwareMonitor,
+/// LibreHardwareMonitor up to 0.9.4), then HWiNFO and MSI Afterburner.
+fn sensor_cpu_temp(sensors: &mut CpuSensors) -> Option<f64> {
     use windows::Win32::System::Variant::VARIANT;
     use windows::Win32::System::Wmi::{WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_INFINITE};
     use windows::core::BSTR;
@@ -382,6 +384,7 @@ fn sensor_cpu_temp() -> Option<f64> {
         }
         cpu_sensor(&sensors)
     })
+    .or_else(|| sensors.cpu_temp())
 }
 
 /// The CPU's own reading among (identifier, name, °C): Tctl/Tdie or the package, else its hottest sensor.
@@ -526,6 +529,7 @@ pub fn start(sink: Sink) {
             let mut disk_cache = (0.0, 0.0);
             let mut pdh: Option<Pdh> = None;
             let mut sensor_temp: Option<f64> = None;
+            let mut sensors = CpuSensors::default();
             let gpu = gpu_adapter();
             let mut tick: u64 = 0;
             loop {
@@ -538,7 +542,7 @@ pub fn start(sink: Sink) {
                 *CORES.lock() = cores;
                 // No thermal zone: ask a running hardware monitor, every other sample (a WMI round trip).
                 if temp.is_none() && tick % 2 == 0 {
-                    sensor_temp = sensor_cpu_temp();
+                    sensor_temp = sensor_cpu_temp(&mut sensors);
                 }
                 let temp = temp.or(sensor_temp);
                 if tick % 5 == 0 {

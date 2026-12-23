@@ -89,7 +89,7 @@ pub const CATALOG: &[Def] = &[
     Def { id: "top-cpu", name: "Top CPU", desc: "The apps using the most processor right now", category: "System", sizes: &["2x1", "3x1"], keywords: "processes processus task manager gestionnaire" },
     Def { id: "top-ram", name: "Top RAM", desc: "The apps using the most memory right now", category: "System", sizes: &["2x1", "3x1"], keywords: "processes processus memory mémoire" },
     Def { id: "gpu", name: "GPU", desc: "Graphics load and video memory", category: "System", sizes: &["1x1", "2x1", "3x1"], keywords: "graphics vram video carte graphique" },
-    Def { id: "cpu-temp", name: "CPU Temp", desc: "Needs LibreHardwareMonitor open on most PCs", category: "System", sizes: &["1x1", "2x1", "3x1"], keywords: "temperature thermal" },
+    Def { id: "cpu-temp", name: "CPU Temp", desc: "Needs MSI Afterburner, or HWiNFO with “Report value in Gadget” on for the CPU temperature, on most PCs", category: "System", sizes: &["1x1", "2x1", "3x1"], keywords: "temperature thermal" },
     Def { id: "network", name: "Network", desc: "Upload and download throughput", category: "System", sizes: &["1x1", "2x1", "3x1"], keywords: "bandwidth speed internet" },
     Def { id: "device-battery", name: "Device batteries", desc: "Mouse, keyboard, headset and controller charge", category: "System", sizes: &["1x1", "2x1", "3x1"], keywords: "battery mouse keyboard headset controller bluetooth logitech souris clavier casque manette" },
     Def { id: "battery", name: "Battery", desc: "Charge level and charging state", category: "System", sizes: &["1x1", "2x1"], keywords: "power charge" },

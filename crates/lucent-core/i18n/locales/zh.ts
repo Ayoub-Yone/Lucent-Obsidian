@@ -332,7 +332,7 @@ export const zh: Dictionary = {
   "widget.ram.name": "内存",
   "widget.ram.desc": "已用内存",
   "widget.cpu-temp.name": "CPU 温度",
-  "widget.cpu-temp.desc": "多数电脑需运行 LibreHardwareMonitor",
+  "widget.cpu-temp.desc": "需运行 MSI Afterburner，或 HWiNFO（为 CPU 温度开启“Report value in Gadget”），适用于多数电脑",
   "widget.network.name": "网络",
   "widget.network.desc": "上传和下载速度",
   "widget.battery.name": "电池",

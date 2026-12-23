@@ -337,7 +337,7 @@ export const nl: Dictionary = {
   "widget.ram.name": "Geheugen",
   "widget.ram.desc": "RAM in gebruik",
   "widget.cpu-temp.name": "CPU-temp",
-  "widget.cpu-temp.desc": "Vereist op de meeste pc's een geopende LibreHardwareMonitor",
+  "widget.cpu-temp.desc": "Vereist MSI Afterburner, of HWiNFO met “Report value in Gadget” ingeschakeld voor de CPU-temperatuur, op de meeste pc's",
   "widget.network.name": "Netwerk",
   "widget.network.desc": "Upload- en downloadsnelheid",
   "widget.battery.name": "Batterij",

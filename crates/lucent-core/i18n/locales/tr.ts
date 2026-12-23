@@ -337,7 +337,7 @@ export const tr: Dictionary = {
   "widget.ram.name": "Bellek",
   "widget.ram.desc": "Kullanılan RAM",
   "widget.cpu-temp.name": "CPU Sıcaklığı",
-  "widget.cpu-temp.desc": "Çoğu bilgisayarda LibreHardwareMonitor açık olmalı",
+  "widget.cpu-temp.desc": "MSI Afterburner ya da HWiNFO (CPU sıcaklığı için “Report value in Gadget” açık) gerekir (çoğu bilgisayarda)",
   "widget.network.name": "Ağ",
   "widget.network.desc": "Yükleme ve indirme hızı",
   "widget.battery.name": "Pil",

@@ -337,7 +337,7 @@ export const ko: Dictionary = {
   "widget.ram.name": "메모리",
   "widget.ram.desc": "사용 중인 메모리",
   "widget.cpu-temp.name": "CPU 온도",
-  "widget.cpu-temp.desc": "대부분의 PC에서 LibreHardwareMonitor 실행 필요",
+  "widget.cpu-temp.desc": "MSI Afterburner 또는 HWiNFO(CPU 온도의 “Report value in Gadget” 켜기) 필요(대부분의 PC)",
   "widget.network.name": "네트워크",
   "widget.network.desc": "업로드 및 다운로드 속도",
   "widget.battery.name": "배터리",

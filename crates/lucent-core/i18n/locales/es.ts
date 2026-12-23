@@ -337,7 +337,7 @@ export const es: Dictionary = {
   "widget.ram.name": "Memoria",
   "widget.ram.desc": "RAM en uso",
   "widget.cpu-temp.name": "Temp. CPU",
-  "widget.cpu-temp.desc": "Requiere LibreHardwareMonitor abierto en la mayoría de los PC",
+  "widget.cpu-temp.desc": "Requiere MSI Afterburner, o HWiNFO con «Report value in Gadget» activado para la temperatura de la CPU, en la mayoría de los PC",
   "widget.network.name": "Red",
   "widget.network.desc": "Velocidad de subida y bajada",
   "widget.battery.name": "Batería",

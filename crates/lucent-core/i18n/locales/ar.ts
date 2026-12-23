@@ -337,7 +337,7 @@ export const ar: Dictionary = {
   "widget.ram.name": "الذاكرة",
   "widget.ram.desc": "الذاكرة المستخدمة",
   "widget.cpu-temp.name": "حرارة المعالج",
-  "widget.cpu-temp.desc": "يتطلب تشغيل LibreHardwareMonitor على معظم الأجهزة",
+  "widget.cpu-temp.desc": "يتطلب MSI Afterburner، أو HWiNFO مع تفعيل «Report value in Gadget» لحرارة المعالج، على معظم الأجهزة",
   "widget.network.name": "الشبكة",
   "widget.network.desc": "سرعة الرفع والتنزيل",
   "widget.battery.name": "البطارية",

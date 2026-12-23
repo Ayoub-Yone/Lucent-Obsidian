@@ -31,6 +31,7 @@ pub mod os;
 pub mod power;
 pub mod recent;
 pub mod screen_time;
+mod sensors;
 pub mod sentinel;
 pub mod sfx;
 pub mod stretch;
