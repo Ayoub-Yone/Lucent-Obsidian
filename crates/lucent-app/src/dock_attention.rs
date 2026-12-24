@@ -266,6 +266,12 @@ pub fn app_ids(list: &[AppEntry]) -> HashSet<String> {
     matched
 }
 
+/// The listed apps whose tray icon carries an unread mark.
+pub fn unread_ids(list: &[AppEntry], unread: &[String]) -> HashSet<String> {
+    let marked = |app: &&AppEntry| app.exe_path.as_deref().is_some_and(|exe| unread.iter().any(|u| apps_enum::exe_matches(exe, u)));
+    list.iter().filter(marked).map(|app| app.id.clone()).collect()
+}
+
 fn window_app_id(hwnd: HWND) -> Option<String> {
     unsafe {
         let initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
