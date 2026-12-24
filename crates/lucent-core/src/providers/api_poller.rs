@@ -263,8 +263,14 @@ async fn fetch_chatgpt(ctx: &Ctx) -> R<Outcome> {
     if tiers.is_empty() {
         return Err("usage response contained no rate-limit windows".into());
     }
-    let plan = v.get("plan_type").and_then(|p| p.as_str()).map(String::from);
+    let plan = v.get("plan_type").and_then(|p| p.as_str()).map(capitalized);
     Ok(Outcome::Data(json!({ "provider": "ChatGPT", "plan": plan, "tiers": tiers })))
+}
+
+/// A plan's id as a name: `prolite` -> « Prolite », `free_workspace` -> « Free workspace ».
+fn capitalized(id: &str) -> String {
+    let mut chars = id.chars();
+    chars.next().map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect::<String>().replace('_', " "))
 }
 
 fn chatgpt_tiers(v: &Value) -> Vec<Value> {
@@ -1307,7 +1313,7 @@ fn simulate(id: &str, settings: &Settings) -> Option<Value> {
             tier("seven_day", "Weekly", 86.0 + 3.0 * wave(7200.0, 1.0), Some((Utc::now() + ChronoDuration::days(2)).to_rfc3339()), Some(604800.0)),
             tier("seven_day_opus", "Opus", 31.0 + 6.0 * wave(5400.0, 2.0), Some((Utc::now() + ChronoDuration::days(2)).to_rfc3339()), Some(604800.0)),
         ]}),
-        "chatgpt" => json!({ "provider": "ChatGPT", "plan": "plus", "tiers": [
+        "chatgpt" => json!({ "provider": "ChatGPT", "plan": "Plus", "tiers": [
             tier("primary_window", "5h", 38.0 + 15.0 * wave(2400.0, 0.0), sim_reset(3), Some(18000.0)),
             tier("secondary_window", "Weekly", 54.0, Some((Utc::now() + ChronoDuration::days(4)).to_rfc3339()), Some(604800.0)),
         ]}),
@@ -1703,6 +1709,16 @@ mod minimax_tests {
             assert!(!err.contains("secret upstream detail"));
         }
         assert!(parse_minimax_usage(&json!({ "model_remains": [] })).is_err());
+    }
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::*;
+
+    #[test]
+    fn a_plan_id_reads_as_a_name() {
+        assert_eq!(["prolite", "plus", "free_workspace", ""].map(capitalized), ["Prolite", "Plus", "Free workspace", ""]);
     }
 }
 
