@@ -4472,6 +4472,9 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Cursor(i, x, y) => {
                 let Some(bar) = self.bars.get_mut(i) else { return };
+                if bar.dock.grabbing() && !left_held() {
+                    return;
+                }
                 bar.cursor = (x, y);
                 let p = bar.cursor_local();
                 bar.dock.pointer_move(p);

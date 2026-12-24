@@ -3269,6 +3269,11 @@ impl Dock {
         self.resize.is_some() || (self.press.is_none() && self.menu.is_none() && (self.bar_handle(self.cursor).is_some() || self.edge_at(self.cursor).is_some()))
     }
 
+    /// Whether a dock-move grab (background or rim) is armed.
+    pub fn grabbing(&self) -> bool {
+        self.grab.is_some()
+    }
+
     /// A pulled widget past `PULL_OUT` leaves the bar at once: its floating window takes over and follows the pointer
     /// (main.rs starts Windows' move loop on it), instead of a ghost clipped to the dock window. Auto-width widgets
     /// cannot stand alone: they keep the ghost and are removed on release.
