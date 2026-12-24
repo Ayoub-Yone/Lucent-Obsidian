@@ -5678,7 +5678,7 @@ fn main() {
     let db = match Db::open() {
         Ok(db) => db,
         Err(e) => {
-            eprintln!("lucent-obsidian: {e} (lucent.db)");
+            lucent_core::win32::exit_log(&format!("lucent-obsidian: stopped, {e} (lucent.db)"));
             std::process::exit(1);
         }
     };
