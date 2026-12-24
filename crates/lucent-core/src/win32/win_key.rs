@@ -732,8 +732,16 @@ fn replayed(arrived: bool) {
 /// Administrator helper: give the dock the right to set the foreground window, and for the Start menu put the dock there.
 /// The key being handled must reach Windows first: any later input takes the right back.
 fn let_dock_forward(front: bool) {
-    use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, SetForegroundWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, GetForegroundWindow, SetForegroundWindow};
     std::thread::sleep(std::time::Duration::from_millis(20));
+    // Do not yank focus from a fullscreen app before `on_win_key` decides whether to delegate to native Start (#269).
+    let over_fullscreen = front && {
+        let fg = super::dock::foreground_info(unsafe { GetForegroundWindow() });
+        fg.as_ref().is_some_and(|f| super::dock::should_hide_for(Some(f), f.monitor, super::dock::d3d_fullscreen()))
+    };
+    if over_fullscreen {
+        return;
+    }
     may_take_foreground();
     unsafe {
         if front {
@@ -857,7 +865,8 @@ pub fn may_take_foreground() {
 /// and its menu toggles.
 fn open_search() {
     let dock = DOCK.load(Ordering::SeqCst);
-    if dock != 0 {
+    // Do not steal focus before `on_win_key` checks `fullscreen_in_front` when a fullscreen app hides a dock (#269).
+    if dock != 0 && !super::dock::overlays_hidden() {
         take_foreground(HWND(dock as *mut core::ffi::c_void));
     }
     let Some(handler) = HANDLER.get() else { return };
