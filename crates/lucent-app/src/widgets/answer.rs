@@ -96,19 +96,31 @@ pub fn calc(q: &str) -> Option<f64> {
     if !s.chars().skip(1).any(|c| "+-*/^%".contains(c)) {
         return None;
     }
-    let mut p = Calc { s: s.as_bytes(), i: 0 };
+    let mut p = Calc { s: s.as_bytes(), i: 0, depth: 0 };
     let v = p.sum()?;
     (p.i == p.s.len() && v.is_finite()).then_some(v)
 }
 
+const MAX_CALC_DEPTH: usize = 64;
+
 struct Calc<'a> {
     s: &'a [u8],
     i: usize,
+    depth: usize,
 }
 
 impl Calc<'_> {
     fn peek(&self) -> Option<u8> {
         self.s.get(self.i).copied()
+    }
+    fn nested(&mut self, f: impl FnOnce(&mut Self) -> Option<f64>) -> Option<f64> {
+        if self.depth >= MAX_CALC_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let out = f(self);
+        self.depth -= 1;
+        out
     }
     fn sum(&mut self) -> Option<f64> {
         let mut v = self.product()?;
@@ -132,14 +144,14 @@ impl Calc<'_> {
         let base = self.unary()?;
         if self.peek() == Some(b'^') {
             self.i += 1;
-            return Some(base.powf(self.power()?));
+            return Some(base.powf(self.nested(Self::power)?));
         }
         Some(base)
     }
     fn unary(&mut self) -> Option<f64> {
         if self.peek() == Some(b'-') {
             self.i += 1;
-            return Some(-self.unary()?);
+            return Some(-self.nested(Self::unary)?);
         }
         let mut v = self.atom()?;
         // « 15% » = 0.15.
@@ -152,7 +164,7 @@ impl Calc<'_> {
     fn atom(&mut self) -> Option<f64> {
         if self.peek() == Some(b'(') {
             self.i += 1;
-            let v = self.sum()?;
+            let v = self.nested(Self::sum)?;
             (self.peek() == Some(b')')).then(|| self.i += 1)?;
             return Some(v);
         }
@@ -170,7 +182,11 @@ impl Calc<'_> {
 fn split_conversion(q: &str) -> Option<(f64, String, String)> {
     let f = fold(q).replace(',', ".");
     let words: Vec<&str> = f.split_whitespace().collect();
-    let sep = words.iter().position(|w| matches!(*w, "to" | "in" | "en" | "vers" | "=" | "->" | "dans"))?;
+    // Prefer an unambiguous separator before falling back to "in" so "10 in to cm" does not split on inches.
+    let sep = words
+        .iter()
+        .position(|w| matches!(*w, "to" | "en" | "vers" | "=" | "->" | "dans"))
+        .or_else(|| words.iter().rposition(|w| *w == "in"))?;
     let (left, right) = (&words[..sep], &words[sep + 1..]);
     if left.is_empty() || right.is_empty() {
         return None;
@@ -582,8 +598,11 @@ mod tests {
         assert_eq!(first_value("100 °c en f").as_deref(), Some("212"));
         assert_eq!(first_value("100 usd to eur").as_deref(), Some("80"));
         assert_eq!(first_value("1 gb in mb").as_deref(), Some("1\u{202F}000"));
+        assert_eq!(first_value("10 in to cm").as_deref(), Some("25.4"));
         assert_eq!(first_value("10 km to kg"), None);
         assert!(wants_rates("100 usd to eur") && !wants_rates("10 km to mi"));
+        let deep = format!("{}1+1{}", "(".repeat(200), ")".repeat(200));
+        assert_eq!(calc(&deep), None);
     }
 
     #[test]

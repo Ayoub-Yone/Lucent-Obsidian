@@ -763,7 +763,7 @@ struct ScreenState {
     seq: u64,
     log: VecDeque<(u64, Option<Vec<RECT>>)>,
     latest: Option<ID3D11Texture2D>,
-    metadata: Vec<u8>,
+    metadata: Vec<u32>,
 }
 
 // COM pointers of a free-threaded device; the duplication and the immediate context are only used under `state`.
@@ -909,23 +909,25 @@ impl Screen {
 }
 
 /// The dirty and move rects of the acquired frame; None (everything) when they cannot be read.
-fn changed_rects(duplication: &IDXGIOutputDuplication, size: usize, metadata: &mut Vec<u8>) -> Option<Vec<RECT>> {
+fn changed_rects(duplication: &IDXGIOutputDuplication, size: usize, metadata: &mut Vec<u32>) -> Option<Vec<RECT>> {
     // A presented image without rects (an app taking the screen over directly): all of it may be new. `read_region`
     // still drops one that is the same.
     if size == 0 {
         return None;
     }
-    if metadata.len() < size {
-        metadata.resize(size, 0);
+    let words = size.div_ceil(4);
+    if metadata.len() < words {
+        metadata.resize(words, 0);
     }
+    let buf_bytes = (metadata.len() * 4) as u32;
     let mut out = Vec::new();
     let mut required = 0u32;
     unsafe {
-        if duplication.GetFrameMoveRects(size as u32, metadata.as_mut_ptr() as *mut DXGI_OUTDUPL_MOVE_RECT, &mut required).is_ok() {
+        if duplication.GetFrameMoveRects(buf_bytes, metadata.as_mut_ptr() as *mut DXGI_OUTDUPL_MOVE_RECT, &mut required).is_ok() {
             let count = required as usize / std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
             out.extend(std::slice::from_raw_parts(metadata.as_ptr() as *const DXGI_OUTDUPL_MOVE_RECT, count).iter().map(|m| m.DestinationRect));
         }
-        duplication.GetFrameDirtyRects(size as u32, metadata.as_mut_ptr() as *mut RECT, &mut required).ok()?;
+        duplication.GetFrameDirtyRects(buf_bytes, metadata.as_mut_ptr() as *mut RECT, &mut required).ok()?;
         out.extend_from_slice(std::slice::from_raw_parts(metadata.as_ptr() as *const RECT, required as usize / std::mem::size_of::<RECT>()));
     }
     Some(out)

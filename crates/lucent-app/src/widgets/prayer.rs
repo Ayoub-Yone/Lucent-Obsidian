@@ -331,7 +331,10 @@ impl DockWidget for Prayer {
         ui.hairline(r[0], y, r[2]);
         y += 10.0;
         // Reminder lead time: Off / 5 / 10 / 15 min.
-        let reminder = self.reminder.filter(|m| *m != cx.settings.prayer.reminder_minutes).unwrap_or(cx.settings.prayer.reminder_minutes);
+        if self.reminder == Some(cx.settings.prayer.reminder_minutes) {
+            self.reminder = None;
+        }
+        let reminder = self.reminder.unwrap_or(cx.settings.prayer.reminder_minutes);
         let opts = [0u32, 5, 10, 15];
         let labels: Vec<String> = opts.iter().map(|m| if *m == 0 { cx.t("prayer.off").to_string() } else { cx.tf("prayer.minutesShort", &[("minutes", &m.to_string())]) }).collect();
         let widths: Vec<f32> = labels.iter().map(|l| ui.measure(l, 11.5, 600) + 16.0).collect();

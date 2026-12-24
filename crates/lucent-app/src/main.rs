@@ -4020,7 +4020,7 @@ impl App {
             self.prayer_alerts(event_loop);
         }
         if !same(&new.automations, &old.automations) {
-            self.calendar_alerts(event_loop, None);
+            self.calendar_alerts(event_loop, None, None);
         }
         if let Some(p) = &mut self.picker {
             p.panel.set_topmost(new.settings_always_on_top);
@@ -4333,7 +4333,7 @@ impl App {
             let Some(bar) = self.bars.first() else { return };
             let was = widgets::data::text(bar.dock.widgets.data.get("media:state"), "status") == "Playing";
             if !was && widgets::data::text(v, "status") == "Playing" {
-                self.calendar_alerts(event_loop, None);
+                self.calendar_alerts(event_loop, None, Some(true));
             }
             return;
         }
@@ -4346,7 +4346,7 @@ impl App {
                 self.prayer_due = None;
                 return self.prayer_alerts_from(event_loop, data);
             }
-            "calendar" => return self.calendar_alerts(event_loop, Some(data)),
+            "calendar" => return self.calendar_alerts(event_loop, Some(data), None),
             _ if data.is_null() => return,
             _ => {}
         }
@@ -4360,10 +4360,10 @@ impl App {
 
     /// The pre-meeting pause and renewal reminders on the calendar feed (`data`, else the dock's copy), and a wake-up
     /// for the next event entering a window.
-    fn calendar_alerts(&mut self, event_loop: &ActiveEventLoop, data: Option<serde_json::Value>) {
+    fn calendar_alerts(&mut self, event_loop: &ActiveEventLoop, data: Option<serde_json::Value>, playing_override: Option<bool>) {
         let Some(bar) = self.bars.first() else { return };
         let data = data.unwrap_or_else(|| bar.dock.widgets.data.provider("calendar").get("data").cloned().unwrap_or_default());
-        let playing = widgets::data::text(bar.dock.widgets.data.get("media:state"), "status") == "Playing";
+        let playing = playing_override.unwrap_or_else(|| widgets::data::text(bar.dock.widgets.data.get("media:state"), "status") == "Playing");
         let settings = bar.dock.settings.clone();
         let now = chrono::Local::now();
         let out = self.automations.calendar(&data, &settings, self.lang, playing, now);
@@ -4647,6 +4647,12 @@ impl ApplicationHandler<UserEvent> for App {
                     s.do_not_disturb = w.do_not_disturb;
                     s.prayer.alerts = w.prayer.alerts;
                     s.prayer.reminder_minutes = w.prayer.reminder_minutes;
+                    s.prayer.source = w.prayer.source;
+                    s.prayer.mosque_slug = w.prayer.mosque_slug;
+                    s.prayer.mosque_name = w.prayer.mosque_name;
+                    s.prayer.city = w.prayer.city;
+                    s.prayer.latitude = w.prayer.latitude;
+                    s.prayer.longitude = w.prayer.longitude;
                     s.start_button_image_path = w.start_button_image_path;
                     if s.start_button_image_path.is_some() {
                         s.start_button_windows_logo = false;
@@ -5437,7 +5443,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
         if self.calendar_due.is_some_and(|d| now >= d) {
             self.calendar_due = None;
-            self.calendar_alerts(event_loop, None);
+            self.calendar_alerts(event_loop, None, None);
         }
         for (key, json) in self.automations.take_saves() {
             if let Err(e) = self.host.db().kv_set(key, &json) {
@@ -5548,7 +5554,7 @@ fn key_in(event: &winit::event::KeyEvent, mods: ModifiersState) -> Option<KeyIn>
         WKey::Named(NamedKey::Home) => Some(KeyIn::Home),
         WKey::Named(NamedKey::Tab) if mods.shift_key() => Some(KeyIn::BackTab),
         WKey::Named(NamedKey::Tab) => Some(KeyIn::Tab),
-        WKey::Character(c) if mods.control_key() => match c.to_ascii_lowercase().as_str() {
+        WKey::Character(c) if ctrl => match c.to_ascii_lowercase().as_str() {
             "v" => overlay::clipboard_text().map(|t| KeyIn::Text(t.replace(['\r', '\n'], " "))),
             "a" => Some(KeyIn::SelectAll),
             "c" => Some(KeyIn::Copy),

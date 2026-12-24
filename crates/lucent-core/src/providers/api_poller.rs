@@ -752,7 +752,7 @@ async fn fetch_datafast(ctx: &Ctx) -> R<Outcome> {
         let Some(ts) = row.get("timestamp").and_then(|t| t.as_str()) else { continue };
         let day = DateTime::parse_from_rfc3339(ts)
             .map(|d| d.date_naive())
-            .or_else(|_| NaiveDate::parse_from_str(&ts[..10.min(ts.len())], "%Y-%m-%d"));
+            .or_else(|_| NaiveDate::parse_from_str(ts.get(..10).unwrap_or(ts), "%Y-%m-%d"));
         if let Ok(day) = day {
             let age = (today - day).num_days();
             if (0..60).contains(&age) {
@@ -1057,12 +1057,18 @@ async fn fetch_leetcode(ctx: &Ctx) -> R<Outcome> {
     })))
 }
 
+fn api_counter_url_allowed(url: &str) -> Result<bool, String> {
+    let parsed = reqwest::Url::parse(url).map_err(|_| "invalid API counter URL".to_string())?;
+    Ok(parsed.scheme() == "https"
+        || (parsed.scheme() == "http" && matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))))
+}
+
 async fn fetch_api_counter(ctx: &Ctx) -> R<Outcome> {
     let url = ctx.settings.providers.api_counter_url.trim().to_string();
     if url.is_empty() {
         return Ok(Outcome::Unconfigured("Set a JSON endpoint URL for the API counter".into()));
     }
-    if !url.starts_with("https://") && !url.starts_with("http://localhost") && !url.starts_with("http://127.0.0.1") {
+    if !api_counter_url_allowed(&url)? {
         return Err("the API counter URL must be https:// (or localhost)".into());
     }
     let mut req = CLIENT.get(&url);
@@ -1834,5 +1840,21 @@ mod claude_plan_tests {
         assert_eq!(claude_plan(&c("max", "default_claude_max_20x")).as_deref(), Some("Max 20x"));
         assert_eq!(claude_plan(&c("max", "default_claude_max_5x")).as_deref(), Some("Max 5x"));
         assert_eq!(claude_plan(&json!({})), None);
+    }
+}
+
+#[cfg(test)]
+mod api_counter_tests {
+    use super::api_counter_url_allowed;
+
+    #[test]
+    fn api_counter_url_requires_https_or_real_localhost() {
+        assert_eq!(api_counter_url_allowed("https://api.example.com/count"), Ok(true));
+        assert_eq!(api_counter_url_allowed("http://localhost:8080/count"), Ok(true));
+        assert_eq!(api_counter_url_allowed("http://127.0.0.1:8080/count"), Ok(true));
+        assert_eq!(api_counter_url_allowed("http://[::1]:8080/count"), Ok(true));
+        assert_eq!(api_counter_url_allowed("http://localhost.example.com/count"), Ok(false));
+        assert_eq!(api_counter_url_allowed("http://127.0.0.1.example.com/count"), Ok(false));
+        assert!(api_counter_url_allowed("not a url").is_err());
     }
 }

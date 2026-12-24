@@ -399,10 +399,11 @@ impl Shelf {
                     ui.act(Act::ShelfRename(path, typed.clone()));
                 }
                 self.rename = None;
+                ui.moving = true;
             } else if cancel || no {
                 self.rename = None;
+                ui.moving = true;
             }
-            ui.moving = true;
             return y + 28.0 - r[1];
         }
         let rows = [

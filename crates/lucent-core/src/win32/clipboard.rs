@@ -223,6 +223,10 @@ pub fn paste(id: u64) -> Result<&'static str, String> {
             super::apps_enum::focus(target);
             std::thread::sleep(Duration::from_millis(80));
         }
+        // Never send Ctrl+V into the wrong window if focus did not land on `target`.
+        if GetForegroundWindow() != target {
+            return Ok("copied");
+        }
     }
     send_ctrl_v()?;
     Ok("pasted")
@@ -380,14 +384,17 @@ fn available(format: u32) -> bool {
     format != 0 && unsafe { IsClipboardFormatAvailable(format) }.is_ok()
 }
 
-/// Bytes of a clipboard format (clipboard must be open).
-fn read_bytes(format: u32) -> Option<Vec<u8>> {
+/// Bytes of a clipboard format up to `max_bytes` (clipboard must be open).
+fn read_bytes(format: u32, max_bytes: usize) -> Option<Vec<u8>> {
     unsafe {
         let handle = GetClipboardData(format).ok()?;
         let global = HGLOBAL(handle.0);
         let size = GlobalSize(global);
+        if size == 0 || size > max_bytes {
+            return None;
+        }
         let ptr = GlobalLock(global) as *const u8;
-        if ptr.is_null() || size == 0 {
+        if ptr.is_null() {
             return None;
         }
         let bytes = std::slice::from_raw_parts(ptr, size).to_vec();
@@ -402,7 +409,7 @@ fn is_private() -> bool {
         return true;
     }
     let history = format_id(w!("CanIncludeInClipboardHistory"));
-    available(history) && read_bytes(history).is_some_and(|b| b.len() >= 4 && u32::from_le_bytes([b[0], b[1], b[2], b[3]]) == 0)
+    available(history) && read_bytes(history, 64).is_some_and(|b| b.len() >= 4 && u32::from_le_bytes([b[0], b[1], b[2], b[3]]) == 0)
 }
 
 fn capture(owner: HWND) {
@@ -425,7 +432,7 @@ fn capture(owner: HWND) {
 
 fn read_content() -> Option<Content> {
     if available(u32::from(CF_UNICODETEXT.0)) {
-        let bytes = read_bytes(u32::from(CF_UNICODETEXT.0))?;
+        let bytes = read_bytes(u32::from(CF_UNICODETEXT.0), (MAX_TEXT_UNITS + 1) * 2)?;
         let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
         if units.len() > MAX_TEXT_UNITS {
             return None;
@@ -434,10 +441,12 @@ fn read_content() -> Option<Content> {
         return (!text.trim().is_empty()).then_some(Content::Text(text));
     }
     let png_format = format_id(w!("PNG"));
+    let max_dib = (MAX_IMAGE_PIXELS as usize).saturating_mul(4).saturating_add(65_536);
+    let max_png = 64 * 1024 * 1024;
     let rgba = if available(png_format) {
-        read_bytes(png_format).and_then(|b| image::load_from_memory_with_format(&b, image::ImageFormat::Png).ok())
+        read_bytes(png_format, max_png).and_then(|b| image::load_from_memory_with_format(&b, image::ImageFormat::Png).ok())
     } else if available(u32::from(CF_DIB.0)) {
-        read_bytes(u32::from(CF_DIB.0)).and_then(|dib| decode_dib(&dib))
+        read_bytes(u32::from(CF_DIB.0), max_dib).and_then(|dib| decode_dib(&dib))
     } else {
         None
     }?;
@@ -452,13 +461,25 @@ fn decode_dib(dib: &[u8]) -> Option<image::DynamicImage> {
     }
     let u32_at = |o: usize| u32::from_le_bytes([dib[o], dib[o + 1], dib[o + 2], dib[o + 3]]);
     let header_size = u32_at(0) as usize;
+    if header_size < 40 || header_size > dib.len() {
+        return None;
+    }
+    let w = i32::from_le_bytes([dib[4], dib[5], dib[6], dib[7]]).unsigned_abs() as u64;
+    let h = i32::from_le_bytes([dib[8], dib[9], dib[10], dib[11]]).unsigned_abs() as u64;
+    if w == 0 || h == 0 || w.saturating_mul(h) > MAX_IMAGE_PIXELS {
+        return None;
+    }
     let bit_count = u16::from_le_bytes([dib[14], dib[15]]);
     let compression = u32_at(16);
     let colors_used = u32_at(32) as usize;
     // BI_BITFIELDS with a plain BITMAPINFOHEADER: three DWORD masks follow the header.
     let masks = if header_size == 40 && compression == 3 { 12 } else { 0 };
-    let palette = if colors_used > 0 { colors_used } else if bit_count <= 8 { 1 << bit_count } else { 0 } * 4;
-    let offset = 14 + header_size + masks + palette;
+    let palette_entries = if colors_used > 0 { colors_used } else if bit_count <= 8 { 1usize << bit_count } else { 0 };
+    let palette = palette_entries.saturating_mul(4);
+    let offset = 14usize.saturating_add(header_size).saturating_add(masks).saturating_add(palette);
+    if offset > 14 + dib.len() {
+        return None;
+    }
     let mut bmp = Vec::with_capacity(14 + dib.len());
     bmp.extend_from_slice(b"BM");
     bmp.extend_from_slice(&((14 + dib.len()) as u32).to_le_bytes());
@@ -560,8 +581,8 @@ fn write_clipboard(content: &Content) -> Result<(), String> {
             let _ = set_data(format_id(w!("PNG")), png);
         }
     }
-    drop(guard);
     OWN_SEQ.store(unsafe { GetClipboardSequenceNumber() }, Ordering::SeqCst);
+    drop(guard);
     Ok(())
 }
 
@@ -585,21 +606,23 @@ pub fn copy_files(paths: &[String]) -> Result<(), String> {
     let guard = open_clipboard(owner)?;
     unsafe { EmptyClipboard() }.map_err(|e| e.to_string())?;
     set_data(CF_HDROP, &hdrop_bytes(paths))?;
-    drop(guard);
     OWN_SEQ.store(unsafe { GetClipboardSequenceNumber() }, Ordering::SeqCst);
+    drop(guard);
     Ok(())
 }
 
 /// A text of the shelf: its file, and the text itself for apps that paste text.
 pub fn copy_file_and_text(path: &str, text: &str) -> Result<(), String> {
+    const CF_HDROP: u32 = 15;
     const CF_UNICODETEXT: u32 = 13;
-    copy_files(&[path.to_string()])?;
     let owner = HWND(LISTENER.load(Ordering::SeqCst) as *mut core::ffi::c_void);
     let guard = open_clipboard(owner)?;
+    unsafe { EmptyClipboard() }.map_err(|e| e.to_string())?;
+    set_data(CF_HDROP, &hdrop_bytes(&[path.to_string()]))?;
     let bytes: Vec<u8> = text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
     set_data(CF_UNICODETEXT, &bytes)?;
-    drop(guard);
     OWN_SEQ.store(unsafe { GetClipboardSequenceNumber() }, Ordering::SeqCst);
+    drop(guard);
     Ok(())
 }
 
@@ -611,8 +634,8 @@ pub fn copy_text(text: &str) -> Result<(), String> {
     unsafe { EmptyClipboard() }.map_err(|e| e.to_string())?;
     let bytes: Vec<u8> = text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
     set_data(CF_UNICODETEXT, &bytes)?;
-    drop(guard);
     OWN_SEQ.store(unsafe { GetClipboardSequenceNumber() }, Ordering::SeqCst);
+    drop(guard);
     Ok(())
 }
 
@@ -692,5 +715,42 @@ mod tests {
     fn preview_is_bounded_by_characters_not_bytes() {
         let long = "é".repeat(PREVIEW_CHARS + 50);
         assert_eq!(preview(&long).chars().count(), PREVIEW_CHARS);
+    }
+
+    #[test]
+    fn decode_dib_rejects_malformed_and_oversized_headers() {
+        let mut bad_header = vec![0u8; 40];
+        bad_header[0..4].copy_from_slice(&12u32.to_le_bytes());
+        assert!(decode_dib(&bad_header).is_none());
+
+        let mut huge = vec![0u8; 40];
+        huge[0..4].copy_from_slice(&40u32.to_le_bytes());
+        huge[4..8].copy_from_slice(&20_000i32.to_le_bytes());
+        huge[8..12].copy_from_slice(&20_000i32.to_le_bytes());
+        huge[14..16].copy_from_slice(&32u16.to_le_bytes());
+        assert!(decode_dib(&huge).is_none());
+
+        let mut bad_palette = vec![0u8; 44];
+        bad_palette[0..4].copy_from_slice(&40u32.to_le_bytes());
+        bad_palette[4..8].copy_from_slice(&1i32.to_le_bytes());
+        bad_palette[8..12].copy_from_slice(&1i32.to_le_bytes());
+        bad_palette[14..16].copy_from_slice(&8u16.to_le_bytes());
+        bad_palette[32..36].copy_from_slice(&256u32.to_le_bytes());
+        assert!(decode_dib(&bad_palette).is_none());
+
+        // 1x1 8-bit indexed DIB with 2 palette entries (8 bytes) + 4-byte padded row:
+        // verifies palette_entries * 4 is applied to colors_used, not only the else branch.
+        let mut indexed = vec![0u8; 40 + 8 + 4];
+        indexed[0..4].copy_from_slice(&40u32.to_le_bytes());
+        indexed[4..8].copy_from_slice(&1i32.to_le_bytes());
+        indexed[8..12].copy_from_slice(&1i32.to_le_bytes());
+        indexed[12..14].copy_from_slice(&1u16.to_le_bytes());
+        indexed[14..16].copy_from_slice(&8u16.to_le_bytes());
+        indexed[32..36].copy_from_slice(&2u32.to_le_bytes());
+        // Entry 0: black, Entry 1: red (BGRX).
+        indexed[44..48].copy_from_slice(&[0, 0, 255, 0]);
+        indexed[48] = 1;
+        let decoded = decode_dib(&indexed).expect("valid indexed DIB decodes").into_rgba8();
+        assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0, 255]);
     }
 }

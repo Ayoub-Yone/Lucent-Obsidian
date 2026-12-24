@@ -91,10 +91,12 @@ fn keys(keys: &[&str]) -> IIterable<HSTRING> {
 /// Connected first, then by name; the same device is often listed twice (Classic + LE): one row per name, the
 /// connected one, else the one whose kind is known.
 fn tidy(mut out: Vec<BtDevice>) -> Vec<BtDevice> {
+    // Group identical names adjacently first so Classic + LE duplicates collapse even when only one is connected.
     out.sort_by(|a, b| {
-        b.connected.cmp(&a.connected).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())).then((a.kind == "other").cmp(&(b.kind == "other")))
+        a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| b.connected.cmp(&a.connected)).then((a.kind == "other").cmp(&(b.kind == "other")))
     });
     out.dedup_by(|b, a| a.name.eq_ignore_ascii_case(&b.name));
+    out.sort_by(|a, b| b.connected.cmp(&a.connected).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     out
 }
 
@@ -149,15 +151,18 @@ fn gatt_level(address: &str) -> windows::core::Result<u8> {
     let none = || windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL);
     let addr = u64::from_str_radix(address, 16).map_err(|_| none())?;
     let device = BluetoothLEDevice::FromBluetoothAddressAsync(addr)?.join()?;
-    let service = device.GetGattServicesForUuidAsync(GattServiceUuids::Battery()?)?.join()?.Services()?.into_iter().next().ok_or_else(none)?;
-    let level = (|| {
-        let c = service.GetCharacteristicsForUuidAsync(GattCharacteristicUuids::BatteryLevel()?)?.join()?.Characteristics()?.into_iter().next().ok_or_else(none)?;
-        DataReader::FromBuffer(&c.ReadValueWithCacheModeAsync(BluetoothCacheMode::Uncached)?.join()?.Value()?)?.ReadByte()
+    let result = (|| {
+        let service = device.GetGattServicesForUuidAsync(GattServiceUuids::Battery()?)?.join()?.Services()?.into_iter().next().ok_or_else(none)?;
+        let level = (|| {
+            let c = service.GetCharacteristicsForUuidAsync(GattCharacteristicUuids::BatteryLevel()?)?.join()?.Characteristics()?.into_iter().next().ok_or_else(none)?;
+            DataReader::FromBuffer(&c.ReadValueWithCacheModeAsync(BluetoothCacheMode::Uncached)?.join()?.Value()?)?.ReadByte()
+        })();
+        let _ = service.Close();
+        level
     })();
-    // Closed at once: a held service keeps the device's radio link up.
-    let _ = service.Close();
+    // Always closed even on error/missing Battery Service: a held handle keeps the BLE radio link up.
     let _ = device.Close();
-    level.map(|b| b.min(100))
+    result.map(|b| b.min(100))
 }
 
 /// The connected devices, with every charge that can be had. A device that answers nothing never holds the caller: the
@@ -219,7 +224,7 @@ pub fn nearby() -> Result<Vec<BtDevice>, String> {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let watcher = DeviceInformation::CreateWatcherWithKindAqsFilterAndAdditionalProperties(&HSTRING::from(NEARBY_AQS), &keys(&[COD_MAJOR, LE_CATEGORY]), DeviceInformationKind::AssociationEndpoint)?;
         let sink = seen.clone();
-        watcher.Added(&TypedEventHandler::<DeviceWatcher, DeviceInformation>::new(move |_, info| {
+        let added_token = watcher.Added(&TypedEventHandler::<DeviceWatcher, DeviceInformation>::new(move |_, info| {
             let Some(info) = info.as_ref() else { return Ok(()) };
             let name = info.Name()?.to_string();
             if !name.is_empty() {
@@ -230,13 +235,15 @@ pub fn nearby() -> Result<Vec<BtDevice>, String> {
             Ok(())
         }))?;
         let (done, wait) = mpsc::channel();
-        watcher.EnumerationCompleted(&TypedEventHandler::<DeviceWatcher, IInspectable>::new(move |_, _| {
+        let enum_token = watcher.EnumerationCompleted(&TypedEventHandler::<DeviceWatcher, IInspectable>::new(move |_, _| {
             let _ = done.send(());
             Ok(())
         }))?;
         watcher.Start()?;
         let _ = wait.recv_timeout(NEARBY_SCAN);
         let _ = watcher.Stop();
+        let _ = watcher.RemoveAdded(added_token);
+        let _ = watcher.RemoveEnumerationCompleted(enum_token);
         let out = std::mem::take(&mut *seen.lock().unwrap_or_else(|e| e.into_inner()));
         Ok(tidy(out))
     })
@@ -256,7 +263,32 @@ pub fn pair(id: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{address, kind_of};
+    use super::{BtDevice, address, kind_of, tidy};
+
+    #[test]
+    fn tidy_deduplicates_classic_and_le_entries_across_connected_state() {
+        let dev = |id: &str, name: &str, kind: &'static str, connected: bool| BtDevice {
+            id: id.into(),
+            name: name.into(),
+            kind,
+            connected,
+            paired: true,
+            battery: None,
+        };
+        let list = tidy(vec![
+            dev("1", "WH-1000XM4", "audio", true),
+            dev("2", "MX Master 3", "mouse", true),
+            dev("3", "wh-1000xm4", "other", false),
+            dev("4", "Galaxy Buds", "other", false),
+            dev("5", "Galaxy Buds", "audio", false),
+        ]);
+        let summary: Vec<(&str, &str, bool)> = list.iter().map(|d| (d.name.as_str(), d.kind, d.connected)).collect();
+        assert_eq!(summary, vec![
+            ("MX Master 3", "mouse", true),
+            ("WH-1000XM4", "audio", true),
+            ("Galaxy Buds", "audio", false),
+        ]);
+    }
 
     #[test]
     fn the_address_is_read_from_any_node_id() {

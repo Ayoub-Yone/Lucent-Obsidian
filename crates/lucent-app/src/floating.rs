@@ -61,6 +61,7 @@ pub struct Floater {
     frame: usize,
     pub due: Option<Instant>,
     h: f32,
+    right_pressed: bool,
 }
 
 impl Floater {
@@ -73,8 +74,8 @@ impl Floater {
         let mut panel = Panel::new(event_loop, gpus, saved.pos, card(&media, h), RADIUS, lang, "LucentFloatingPicture", false)?;
         panel.set_media(media.w, media.h, &media.frames[0].0);
         panel.show();
-        let due = (media.frames.len() > 1).then(|| Instant::now() + media.frames[0].1);
-        Ok(Floater { panel, name: saved.name.clone(), media, frame: 0, due, h })
+        let due = (media.frames.len() > 1).then(|| Instant::now() + media.frames[0].1.max(std::time::Duration::from_millis(20)));
+        Ok(Floater { panel, name: saved.name.clone(), media, frame: 0, due, h, right_pressed: false })
     }
 
     pub fn saved(&self) -> Saved {
@@ -94,7 +95,13 @@ impl Floater {
                 crate::overlay::drag_keeping_clip(&self.panel.window);
                 Out::None
             }
-            WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Right, .. } => Out::Close,
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } => {
+                self.right_pressed = true;
+                Out::None
+            }
+            WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Right, .. } => {
+                if std::mem::take(&mut self.right_pressed) { Out::Close } else { Out::None }
+            }
             WindowEvent::MouseWheel { delta, .. } => {
                 let lines = match delta {
                     MouseScrollDelta::LineDelta(_, y) => *y,
@@ -115,7 +122,8 @@ impl Floater {
         self.frame = (self.frame + 1) % self.media.frames.len();
         let (px, delay) = &self.media.frames[self.frame];
         self.panel.set_media(self.media.w, self.media.h, px);
-        self.due = Some((due + *delay).max(now));
+        let step = (*delay).max(std::time::Duration::from_millis(20));
+        self.due = Some((due + step).max(now + std::time::Duration::from_millis(10)));
         self.panel.redraw();
     }
 

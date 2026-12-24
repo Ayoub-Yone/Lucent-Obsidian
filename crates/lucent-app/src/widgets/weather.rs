@@ -65,6 +65,7 @@ fn weather_glyph(ui: &mut Ui, code: Option<i64>, is_day: bool, cx: f32, cy: f32,
             let base = cy + size * 0.3;
             let unit = (size / 10.0).max(1.0);
             match c {
+                3 => {}
                 45 | 48 => {
                     for k in 0..2 {
                         ui.quad(Quad::new(cx - size * 0.32, base + k as f32 * unit * 1.8, size * 0.64, unit, ink).radius(unit / 2.0));
