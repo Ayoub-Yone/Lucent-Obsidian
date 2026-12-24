@@ -639,16 +639,41 @@ fn same_picture((mean, worst): (f32, f32), repainted: bool) -> bool {
     if repainted { mean <= 10.0 && worst <= 20.0 } else { mean <= 40.0 && worst <= 85.0 }
 }
 
-/// The icon an app gave the tray, or its executable when that holds the same picture in a larger size.
+/// Edge (px) under which a tray picture is too coarse to be drawn at the size of an icon on a scaled screen.
+const COARSE_PX: u32 = 32;
+
+/// A small picture without any colour: the plain glyph many apps give the tray (Discord, Claude, Wave Link). A badge or
+/// a state light has a colour.
+fn plain_glyph(small: &image::RgbaImage) -> bool {
+    let grey = |p: &image::Rgba<u8>| {
+        let (lo, hi) = (p[0].min(p[1]).min(p[2]), p[0].max(p[1]).max(p[2]));
+        (hi - lo) as u32 * p[3] as u32 <= 40 * 255
+    };
+    small.width().max(small.height()) < COARSE_PX && small.pixels().any(|p| p[3] > 128) && small.pixels().all(grey)
+}
+
+/// Has this app shown one plain glyph only (`glyph`: its hash)? One that shows several tells something with them (a
+/// meter's digits, a second icon): they stay as they are.
+fn only_glyph(shown: &mut LruCache<(u64, bool)>, exe: &str, glyph: u64) -> bool {
+    let only = shown.get(exe).is_none_or(|(first, only)| only && first == glyph);
+    let first = shown.get(exe).map_or(glyph, |(first, _)| first);
+    shown.insert(exe.to_string(), (first, only));
+    only
+}
+
+/// The icon an app gave the tray, or its executable when that holds the same picture in a larger size, or when the app
+/// gave a plain glyph too small to be sharp.
 pub(crate) fn sharpest(icon: String, exe: &str, repainted: bool) -> String {
     use std::hash::{Hash, Hasher};
-    static FAR: Lazy<Mutex<LruCache<(f32, f32)>>> = Lazy::new(|| Mutex::new(LruCache::new(apps_enum::ICON_CACHE_CAPACITY)));
+    static FAR: Lazy<Mutex<LruCache<((f32, f32), bool)>>> = Lazy::new(|| Mutex::new(LruCache::new(apps_enum::ICON_CACHE_CAPACITY)));
+    static GLYPHS: Lazy<Mutex<LruCache<(u64, bool)>>> = Lazy::new(|| Mutex::new(LruCache::new(apps_enum::ICON_CACHE_CAPACITY)));
     let Some(data) = icon.strip_prefix("data:image/png;base64,") else { return icon };
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     (data, exe).hash(&mut hash);
-    let key = format!("{:x}", hash.finish());
+    let hash = hash.finish();
+    let key = format!("{hash:x}");
     let known = FAR.lock().get(&key);
-    let far = known.unwrap_or_else(|| {
+    let (far, plain) = known.unwrap_or_else(|| {
         let decode = |png: Vec<u8>| image::load_from_memory(&png).ok().map(|i| i.to_rgba8());
         let small = STANDARD.decode(data).ok().and_then(decode);
         let large = apps_enum::icon_png(exe).and_then(decode);
@@ -656,10 +681,13 @@ pub(crate) fn sharpest(icon: String, exe: &str, repainted: bool) -> String {
             (Some(s), Some(l)) if s.width() < l.width() => difference(s, l),
             _ => (f32::MAX, f32::MAX),
         };
-        FAR.lock().insert(key, far);
-        far
+        let sharper = small.as_ref().zip(large.as_ref()).is_some_and(|(s, l)| s.width() < l.width());
+        let plain = sharper && has_own_icon(exe) && small.as_ref().is_some_and(plain_glyph);
+        FAR.lock().insert(key, (far, plain));
+        (far, plain)
     });
-    if same_picture(far, repainted) { exe.to_string() } else { icon }
+    let glyph = plain && only_glyph(&mut GLYPHS.lock(), exe, hash);
+    if glyph || same_picture(far, repainted) { exe.to_string() } else { icon }
 }
 
 pub fn list() -> Vec<TrayIcon> {
@@ -1456,6 +1484,27 @@ mod tests {
         let running = set(&[r"c:\a\steam.exe", r"c:\d\app-2\discord.exe", r"c:\windows\explorer.exe"]);
         let live = vec![r"c:\a\steam.exe".into(), r"c:\d\app-2\discord.exe".into(), r"c:\windows\explorer.exe".into(), r"c:\gone\quit.exe".into()];
         assert_eq!(unlisted(&listed, live, &running), vec![r"c:\d\app-2\discord.exe".to_string()]);
+    }
+
+    #[test]
+    fn a_plain_glyph_gives_way_to_the_app_icon_but_a_state_never_does() {
+        let glyph = |edge: u32| image::RgbaImage::from_fn(edge, edge, |x, y| {
+            if (4..edge - 4).contains(&x) && (4..edge - 4).contains(&y) { image::Rgba([250, 250, 252, 255]) } else { image::Rgba([0; 4]) }
+        });
+        assert!(plain_glyph(&glyph(20)) && plain_glyph(&glyph(16)));
+        assert!(!plain_glyph(&glyph(32)), "sharp enough as it is");
+        assert!(!plain_glyph(&image::RgbaImage::new(20, 20)), "nothing drawn");
+        let mut unread = glyph(20);
+        for (x, y) in (14..19).flat_map(|x| (14..19).map(move |y| (x, y))) {
+            unread.put_pixel(x, y, image::Rgba([230, 30, 30, 255]));
+        }
+        assert!(!plain_glyph(&unread), "an unread badge stays");
+        // One glyph at rest, however often it comes back; a second one makes them all a state.
+        let mut shown = LruCache::new(8);
+        assert!(only_glyph(&mut shown, "chat.exe", 1) && only_glyph(&mut shown, "chat.exe", 1));
+        assert!(only_glyph(&mut shown, "meter.exe", 1));
+        assert!(!only_glyph(&mut shown, "meter.exe", 2) && !only_glyph(&mut shown, "meter.exe", 1));
+        assert!(only_glyph(&mut shown, "chat.exe", 1), "other apps are not concerned");
     }
 
     #[test]
