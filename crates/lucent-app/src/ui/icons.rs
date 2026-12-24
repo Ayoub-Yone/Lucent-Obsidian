@@ -135,9 +135,12 @@ pub fn png_max_edge(key: &str) -> Option<u32> {
 }
 
 /// Center the square icon layer within its slot using physical pixels. The layer already
-/// contains any padding needed to preserve the bitmap's aspect ratio.
+/// contains any padding needed to preserve the bitmap's aspect ratio. A bitmap close to the slot's size keeps its own
+/// pixels; a smaller one (16 or 20 px on a taller bar or a scaled screen) fills the slot like its neighbours.
 pub fn native_icon_rect(r: [f32; 4], native_edge: u32, scale: f32) -> [f32; 4] {
-    let side = (r[2].min(r[3]) * scale).floor().min(native_edge.min(ICON_SIZE) as f32);
+    let slot = (r[2].min(r[3]) * scale).floor().min(ICON_SIZE as f32);
+    let native = native_edge as f32;
+    let side = if native >= slot * 0.85 { slot.min(native) } else { slot };
     let x = ((r[0] + r[2] / 2.0) * scale - side / 2.0).round();
     let y = ((r[1] + r[3] / 2.0) * scale - side / 2.0).round();
     [x / scale, y / scale, side / scale, side / scale]
@@ -380,12 +383,24 @@ mod tests {
         let native = png_max_edge(&url).unwrap();
         assert_eq!(native, 16);
         assert_eq!(png_max_edge("data:image/png;base64,a"), None);
-        assert_eq!(native_icon_rect([0.0, 0.0, 22.0, 22.0], native, 1.0), [3.0, 3.0, 16.0, 16.0]);
-        let hi_dpi = native_icon_rect([0.0, 0.0, 22.0, 22.0], native, 1.5);
-        assert_eq!(hi_dpi.map(|v| v * 1.5), [9.0, 9.0, 16.0, 16.0]);
+        // Close to its slot: left at its own pixels.
+        assert_eq!(native_icon_rect([0.0, 0.0, 18.0, 18.0], native, 1.0), [1.0, 1.0, 16.0, 16.0]);
         assert_eq!(native_icon_rect([0.0, 0.0, 22.0, 22.0], 32, 1.0), [0.0, 0.0, 22.0, 22.0]);
         assert_eq!(native_icon_rect([0.0, 0.0, 40.0, 40.0], 256, 2.0), [0.0, 0.0, 40.0, 40.0]);
         assert_eq!(native_icon_rect([0.0, 0.0, 80.0, 80.0], 256, 2.0), [8.0, 8.0, 64.0, 64.0]);
+    }
+
+    #[test]
+    fn small_tray_pictures_are_as_large_as_their_neighbours() {
+        // 16 and 20 px pictures beside 32 px and 128 px ones, on taller bars and scaled screens.
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            for slot in [22.0f32, 28.0, 36.0] {
+                let side = |edge| native_icon_rect([0.0, 0.0, slot, slot], edge, scale)[2];
+                for edge in [16, 20, 24, 32, 128] {
+                    assert!(side(edge) >= 0.85 * side(128) - 1.0 / scale, "{edge} px in {slot} at {scale}: {}", side(edge));
+                }
+            }
+        }
     }
 
     #[test]
