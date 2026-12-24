@@ -155,12 +155,13 @@ impl Fold {
             return None;
         }
         let c = self.cells.iter().find(|c| p.0 >= c.claim[0] && p.0 < c.claim[1])?;
-        if c.hidden {
-            return Some((f32::NAN, f32::NAN));
-        }
-        // Wider than its slot: a capsule-wide shape (the bar's own body, a group's clear capsule).
+        // Wider than its slot: a capsule-wide shape (the bar's own body, a group's clear capsule) stretches across
+        // the column even when its midpoint falls over a hidden separator slot.
         if w > c.v[2] * 1.5 + 8.0 {
             return None;
+        }
+        if c.hidden {
+            return Some((f32::NAN, f32::NAN));
         }
         Some((c.s[0] - c.v[0], c.s[1] - c.v[1]))
     }
@@ -305,6 +306,9 @@ mod tests {
         let body = f.rect([550.0, 8.0, 260.0, 48.0]).unwrap();
         assert_eq!((body[0], body[2]), (8.0, 112.0));
         assert!(body[1] < f.col[1] + 30.0 && body[1] + body[3] > f.col[1] + f.col[3] - 30.0);
+        // Even when a wide shape's midpoint lands directly on the hidden separator (x = 691), it still stretches.
+        let centered_on_sep = f.rect([561.0, 8.0, 260.0, 48.0]).unwrap();
+        assert_eq!((centered_on_sep[0], centered_on_sep[2]), (8.0, 112.0));
     }
 
     #[test]

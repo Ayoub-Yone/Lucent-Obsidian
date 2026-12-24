@@ -1490,8 +1490,11 @@ pub fn toggle_window(hwnd_raw: i64) -> Result<(), String> {
 /// Minimize any window. `ShowWindow` is access-denied on an elevated window (Task Manager), but its
 /// own system command still goes through (WM_SYSCOMMAND passes the UIPI filter).
 pub fn minimize_window(hwnd: HWND) {
-    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SC_MINIMIZE, SW_MINIMIZE, WM_SYSCOMMAND};
+    use windows::Win32::UI::WindowsAndMessaging::{IsHungAppWindow, PostMessageW, SC_MINIMIZE, SW_MINIMIZE, WM_SYSCOMMAND};
     unsafe {
+        if IsHungAppWindow(hwnd).as_bool() {
+            return;
+        }
         let _ = ShowWindow(hwnd, SW_MINIMIZE);
         if !IsIconic(hwnd).as_bool() {
             let _ = PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0));
@@ -1502,7 +1505,11 @@ pub fn minimize_window(hwnd: HWND) {
 /// Restore any window. On an elevated window `ShowWindow` is access-denied; `SwitchToThisWindow`
 /// (the Alt+Tab path) is allowed and restores it.
 pub fn restore_window(hwnd: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::IsHungAppWindow;
     unsafe {
+        if IsHungAppWindow(hwnd).as_bool() {
+            return;
+        }
         let _ = ShowWindow(hwnd, SW_RESTORE);
         if IsIconic(hwnd).as_bool() {
             SwitchToThisWindow(hwnd, true);
@@ -1533,10 +1540,14 @@ pub fn close_window(hwnd: i64) -> Result<(), String> {
 pub fn focus(hwnd: HWND) {
     use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HWND_NOTOPMOST, IsHungAppWindow, HWND_TOPMOST, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, WS_EX_TOPMOST,
+        BringWindowToTop, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HWND_NOTOPMOST,
+        HWND_TOPMOST, IsHungAppWindow, IsWindow, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+        WS_EX_TOPMOST,
     };
     unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() || IsHungAppWindow(hwnd).as_bool() {
+            return;
+        }
         if SetForegroundWindow(hwnd).as_bool() && GetForegroundWindow() == hwnd {
             return;
         }
@@ -1554,7 +1565,7 @@ pub fn focus(hwnd: HWND) {
         }
         // Never steals an app's own « always on top »: only a window that was not topmost goes through it.
         if GetForegroundWindow() != hwnd && GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 == 0 {
-            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
             let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
         }
@@ -2027,14 +2038,99 @@ pub fn toggle_desktop() -> Result<(), String> {
         .map_err(|_| "desktop thread panicked".to_string())?
 }
 
-/// Folder of an absolute `.exe` path (None for bare names such as `explorer.exe`, URLs, shortcuts).
+/// Executables that expect the user's home folder (`%USERPROFILE%`) instead of their own install folder
+/// (`System32`, `WindowsApps`, etc.).
+pub fn is_terminal_exe(target: &str) -> bool {
+    let Some(name) = Path::new(target).file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "powershell.exe"
+            | "powershell_ise.exe"
+            | "pwsh.exe"
+            | "cmd.exe"
+            | "wt.exe"
+            | "windowsterminal.exe"
+            | "wsl.exe"
+            | "bash.exe"
+            | "git-bash.exe"
+            | "mintty.exe"
+            | "alacritty.exe"
+            | "wezterm.exe"
+            | "wezterm-gui.exe"
+            | "tabby.exe"
+            | "hyper.exe"
+            | "rio.exe"
+            | "warp.exe"
+            | "conemu.exe"
+            | "conemu64.exe"
+            | "cmder.exe"
+            | "nu.exe"
+            | "fish.exe"
+            | "conhost.exe"
+            | "openconsole.exe"
+    )
+}
+
+/// User home directory (`%USERPROFILE%`, falling back to `%HOMEDRIVE%%HOMEPATH%`).
+pub fn default_user_dir() -> Option<String> {
+    if let Some(p) = std::env::var_os("USERPROFILE").map(PathBuf::from).filter(|p| p.is_dir()) {
+        return Some(p.to_string_lossy().into_owned());
+    }
+    let drive = std::env::var_os("HOMEDRIVE")?;
+    let home = std::env::var_os("HOMEPATH")?;
+    let mut joined = std::ffi::OsString::from(drive);
+    joined.push(home);
+    let p = PathBuf::from(joined);
+    p.is_dir().then(|| p.to_string_lossy().into_owned())
+}
+
+/// True only when a `.lnk` file can be read and explicitly leaves its WorkingDirectory empty.
+fn shortcut_working_dir_empty(path: &Path) -> bool {
+    unsafe {
+        let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let empty = (|| {
+            let link = CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+            let persist = windows::core::Interface::cast::<IPersistFile>(&link).ok()?;
+            let wpath = wide(&path.to_string_lossy());
+            persist.Load(PCWSTR(wpath.as_ptr()), STGM_READ).ok()?;
+            let mut buf = vec![0u16; 1024];
+            link.GetWorkingDirectory(&mut buf).ok()?;
+            Some(from_wide(&buf).trim().is_empty())
+        })()
+        .unwrap_or(false);
+        if init {
+            CoUninitialize();
+        }
+        empty
+    }
+}
+
+/// Folder of an absolute `.exe` path (user home for terminals; None for bare names such as `explorer.exe`, URLs, shortcuts).
 pub fn working_dir(target: &str) -> Option<String> {
+    if is_terminal_exe(target) {
+        return default_user_dir();
+    }
     let path = Path::new(target);
     let exe = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"));
     if !exe || !path.is_absolute() {
         return None;
     }
     path.parent().filter(|p| !p.as_os_str().is_empty()).map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Fallback working directory when `working_dir` returns None: keeps explicit `.lnk` working directories intact,
+/// while preventing empty-workdir shortcuts (e.g. `Windows PowerShell.lnk`) and bare commands from inheriting Lucent's folder.
+fn fallback_working_dir(target: &str) -> Option<String> {
+    let path = Path::new(target);
+    if target.contains("://") || (target.contains(':') && !path.is_absolute()) {
+        return None;
+    }
+    if is_shortcut(target) && !shortcut_working_dir_empty(path) {
+        return None;
+    }
+    default_user_dir()
 }
 
 // For .lnk files, forcing "open" enumerates shell verbs and can leave dozens
@@ -2048,9 +2144,8 @@ fn shell_exec(verb: &str, target: &str, args: Option<&str>, show: SHOW_WINDOW_CM
     let wverb = explicit_verb(verb, target).map(wide);
     let wtarget = wide(target);
     let wargs = args.map(wide);
-    // Start in the program's own folder, like Explorer does: apps such as G-Helper only open their window when
-    // started from there (otherwise they assume an autostart and stay in the tray). `.lnk` keep their own folder.
-    let wdir = working_dir(target).map(|d| wide(&d));
+    // Start non-terminal exes in their own folder (e.g. G-Helper), terminals and empty-workdir shortcuts in %USERPROFILE%.
+    let wdir = working_dir(target).or_else(|| fallback_working_dir(target)).map(|d| wide(&d));
     // FLAG_NO_UI: a missing target returns an error instead of a modal "Windows cannot find…" box that
     // stays hidden behind the (hidden) taskbar and pins this thread. The UAC prompt still shows.
     let mut info = SHELLEXECUTEINFOW {
@@ -2089,6 +2184,28 @@ mod tests {
         assert_eq!(explicit_verb("open", "app.lnk.exe"), Some("open"));
         assert_eq!(explicit_verb("open", "example.url"), Some("open"));
         assert_eq!(explicit_verb("open", "https://example.org/app.lnk"), Some("open"));
+    }
+
+    #[test]
+    fn terminals_start_in_user_home_directory() {
+        let home = default_user_dir().expect("USERPROFILE exists on Windows");
+        for target in [
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            r"C:\Program Files\PowerShell\7\pwsh.exe",
+            r"C:\Windows\System32\cmd.exe",
+            r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\wt.exe",
+            "powershell.exe",
+            "cmd.exe",
+        ] {
+            assert!(is_terminal_exe(target), "{target} should be recognized as terminal");
+            assert_eq!(working_dir(target).as_deref(), Some(home.as_str()), "{target}");
+        }
+        assert!(!is_terminal_exe(r"C:\Tools\GHelper\GHelper.exe"));
+        assert_eq!(working_dir(r"C:\Tools\GHelper\GHelper.exe").as_deref(), Some(r"C:\Tools\GHelper"));
+        assert_eq!(fallback_working_dir("https://example.com"), None);
+        assert_eq!(fallback_working_dir("ms-settings:network-wifi"), None);
+        assert_eq!(fallback_working_dir("outlookcal:"), None);
+        assert_eq!(fallback_working_dir("shell:AppsFolder\\Test!App"), None);
     }
 
     #[test]

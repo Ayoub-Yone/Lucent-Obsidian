@@ -264,11 +264,12 @@ fn monitor(ui: &mut Ui, r: [f32; 4], clear: &mut ClearRam) -> f32 {
     ui.spark([x0 + 10.0, top, chart, 34.0], &cx.data.series("cpuPercent"), Some(100.0), accent);
     if !cores.is_empty() {
         let n = cores.len() as f32;
-        let bw = ((chart - 2.0 * (n - 1.0)) / n).max(2.0);
+        let cgap = if n > 1.0 && chart < 3.5 * n { 1.0 } else { 2.0 };
+        let bw = ((chart - cgap * (n - 1.0)) / n).max(1.0);
         for (i, c) in cores.iter().enumerate() {
-            let h = (c.max(8.0) / 100.0) * 22.0;
+            let h = (c.clamp(8.0, 100.0) / 100.0) * 22.0;
             let color = if *c >= 90.0 { RED } else if *c >= 70.0 { AMBER } else { accent };
-            ui.quad(lucent_render::Quad::new(x0 + 10.0 + i as f32 * (bw + 2.0), top + 34.0 + 6.0 + 22.0 - h, bw, h, color).radius(2.0_f32.min(bw / 2.0)));
+            ui.quad(lucent_render::Quad::new(x0 + 10.0 + i as f32 * (bw + cgap), top + 34.0 + 6.0 + 22.0 - h, bw, h, color).radius(2.0_f32.min(bw / 2.0)));
         }
     }
     let x1 = cell(1);
@@ -671,7 +672,7 @@ struct Toggles {
     panel: Radio,
     /// A clicked position, held until a sample agrees or 15 s passed (the radios are re-read every 5th sample).
     held: [Option<(bool, Instant)>; 3],
-    dnd: Option<bool>,
+    dnd: Option<(bool, Instant)>,
     /// Mic, battery saver, dark mode: the clicked position until the system agrees (3 s at most).
     pending: [Option<(bool, Instant)>; 3],
     /// Dark mode, re-read at most once a second (a registry value).
@@ -763,7 +764,14 @@ impl DockWidget for Toggles {
         let pad = 4.0;
         let show_label = span == Span::Three;
         let net = last.map_or("wifi", |s| text(s, "networkType"));
-        let dnd = self.dnd.unwrap_or(cx.settings.do_not_disturb);
+        let dnd = match self.dnd {
+            Some((on, at)) if cx.settings.do_not_disturb == on || at.elapsed().as_secs() >= 3 => {
+                self.dnd = None;
+                cx.settings.do_not_disturb
+            }
+            Some((on, _)) => on,
+            None => cx.settings.do_not_disturb,
+        };
         let chosen = chosen_toggles(cx.settings, cx.instance);
         let pills: Vec<(char, &str, Option<bool>, &str)> = chosen
             .iter()
@@ -809,7 +817,7 @@ impl DockWidget for Toggles {
                     }
                     "hotspot" => self.flip(ui, 2),
                     "focus" => {
-                        self.dnd = Some(!dnd);
+                        self.dnd = Some((!dnd, Instant::now()));
                         ui.act(Act::Dnd(!dnd));
                     }
                     "mic" => {
@@ -1018,9 +1026,13 @@ pub(super) fn radio_list(ui: &mut Ui, r: [f32; 4], start: f32, i: usize, on: Opt
         } else if let Some(items) = v.as_array() {
             let rows = items.len().min(8);
             let list_h = rows as f32 * 36.0;
-            ui.scroll(1, [r[0], y, r[2], list_h.min(36.0 * 6.0)], items.len() as f32 * 36.0, |ui, off| {
+            let view_h = list_h.min(36.0 * 6.0);
+            ui.scroll(1, [r[0], y, r[2], view_h], items.len() as f32 * 36.0, |ui, off| {
                 for (k, it) in items.iter().enumerate() {
                     let ry = y + k as f32 * 36.0 - off;
+                    if ry + 34.0 < y || ry > y + view_h {
+                        continue;
+                    }
                     let row = [r[0], ry, r[2], 34.0];
                     let name = if i == 0 { text(it, "ssid") } else { text(it, "name") };
                     let connected = flag(it, "connected");

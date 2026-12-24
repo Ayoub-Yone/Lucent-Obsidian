@@ -325,6 +325,7 @@ pub struct Ui<'a> {
     a11y_name: std::cell::RefCell<String>,
     a11y_kind: std::cell::Cell<Kind>,
     p: &'a mut Painter,
+    clip: Option<[f32; 4]>,
     pub m: &'a mut dyn Measure,
     pub input: &'a mut Input,
     pub acts: &'a mut Vec<Act>,
@@ -355,7 +356,7 @@ pub struct Ui<'a> {
 
 impl<'a> Ui<'a> {
     pub fn new(p: &'a mut Painter, m: &'a mut dyn Measure, input: &'a mut Input, acts: &'a mut Vec<Act>, cx: &'a Cx<'a>, alpha: f32) -> Ui<'a> {
-        Ui { kb_n: Default::default(), kb_last: std::cell::Cell::new([f32::NAN; 4]), kb_rect: Default::default(), a11y: Default::default(), a11y_name: Default::default(), a11y_kind: std::cell::Cell::new(Kind::Button), p, m, input, acts, dock_lyric: None, cx, alpha, enabled: true, id_base: 0, open: false, toggle_flyout: false, close_flyout: false, backdrop_cover: false, moving: false, wake: None, icons: Vec::new(), pictures: Vec::new() }
+        Ui { kb_n: Default::default(), kb_last: std::cell::Cell::new([f32::NAN; 4]), kb_rect: Default::default(), a11y: Default::default(), a11y_name: Default::default(), a11y_kind: std::cell::Cell::new(Kind::Button), p, clip: None, m, input, acts, dock_lyric: None, cx, alpha, enabled: true, id_base: 0, open: false, toggle_flyout: false, close_flyout: false, backdrop_cover: false, moving: false, wake: None, icons: Vec::new(), pictures: Vec::new() }
     }
 
     pub fn id(&self, n: u64) -> u64 {
@@ -385,8 +386,16 @@ impl<'a> Ui<'a> {
 
     // ------------------------------------------------------------------ input
 
+    fn clip_ok(&self, p: (f32, f32)) -> bool {
+        self.clip.is_none_or(|c| inside(c, p))
+    }
+
+    fn press_in(&self, r: [f32; 4], b: Button) -> bool {
+        self.enabled && self.input.press.is_some_and(|(x, y, pb)| pb == b && self.clip_ok((x, y)) && inside(r, (x, y)))
+    }
+
     pub fn hovered(&self, r: [f32; 4]) -> bool {
-        self.enabled && inside(r, self.input.cursor)
+        self.enabled && self.clip_ok(self.input.cursor) && inside(r, self.input.cursor)
     }
 
     /// Counts `r` as the next keyboard stop of the frame (a repeat of the same rect is the same stop): true when
@@ -440,8 +449,8 @@ impl<'a> Ui<'a> {
     pub fn clicked_with(&self, r: [f32; 4], b: Button) -> bool {
         let hit = b == Button::Left && self.kb_stop(r) && self.input.kb_activate
             || self.enabled
-                && self.input.release.is_some_and(|(x, y, rb)| rb == b && inside(r, (x, y)))
-                && self.input.press_at.is_some_and(|(x, y, pb)| pb == b && inside(r, (x, y)));
+                && self.input.release.is_some_and(|(x, y, rb)| rb == b && self.clip_ok((x, y)) && inside(r, (x, y)))
+                && self.input.press_at.is_some_and(|(x, y, pb)| pb == b && self.clip_ok((x, y)) && inside(r, (x, y)));
         if hit {
             sfx::play(Sfx::Tap);
         }
@@ -454,7 +463,11 @@ impl<'a> Ui<'a> {
 
     /// Held down on `r` right now.
     pub fn held(&self, r: [f32; 4]) -> bool {
-        self.enabled && self.input.down && self.input.press_at.is_some_and(|(x, y, b)| b == Button::Left && inside(r, (x, y))) && inside(r, self.input.cursor)
+        self.enabled
+            && self.input.down
+            && self.input.press_at.is_some_and(|(x, y, b)| b == Button::Left && self.clip_ok((x, y)) && inside(r, (x, y)))
+            && self.clip_ok(self.input.cursor)
+            && inside(r, self.input.cursor)
     }
 
     /// Wheel lines over `r` (taken: one control gets them).
@@ -723,7 +736,17 @@ impl<'a> Ui<'a> {
 
     pub fn clipped<T>(&mut self, r: [f32; 4], f: impl FnOnce(&mut Ui) -> T) -> T {
         let old = self.p.push_clip(r);
+        let prev = self.clip;
+        self.clip = Some(match prev {
+            Some(o) => {
+                let (l, t) = (r[0].max(o[0]), r[1].max(o[1]));
+                let (rr, b) = ((r[0] + r[2]).min(o[0] + o[2]), (r[1] + r[3]).min(o[1] + o[3]));
+                [l, t, (rr - l).max(0.0), (b - t).max(0.0)]
+            }
+            None => r,
+        });
         let out = f(self);
+        self.clip = prev;
         self.p.pop_clip(old);
         out
     }
@@ -850,7 +873,7 @@ impl<'a> Ui<'a> {
         // Without an id it is keyed by place: a scrolled switch gets a new key and simply starts at rest.
         let key = self.id_base ^ id.unwrap_or_else(|| ((r[0].round() as i64 as u64) << 32) ^ (r[1].round() as i64 as u64)) ^ 0x5717_c400;
         let hit = [r[0] - 4.0, r[1] - r[3] * 0.25, r[2] + 8.0, r[3] * 1.5];
-        if self.enabled && self.input.press.is_some_and(|(x, y, b)| b == Button::Left && inside(hit, (x, y))) {
+        if self.press_in(hit, Button::Left) {
             self.input.active = Some(key);
         }
         let mut held = None;
@@ -933,7 +956,7 @@ impl<'a> Ui<'a> {
     pub fn slider(&mut self, n: u64, r: [f32; 4], value: f32, color: Rgba, flip: bool, step: f32) -> Option<f32> {
         let id = self.id(n);
         let hit = [r[0] - 6.0, r[1] - 8.0, r[2] + 12.0, r[3] + 16.0];
-        if self.enabled && self.input.press.is_some_and(|(x, y, b)| b == Button::Left && inside(hit, (x, y))) {
+        if self.press_in(hit, Button::Left) {
             self.input.active = Some(id);
         }
         let mut out = None;
@@ -1053,7 +1076,7 @@ impl<'a> Ui<'a> {
     pub fn scroll<T>(&mut self, n: u64, r: [f32; 4], content_h: f32, f: impl FnOnce(&mut Ui, f32) -> T) -> T {
         let id = self.id(n);
         let max = (content_h - r[3]).max(0.0);
-        let wheel = self.wheel(r);
+        let wheel = if max > 0.0 { self.wheel(r) } else { 0.0 };
         // The wheel moves a target; the list glides to it, redrawn every frame (smooth, at the cost of more frames).
         let fresh = !self.input.scroll.contains_key(&id);
         let target = self.input.scroll.entry(id).or_insert(0.0);
@@ -1173,9 +1196,9 @@ impl<'a> Ui<'a> {
         };
         let x_of = |ui: &mut Ui, l: f32, i: usize| if rtl_text { l + full - off(ui, i) } else { l + off(ui, i) };
         // Pointer: a press in the field places the caret, holding it down drags the selection's end.
-        let press = self.input.press.filter(|&(x, y, b)| self.enabled && b == Button::Left && inside(r, (x, y)));
+        let press = self.input.press.filter(|&(x, y, b)| self.enabled && b == Button::Left && self.clip_ok((x, y)) && inside(r, (x, y)));
         // A drag goes on past the field's ends.
-        let drag = press.is_none() && self.enabled && self.input.down && self.input.press_at.is_some_and(|(x, y, b)| b == Button::Left && inside(r, (x, y)));
+        let drag = press.is_none() && self.enabled && self.input.down && self.input.press_at.is_some_and(|(x, y, b)| b == Button::Left && self.clip_ok((x, y)) && inside(r, (x, y)));
         if let Some(px) = press.map(|p| p.0).or(drag.then_some(self.input.cursor.0)) {
             let l = left(self, caret.at);
             let target = if rtl_text { l + full - px } else { px - l };
@@ -1366,5 +1389,36 @@ pub(crate) mod pointer {
         // Pointer leaves: the ticker state is dropped and the plain label returns on the next frame.
         assert_eq!(paint(&mut input, 30.0, false).0, false);
         assert!(!input.anim.contains_key(&key));
+    }
+
+    #[test]
+    fn clipped_controls_ignore_pointer_outside_the_clip_rect() {
+        let mut input = Input::default();
+        // Control extends below the clip viewport [0, 0, 100, 50].
+        let row = [0.0, 40.0, 100.0, 30.0];
+        input.pointer_down(Button::Left, (20.0, 60.0));
+        input.pointer_up(Button::Left, (20.0, 60.0));
+        let (hov_out, click_out) = with_ui(&mut input, Lang::En, |ui| {
+            ui.clipped([0.0, 0.0, 100.0, 50.0], |ui| (ui.hovered(row), ui.clicked(row)))
+        });
+        assert!(!hov_out && !click_out);
+
+        input.pointer_down(Button::Left, (20.0, 45.0));
+        input.pointer_up(Button::Left, (20.0, 45.0));
+        let (hov_in, click_in) = with_ui(&mut input, Lang::En, |ui| {
+            ui.clipped([0.0, 0.0, 100.0, 50.0], |ui| (ui.hovered(row), ui.clicked(row)))
+        });
+        assert!(hov_in && click_in);
+    }
+
+    #[test]
+    fn non_scrolling_scroll_view_leaves_wheel_for_child_controls() {
+        let mut input = Input::default();
+        input.cursor = (50.0, 20.0);
+        input.wheel = 1.0;
+        let child_wheel = with_ui(&mut input, Lang::En, |ui| {
+            ui.scroll(1, [0.0, 0.0, 100.0, 100.0], 40.0, |ui, _| ui.wheel([0.0, 0.0, 100.0, 40.0]))
+        });
+        assert_eq!(child_wheel, 1.0);
     }
 }

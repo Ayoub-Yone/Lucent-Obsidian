@@ -278,21 +278,21 @@ fn find_history_track_id(
             }
             _ => 0,
         };
-        let artist_ok = wanted_artist.is_empty()
-            || entry.track.artists.iter().any(|a| {
+        let artist_match = !wanted_artist.is_empty()
+            && entry.track.artists.iter().any(|a| {
                 a.name.trim().eq_ignore_ascii_case(&wanted_artist)
                     || a.name.trim().eq_ignore_ascii_case(artist.trim())
             });
-        let album_ok = wanted_album.is_empty()
-            || entry
+        let album_match = !wanted_album.is_empty()
+            && entry
                 .track
                 .album
                 .as_ref()
                 .is_some_and(|a| a.name.trim().eq_ignore_ascii_case(wanted_album));
-        if !artist_ok && !album_ok {
+        if (!wanted_artist.is_empty() || !wanted_album.is_empty()) && !artist_match && !album_match {
             continue;
         }
-        if duration_diff == 0 && artist_ok {
+        if duration_diff == 0 && (wanted_artist.is_empty() || artist_match) {
             return Some(id);
         }
         if best.as_ref().is_none_or(|(best_diff, _)| duration_diff < *best_diff) {
@@ -334,7 +334,7 @@ fn strip_featuring(text: &str) -> String {
         while let Some(found) = lower[from..].find(marker) {
             let start = from + found;
             let end = start + marker.len();
-            let before = lower[..start].trim_end_matches(['-', '(']).trim_end();
+            let before = lower[..start].trim_end().trim_end_matches(['-', '(']).trim_end();
             let preceded = before.len() < start && !before.is_empty();
             let followed = lower[end..]
                 .strip_prefix('.')
@@ -489,5 +489,20 @@ mod tests {
         assert_eq!(clean_artist("Lil Uzi Vert feat. BABYMETAL"), "Lil Uzi Vert");
         assert_eq!(clean_title("Heroes (2017 Remaster)"), "Heroes");
         assert_eq!(clean_title("Song - Radio Edit"), "Song");
+        assert_eq!(clean_title("Song - feat. Guest"), "Song");
+        assert_eq!(clean_title("Song ( feat. Guest )"), "Song");
+    }
+
+    #[test]
+    fn history_match_does_not_ignore_artist_when_album_is_empty() {
+        let root = temp_root("wrong-artist");
+        let history = root.join("data").join("history.json");
+        std::fs::write(
+            &history,
+            r#"[{"track":{"id":"wrong123","name":"Closer","duration_ms":200000,"artists":[{"name":"Other Artist"}],"album":{"name":"Other Album"}}}]"#,
+        )
+        .unwrap();
+        assert_eq!(find_history_track_id(&history, "Nine Inch Nails", "Closer", "", Some(200_000)), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

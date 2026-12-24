@@ -575,7 +575,8 @@ impl DockWidget for Search {
         // field. Drawing it pinned to the end of the text made arrows and Ctrl+A look broken.
         self.caret.sync(&self.query);
         let full = ui.measure(&self.query, font, 400);
-        let left = if ui.rtl() { r[0] + x + w - full } else { r[0] + x };
+        let tx = ui.at(r, x, w);
+        let left = if ui.rtl() { tx + w - full } else { tx };
         let text_at = self.query.clone();
         let off = |ui: &mut Ui, i: usize| -> f32 {
             if i == 0 {
@@ -593,14 +594,14 @@ impl DockWidget for Search {
         };
         let h = (font * 1.3).min(r[3]);
         let (at, sel) = (self.caret.at, self.caret.selection());
-        ui.clipped([r[0] + x, r[1], w, r[3]], |ui| {
+        ui.clipped([tx, r[1], w, r[3]], |ui| {
             if let Some((a, b)) = sel {
                 let (xa, xb) = (x_of(ui, a), x_of(ui, b));
                 ui.quad(lucent_render::Quad::new(xa.min(xb), cy - h / 2.0, (xa - xb).abs(), h, with_alpha(accent, 0.35)).radius(2.0));
             }
             ui.text(&text_at, font, 400, left, cy, text_c);
             if ui.open {
-                let cx0 = super::ui::caret_x(x_of(ui, at), r[0] + x, w);
+                let cx0 = super::ui::caret_x(x_of(ui, at), tx, w);
                 ui.quad(lucent_render::Quad::new(cx0, cy - font * 0.6, 1.5, font * 1.2, accent));
             }
         });

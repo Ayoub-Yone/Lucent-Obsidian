@@ -111,6 +111,8 @@ impl Wizard {
     /// `style.settings` = the app's settings.
     pub fn draw(&mut self, style: &Style, data: &Data) -> Out {
         let mut s = style.settings.clone();
+        let before = serde_json::to_value(&s).ok();
+        let was = (self.st.step, self.st.picked, self.st.recipe);
         let lang = self.st.picked.unwrap_or(Lang::En);
         let mut out = Out { frame: Frame::default(), changed: None, layout: None, close: false };
         for k in std::mem::take(&mut self.panel.input.keys) {
@@ -124,8 +126,6 @@ impl Wizard {
         let picked = theme::theme(&s.theme, &s.accent);
         let card = if picked.icon_theme { picked } else { theme::theme("obsidian", &s.accent) };
         let look = Style { settings: style.settings, theme: &card, size: style.size, lang };
-        let before = serde_json::to_value(&s).ok();
-        let was = (self.st.step, self.st.picked, self.st.recipe);
         let st = &mut self.st;
         let mut frame = self.panel.draw(&look, data, |ui, r| st.paint(ui, r, &mut s, &mut out, lang));
         if serde_json::to_value(&s).ok() != before {

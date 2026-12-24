@@ -201,25 +201,38 @@ CREATE TABLE IF NOT EXISTS secrets (
 /// `lucent.db.damaged-<time>`. Rows only the broken index still knew are lost (they were unreadable anyway).
 // shortcut: a table whose scan itself fails midway is skipped whole; copy row by row if that is ever seen.
 fn rebuild(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
-    let fresh = path.with_extension("db.rebuild");
-    let _ = std::fs::remove_file(&fresh);
-    {
-        let conn = Connection::open(&fresh)?;
-        conn.execute_batch(SCHEMA)?;
-        conn.execute("ATTACH ?1 AS old", params![path.to_string_lossy()])?;
-        // `WHERE` turns off SQLite's bulk-copy shortcut, which would copy the broken index pages along.
-        for table in ["kv", "notes", "todos", "screen_time", "secrets"] {
-            if let Err(err) = conn.execute(&format!("INSERT OR IGNORE INTO main.{table} SELECT * FROM old.{table} NOT INDEXED WHERE true"), []) {
-                eprintln!("[lucent] {table} could not be recovered: {err}");
-            }
-        }
-        conn.execute_batch("DETACH old")?;
-    }
     let with = |p: &std::path::Path, suffix: &str| {
         let mut s = p.as_os_str().to_owned();
         s.push(suffix);
         PathBuf::from(s)
     };
+    let fresh = path.with_extension("db.rebuild");
+    let _ = std::fs::remove_file(&fresh);
+    for suffix in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(with(&fresh, suffix));
+    }
+    {
+        let conn = Connection::open(&fresh)?;
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+        conn.execute_batch(SCHEMA)?;
+        if let Err(err) = conn.execute("ATTACH ?1 AS old", params![path.to_string_lossy()]) {
+            // Completely unreadable header (SQLITE_NOTADB): still quarantine the broken file and start clean.
+            eprintln!("[lucent] damaged database could not be attached ({err}); starting fresh");
+        } else {
+            // `WHERE` turns off SQLite's bulk-copy shortcut, which would copy the broken index pages along.
+            for table in ["kv", "notes", "todos", "screen_time", "secrets"] {
+                if let Err(err) = conn.execute(&format!("INSERT OR IGNORE INTO main.{table} SELECT * FROM old.{table} NOT INDEXED WHERE true"), []) {
+                    eprintln!("[lucent] {table} could not be recovered: {err}");
+                }
+            }
+            let _ = conn.execute_batch("DETACH old");
+        }
+        // Flush rebuilt rows out of the temporary WAL before renaming `fresh` into place.
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+    for suffix in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(with(&fresh, suffix));
+    }
     let damaged = with(path, &format!(".damaged-{}", now_ts()));
     // The old WAL must leave with its db: replayed onto the fresh file it would corrupt it again.
     for suffix in ["-wal", "-shm"] {
@@ -252,13 +265,23 @@ impl Db {
     /// so settings silently never loaded nor saved. It is rebuilt from every row a table scan still reads.
     pub(crate) fn open_file(path: &std::path::Path) -> rusqlite::Result<Db> {
         let mut conn = Connection::open(path)?;
-        let healthy = conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)).is_ok_and(|s| s == "ok");
-        if !healthy {
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let corrupted = match conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)) {
+            Ok(s) => s != "ok",
+            Err(rusqlite::Error::SqliteFailure(err, _))
+                if matches!(err.code, rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase) =>
+            {
+                true
+            }
+            Err(err) => return Err(err),
+        };
+        if corrupted {
             drop(conn);
             if let Err(err) = rebuild(path) {
                 eprintln!("[lucent] could not rebuild the damaged database: {err}");
             }
             conn = Connection::open(path)?;
+            conn.busy_timeout(std::time::Duration::from_secs(5))?;
         }
         conn.execute_batch(SCHEMA)?;
         Ok(Db { conn: Mutex::new(conn) })
@@ -609,6 +632,26 @@ mod tests {
         let restored = Db::open_file(&backup).unwrap();
         assert_eq!(restored.kv_get("layout:screen1").as_deref(), Some("[1]"));
         drop(restored);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn open_file_quarantines_unreadable_header_and_starts_fresh() {
+        let root = std::env::temp_dir().join(format!("lucent-notadb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("lucent.db");
+        std::fs::write(&path, b"not a sqlite file at all").unwrap();
+
+        let db = Db::open_file(&path).expect("trashed db should be quarantined and replaced");
+        db.kv_set("k", "v").unwrap();
+        assert_eq!(db.kv_get("k").as_deref(), Some("v"));
+        let has_quarantined = std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().starts_with("lucent.db.damaged-"));
+        assert!(has_quarantined);
         drop(db);
         let _ = std::fs::remove_dir_all(&root);
     }
