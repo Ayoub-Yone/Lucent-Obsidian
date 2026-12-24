@@ -64,12 +64,13 @@ impl Kind {
         }
     }
 
-    fn color(self, cx: &Cx) -> Rgba {
+    fn color(self, cx: &Cx, s: Option<&Value>) -> Rgba {
         match self {
             Kind::Cpu | Kind::Storage => cx.theme.accent,
             Kind::Ram => PURPLE,
             Kind::Temp => AMBER,
-            Kind::Gpu | Kind::Network | Kind::Battery => GREEN,
+            Kind::Gpu | Kind::Network => GREEN,
+            Kind::Battery => battery_color(s),
         }
     }
 
@@ -172,6 +173,21 @@ pub fn battery_glyph(s: Option<&Value>) -> char {
     let p = num(s, "batteryPercent").unwrap_or(100.0);
     // Segoe Fluent Battery0..9 are E850..E859; a full battery is Battery10 (E83F).
     if p >= 95.0 { '\u{E83F}' } else { char::from_u32(glyph::BATTERY as u32 + (p / 10.0) as u32).unwrap_or(glyph::BATTERY) }
+}
+
+pub fn battery_color(s: Option<&Value>) -> Rgba {
+    let Some(s) = s else { return GREEN };
+    if flag(s, "charging") {
+        return GREEN;
+    }
+    let p = num(s, "batteryPercent").unwrap_or(100.0);
+    if p <= 20.0 {
+        RED
+    } else if p <= 50.0 {
+        AMBER
+    } else {
+        GREEN
+    }
 }
 
 /// Icon + value capsule width (`WidgetCard fit="value"`: 4 px 8 px padding, 16 px icon, 8 px gap).
@@ -378,7 +394,7 @@ impl DockWidget for Metric {
             ui.toggle_flyout = true;
         }
         let last = cx.data.sample();
-        let color = self.kind.color(cx);
+        let color = self.kind.color(cx, last);
         let (text_c, muted) = (cx.theme.text, cx.theme.muted);
         let (font, small) = (cx.size.font, cx.size.small);
         let cy = r[1] + r[3] / 2.0;
@@ -507,7 +523,7 @@ fn battery_flyout(ui: &mut Ui, r: [f32; 4]) -> f32 {
     let last = cx.data.sample();
     let value = last.map_or_else(|| "–".to_string(), |s| Kind::Battery.format(cx, s));
     let mut y = r[1] + 14.0;
-    ui.glyph(Kind::Battery.glyph(last), 18.0, ui.at(r, 0.0, 18.0) + 9.0, y, GREEN);
+    ui.glyph(Kind::Battery.glyph(last), 18.0, ui.at(r, 0.0, 18.0) + 9.0, y, battery_color(last));
     ui.label_ltr(&value, 20.0, 700, ui.at(r, 28.0, r[2] - 28.0), r[2] - 28.0, y, Align::Start, text_c);
     y += 30.0;
     let on = lucent_core::win32::power::battery_saver();
@@ -1077,6 +1093,21 @@ pub(super) fn radio_list(ui: &mut Ui, r: [f32; 4], start: f32, i: usize, on: Opt
 mod options_tests {
     use super::chosen_toggles;
     use lucent_core::storage::settings::Settings;
+
+    #[test]
+    fn battery_color_tracks_charge_level() {
+        use super::{AMBER, GREEN, RED, battery_color};
+        use serde_json::json;
+
+        assert_eq!(battery_color(None), GREEN);
+        assert_eq!(battery_color(Some(&json!({ "batteryPercent": 98, "charging": false }))), GREEN);
+        assert_eq!(battery_color(Some(&json!({ "batteryPercent": 51, "charging": false }))), GREEN);
+        assert_eq!(battery_color(Some(&json!({ "batteryPercent": 50, "charging": false }))), AMBER);
+        assert_eq!(battery_color(Some(&json!({ "batteryPercent": 21, "charging": false }))), AMBER);
+        assert_eq!(battery_color(Some(&json!({ "batteryPercent": 20, "charging": false }))), RED);
+        assert_eq!(battery_color(Some(&json!({ "batteryPercent": 0, "charging": false }))), RED);
+        assert_eq!(battery_color(Some(&json!({ "batteryPercent": 15, "charging": true }))), GREEN);
+    }
 
     #[test]
     fn each_quick_toggles_tile_keeps_its_own_switches() {
