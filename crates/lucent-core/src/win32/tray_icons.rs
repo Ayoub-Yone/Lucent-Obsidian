@@ -662,6 +662,48 @@ pub(crate) fn sharpest(icon: String, exe: &str, repainted: bool) -> String {
     if same_picture(far, repainted) { exe.to_string() } else { icon }
 }
 
+/// Is this tray picture a plain glyph with a red mark in a corner, as chat apps show when something is unread? An app
+/// whose own picture is red, or has another colour, is not.
+pub(crate) fn red_mark(icon: &str) -> bool {
+    icon.strip_prefix("data:image/png;base64,")
+        .and_then(|data| STANDARD.decode(data).ok())
+        .and_then(|png| image::load_from_memory(&png).ok())
+        .is_some_and(|i| marked_glyph(&i.to_rgba8()))
+}
+
+fn marked_glyph(img: &image::RgbaImage) -> bool {
+    let (w, h) = img.dimensions();
+    if w.max(h) > 64 {
+        return false;
+    }
+    let (mut red, mut glyph, mut sum) = (0u32, 0u32, (0u32, 0u32));
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+    for (x, y, p) in img.enumerate_pixels() {
+        let [r, g, b, a] = p.0;
+        let spread = r.max(g).max(b) - r.min(g).min(b);
+        if spread as u32 * a as u32 <= 40 * 255 {
+            glyph += (a > 128) as u32;
+            continue;
+        }
+        // Red, or the mark's edge blended into the glyph.
+        if r < g.max(b) || g.abs_diff(b) > 60 {
+            return false;
+        }
+        if a > 128 && r > 170 && g < 110 && b < 110 {
+            red += 1;
+            sum = (sum.0 + x, sum.1 + y);
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+        }
+    }
+    let area = w * h;
+    if red * 100 < area * 2 || red * 100 > area * 40 || glyph < red / 2 {
+        return false;
+    }
+    let off_centre = |sum: u32, edge: u32| (sum as f32 / red as f32 + 0.5 - edge as f32 / 2.0).abs() > edge as f32 * 0.1;
+    let small = (x1 - x0 + 1) * 10 <= w * 7 && (y1 - y0 + 1) * 10 <= h * 7;
+    small && off_centre(sum.0, w) && off_centre(sum.1, h)
+}
+
 pub fn list() -> Vec<TrayIcon> {
     let entries = live_entries();
     // Live UIA names when Windows already exposes the tray (never revealed for this).
@@ -1478,6 +1520,23 @@ mod tests {
         }
         assert!(!same(&badge, false) && !same(&badge, true), "an unread badge stays");
         assert!(!same(&image::RgbaImage::from_pixel(16, 16, image::Rgba([255; 4])), false));
+    }
+
+    #[test]
+    fn a_red_mark_on_a_plain_glyph_means_unread() {
+        let glyph = image::RgbaImage::from_fn(20, 20, |x, y| {
+            if (4..16).contains(&x) && (4..16).contains(&y) { image::Rgba([250, 250, 252, 255]) } else { image::Rgba([0; 4]) }
+        });
+        let with = |c: [u8; 4]| {
+            let mut img = glyph.clone();
+            for (x, y) in (14..19).flat_map(|x| (14..19).map(move |y| (x, y))) {
+                img.put_pixel(x, y, image::Rgba(c));
+            }
+            img
+        };
+        assert!(marked_glyph(&with([230, 30, 30, 255])) && !marked_glyph(&glyph));
+        assert!(!marked_glyph(&with([40, 200, 80, 255])), "a green light is not an unread mark");
+        assert!(!marked_glyph(&image::RgbaImage::from_pixel(20, 20, image::Rgba([230, 30, 30, 255]))), "a red logo");
     }
 
     #[test]

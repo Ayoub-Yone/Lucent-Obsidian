@@ -124,6 +124,8 @@ struct Live {
     tip: Option<String>,
     png: Option<String>,
     repainted: bool,
+    /// `png` is a plain glyph with a red mark on it: something is unread (`tray_icons::red_mark`).
+    marked: bool,
     changed: Instant,
 }
 
@@ -231,6 +233,7 @@ fn restore_saved(saved: Vec<Saved>, now: Instant, now_ms: i64, alive: impl Fn(&S
         .map(|s| {
             let age = (now_ms - s.at_ms).max(0) as u64;
             Live {
+                marked: s.png.as_deref().is_some_and(super::tray_icons::red_mark),
                 id: s.id,
                 hwnd: s.hwnd,
                 uid: s.uid,
@@ -312,6 +315,7 @@ fn record(n: &Notify) {
             let icon = HICON(h as usize as *mut c_void);
             apps_enum::resource_icon_key(icon).or_else(|| Some(format!("data:image/png;base64,{}", STANDARD.encode(apps_enum::native_icon_png(icon)?))))
         });
+    let marked = png.as_deref().is_some_and(super::tray_icons::red_mark);
     let known = LIVE.lock().iter().any(|l| l.is(n));
     // Looked up outside the lock: a new icon only.
     let owner = if known {
@@ -340,6 +344,7 @@ fn record(n: &Notify) {
                 tip: None,
                 png: None,
                 repainted: false,
+                marked: false,
                 changed: Instant::now(),
             });
         }
@@ -365,6 +370,7 @@ fn record(n: &Notify) {
         let event = if png.is_some() && png != l.png {
             l.repainted |= l.png.is_some();
             l.png = png.clone();
+            l.marked = marked;
             l.changed = Instant::now();
             png.map(|png| (l.id.clone(), l.exe.clone(), png, l.repainted))
         } else {
@@ -414,6 +420,11 @@ pub fn shown_exes() -> Vec<String> {
     out.sort();
     out.dedup();
     out
+}
+
+/// Executables (lower case) whose tray icon says something is unread.
+pub fn unread_exes() -> Vec<String> {
+    LIVE.lock().iter().filter(|l| l.marked && !l.hidden).map(|l| l.exe.clone()).collect()
 }
 
 /// The app's current tray icon (`LiveIcon::png` and `repainted`).
@@ -860,6 +871,7 @@ mod tests {
             tip: n.tip.clone(),
             png: None,
             repainted: false,
+            marked: false,
             changed: Instant::now(),
         };
         assert_eq!(first.id, "live:app.exe:1", "no window handle, no version folder");
