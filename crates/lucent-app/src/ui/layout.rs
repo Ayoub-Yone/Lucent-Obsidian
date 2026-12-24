@@ -2,7 +2,7 @@
 //! end with their margins (logical: « before » = toward the reading start), then mirrored for right-to-left
 //! languages, so Start sits at the reading start and apps flow in reading order. Same boxes as the WebView dock:
 //! `.lb-pill` (1 px border, `padding: var(--lb-padding) var(--lb-padding-x)`), `.lb-winbtn` (square tile,
-//! `margin-inline-end: var(--lb-gap)`), app slots `calc(var(--lb-icon) + 12px)` 2 px apart, `.lb-apps-sep`
+//! `margin-inline-end: var(--lb-gap)`), app slots their icon (`app_icon`) + 4 px, 2 px apart, `.lb-apps-sep`
 //! (`mx-[calc(var(--lb-gap)+2px)]`), `.lb-desktop-strip` (14 px, `margin-inline-start: 2px`).
 
 use super::theme::Size;
@@ -85,8 +85,13 @@ pub fn start_tile(size: &Size) -> f32 {
     size.height - 2.0 * size.padding - 2.0
 }
 
+/// An app's icon in the bar: 72 % of its height (`size.icon`, 62 %, stays the base of the hidden icons card).
+pub fn app_icon(size: &Size) -> f32 {
+    size.icon * 1.15
+}
+
 pub fn slot_width(size: &Size) -> f32 {
-    size.icon + 12.0
+    app_icon(size) + 4.0
 }
 
 pub const SLOT_GAP: f32 = 2.0;
@@ -160,11 +165,11 @@ mod tests {
     fn the_bar_matches_the_webview_boxes() {
         let s = size("medium");
         let l = dock(&s, 1.0, 0, &[Strip::Apps(3)], 0.0, false);
-        // 1 + 10 | 36 + 6 | 3 x 42 + 2 x 2 | 8 + 1 + 8 | 2 + 14 | 10 + 1
-        assert_eq!(l.width, 11.0 + 42.0 + 130.0 + 17.0 + 16.0 + 11.0);
+        // 1 + 10 | 36 + 6 | 3 x 38.5 + 2 x 2 (apps larger and closer than the webview's 42) | 8 + 1 + 8 | 2 + 14 | 10 + 1
+        assert_eq!(l.width, 11.0 + 42.0 + 119.5 + 17.0 + 16.0 + 11.0);
         assert_eq!(l.get(Node::Start), Some(Placed { node: Node::Start, x: 11.0, w: 36.0 }));
         assert_eq!(l.get(Node::App(0)).map(|p| p.x), Some(53.0));
-        assert_eq!(l.get(Node::App(1)).map(|p| p.x), Some(97.0));
+        assert_eq!(l.get(Node::App(1)).map(|p| p.x), Some(93.5));
         assert_eq!(l.get(Node::Desktop).map(|p| p.x + p.w), Some(l.width - 11.0));
         // A stretched Start button pushes the rest along.
         assert_eq!(dock(&s, 2.5, 0, &[Strip::Apps(3)], 0.0, false).width, l.width + 54.0);
@@ -175,6 +180,15 @@ mod tests {
         assert_eq!(w.get(Node::Widget(1)), None);
         assert_eq!(w.get(Node::Widget(2)).map(|p| p.x), Some(sep.x + 1.0 + 8.0 + 6.0 + 100.0 + 6.0));
         assert_eq!(w.width, l.width + 6.0 + 100.0 + 6.0 + 36.0);
+    }
+
+    #[test]
+    fn the_icon_and_its_running_dot_stay_inside_the_bar() {
+        for id in ["30", "xs", "compact", "medium", "large", "76", "96"] {
+            let s = size(id);
+            // 1 px of air, then the 3 px dot.
+            assert!(app_icon(&s) / 2.0 + 4.0 <= s.height / 2.0, "{id}");
+        }
     }
 
     #[test]

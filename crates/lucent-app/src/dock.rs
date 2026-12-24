@@ -1272,7 +1272,7 @@ impl Dock {
         let pill = self.rest_pill(self.pill_w);
         let cx = pill[0] + pill[2] / 2.0 + self.pos.get(&Key::App(app_id.to_string())).copied()?;
         let cy = pill[1] + pill[3] / 2.0;
-        let s = self.size.icon;
+        let s = layout::app_icon(&self.size);
         self.to_window([cx - s / 2.0, cy - s / 2.0, s, s])
     }
 
@@ -1328,7 +1328,7 @@ impl Dock {
     fn pin_marker(&self) -> Option<[f32; 4]> {
         let slot = self.pin_slot?;
         let [x, y, w, h] = self.screen_pill();
-        let len = self.size.icon * 0.85;
+        let len = layout::app_icon(&self.size) * 0.85;
         let after = slot >= self.apps.len();
         let mut at = if self.apps.is_empty() {
             if self.side() { y + h / 2.0 } else { self.pin_center(&self.layout.get(Node::Empty)?)? }
@@ -1573,7 +1573,7 @@ impl Dock {
         if !self.settings.app_attention_flash || self.attention_apps.is_empty() || self.slide_target != 0.0 {
             return (lifts, None);
         }
-        let height = self.size.icon * 0.42;
+        let height = layout::app_icon(&self.size) * 0.42;
         let arc = |u: f32| 4.0 * u * (1.0 - u);
         for app in slots.iter().filter_map(|&(i, _, _)| self.apps.get(i)).filter(|a| self.attention_apps.contains(&a.id)) {
             let start = *self.attention_starts.entry(app.id.clone()).or_insert(now);
@@ -2026,7 +2026,7 @@ impl Dock {
         let wslots = self.widget_slots();
         let wdrag_to = self.widget_target();
         let wstep = wdrag_to.and_then(|(f, _)| wslots.get(f)).map_or(0.0, |s| s.2 + self.size.gap);
-        let step = self.size.icon + 12.0 + layout::SLOT_GAP;
+        let step = layout::slot_width(&self.size) + layout::SLOT_GAP;
         let items = self.layout.items.clone();
         // The open-apps group (centre from the pill centre, width with its gaps) while it is dragged.
         let apps_block = self.adrag.as_ref().and_then(|_| {
@@ -2106,7 +2106,7 @@ impl Dock {
         };
         let strip: Vec<(f32, f32)> = slots.iter().map(|&(i, _, w)| (pill[2] / 2.0 + self.pos.get(&self.key(Node::App(i))).copied().unwrap_or(0.0) - w / 2.0, w)).collect();
         let bulge = if self.settings.glass_bulge { magnify::GLASS_BULGE } else { 0.0 };
-        let cap = magnify::max_icon_scale(self.size.height / 2.0, self.size.icon / 2.0, 0.0, self.size.height, bulge, magnify::MAG_LIFT);
+        let cap = magnify::max_icon_scale(self.size.height / 2.0, layout::app_icon(&self.size) / 2.0, 0.0, self.size.height, bulge, magnify::MAG_LIFT);
         let km = 1.0 - (-dt * magnify::SPRING).exp();
         let calm = self.drag.is_none() && self.pin_slot.is_none() && self.wdrag.is_none() && self.menu.is_none();
         let app_view = self.strip_window(0);
@@ -2502,7 +2502,7 @@ impl Dock {
             if hovered == Some(&key) || dragged == Some(i) {
                 quads.push(Quad::new(r[0], r[1], r[2], r[3], t.card_hover).radius(12.0).scaled(press).opacity(a));
             }
-            let size = self.size.icon * mo.scale * press;
+            let size = layout::app_icon(&self.size) * mo.scale * press;
             // `lift` is negative away from the screen edge; a jump adds to it.
             let lift = mo.lift - attention_lifts.get(&app.id).copied().unwrap_or(0.0);
             let (icx, icy) = (r[0] + r[2] / 2.0, if self.top() { pill_cy - lift } else { pill_cy + lift });
@@ -2518,7 +2518,8 @@ impl Dock {
             let dw = self.dots.get(&app.id).copied().unwrap_or(0.0);
             if dw > 0.3 {
                 let color = if app.is_active { t.accent } else { t.muted };
-                let (dx, dy) = (icx - dw / 2.0, r[1] + r[3] - 5.0);
+                // Just under the icon, which reaches past the tile's own bottom line on a big bar.
+                let (dx, dy) = (icx - dw / 2.0, (r[1] + r[3] - 5.0).max(pill_cy + layout::app_icon(&self.size) / 2.0 + 1.0));
                 if app.is_active {
                     quads.push(Quad::new(dx, dy, dw, 3.0, with_alpha(t.accent, 0.45)).radius(1.5).soft(3.0).opacity(a));
                 }
@@ -2574,7 +2575,7 @@ impl Dock {
         let r = self.rect_of(&Key::App(id.clone()), w);
         let shift = self.motion.get(si).map_or(0.0, |mo| mo.shift);
         let a = (left / 0.25).min(1.0);
-        let side = self.size.icon.min(r[3]);
+        let side = layout::app_icon(&self.size).min(r[3]);
         let (cx, cy) = (r[0] + shift + w / 2.0, r[1] + r[3] / 2.0);
         p.quad(Quad::new(cx - side / 2.0, cy - side / 2.0, side, side, [0.0, 0.0, 0.0, 0.62]).radius(side * 0.28).opacity(a));
         let label = format!("{}", v.round());
@@ -4471,7 +4472,7 @@ mod tests {
         let at = |s: f32| now + Duration::from_secs_f32(s);
         d.set_attention_apps(HashSet::from(["a".to_string()]));
         assert_eq!(d.attention_lifts(now, &slots).0["a"], 0.0);
-        assert!(d.attention_lifts(at(BOUNCE_JUMP / 2.0), &slots).0["a"] > d.size.icon * 0.4);
+        assert!(d.attention_lifts(at(BOUNCE_JUMP / 2.0), &slots).0["a"] > layout::app_icon(&d.size) * 0.4);
         let (lifts, wake) = d.attention_lifts(at(1.0), &slots);
         assert_eq!(lifts["a"], 0.0);
         assert!(wake.is_some_and(|w| w > 0.1), "nothing is drawn during the pause");

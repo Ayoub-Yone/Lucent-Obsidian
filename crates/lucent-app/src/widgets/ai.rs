@@ -239,16 +239,19 @@ fn tier_row(ui: &mut Ui, r: [f32; 4], x: f32, w: f32, cy: f32, t: &Tier, now: i6
     let small = cx.size.small;
     let (muted, faint, text_c) = (cx.theme.muted, cx.theme.faint, cx.theme.text);
     let row = [ui.at(r, x, w), cy - crate::widgets::ls(7.0), w, 14.0];
-    ui.label(tier_label(cx, t), small, 400, ui.at(row, 0.0, 44.0), 44.0, cy, Align::Start, muted);
+    // The columns were drawn for the medium bar's 11 px text: they widen with it (« 60% » read « 6… » on a big bar).
+    let k = (small / 11.0).max(1.0);
+    let (label_w, bar_x, pct_w) = (44.0 * k, 50.0 * k, 34.0 * k);
+    ui.label(tier_label(cx, t), small, 400, ui.at(row, 0.0, label_w), label_w, cy, Align::Start, muted);
     let pct = percentage(cx, t);
-    ui.label_ltr(&pct, small, 700, ui.at(row, w - 34.0, 34.0), 34.0, cy, if cx.rtl { Align::Start } else { Align::End }, text_c);
-    let mut end = w - 34.0 - 6.0;
+    ui.label_ltr(&pct, small, 700, ui.at(row, w - pct_w, pct_w), pct_w, cy, if cx.rtl { Align::Start } else { Align::End }, text_c);
+    let mut end = w - pct_w - 6.0;
     let pace = ahead_of_pace(t, now);
     let reset = balance.map_or_else(|| reset_label(cx, t, now, long), str::to_string);
     let rw = if reset.is_empty() { 0.0 } else { ui.measure(&reset, small, 400) + 2.0 };
     // A Small / Extra small dock has no room for it beside the 14 px bar (it was drawn under the bar): the
     // flyout still shows it.
-    if rw > 0.0 && end - rw - 6.0 - if pace { 14.0 } else { 0.0 } - 50.0 >= 14.0 {
+    if rw > 0.0 && end - rw - 6.0 - if pace { 14.0 } else { 0.0 } - bar_x >= 14.0 {
         end -= rw;
         ui.label_ltr(&reset, small, 400, ui.at(row, end, rw), rw, cy, Align::Start, faint);
         end -= 6.0;
@@ -258,8 +261,8 @@ fn tier_row(ui: &mut Ui, r: [f32; 4], x: f32, w: f32, cy: f32, t: &Tier, now: i6
         ui.glyph(glyph::WARNING, 9.0, ui.at(row, end, 10.0) + 5.0, cy, AMBER);
         end -= 4.0;
     }
-    let bw = (end - 50.0).max(14.0);
-    usage_bar(ui, [ui.at(row, 50.0, bw), cy - crate::widgets::ls(2.0), bw, 4.0], t.percent, id);
+    let bw = (end - bar_x).max(14.0);
+    usage_bar(ui, [ui.at(row, bar_x, bw), cy - crate::widgets::ls(2.0), bw, 4.0], t.percent, id);
 }
 
 /// A dashed line from `a` to `b`: `on` px dashes, `off` px gaps.
