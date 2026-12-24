@@ -187,20 +187,10 @@ fn family_weight(family: &str, weight: u16) -> Weight {
     Weight(if font_files(family).len() == 2 { if weight >= 600 { 700 } else { 400 } } else { weight })
 }
 
-fn cjk_sources() -> &'static [fontdb::Source] {
-    static CJK: std::sync::OnceLock<Vec<fontdb::Source>> = std::sync::OnceLock::new();
-    CJK.get_or_init(|| {
-        let dir = fonts_dir();
-        CJK_FONT_FILES
-            .iter()
-            .filter_map(|file| std::fs::read(dir.join(file)).ok().map(|bytes| fontdb::Source::Binary(std::sync::Arc::new(bytes))))
-            .collect()
-    })
-}
-
 fn load_cjk_into(db: &mut fontdb::Database) {
-    for src in cjk_sources() {
-        db.load_font_source(src.clone());
+    let dir = fonts_dir();
+    for file in CJK_FONT_FILES {
+        let _ = db.load_font_file(dir.join(file));
     }
 }
 

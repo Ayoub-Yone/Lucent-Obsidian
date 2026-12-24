@@ -1422,7 +1422,7 @@ struct App {
     toasts: toast::Toasts,
     reset_toasts: toast::Toasts,
     toast_due: Option<Instant>,
-    /// The Alt+Tab switcher, built once the dock shows and kept hidden.
+    /// The Alt+Tab switcher, created lazily on first Alt+Tab and released when idle.
     switcher: Option<switcher::Switcher>,
     /// When the Windows key last opened Start: a second press soon after shows All apps instead of closing it.
     win_opened: Option<Instant>,
@@ -1761,6 +1761,9 @@ impl App {
             self.reset_toasts.dismiss_all();
             lucent_core::win32::genie_funnel::clear_cache();
             lucent_core::win32::file_search::clear_cache();
+            if self.switcher.as_ref().is_some_and(|s| !s.is_open()) {
+                self.switcher = None;
+            }
             genie_gpu::reclaim();
             while self.icon_cache.len() > 24 {
                 self.icon_cache.pop_lru();
@@ -5210,9 +5213,6 @@ impl ApplicationHandler<UserEvent> for App {
                         self.open_settings(event_loop, Some(tab));
                     }
                     self.sync_icon_rects();
-                    if i == 0 {
-                        self.prepare_switcher(event_loop);
-                    }
                 }
                 // Ongoing media animations need never settle; the first successful present is enough.
                 self.try_takeover(event_loop);
@@ -5573,6 +5573,9 @@ impl ApplicationHandler<UserEvent> for App {
             }
             lucent_core::win32::genie_funnel::clear_cache();
             lucent_core::win32::file_search::clear_cache();
+            if self.switcher.as_ref().is_some_and(|s| !s.is_open()) {
+                self.switcher = None;
+            }
             for bar in &mut self.bars {
                 bar.renderer.trim_caches();
             }

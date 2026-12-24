@@ -51,9 +51,9 @@ pub struct Style<'a> {
 }
 
 pub struct Panel {
+    renderer: GlassRenderer,
     pub window: Arc<Window>,
     pub hwnd: HWND,
-    renderer: GlassRenderer,
     /// The card, CSS px.
     pub card: (f32, f32),
     pub radius: f32,
