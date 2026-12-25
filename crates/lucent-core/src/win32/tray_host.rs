@@ -28,9 +28,9 @@ use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows,
-    FindWindowW, GetCursorPos, GetMessageW, GetWindowRect, HICON, HWND_TOPMOST, InSendMessage, IsWindow, MSG, MSGFLT_ALLOW, PostMessageW,
+    FindWindowW, GetCursorPos, GetMessageW, GetPropW, GetWindowRect, HICON, HWND_TOPMOST, InSendMessage, IsWindow, MSG, MSGFLT_ALLOW, PostMessageW,
     RegisterClassW, RegisterWindowMessageW, SC_TASKLIST, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SendMessageTimeoutW, SendNotifyMessageW,
-    SetTimer, SetWindowPos, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    SetPropW, SetTimer, SetWindowPos, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCOMMAND, WM_TIMER, WM_USER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
 };
@@ -124,6 +124,8 @@ struct Live {
     tip: Option<String>,
     png: Option<String>,
     repainted: bool,
+    /// `png` is a plain glyph with a red mark on it: something is unread (`tray_icons::red_mark`).
+    marked: bool,
     changed: Instant,
 }
 
@@ -231,6 +233,7 @@ fn restore_saved(saved: Vec<Saved>, now: Instant, now_ms: i64, alive: impl Fn(&S
         .map(|s| {
             let age = (now_ms - s.at_ms).max(0) as u64;
             Live {
+                marked: s.png.as_deref().is_some_and(super::tray_icons::red_mark),
                 id: s.id,
                 hwnd: s.hwnd,
                 uid: s.uid,
@@ -312,6 +315,7 @@ fn record(n: &Notify) {
             let icon = HICON(h as usize as *mut c_void);
             apps_enum::resource_icon_key(icon).or_else(|| Some(format!("data:image/png;base64,{}", STANDARD.encode(apps_enum::native_icon_png(icon)?))))
         });
+    let marked = png.as_deref().is_some_and(super::tray_icons::red_mark);
     let known = LIVE.lock().iter().any(|l| l.is(n));
     // Looked up outside the lock: a new icon only.
     let owner = if known {
@@ -340,6 +344,7 @@ fn record(n: &Notify) {
                 tip: None,
                 png: None,
                 repainted: false,
+                marked: false,
                 changed: Instant::now(),
             });
         }
@@ -365,6 +370,7 @@ fn record(n: &Notify) {
         let event = if png.is_some() && png != l.png {
             l.repainted |= l.png.is_some();
             l.png = png.clone();
+            l.marked = marked;
             l.changed = Instant::now();
             png.map(|png| (l.id.clone(), l.exe.clone(), png, l.repainted))
         } else {
@@ -414,6 +420,11 @@ pub fn shown_exes() -> Vec<String> {
     out.sort();
     out.dedup();
     out
+}
+
+/// Executables (lower case) whose tray icon says something is unread.
+pub fn unread_exes() -> Vec<String> {
+    LIVE.lock().iter().filter(|l| l.marked && !l.hidden).map(|l| l.exe.clone()).collect()
 }
 
 /// The app's current tray icon (`LiveIcon::png` and `repainted`).
@@ -663,11 +674,24 @@ fn create_host(real: HWND) {
                 let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, None);
             }
             HOST.store(hwnd.0 as isize, Ordering::SeqCst);
+            link_taskband(hwnd, real);
             restore_cache();
             raise(hwnd, real);
             ask_for_icons(real);
         }
         Err(err) => eprintln!("[lucent] could not create the tray host: {err}"),
+    }
+}
+
+/// `ITaskbarList` (badges, progress on a taskbar button) finds the taskbar by class, then asks it for this property and
+/// talks to that window. Without it on ours, every app was told there is no taskbar (#82).
+fn link_taskband(host: HWND, real: HWND) {
+    let name = w!("TaskbandHWND");
+    unsafe {
+        let band = GetPropW(real, name);
+        if !band.is_invalid() && GetPropW(host, name) != band {
+            let _ = SetPropW(host, name, Some(band));
+        }
     }
 }
 
@@ -730,6 +754,7 @@ fn tick() {
     match real {
         Some(real) if !alive => create_host(real),
         Some(real) => {
+            link_taskband(host, real);
             // Not in the middle of an appbar call (`bypass_for_shell`), which needs Explorer's window first.
             if BYPASS.load(Ordering::SeqCst) == 0 && !super::dock::gaming() && unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.ok() != Some(host) {
                 raise(host, real);
@@ -860,6 +885,7 @@ mod tests {
             tip: n.tip.clone(),
             png: None,
             repainted: false,
+            marked: false,
             changed: Instant::now(),
         };
         assert_eq!(first.id, "live:app.exe:1", "no window handle, no version folder");

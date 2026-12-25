@@ -1781,6 +1781,15 @@ fn desktop_exe(target: &str) -> Option<String> {
     })
 }
 
+/// The app behind the id of an Explorer taskbar button: its executable, else `shell:AppsFolder\<id>`. Needs COM.
+pub fn app_of_taskbar_id(id: &str) -> String {
+    if Path::new(id).is_absolute() {
+        return id.to_string();
+    }
+    let target = format!("{APPS_FOLDER_PREFIX}{id}");
+    desktop_exe(&target).unwrap_or(target)
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct BrowserProfile {
     /// Folder under the browser's « User Data » (`Default`, `Profile 1`…), passed as `--profile-directory`.

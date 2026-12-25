@@ -251,6 +251,24 @@ struct LastModifiedClick {
     time: Instant,
 }
 
+/// What the unread badge says: nothing for a dot, « 9+ » from ten.
+fn unread_label(count: u32) -> String {
+    match count {
+        0 => String::new(),
+        1..=9 => count.to_string(),
+        _ => "9+".into(),
+    }
+}
+
+/// The unread badge (left, top, width, height) of an icon of `size` px centred at `cx, cy`, on its top end corner: a dot
+/// without text, else a disc or a pill around its `chars` characters.
+fn unread_badge(cx: f32, cy: f32, size: f32, chars: usize, rtl: bool) -> [f32; 4] {
+    let (d, out) = if chars == 0 { ((size * 0.3).max(8.0), 1.0) } else { ((size * 0.46).max(13.0), 4.0) };
+    let w = if chars > 1 { d * 1.35 } else { d };
+    let x = if rtl { cx - size / 2.0 - out } else { cx + size / 2.0 + out - w };
+    [x, cy - size / 2.0 - out.min(3.0), w, d]
+}
+
 /// Settings a dock changed itself (compared by value, for tests).
 #[derive(Clone, Debug)]
 pub struct NewSettings(pub Box<Settings>);
@@ -574,6 +592,8 @@ pub struct Dock {
     work_height: f32,
     window_y: f32,
     attention_apps: HashSet<String>,
+    /// Apps with something unread, and how much (0: no number): a red badge on their icon.
+    pub unread_apps: HashMap<String, u32>,
     attention_phase: Option<(bool, Instant)>,
     /// « Bounce »: when each app asking for attention started to jump.
     attention_starts: HashMap<String, Instant>,
@@ -755,6 +775,7 @@ impl Dock {
             work_height: 1.0,
             window_y: 0.0,
             attention_apps: HashSet::new(),
+            unread_apps: HashMap::new(),
             attention_phase: None,
             attention_starts: HashMap::new(),
             pending_cmd: None,
@@ -2514,6 +2535,13 @@ impl Dock {
                 Some(layer) => icon.icon(layer),
                 None => Quad::new(icx - size / 2.0, icy - size / 2.0, size, size, t.track).radius(size * 0.22).opacity(glyph_alpha),
             });
+            if let Some(&count) = self.unread_apps.get(&app.id) {
+                let label = unread_label(count);
+                let [x, y, bw, d] = unread_badge(icx, icy, size, label.chars().count(), self.rtl());
+                quads.push(Quad::new(x - 1.5, y - 1.5, bw + 3.0, d + 3.0, [0.0, 0.0, 0.0, 0.55]).radius(d / 2.0 + 1.5).opacity(a));
+                quads.push(Quad::new(x, y, bw, d, crate::widgets::ui::RED).radius(d / 2.0).opacity(a));
+                p.label(m, &label, d * 0.72, 700, x, bw, y + d / 2.0, crate::ui::paint::Align::Center, [1.0, 1.0, 1.0, a]);
+            }
             // Running / focused indicator under the icon, with a soft accent glow on the focused app.
             let dw = self.dots.get(&app.id).copied().unwrap_or(0.0);
             if dw > 0.3 {
@@ -4461,6 +4489,18 @@ mod tests {
         assert_eq!(anchor_fraction(0.0, 10.0, 200.0, 250.0), 0.5);
         assert_eq!(anchored_position(650.0, 250.0, 1.0), 400.0);
         assert_eq!(anchored_position(200.0, 250.0, 1.0), 0.0);
+    }
+
+    #[test]
+    fn the_unread_badge_sits_on_the_icons_top_end_corner() {
+        assert_eq!([0, 1, 9, 10, 250].map(unread_label), ["", "1", "9", "9+", "9+"]);
+        for (size, chars) in [24.0f32, 36.0, 50.0].into_iter().flat_map(|s| [0, 1, 2].map(|c| (s, c))) {
+            let [x, y, w, d] = unread_badge(100.0, 40.0, size, chars, false);
+            assert!(d >= 8.0 && w >= d && x + w / 2.0 > 100.0 && x + w <= 100.0 + size / 2.0 + 4.0);
+            assert!(y >= 40.0 - size / 2.0 - 3.0 && y + d / 2.0 < 40.0);
+            let [rx, _, rw, _] = unread_badge(100.0, 40.0, size, chars, true);
+            assert!((rx + rw / 2.0 - (200.0 - x - w / 2.0)).abs() < 0.01, "mirrored right to left");
+        }
     }
 
     #[test]

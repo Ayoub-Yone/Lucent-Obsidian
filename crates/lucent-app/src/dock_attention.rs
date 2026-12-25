@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
 use lucent_core::win32::apps_enum::{self, AppEntry};
+use lucent_core::win32::badges::Badge;
 use parking_lot::Mutex;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, PROPERTYKEY, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
@@ -266,6 +267,21 @@ pub fn app_ids(list: &[AppEntry]) -> HashSet<String> {
     matched
 }
 
+/// The listed apps with something unread, and how much (0: no number): from their taskbar badge, else from a red mark on
+/// their tray icon (`tray`: executables).
+pub fn unread_ids(list: &[AppEntry], badges: &[Badge], tray: &[String]) -> HashMap<String, u32> {
+    let is = |app: &AppEntry, of: &str| {
+        [&app.id, &app.icon_key].into_iter().any(|key| key.eq_ignore_ascii_case(of)) || app.exe_path.as_deref().is_some_and(|exe| apps_enum::exe_matches(exe, of) || apps_enum::exe_matches(of, exe))
+    };
+    list.iter()
+        .filter_map(|app| {
+            let badge = badges.iter().filter(|b| is(app, &b.app)).map(|b| b.count).max();
+            let count = badge.or_else(|| tray.iter().any(|exe| is(app, exe)).then_some(0))?;
+            Some((app.id.clone(), count))
+        })
+        .collect()
+}
+
 fn window_app_id(hwnd: HWND) -> Option<String> {
     unsafe {
         let initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
@@ -287,6 +303,18 @@ fn window_app_id(hwnd: HWND) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_badge_gives_its_number_and_the_tray_mark_a_dot() {
+        let app = |id: &str, exe: &str| AppEntry {
+            id: id.into(), name: String::new(), exe_path: Some(exe.into()), icon_key: exe.into(), pinned_path: None, launch_path: None, windows: Vec::new(), is_active: false,
+        };
+        let list = [app("chat", r"C:\D\app-1.2\Discord.exe"), app("mail", r"C:\M\mail.exe"), app("other", r"C:\O\other.exe")];
+        let badges = [Badge { app: r"C:\D\Update.exe".into(), count: 3 }];
+        let tray = [r"c:\d\app-1.2\discord.exe".to_string(), r"c:\m\mail.exe".to_string()];
+        assert_eq!(unread_ids(&list, &badges, &tray), HashMap::from([("chat".to_string(), 3), ("mail".to_string(), 0)]));
+        assert!(unread_ids(&list, &[], &[]).is_empty());
+    }
 
     #[test]
     fn tray_unregister_keeps_the_live_windows_attention() {
