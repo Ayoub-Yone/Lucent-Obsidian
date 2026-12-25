@@ -1,6 +1,6 @@
 //! « Modes » in the Start menu: pills beside « Pinned » that set everything up in one click (apps, sound, microphone,
-//! music…), and the pages that make them (the list, one mode, its apps). The pages take the whole menu, which is
-//! already as tall as a flyout gets. Every change is saved at once in the note `lucent_core::storage::modes::NOTE`;
+//! music…), and the pages that make them (the list, one mode, its apps). The pages take the whole menu, at
+//! its height. Every change is saved at once in the note `lucent_core::storage::modes::NOTE`;
 //! `crate::modes` runs them.
 
 use lucent_core::storage::modes::{self as store, App, Device, Mode};
@@ -11,13 +11,13 @@ use super::caret::Caret;
 use super::data::{list, text};
 use super::folder::{self, s};
 use super::ui::{KeyIn, RED, Ui, glyph, inside};
-use super::{Act, FLYOUT_MAX_H, FLYOUT_PAD};
+use super::Act;
 use crate::dock::Button;
 use crate::ui::paint::Align;
 use crate::ui::theme::with_alpha;
 
 /// The pages' height: the menu keeps the same.
-const PAGE_H: f32 = FLYOUT_MAX_H - 2.0 * FLYOUT_PAD;
+pub(super) const PAGE_H: f32 = 392.0;
 const HEAD_H: f32 = 44.0;
 const ROW_H: f32 = 38.0;
 const OPTION_H: f32 = 30.0;
@@ -136,17 +136,19 @@ impl Modes {
         ui.close_flyout = true;
     }
 
-    /// The pills of the header row `r`, from `from` to `to` px off its reading start: as many modes as fit, then « Modes »,
+    /// The pills of the header row `r`, from `from` to `to` px off its reading start: as many modes as fit (their icons alone when the names do not), then « Modes »,
     /// which opens the list.
     pub fn pills(&mut self, ui: &mut Ui, r: [f32; 4], from: f32, to: f32, cy: f32) {
         let cx = ui.cx;
         let all = "Modes";
         let all_w = ui.measure(all, 12.0, 600) + 16.0;
+        // Short of room for every name, the icons alone.
+        let named = from + self.list.iter().map(|m| ui.measure(name(m), 12.0, 500).min(PILL_NAME) + 44.0).sum::<f32>() + all_w <= to;
         let mut x = from;
         let mut hit = None;
         for m in &self.list {
             let nw = ui.measure(name(m), 12.0, 500).min(PILL_NAME);
-            let w = nw + 38.0;
+            let w = if named { nw + 38.0 } else { 32.0 };
             if x + w + 6.0 + all_w > to {
                 break;
             }
@@ -154,8 +156,10 @@ impl Modes {
             let fill = if ui.hovered(b) { cx.theme.card_hover } else { cx.theme.card };
             ui.quad(Quad::new(b[0], b[1], w, PILL_H, fill).radius(PILL_H / 2.0).border(1.0, cx.theme.border));
             ui.glyph(icon(m), 12.0, ui.at(b, 9.0, 14.0) + 7.0, cy, cx.theme.accent);
-            // One px more than measured: no ellipsis from rounding.
-            ui.label(name(m), 12.0, 500, ui.at(b, 27.0, nw + 1.0), nw + 1.0, cy, Align::Start, cx.theme.text);
+            if named {
+                // One px more than measured: no ellipsis from rounding.
+                ui.label(name(m), 12.0, 500, ui.at(b, 27.0, nw + 1.0), nw + 1.0, cy, Align::Start, cx.theme.text);
+            }
             if ui.clicked(b) {
                 hit = Some((m.id, true));
             } else if ui.clicked_with(b, Button::Right) {
@@ -391,7 +395,7 @@ impl Modes {
             self.go(ui, Page::Apps(m.id));
         }
         y += 30.0;
-        let cols = 7;
+        let cols = 6;
         let cw = r[2] / cols as f32;
         let mut out = None;
         for (i, a) in m.apps.iter().enumerate() {
@@ -456,7 +460,7 @@ impl Modes {
                 m.profile = (i > 0).then(|| profiles[i].to_string());
             }
         }
-        let b = line(ui, r, y, s(lang, "Lancer à l'ouverture de Windows", "Start when Windows opens"));
+        let b = line(ui, r, y, s(lang, "Lancer à l'ouverture de Windows", "Start when Windows opens"), 0.85);
         let click = ui.clicked(b);
         if ui.glass_toggle(ui.at(b, b[2] - 48.0, 36.0), b[1] + b[3] / 2.0, m.at_startup) || click {
             m.at_startup = !m.at_startup;
@@ -472,7 +476,7 @@ impl Modes {
     #[allow(clippy::too_many_arguments)]
     fn choice(&mut self, ui: &mut Ui, r: [f32; 4], y: &mut f32, key: &'static str, label: &str, choices: &[&str], at: usize) -> Option<usize> {
         let cx = ui.cx;
-        let b = line(ui, r, *y, label);
+        let b = line(ui, r, *y, label, 0.45);
         let cy = b[1] + b[3] / 2.0;
         let open = self.unfolded == Some(key);
         let vw = b[2] * 0.55 - 34.0;
@@ -512,13 +516,13 @@ fn in_view(ui: &mut Ui, view: [f32; 4]) -> bool {
     was
 }
 
-/// A setting's line: its card and label.
-fn line(ui: &mut Ui, r: [f32; 4], y: f32, label: &str) -> [f32; 4] {
+/// A setting's line: its card, and its label on that share of the width.
+fn line(ui: &mut Ui, r: [f32; 4], y: f32, label: &str, share: f32) -> [f32; 4] {
     let cx = ui.cx;
     let b = [r[0], y, r[2], ROW_H];
     let fill = if ui.hovered(b) { cx.theme.card_hover } else { cx.theme.card };
     ui.quad(Quad::new(b[0], b[1], b[2], b[3], fill).radius(10.0).border(1.0, cx.theme.border));
-    let w = b[2] * 0.45 - 12.0;
+    let w = b[2] * share - 12.0;
     ui.label(label, 12.5, 500, ui.at(b, 12.0, w), w, y + ROW_H / 2.0, Align::Start, cx.theme.text);
     b
 }
@@ -526,7 +530,7 @@ fn line(ui: &mut Ui, r: [f32; 4], y: f32, label: &str) -> [f32; 4] {
 /// A percentage the mode sets once its switch is on.
 fn level(ui: &mut Ui, r: [f32; 4], y: &mut f32, n: u64, label: &str, v: &mut Option<u32>, first: u32) {
     let cx = ui.cx;
-    let b = line(ui, r, *y, label);
+    let b = line(ui, r, *y, label, 0.45);
     let cy = b[1] + b[3] / 2.0;
     if let Some(p) = *v {
         let sw = b[2] * 0.55 - 120.0;

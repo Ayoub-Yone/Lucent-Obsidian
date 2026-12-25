@@ -4444,9 +4444,10 @@ mod tests {
 
     #[test]
     fn a_mode_in_the_start_menu_runs_in_one_click() {
-        for lang in [Lang::Fr, Lang::Ar] {
-            let mut d = start_with_modes(lang, r#"[{"id":4,"name":"Jeu"},{"id":7,"name":"Travail"}]"#);
-            assert!(click_text(&mut d, "Travail").contains(&Act::RunMode(7)));
+        // By its name, or by its icon where the names do not fit beside a long « All apps ».
+        for (lang, pill) in [(Lang::Fr, crate::widgets::ui::glyph::GAME.to_string()), (Lang::Ar, "Travail".to_string())] {
+            let mut d = start_with_modes(lang, r#"[{"id":4,"name":"Jeu"},{"id":7,"name":"Travail","icon":1}]"#);
+            assert!(click_text(&mut d, &pill).contains(&Act::RunMode(7)));
         }
     }
 

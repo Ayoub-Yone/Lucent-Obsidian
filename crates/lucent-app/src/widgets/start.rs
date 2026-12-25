@@ -30,14 +30,14 @@ use super::caret::Caret;
 use super::ui::{KeyIn, RED, Ui, glyph, inside};
 use super::{Act, Cx, DockWidget, Need, Span};
 use crate::dock::Button;
-use crate::ui::paint::Align;
+use crate::ui::paint::{Align, ellipsize};
 use crate::ui::theme::{ink_on, with_alpha};
 
 pub fn make() -> Box<dyn DockWidget> {
     Box::new(StartMenu::default())
 }
 
-const WIDTH: f32 = 600.0;
+const WIDTH: f32 = 420.0;
 const COLS: usize = 6;
 const ROWS: usize = 3;
 /// The open folder's card: three columns, like Windows.
@@ -46,20 +46,22 @@ const CARD_COLS: usize = 3;
 const FOLDER_SCROLL: u64 = 0xF01D;
 /// The profiles row: its scroll, and the height the menu has left for it.
 const PROFILES_SCROLL: u64 = 0xF01E;
-const PROFILES_H: f32 = 54.0;
-const CELL_H: f32 = 86.0;
+const PROFILES_H: f32 = 44.0;
+const CELL_H: f32 = 62.0;
 /// How long the cursor must rest on a tile's edge before the grid makes room for the dragged item.
 const SHIFT_DELAY: std::time::Duration = std::time::Duration::from_millis(350);
-/// A typed command's row: two of them take one line of the grid.
-const CMD_H: f32 = 40.0;
+/// A typed command's row: three of them take less than two lines of the grid.
+const CMD_H: f32 = 38.0;
 /// App icon in a grid cell, and the cell's hover tile radius.
-const ICON: f32 = 40.0;
-const CELL_RADIUS: f32 = 14.0;
+const ICON: f32 = 26.0;
+const CELL_RADIUS: f32 = 12.0;
 /// Search pill height.
-const SEARCH_H: f32 = 42.0;
+const SEARCH_H: f32 = 30.0;
 /// Round quick-action buttons in the bottom bar.
-const QUICK: f32 = 36.0;
-const LIST_ROW: f32 = 36.0;
+const QUICK: f32 = 28.0;
+/// Longest profile name shown in the footer.
+const PROFILE_W: f32 = 80.0;
+const LIST_ROW: f32 = 30.0;
 const LIST_H: f32 = LIST_ROW * 7.0;
 const POWER: [(PowerAction, &str, char); 4] = [
     (PowerAction::Lock, "sysmenu.lock", '\u{E72E}'),
@@ -433,8 +435,9 @@ impl StartMenu {
             search::Item::Url(_) | search::Item::Web(_) => 3,
             _ => 0,
         });
-        cmds.truncate(if alone { 2 * ROWS } else { 2 * (ROWS - 1) });
-        grid.truncate(COLS * (ROWS - cmds.len().div_ceil(2)));
+        let lines = if alone { ROWS } else { ROWS - 1 };
+        cmds.truncate((lines as f32 * CELL_H / CMD_H) as usize);
+        grid.truncate(COLS * ((ROWS as f32 * CELL_H - cmds.len() as f32 * CMD_H) / CELL_H) as usize);
         (cmds, grid, true)
     }
 
@@ -997,7 +1000,7 @@ impl StartMenu {
                 }
                 // Pressed: the icon sinks a little.
                 let s = if ui.held(b) && !dragging { ICON - 3.0 } else { ICON };
-                ui.app_icon(&app.icon, [b[0] + (b[2] - s) / 2.0, b[1] + 12.0 + (ICON - s) / 2.0, s, s]);
+                ui.app_icon(&app.icon, [b[0] + (b[2] - s) / 2.0, b[1] + 6.0 + (ICON - s) / 2.0, s, s]);
                 cell_name(ui, &app.name, b);
             }
             Item::Folder(i) => {
@@ -1012,7 +1015,7 @@ impl StartMenu {
                 // A drag hovering the folder swells it, like it is about to take the app.
                 let over = dragging && ui.hovered(b);
                 let s = if over { ICON + 6.0 } else if ui.held(b) && !dragging { ICON - 3.0 } else { ICON };
-                let f = [b[0] + (b[2] - s) / 2.0, b[1] + 12.0 + (ICON - s) / 2.0, s, s];
+                let f = [b[0] + (b[2] - s) / 2.0, b[1] + 6.0 + (ICON - s) / 2.0, s, s];
                 folder_icon(ui, &g, f);
                 cell_name(ui, &g.name, b);
             }
@@ -1539,36 +1542,27 @@ impl StartMenu {
     /// The bottom bar: round quick actions (Wi-Fi, Bluetooth, folders, Windows settings) at the start, Lucent settings
     /// and power at the end. A left click on a radio switches it, a right click lists its networks / devices above.
     /// Power: its row of actions (or the Restart / Shut down confirmation) opens above the bar.
-    /// Wi-Fi (0) or Bluetooth (1). A wide tile shows the state under the name.
-    fn radio_tile(&mut self, ui: &mut Ui, b: [f32; 4], i: usize, network: &str, wide: bool) {
+    /// Wi-Fi (0) or Bluetooth (1).
+    fn radio_tile(&mut self, ui: &mut Ui, b: [f32; 4], i: usize, network: &str) {
         let cx = ui.cx;
         let link = i == 0 && network == "ethernet";
         let on = self.radio(cx, i);
-        let on_off = |on: Option<bool>| cx.t(match on { None => "sysmenu.unavailable", Some(true) => "sysmenu.on", Some(false) => "sysmenu.off" });
-        let (g, key, status) = if link {
-            (glyph::ETHERNET, "sysmenu.ethernet", cx.t("sysmenu.connected"))
-        } else if i == 0 {
-            (glyph::WIFI, "sysmenu.wifi", if on == Some(true) && network == "wifi" { cx.t("sysmenu.connected") } else { on_off(on) })
-        } else {
-            (glyph::BLUETOOTH, "sysmenu.bluetooth", on_off(on))
+        let (g, key) = match i {
+            0 if link => (glyph::ETHERNET, "sysmenu.ethernet"),
+            0 => (glyph::WIFI, "sysmenu.wifi"),
+            _ => (glyph::BLUETOOTH, "sysmenu.bluetooth"),
         };
         let cy = b[1] + b[3] / 2.0;
         tile_face(ui, b, g, !link && on == Some(true));
-        let tw = b[2] - 52.0 - 40.0;
-        if wide {
-            ui.label(cx.t(key), 12.5, 600, ui.at(b, 52.0, tw), tw, cy - crate::widgets::ls(8.0), Align::Start, cx.theme.text);
-            ui.label(status, 11.0, 400, ui.at(b, 52.0, tw), tw, cy + crate::widgets::ls(9.0), Align::Start, cx.theme.muted);
-        } else {
-            ui.label(cx.t(key), 12.0, 500, ui.at(b, 52.0, tw), tw, cy, Align::Start, cx.theme.text);
-        }
+        tile_name(ui, b, cx.t(key), b[2] - TILE_TEXT - if on.is_some() { 26.0 } else { 6.0 });
         if self.editing {
             return;
         }
         // No radio of this kind: no list to open.
         if on.is_some() {
-            let m = [ui.at(b, b[2] - 36.0, 32.0), cy - 18.0, 32.0, 36.0];
+            let m = [ui.at(b, b[2] - 26.0, 24.0), cy - 12.0, 24.0, 24.0];
             let chevron = if cx.rtl { glyph::CHEVRON_LEFT } else { glyph::CHEVRON_RIGHT };
-            if ui.icon_button(m, chevron, 11.0, cx.theme.muted, None) || ui.clicked_with(b, Button::Right) {
+            if ui.icon_button(m, chevron, 9.0, cx.theme.muted, None) || ui.clicked_with(b, Button::Right) {
                 self.radio_list = if self.radio_list == Some(i) { None } else { Some(i) };
                 return;
             }
@@ -1594,7 +1588,7 @@ impl StartMenu {
         if id.is_empty() {
             // An empty slot keeps its place, so the other tiles never jump.
             let fill = if ui.hovered(b) { cx.theme.card_hover } else { [0.0; 4] };
-            ui.quad(lucent_render::Quad::new(b[0], b[1], b[2], b[3], fill).radius(cx.card_radius.min(12.0)).border(1.0, cx.theme.border));
+            ui.quad(lucent_render::Quad::new(b[0], b[1], b[2], b[3], fill).radius(cx.card_radius.min(10.0)).border(1.0, cx.theme.border));
             let label = cx.t("sysmenu.addTile");
             let tw = ui.measure(label, 12.0, 500).min(w - 44.0);
             let x = b[0] + (w - tw - 22.0) / 2.0;
@@ -1630,11 +1624,11 @@ impl StartMenu {
             _ => ("dnd", st.do_not_disturb),
         };
         // The remove badge is read before the tile under it.
-        let badge = [ui.at(b, w - 26.0, 22.0), b[1] + 4.0, 22.0, 22.0];
+        let badge = [ui.at(b, w - 22.0, 18.0), cy - 9.0, 18.0, 18.0];
         let remove = self.editing && ui.clicked(badge);
         tile_face(ui, b, g, custom.is_none() && on && !self.editing);
         if let Some(key) = &picture {
-            let at = [ui.at(b, 16.0, 20.0), cy - 10.0, 20.0, 20.0];
+            let at = [ui.at(b, 8.0, 18.0), cy - 9.0, 18.0, 18.0];
             if matches!(custom, Some(("app", ..))) {
                 ui.app_icon(key, at);
             } else {
@@ -1642,15 +1636,10 @@ impl StartMenu {
                 ui.loaded_icon(key, at);
             }
         }
-        let tw = w - 60.0 - if self.editing { 20.0 } else { 0.0 };
         let label = custom.map_or_else(|| cx.t(key), |(_, _, name)| name);
-        if ui.measure(label, 12.0, 500) <= tw {
-            ui.label(label, 12.0, 500, ui.at(b, 52.0, tw), tw, cy, Align::Start, cx.theme.text);
-        } else {
-            ui.wrapped(label, 12.0, 500, ui.at(b, 52.0, tw), tw, cy - 15.0, 15.0, cx.theme.text);
-        }
+        tile_name(ui, b, label, w - TILE_TEXT - if self.editing { 24.0 } else { 6.0 });
         if self.editing {
-            ui.icon_button(badge, glyph::CLOSE, 9.0, cx.theme.text, Some(cx.theme.track));
+            ui.icon_button(badge, glyph::CLOSE, 7.0, cx.theme.text, Some(cx.theme.track));
         }
         if remove {
             ui.act(Act::StartTile(slot, String::new()));
@@ -1721,12 +1710,11 @@ impl StartMenu {
         }
         let used: Vec<String> = (0..3).map(|i| cx.settings.start_tile(i)).collect();
         let w = (r[2] - 12.0) / 3.0;
-        let top = y + 40.0;
+        let top = y + 34.0;
         let mut hint = None;
         for (i, id) in lucent_core::storage::settings::START_TILES.into_iter().enumerate() {
             let (g, key) = start_tile(id);
             let b = [ui.at(r, (i % 3) as f32 * (w + 6.0), w), top + (i / 3) as f32 * (TILE_H + 6.0), w, TILE_H];
-            let cy = b[1] + TILE_H / 2.0;
             if ui.hovered(b) {
                 hint = Some(start_tile_hint(id));
             }
@@ -1737,14 +1725,12 @@ impl StartMenu {
                 ui.alpha = alpha * 0.55;
             }
             tile_face(ui, b, g, here);
-            let tw = w - 60.0;
+            let tw = w - TILE_TEXT - 6.0;
             if added {
-                ui.label(cx.t(key), 12.0, 500, ui.at(b, 52.0, tw), tw, cy - crate::widgets::ls(8.0), Align::Start, cx.theme.text);
-                ui.label(cx.t("sysmenu.added"), 11.0, 400, ui.at(b, 52.0, tw), tw, cy + crate::widgets::ls(9.0), Align::Start, cx.theme.muted);
-            } else if ui.measure(cx.t(key), 12.0, 500) <= tw {
-                ui.label(cx.t(key), 12.0, 500, ui.at(b, 52.0, tw), tw, cy, Align::Start, cx.theme.text);
+                ui.label(cx.t(key), 10.0, 500, ui.at(b, TILE_TEXT, tw), tw, b[1] + 10.0, Align::Start, cx.theme.text);
+                ui.label(cx.t("sysmenu.added"), 10.0, 400, ui.at(b, TILE_TEXT, tw), tw, b[1] + 22.0, Align::Start, cx.theme.muted);
             } else {
-                ui.wrapped(cx.t(key), 12.0, 500, ui.at(b, 52.0, tw), tw, cy - 15.0, 15.0, cx.theme.text);
+                tile_name(ui, b, cx.t(key), tw);
             }
             ui.alpha = alpha;
             if ui.clicked(b) {
@@ -1756,14 +1742,8 @@ impl StartMenu {
         let row = top + 3.0 * (TILE_H + 6.0);
         for (i, (g, key)) in [('\u{E71D}', "sysmenu.openApp"), (glyph::FOLDER, "sysmenu.openFolder"), (glyph::GLOBE, "sysmenu.openSite")].into_iter().enumerate() {
             let b = [ui.at(r, i as f32 * (w + 6.0), w), row, w, TILE_H];
-            let cy = b[1] + TILE_H / 2.0;
             tile_face(ui, b, g, false);
-            let tw = w - 60.0;
-            if ui.measure(cx.t(key), 12.0, 500) <= tw {
-                ui.label(cx.t(key), 12.0, 500, ui.at(b, 52.0, tw), tw, cy, Align::Start, cx.theme.text);
-            } else {
-                ui.wrapped(cx.t(key), 12.0, 500, ui.at(b, 52.0, tw), tw, cy - 15.0, 15.0, cx.theme.text);
-            }
+            tile_name(ui, b, cx.t(key), w - TILE_TEXT - 6.0);
             if ui.clicked(b) {
                 match i {
                     0 => self.adding = Some(Adding::App),
@@ -1782,7 +1762,7 @@ impl StartMenu {
             }
         }
         if let Some(key) = hint {
-            ui.wrapped(cx.t(key), 12.0, 400, r[0] + 8.0, r[2] - 16.0, row + TILE_H + 8.0, 16.0, cx.theme.muted);
+            ui.wrapped(cx.t(key), 11.0, 400, r[0] + 8.0, r[2] - 16.0, row + TILE_H + 6.0, 14.0, cx.theme.muted);
         }
     }
 
@@ -1824,9 +1804,9 @@ impl StartMenu {
                     self.adding = None;
                     self.query.clear();
                 }
-                ui.app_icon(&app.icon, [ui.at(row, 8.0, 22.0), ry + 6.0, 22.0, 22.0]);
+                ui.app_icon(&app.icon, [ui.at(row, 8.0, 22.0), ry + 3.0, 22.0, 22.0]);
                 let tw = row[2] - 48.0;
-                ui.label(&app.name, 12.5, 500, ui.at(row, 40.0, tw), tw, ry + 17.0, Align::Start, cx.theme.text);
+                ui.label(&app.name, 12.5, 500, ui.at(row, 40.0, tw), tw, ry + 14.0, Align::Start, cx.theme.text);
             }
         });
     }
@@ -1919,10 +1899,10 @@ impl StartMenu {
                 (item, b)
             })
             .collect();
-        for (pos, &(item, b)) in rects.iter().enumerate() {
+        for &(item, b) in &rects {
             match item {
-                "wifi" => self.radio_tile(ui, b, 0, &network, pos < 2),
-                "bluetooth" => self.radio_tile(ui, b, 1, &network, pos < 2),
+                "wifi" => self.radio_tile(ui, b, 0, &network),
+                "bluetooth" => self.radio_tile(ui, b, 1, &network),
                 _ => self.switch_tile(ui, b, item.as_bytes()[4] as usize - b'0' as usize),
             }
         }
@@ -1944,11 +1924,11 @@ impl StartMenu {
                 ui.glyph(g, 15.0, at[0], at[1], ink_on(ui.cx.theme.accent));
             });
         }
-        y += 2.0 * (TILE_H + 6.0) + 8.0;
-        // The footer band: the account at the start, Lucent settings and power at the end.
-        let h = 52.0;
+        y += 2.0 * (TILE_H + 6.0) + 4.0;
+        // The footer band: the account at the start, Lucent settings and power at the end. It ends the card.
+        let h = 50.0;
         let band = [r[0] - 12.0, y, r[2] + 24.0, h];
-        ui.quad(lucent_render::Quad::new(band[0], band[1], band[2], band[3], cx.theme.card).radius(cx.card_radius.min(14.0)));
+        ui.quad(lucent_render::Quad::new(band[0], band[1], band[2], band[3], cx.theme.card).radius(crate::ui::menu::RADIUS));
         ui.hairline(band[0] + 14.0, band[1], band[2] - 28.0);
         let cy = y + h / 2.0;
         // The icons at the end, in the saved order (`start_footer`), with the Edit pencil before them. The gear and
@@ -2048,13 +2028,14 @@ impl StartMenu {
                 self.reset_armed = !self.reset_armed;
             }
             account(ui, r, cy, b);
-            return y + h - top;
+            return y + h - super::FLYOUT_PAD - top;
         }
         self.reset_armed = false;
         // The active profile (or « Profils »): opens the profiles row above the options.
         let label = cx.data.get("profiles").get("active").and_then(Value::as_str).map(str::to_string);
         let label = label.unwrap_or_else(|| super::folder::s(cx.lang, "Profils", "Profiles").to_string());
         let end = if cx.rtl { s[0] + s[2] + 6.0 } else { s[0] - 6.0 };
+        let label = ellipsize(&label, PROFILE_W, |s| ui.measure(s, 12.0, 600));
         let (pb, go) = ui.pill_button(end, cy, &label, 12.0, !cx.rtl);
         if self.profiles_open {
             ui.quad(lucent_render::Quad::new(pb[0], pb[1], pb[2], pb[3], [0.0; 4]).radius(6.0).border(1.0, with_alpha(cx.theme.accent, 0.8)));
@@ -2079,7 +2060,7 @@ impl StartMenu {
             last = ub;
         }
         account(ui, r, cy, last);
-        y + h - top
+        y + h - super::FLYOUT_PAD - top
     }
 }
 
@@ -2106,15 +2087,15 @@ fn account(ui: &mut Ui, r: [f32; 4], cy: f32, last: [f32; 4]) {
 
 /// The name under a cell's icon, centred: on two lines when it is too long for one.
 fn cell_name(ui: &mut Ui, name: &str, b: [f32; 4]) {
-    const SIZE: f32 = 11.5;
-    let (x, w, color) = (b[0] + 6.0, b[2] - 12.0, ui.cx.theme.text);
+    const SIZE: f32 = 10.5;
+    let (x, w, color) = (b[0] - 1.0, b[2] + 2.0, ui.cx.theme.text);
     match two_lines(name, |s| ui.measure(s, SIZE, 500) <= w) {
         (one, "") => {
-            ui.label(one, SIZE, 500, x, w, b[1] + 66.0, Align::Center, color);
+            ui.label(one, SIZE, 500, x, w, b[1] + 40.0, Align::Center, color);
         }
         (one, two) => {
-            ui.label(one, SIZE, 500, x, w, b[1] + 61.0, Align::Center, color);
-            ui.label(two, SIZE, 500, x, w, b[1] + 75.0, Align::Center, color);
+            ui.label(one, SIZE, 500, x, w, b[1] + 40.0, Align::Center, color);
+            ui.label(two, SIZE, 500, x, w, b[1] + 52.0, Align::Center, color);
         }
     }
 }
@@ -2146,8 +2127,9 @@ fn folder_icon(ui: &mut Ui, g: &Group, f: [f32; 4]) {
     }
 }
 
-/// A quick tile's height.
-const TILE_H: f32 = 52.0;
+/// A quick tile's height, and where its name starts.
+const TILE_H: f32 = 32.0;
+const TILE_TEXT: f32 = 30.0;
 
 /// A quick tile's icon and label key.
 pub(crate) fn start_tile(id: &str) -> (char, &'static str) {
@@ -2225,15 +2207,26 @@ fn start_tile_hint(id: &str) -> &'static str {
     }
 }
 
-/// A quick tile's surface and icon disc, which fills with the accent while the switch is on.
+/// A quick tile's surface and icon, tinted with the accent while the switch is on.
 fn tile_face(ui: &mut Ui, b: [f32; 4], g: char, on: bool) {
     let cx = ui.cx;
-    let fill = if ui.hovered(b) { cx.theme.card_hover } else { cx.theme.card };
-    ui.quad(lucent_render::Quad::new(b[0], b[1], b[2], b[3], fill).radius(cx.card_radius.min(12.0)).border(1.0, cx.theme.border));
-    let x = ui.at(b, 10.0, 32.0);
-    let cy = b[1] + b[3] / 2.0;
-    ui.quad(lucent_render::Quad::new(x, cy - 16.0, 32.0, 32.0, if on { cx.theme.accent } else { cx.theme.track }).radius(16.0));
-    ui.glyph(g, 14.0, x + 16.0, cy, if on { ink_on(cx.theme.accent) } else { cx.theme.muted });
+    let fill = if on { with_alpha(cx.theme.accent, 0.28) } else if ui.hovered(b) { cx.theme.card_hover } else { cx.theme.card };
+    ui.quad(lucent_render::Quad::new(b[0], b[1], b[2], b[3], fill).radius(cx.card_radius.min(10.0)).border(1.0, cx.theme.border));
+    ui.glyph(g, 13.0, ui.at(b, 10.0, 14.0) + 7.0, b[1] + b[3] / 2.0, if on { cx.theme.accent } else { cx.theme.text });
+}
+
+/// A quick tile's name, on two lines when it is too long for one.
+fn tile_name(ui: &mut Ui, b: [f32; 4], label: &str, tw: f32) {
+    let (x, cy, color) = (ui.at(b, TILE_TEXT, tw), b[1] + b[3] / 2.0, ui.cx.theme.text);
+    match two_lines(label, |s| ui.measure(s, 11.0, 500) <= tw) {
+        (one, "") => {
+            ui.label(one, 11.0, 500, x, tw, cy, Align::Start, color);
+        }
+        (one, two) => {
+            ui.label(one, 10.0, 500, x, tw, cy - 6.0, Align::Start, color);
+            ui.label(two, 10.0, 500, x, tw, cy + 6.0, Align::Start, color);
+        }
+    }
 }
 
 impl DockWidget for StartMenu {
@@ -2274,7 +2267,7 @@ impl DockWidget for StartMenu {
         ui.quad(lucent_render::Quad::new(r[0], y, r[2], SEARCH_H, cx.theme.track).radius(SEARCH_H / 2.0));
         ui.glyph(glyph::SEARCH, 14.0, ui.at(r, 18.0, 14.0) + 7.0, y + SEARCH_H / 2.0, cx.theme.muted);
         ui.edit_line([ui.at(r, 42.0, r[2] - 60.0), y, r[2] - 60.0, SEARCH_H], &self.query, cx.t("sysmenu.searchPlaceholder"), if self.renaming.is_none() && self.adding != Some(Adding::Site) { Some(&mut self.caret) } else { None }, 14.0);
-        y += SEARCH_H + 16.0;
+        y += SEARCH_H + 10.0;
         if !self.query.is_empty() && self.adding != Some(Adding::App) {
             self.picking = None;
             self.adding = None;
@@ -2291,7 +2284,9 @@ impl DockWidget for StartMenu {
                     self.radio_list = None;
                 }
                 let on = self.radio(cx, i);
-                super::system::radio_list(ui, r, y + 34.0, i, on);
+                let end = super::system::radio_list(ui, r, y + 34.0, i, on);
+                // A long list is taller than the grid.
+                y = y.max(end - 34.0 - ROWS as f32 * CELL_H);
             }
             y += 34.0 + ROWS as f32 * CELL_H + 14.0;
             y += self.footer(ui, r, y);
@@ -2319,8 +2314,8 @@ impl DockWidget for StartMenu {
                 self.select(i);
                 self.run_command(ui, &cmds[i]);
             }
-            // The commands take whole lines of the grid: the menu keeps its height.
-            let taken = cmds.len().div_ceil(2) as f32 * CELL_H;
+            // The commands take the grid's room: the menu keeps its height.
+            let taken = cmds.len() as f32 * CMD_H;
             y += taken;
             let area = ROWS as f32 * CELL_H - taken;
             let area = area - taller.min((area - grid.len().div_ceil(COLS) as f32 * CELL_H).max(0.0));
@@ -2614,6 +2609,9 @@ mod tests {
                 let (mut acts, mut fixed) = (Vec::new(), Fixed);
                 let used = m.flyout(&mut Ui::new(&mut p, &mut fixed, &mut input, &mut acts, &cx, 1.0), r);
                 assert!(used + 2.0 * super::super::FLYOUT_PAD <= super::super::FLYOUT_MAX_H, "{size_id}, {name}: {used} is cut off");
+                if name == "home" {
+                    assert_eq!(used, super::super::modes::PAGE_H, "the modes' pages open at the menu's own height");
+                }
             }
         }
     }
