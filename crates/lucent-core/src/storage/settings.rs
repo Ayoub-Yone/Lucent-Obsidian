@@ -330,7 +330,7 @@ pub struct Settings {
     /// Which GPU the docks render on: "auto" (the one scanning out each monitor) | "integrated" (force the iGPU) |
     /// "discrete" (force the discrete card). Anything else loads as "auto".
     pub gpu_preference: String,
-    /// A fullscreen app or a game hides only the bar of its own screen, for as long as it covers it.
+    /// « Mode jeu » hides only the bar of the game's own screen, not every bar.
     pub keep_other_screens: bool,
     /// Widgets on the bar cannot be dragged, resized, pulled off or removed.
     pub lock_widgets: bool,

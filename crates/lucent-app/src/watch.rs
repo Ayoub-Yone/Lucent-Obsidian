@@ -94,8 +94,6 @@ struct State {
     edge: Option<DockEdge>,
     /// « Seulement sur le bureau »: an app window in front slides the dock away like auto-hide.
     desktop_only: bool,
-    /// Over a fullscreen app, the cursor resting at the docked edge brings the dock back until it leaves.
-    fullscreen_reveal: bool,
     keep_others: bool,
     adaptive_keep_stretched: bool,
     adaptive_split_stretch: bool,
@@ -111,8 +109,7 @@ pub struct Rules {
     pub game_mode: bool,
     pub edge: DockEdge,
     pub desktop_only: bool,
-    pub fullscreen_reveal: bool,
-    /// Only the screen a game or fullscreen app covers loses its dock, and for as long as it is covered.
+    /// A game takes the dock of its own screen only, not every dock.
     pub keep_others: bool,
     /// Keep the adaptive bar stretched while any visible, uncloaked maximized window exists on the monitor.
     pub adaptive_keep_stretched: bool,
@@ -131,7 +128,7 @@ impl Watch {
     pub fn set_docks(&self, docks: Vec<Dock>, r: Rules) {
         let mut s = self.state.lock();
         s.generation += 1;
-        (s.docks, s.auto_hide, s.hide_on_fullscreen, s.edge, s.desktop_only, s.fullscreen_reveal, s.game_mode, s.keep_others) = (docks, r.auto_hide, r.hide_on_fullscreen, Some(r.edge), r.desktop_only, r.fullscreen_reveal, r.game_mode, r.keep_others);
+        (s.docks, s.auto_hide, s.hide_on_fullscreen, s.edge, s.desktop_only, s.game_mode, s.keep_others) = (docks, r.auto_hide, r.hide_on_fullscreen, Some(r.edge), r.desktop_only, r.game_mode, r.keep_others);
         s.hide_on_maximized = r.hide_on_maximized;
         s.adaptive_keep_stretched = r.adaptive_keep_stretched;
         s.adaptive_split_stretch = r.adaptive_split_stretch;
@@ -165,7 +162,7 @@ struct PerDock {
     full: Option<bool>,
     /// A fullscreen video (no game) is in front on this screen.
     video: bool,
-    /// The window that covers this screen (`keep_others`), 0 when none.
+    /// The window that covers this screen (`covered_elsewhere`), 0 when none.
     cover: isize,
     maximized: bool,
     /// Keeps the dock behind a fullscreen app through foreground flickers, and the window that hid it.
@@ -173,7 +170,7 @@ struct PerDock {
     hold_hwnd: isize,
     unmax_since: Option<Instant>,
     auto: AutoHide,
-    /// Shown over a fullscreen app by the edge (`fullscreen_reveal`).
+    /// Shown by the edge over the window that hides it.
     peek: bool,
     dwell: EdgeDwell,
     /// A window animation just landed with the cursor at the edge: it must leave the edge before resting there counts.
@@ -200,6 +197,21 @@ impl PerDock {
             self.hold = FullscreenHold::default();
         }
         keep
+    }
+
+    /// Focus went to another screen while a fullscreen window still covers this one: its dock stays behind it, as the
+    /// Windows taskbar does. `front`: the window that hides the dock right now, if it is the one in front. An app that
+    /// comes to the front on this screen ends it; Alt+Tab, Start or a Lucent window there does not.
+    fn covered_elsewhere(&mut self, front: Option<isize>, fg: Option<&ForegroundInfo>, monitor: RECT, still_covers: impl Fn(isize) -> bool) -> bool {
+        if let Some(front) = front {
+            self.cover = front;
+            return false;
+        }
+        let away = elsewhere(fg, monitor);
+        if self.cover != 0 && !((away || desktop_in_front(fg)) && still_covers(self.cover)) {
+            self.cover = 0;
+        }
+        away && self.cover != 0
     }
 
     fn visibility_event(&mut self, index: usize, state: bool) -> Option<Event> {
@@ -372,7 +384,7 @@ fn covers_split(rects: &[RECT], monitor: RECT) -> bool {
     }
     covered * 100 >= mw * mh * 85
 }
-/// `keep_others`: focus is on another screen (or the desktop, whose window spans them all), so whatever covered this
+/// Focus is on another screen (or the desktop, whose window spans them all), so whatever covered this
 /// one may still do so.
 fn elsewhere(fg: Option<&ForegroundInfo>, monitor: RECT) -> bool {
     fg.is_none_or(|f| f.monitor != monitor || matches!(f.class.as_str(), "Progman" | "WorkerW"))
@@ -392,7 +404,7 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
     let mut was_gaming = false;
     let mut un_game_since: Option<Instant> = None;
     loop {
-        let (docks, auto_hide, hide_full, hide_max, edge, desktop_only, reveal, game_mode, keep_others, adaptive_keep_stretched, adaptive_split_stretch) = {
+        let (docks, auto_hide, hide_full, hide_max, edge, desktop_only, game_mode, keep_others, adaptive_keep_stretched, adaptive_split_stretch) = {
             let mut s = state.lock();
             if s.generation != generation {
                 generation = s.generation;
@@ -403,7 +415,7 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
                     st.auto = AutoHide::default();
                 }
             }
-            (s.docks.clone(), s.auto_hide, s.hide_on_fullscreen, s.hide_on_maximized, s.edge.unwrap_or(DockEdge::Bottom), s.desktop_only, s.fullscreen_reveal, s.game_mode, s.keep_others, s.adaptive_keep_stretched, s.adaptive_split_stretch)
+            (s.docks.clone(), s.auto_hide, s.hide_on_fullscreen, s.hide_on_maximized, s.edge.unwrap_or(DockEdge::Bottom), s.desktop_only, s.game_mode, s.keep_others, s.adaptive_keep_stretched, s.adaptive_split_stretch)
         };
         let now = Instant::now();
         let front = unsafe { GetForegroundWindow() };
@@ -479,22 +491,10 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             }
             // Settling after a switch: polled fast so the dock comes back on time.
             fast |= full && !rule && switched;
-            // Covered by a game on this screen while focus is on another one (`keep_others`).
-            let mut covered_elsewhere = false;
-            if keep_others && docks.len() > 1 {
-                if full {
-                    if real {
-                        st.cover = front.0 as isize;
-                    }
-                } else if st.cover != 0 && elsewhere(fg.as_ref(), d.monitor) && still_covers(st.cover, d.monitor) {
-                    full = true;
-                    covered_elsewhere = true;
-                } else {
-                    st.cover = 0;
-                }
-            } else {
-                st.cover = 0;
-            }
+            // `rule`, not `full`: while the hold settles, the window in front is already the one on the other screen.
+            // A single dock comes back instead: it would be the only one left.
+            let covered_elsewhere = docks.len() > 1 && st.covered_elsewhere((rule && real).then_some(front.0 as isize), fg.as_ref(), d.monitor, |h| still_covers(h, d.monitor));
+            full |= covered_elsewhere;
             // Over a fullscreen app: a still cursor at the docked edge (no button down) shows the dock until the cursor
             // leaves it, then it hides again. Always in « Mode jeu »: with the Windows taskbar hidden too, a game in a
             // window otherwise left no taskbar at all (reported: « gamemode hides my taskbar and i cant get it back »). Not
@@ -503,7 +503,7 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             // screen whose game is not in front (focus on another screen) gets its bar back at the edge.
             if keep {
                 full = false;
-            } else if full && ((reveal && covered_elsewhere) || only_max) {
+            } else if full && (covered_elsewhere || only_max) {
                 if let Some(c) = cursor {
                     let margin = (AUTO_HIDE_MARGIN * d.scale).round() as i32;
                     let at_edge = d.touches_reveal_edge(c, edge);
@@ -611,6 +611,30 @@ mod tests {
         reconcile_docks(&mut per, &docks);
         assert_eq!(per[1].visibility_event(1, false), None);
         assert_eq!(per[0].visibility_event(0, false), Some(Event::Fullscreen(0, 1, false)));
+    }
+
+    #[test]
+    fn a_fullscreen_video_keeps_its_screen_while_another_one_is_used() {
+        let here = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let small = RECT { left: 100, top: 100, right: 900, bottom: 700 };
+        let on_other = ForegroundInfo { monitor: RECT { left: 1920, right: 3840, ..here }, ..fg("Chrome_WidgetWin_1", small, false) };
+        let (chat, note) = (Some(&on_other), fg("Notepad", small, false));
+        const VIDEO: isize = 7;
+        let covers = |h: isize| h == VIDEO;
+        let mut st = PerDock::default();
+        assert!(!st.covered_elsewhere(None, chat, here, covers), "nothing covers it");
+        // The video in front hides the dock by the usual rule; then a click on the other screen, however long.
+        assert!(!st.covered_elsewhere(Some(VIDEO), None, here, covers));
+        assert!((0..3).all(|_| st.covered_elsewhere(None, chat, here, covers)));
+        // Alt+Tab opened over the video, then back to the other screen.
+        assert!(!st.covered_elsewhere(None, Some(&fg("XamlExplorerHostIslandWindow", here, false)), here, covers));
+        assert!(st.covered_elsewhere(None, chat, here, covers));
+        // An app over the video: the dock is that app's again, on the other screen too.
+        assert!(!st.covered_elsewhere(None, Some(&note), here, covers));
+        assert!(!st.covered_elsewhere(None, chat, here, covers));
+        // The video left fullscreen while the other screen was in use.
+        assert!(!st.covered_elsewhere(Some(VIDEO), None, here, covers));
+        assert!(!st.covered_elsewhere(None, chat, here, |_| false) && st.cover == 0);
     }
 
     #[test]
