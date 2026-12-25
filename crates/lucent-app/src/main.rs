@@ -2616,12 +2616,21 @@ impl App {
                     }
                 }
             }
+            Command::Launch(t) | Command::LaunchDirect(t) | Command::NewWindow(t) | Command::RunAsAdmin(t) => self.launched(t),
             _ => {}
         }
         run(cmd, icon, self.wake.clone());
         // « Épingler au dock et au menu Démarrer »: the Start pin follows the dock pin.
         if let Some(next) = self.bars.get_mut(i).and_then(|b| b.dock.pending_cmd.take()) {
             self.command(i, Some(next), event_loop);
+        }
+    }
+
+    /// An app was opened from Lucent: its icon jumps on every bar until its window is there.
+    fn launched(&mut self, target: &str) {
+        for bar in &mut self.bars {
+            bar.dock.launched(target);
+            bar.redraw();
         }
     }
 
@@ -5088,6 +5097,12 @@ impl ApplicationHandler<UserEvent> for App {
                             continue;
                         }
                         a => {
+                            if let Act::Launch(t) | Act::RunAsAdmin(t) = &a {
+                                // « Games » opens Lucent's own page, no app.
+                                if t != widgets::act::GAMES_APP {
+                                    self.launched(t);
+                                }
+                            }
                             self.runner.send(a);
                             continue;
                         }
