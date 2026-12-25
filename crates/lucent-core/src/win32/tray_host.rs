@@ -28,9 +28,9 @@ use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows,
-    FindWindowW, GetCursorPos, GetMessageW, GetWindowRect, HICON, HWND_TOPMOST, InSendMessage, IsWindow, MSG, MSGFLT_ALLOW, PostMessageW,
+    FindWindowW, GetCursorPos, GetMessageW, GetPropW, GetWindowRect, HICON, HWND_TOPMOST, InSendMessage, IsWindow, MSG, MSGFLT_ALLOW, PostMessageW,
     RegisterClassW, RegisterWindowMessageW, SC_TASKLIST, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SendMessageTimeoutW, SendNotifyMessageW,
-    SetTimer, SetWindowPos, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    SetPropW, SetTimer, SetWindowPos, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCOMMAND, WM_TIMER, WM_USER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
 };
@@ -674,11 +674,24 @@ fn create_host(real: HWND) {
                 let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, None);
             }
             HOST.store(hwnd.0 as isize, Ordering::SeqCst);
+            link_taskband(hwnd, real);
             restore_cache();
             raise(hwnd, real);
             ask_for_icons(real);
         }
         Err(err) => eprintln!("[lucent] could not create the tray host: {err}"),
+    }
+}
+
+/// `ITaskbarList` (badges, progress on a taskbar button) finds the taskbar by class, then asks it for this property and
+/// talks to that window. Without it on ours, every app was told there is no taskbar (#82).
+fn link_taskband(host: HWND, real: HWND) {
+    let name = w!("TaskbandHWND");
+    unsafe {
+        let band = GetPropW(real, name);
+        if !band.is_invalid() && GetPropW(host, name) != band {
+            let _ = SetPropW(host, name, Some(band));
+        }
     }
 }
 
@@ -741,6 +754,7 @@ fn tick() {
     match real {
         Some(real) if !alive => create_host(real),
         Some(real) => {
+            link_taskband(host, real);
             // Not in the middle of an appbar call (`bypass_for_shell`), which needs Explorer's window first.
             if BYPASS.load(Ordering::SeqCst) == 0 && !super::dock::gaming() && unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.ok() != Some(host) {
                 raise(host, real);
