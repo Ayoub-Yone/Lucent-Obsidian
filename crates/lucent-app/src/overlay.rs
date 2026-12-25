@@ -742,7 +742,10 @@ pub fn start_float_keeper() {
             std::thread::sleep(std::time::Duration::from_millis(150));
             let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }.0 as isize;
             n += 1;
-            let exclusive = game.is_some() && lucent_core::win32::dock::exclusive_fullscreen();
+            // Asking wakes the tray host and Explorer (`d3d_fullscreen`), so only while a game is in front and there is a
+            // notch to put over it. Without one the game counts as exclusive: a notch that comes later waits its turn.
+            let no_notch = NOTCH.load(std::sync::atomic::Ordering::Relaxed) == 0;
+            let exclusive = game.is_some_and(|g| g.1) && (no_notch || lucent_core::win32::dock::exclusive_fullscreen());
             // Gone exclusive under the notch: down at once.
             if fg != last || n >= 7 || (exclusive && notch_over_game()) {
                 last = fg;

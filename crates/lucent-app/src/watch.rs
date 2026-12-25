@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use lucent_core::win32::dock::{
     AUTO_HIDE_IDLE_POLL, AUTO_HIDE_MARGIN, AUTO_HIDE_POLL, AutoHide, AutoHideEffect, AutoHideSample, DockEdge, EdgeDwell, FULLSCREEN_DWELL, ForegroundInfo, FullscreenHold, MAXIMIZED_DWELL, SHELL_CLASSES, StaleHold, at_reveal_edge,
-    d3d_fullscreen, foreground_info, in_edge_gap, near_any, should_hide_for,
+    d3d_decides, d3d_fullscreen, foreground_info, in_edge_gap, near_any, should_hide_for,
 };
 use parking_lot::Mutex;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
@@ -181,7 +181,7 @@ struct PerDock {
 /// A fullscreen app (or a game covering it) is in front on `monitor` now.
 pub fn fullscreen_in_front(monitor: RECT) -> bool {
     let fg = foreground_info(unsafe { GetForegroundWindow() });
-    should_hide_for(fg.as_ref(), monitor, fg.is_some() && d3d_fullscreen())
+    should_hide_for(fg.as_ref(), monitor, fg.as_ref().is_some_and(d3d_decides) && d3d_fullscreen())
 }
 
 impl PerDock {
@@ -420,8 +420,7 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
         let now = Instant::now();
         let front = unsafe { GetForegroundWindow() };
         let fg = foreground_info(front);
-        // SHQueryUserNotificationState only when a fullscreen hide is possible at all.
-        let d3d = hide_full && fg.is_some() && d3d_fullscreen();
+        let d3d = hide_full && fg.as_ref().is_some_and(d3d_decides) && d3d_fullscreen();
         let cursor = crate::overlay::cursor().map(|(x, y)| POINT { x, y });
         // An app window in front: a desktop-only dock slides away (the edge still brings it back).
         let app_in_front = desktop_only && !desktop_in_front(fg.as_ref());
