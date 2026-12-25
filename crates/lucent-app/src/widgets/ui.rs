@@ -583,7 +583,7 @@ impl<'a> Ui<'a> {
         }
     }
 
-    /// A tray icon: a picture the app drew (`data:`) keeps its own pixels, one read from a program fills `r`.
+    /// A tray icon: a picture the app drew (`data:`) keeps its own pixels when they about fill `r`, else it is scaled to it.
     pub fn tray_icon(&mut self, key: &str, r: [f32; 4]) -> bool {
         if key.is_empty() {
             return false;
