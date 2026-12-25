@@ -10,6 +10,10 @@ static READ_AT: AtomicU64 = AtomicU64::new(0);
 /// True when the user turned animations off: no magnification, genie, switch or scroll glide
 /// (the glass bulge has its own switch).
 pub fn reduced() -> bool {
+    // Tests run the same on every PC (a build server has the animations off).
+    if cfg!(test) {
+        return false;
+    }
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
     if now.saturating_sub(READ_AT.load(Ordering::Relaxed)) > 2000 {
         READ_AT.store(now, Ordering::Relaxed);
