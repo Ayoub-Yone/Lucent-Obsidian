@@ -742,7 +742,8 @@ pub fn start_float_keeper() {
             std::thread::sleep(std::time::Duration::from_millis(150));
             let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }.0 as isize;
             n += 1;
-            let exclusive = game.is_some() && lucent_core::win32::dock::exclusive_fullscreen();
+            // Only a game can have the notch over it, and asking wakes the tray host and Explorer (`d3d_fullscreen`).
+            let exclusive = game.is_some_and(|g| g.1) && lucent_core::win32::dock::exclusive_fullscreen();
             // Gone exclusive under the notch: down at once.
             if fg != last || n >= 7 || (exclusive && notch_over_game()) {
                 last = fg;
