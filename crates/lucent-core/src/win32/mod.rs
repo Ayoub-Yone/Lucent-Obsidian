@@ -9,6 +9,7 @@ pub mod games;
 pub mod appbar;
 pub mod apps_enum;
 pub mod audio;
+pub mod badges;
 pub mod bluetooth;
 pub mod brightness;
 pub mod clipboard;

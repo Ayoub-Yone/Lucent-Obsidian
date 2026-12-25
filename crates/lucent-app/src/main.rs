@@ -149,7 +149,7 @@ enum UserEvent {
     Cursor(usize, i32, i32),
     /// Escape or a click in another window while a menu of dock `0` is open.
     Dismiss(usize),
-    Apps(Vec<AppEntry>, HashSet<String>, HashSet<String>),
+    Apps(Vec<AppEntry>, HashSet<String>, HashMap<String, u32>),
     /// An icon decoded (None: no icon for that key).
     Icon(String, Option<Vec<Vec<u8>>>),
     /// A widget picture decoded: mips and the box its image covers.
@@ -473,12 +473,12 @@ fn start_cursor_thread(index: usize, proxy: EventLoopProxy<UserEvent>, shared: A
 fn start_apps_thread(proxy: EventLoopProxy<UserEvent>, wake: Receiver<()>) {
     let _ = std::thread::Builder::new().name("lucent-apps".into()).spawn(move || {
         let own = unsafe { GetCurrentProcessId() };
-        let mut last: Option<(Vec<AppEntry>, HashSet<String>, HashSet<String>)> = None;
+        let mut last: Option<(Vec<AppEntry>, HashSet<String>, HashMap<String, u32>)> = None;
         loop {
             note_foreground(own);
             let list = apps_enum::list_apps();
             let attention = dock::attention::app_ids(&list);
-            let unread = dock::attention::unread_ids(&list, &lucent_core::win32::tray_host::unread_exes());
+            let unread = dock::attention::unread_ids(&list, &lucent_core::win32::badges::current(), &lucent_core::win32::tray_host::unread_exes());
             if last.as_ref().is_none_or(|(l, a, u)| *l != list || *a != attention || *u != unread) {
                 last = Some((list.clone(), attention.clone(), unread.clone()));
                 if proxy.send_event(UserEvent::Apps(list, attention, unread)).is_err() {
@@ -1337,7 +1337,7 @@ struct App {
     gpus: Vec<Gpu>,
     apps: Vec<AppEntry>,
     flashing_apps: HashSet<String>,
-    unread_apps: HashSet<String>,
+    unread_apps: HashMap<String, u32>,
     attention: Option<dock::attention::Hook>,
     /// Decoded icons, uploaded to every dock (one decode per icon whatever the number of monitors).
     icon_cache: lru::LruCache<String, Vec<Vec<u8>>>,
@@ -4433,6 +4433,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.rt.spawn(update::watch(self.host.clone()));
             // Live notification-area icons; its window exists only while the taskbar is replaced.
             lucent_core::win32::tray_host::start(self.host.clone());
+            lucent_core::win32::badges::start();
         });
         if !self.bars.is_empty() {
             return;
@@ -5802,7 +5803,7 @@ fn main() {
         gpus: Vec::new(),
         apps: Vec::new(),
         flashing_apps: HashSet::new(),
-        unread_apps: HashSet::new(),
+        unread_apps: HashMap::new(),
         attention,
         // 87 KB each; one that left is read again from the disk cache.
         icon_cache: lru::LruCache::new(std::num::NonZeroUsize::new(96).unwrap()),
