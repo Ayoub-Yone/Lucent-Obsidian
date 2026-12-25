@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Lucent Obsidian, a free replacement for the Windows taskbar</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="description" content="A free, native replacement for the Windows 10 and 11 taskbar. Your apps, music with live lyrics, files and volume in one bar, on any edge of every screen.">
+<meta name="theme-color" content="#000000">
+<meta name="color-scheme" content="dark">
+<link rel="canonical" href="https://ayoub-yone.github.io/Lucent-Obsidian/">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Lucent Obsidian. Look down.">
+<meta property="og:description" content="The bar that replaces your Windows taskbar. Free and open source.">
+<meta property="og:url" content="https://ayoub-yone.github.io/Lucent-Obsidian/">
+<meta property="og:image" content="https://ayoub-yone.github.io/Lucent-Obsidian/assets/img/og.jpg">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="assets/img/icon-32.png" sizes="32x32" type="image/png">
+<link rel="icon" href="assets/img/icon-512.png" sizes="512x512" type="image/png">
+<link rel="apple-touch-icon" href="assets/img/icon-180.png">
+<link rel="preload" href="assets/font/mona.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+<script src="water.js" defer></script>
+<script src="app.js" defer></script>
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"SoftwareApplication","name":"Lucent Obsidian","operatingSystem":"Windows 10, Windows 11","applicationCategory":"UtilitiesApplication","description":"A free, native replacement for the Windows taskbar.","url":"https://ayoub-yone.github.io/Lucent-Obsidian/","downloadUrl":"https://github.com/Ayoub-Yone/Lucent-Obsidian/releases/latest","license":"https://opensource.org/license/mit","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"}}
+</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><symbol id="i-discord" viewBox="0 0 24 24"><path d="M20.317 4.3698a19.7913 19.7913 0 00-4.8851-1.5152.0741.0741 0 00-.0785.0371c-.211.3753-.4447.8648-.6083 1.2495-1.8447-.2762-3.68-.2762-5.4868 0-.1636-.3933-.4058-.8742-.6177-1.2495a.077.077 0 00-.0785-.037 19.7363 19.7363 0 00-4.8852 1.515.0699.0699 0 00-.0321.0277C.5334 9.0458-.319 13.5799.0992 18.0578a.0824.0824 0 00.0312.0561c2.0528 1.5076 4.0413 2.4228 5.9929 3.0294a.0777.0777 0 00.0842-.0276c.4616-.6304.8731-1.2952 1.226-1.9942a.076.076 0 00-.0416-.1057c-.6528-.2476-1.2743-.5495-1.8722-.8923a.077.077 0 01-.0076-.1277c.1258-.0943.2517-.1923.3718-.2914a.0743.0743 0 01.0776-.0105c3.9278 1.7933 8.18 1.7933 12.0614 0a.0739.0739 0 01.0785.0095c.1202.099.246.1981.3728.2924a.077.077 0 01-.0066.1276 12.2986 12.2986 0 01-1.873.8914.0766.0766 0 00-.0407.1067c.3604.698.7719 1.3628 1.225 1.9932a.076.076 0 00.0842.0286c1.961-.6067 3.9495-1.5219 6.0023-3.0294a.077.077 0 00.0313-.0552c.5004-5.177-.8382-9.6739-3.5485-13.6604a.061.061 0 00-.0312-.0286zM8.02 15.3312c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9555-2.4189 2.157-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.9555 2.4189-2.1569 2.4189zm7.9748 0c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9554-2.4189 2.1569-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.946 2.4189-2.1568 2.4189Z"/></symbol><symbol id="i-tiktok" viewBox="0 0 24 24"><path d="M12.525.02c1.31-.02 2.61-.01 3.91-.02.08 1.53.63 3.09 1.75 4.17 1.12 1.11 2.7 1.62 4.24 1.79v4.03c-1.44-.05-2.89-.35-4.2-.97-.57-.26-1.1-.59-1.62-.93-.01 2.92.01 5.84-.02 8.75-.08 1.4-.54 2.79-1.35 3.94-1.31 1.92-3.58 3.17-5.91 3.21-1.43.08-2.86-.31-4.08-1.03-2.02-1.19-3.44-3.37-3.65-5.71-.02-.5-.03-1-.01-1.49.18-1.9 1.12-3.72 2.58-4.96 1.66-1.44 3.98-2.13 6.15-1.72.02 1.48-.04 2.96-.04 4.44-.99-.32-2.15-.23-3.02.37-.63.41-1.11 1.04-1.36 1.75-.21.51-.15 1.07-.14 1.61.24 1.64 1.82 3.02 3.5 2.87 1.12-.01 2.19-.66 2.77-1.61.19-.33.4-.67.41-1.06.1-1.79.06-3.57.07-5.36.01-4.03-.01-8.05.02-12.07z"/></symbol><symbol id="i-kofi" viewBox="0 0 24 24"><path d="M11.351 2.715c-2.7 0-4.986.025-6.83.26C2.078 3.285 0 5.154 0 8.61c0 3.506.182 6.13 1.585 8.493 1.584 2.701 4.233 4.182 7.662 4.182h.83c4.209 0 6.494-2.234 7.637-4a9.5 9.5 0 0 0 1.091-2.338C21.792 14.688 24 12.22 24 9.208v-.415c0-3.247-2.13-5.507-5.792-5.87-1.558-.156-2.65-.208-6.857-.208m0 1.947c4.208 0 5.09.052 6.571.182 2.624.311 4.13 1.584 4.13 4v.39c0 2.156-1.792 3.844-3.87 3.844h-.935l-.156.649c-.208 1.013-.597 1.818-1.039 2.546-.909 1.428-2.545 3.064-5.922 3.064h-.805c-2.571 0-4.831-.883-6.078-3.195-1.09-2-1.298-4.155-1.298-7.506 0-2.181.857-3.402 3.012-3.714 1.533-.233 3.559-.26 6.39-.26m6.547 2.287c-.416 0-.65.234-.65.546v2.935c0 .311.234.545.65.545 1.324 0 2.051-.754 2.051-2s-.727-2.026-2.052-2.026m-10.39.182c-1.818 0-3.013 1.48-3.013 3.142 0 1.533.858 2.857 1.949 3.897.727.701 1.87 1.429 2.649 1.896a1.47 1.47 0 0 0 1.507 0c.78-.467 1.922-1.195 2.623-1.896 1.117-1.039 1.974-2.364 1.974-3.897 0-1.662-1.247-3.142-3.039-3.142-1.065 0-1.792.545-2.338 1.298-.493-.753-1.246-1.298-2.312-1.298"/></symbol><symbol id="i-patreon" viewBox="0 0 24 24"><path d="M22.957 7.21c-.004-3.064-2.391-5.576-5.191-6.482-3.478-1.125-8.064-.962-11.384.604C2.357 3.231 1.093 7.391 1.046 11.54c-.039 3.411.302 12.396 5.369 12.46 3.765.047 4.326-4.804 6.068-7.141 1.24-1.662 2.836-2.132 4.801-2.618 3.376-.836 5.678-3.501 5.673-7.031Z"/></symbol><symbol id="i-github" viewBox="0 0 24 24"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></symbol><symbol id="i-replay" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 2.6-5.9M4 4v4.5h4.5"/></symbol><symbol id="i-left" viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></symbol><symbol id="i-right" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></symbol><symbol id="i-down" viewBox="0 0 24 24"><path d="M12 4v11m-5-4.5 5 5 5-5M5 20h14"/></symbol></svg>
+
+<main id="main">
+
+<section class="hero" id="top" aria-labelledby="t-top">
+  <noscript><div class="hero-pic"><picture>
+    <source media="(max-width: 699px) and (orientation: portrait)" type="image/avif" srcset="assets/img/hero-tall.avif">
+    <source media="(max-width: 699px) and (orientation: portrait)" srcset="assets/img/hero-tall.jpg">
+    <source type="image/avif" srcset="assets/img/hero-mid.avif 1600w, assets/img/hero-wide.avif 2880w" sizes="100vw">
+    <img src="assets/img/hero-mid.jpg" srcset="assets/img/hero-mid.jpg 1600w, assets/img/hero-wide.jpg 2880w" sizes="100vw" width="1600" height="900" alt="" fetchpriority="high">
+  </picture></div></noscript>
+  <div class="hero-text">
+    <h1 id="t-top"><span class="name">Lucent Obsidian</span> <span class="look">Look <span id="way">down</span>.</span></h1>
+    <p class="lead">The bar <span id="place">at the bottom</span> of this page is Lucent&nbsp;Obsidian. <b>On your PC, it replaces the Windows&nbsp;taskbar.</b></p>
+  </div>
+</section>
+
+<section class="made" id="made" aria-labelledby="t-made">
+  <h2 id="t-made" class="center">Cut from one piece.</h2>
+  <figure class="film">
+    <video data-play="once" muted playsinline preload="none" width="1920" height="1080" data-poster="assets/img/film-end.avif" aria-label="A line of molten light draws a bar on a block of obsidian. The bar slides out of the stone and its screen turns on.">
+      <source src="assets/video/film-small.mp4" type="video/mp4" media="(max-width: 900px)">
+      <source src="assets/video/film.mp4" type="video/mp4">
+    </video>
+    <button class="replay" type="button" hidden><svg class="i" aria-hidden="true"><use href="#i-replay"/></svg>Play again</button>
+  </figure>
+  <div class="wrap split top">
+    <p class="lead"><b>Obsidian is lava that cooled into glass.</b> Lucent Obsidian is one native app written in Rust. No web page and no hidden browser run behind your taskbar, so it stays light.</p>
+    <div><dl class="figures">
+      <div class="big"><dt>Memory in use</dt><dd>135 MB <span>310 MB before</span></dd></div>
+      <div><dt>CPU while you hover</dt><dd>1.3% <span>4.9% before</span></dd></div>
+      <div><dt>Processes</dt><dd>3 <span>9 before</span></dd></div>
+    </dl>
+    <p class="small">Before: Lucent 2.1.5, the earlier version, built on a web view.<sup><a href="#note-1" aria-label="Footnote 1">1</a></sup></p></div>
+  </div>
+</section>
+
+<section class="finishes" id="finishes" aria-labelledby="t-finishes">
+  <div class="over">
+    <h2 id="t-finishes" class="center">Thirteen finishes.</h2>
+    <p class="lead center">Pick one. <b>The bar on this page wears it too.</b></p>
+  </div>
+  <div class="stage" id="stage"><picture><source media="(max-aspect-ratio: 3/2)" type="image/avif" srcset="assets/img/tall-liquid-glass.avif"><source media="(max-aspect-ratio: 3/2)" srcset="assets/img/tall-liquid-glass.jpg"><source type="image/avif" srcset="assets/img/wide-liquid-glass.avif"><img src="assets/img/wide-liquid-glass.jpg" width="2560" height="1280" loading="lazy" alt="Lucent Obsidian in Liquid Glass, over a black mirror, in front of poured black glass"></picture></div>
+  <div class="picker"><p class="chosen" aria-live="polite"></p><div class="swatches" data-radios="finish" role="radiogroup" aria-label="Finish"></div></div>
+</section>
+
+<section class="music" id="music" data-song="1" aria-labelledby="t-music">
+  <div class="wrap split">
+    <div>
+      <h2 id="t-music">It plays along.</h2>
+      <p class="lead">The bar takes the colors of the cover and moves with the sound. <b>Lyrics follow line by line.</b> Pull the player off the bar and leave it anywhere.</p>
+      <div class="covers" role="radiogroup" aria-label="Choose a song">
+        <label><input type="radio" name="song" value="1" checked><img src="assets/img/cover-1.jpg" width="360" height="360" loading="lazy" alt=""><span>Low Tide</span></label>
+        <label><input type="radio" name="song" value="2"><img src="assets/img/cover-2.jpg" width="360" height="360" loading="lazy" alt=""><span>Slow Burn</span></label>
+        <label><input type="radio" name="song" value="3"><img src="assets/img/cover-3.jpg" width="360" height="360" loading="lazy" alt=""><span>First Light</span></label>
+      </div>
+      <p class="small">Songs, covers and words made for this page. Lyrics are off until you turn them on.<sup><a href="#note-2" aria-label="Footnote 2">2</a></sup></p>
+    </div>
+    <div class="disc" id="disc"></div>
+  </div>
+</section>
+
+<section class="notch" id="notch" aria-labelledby="t-notch">
+  <div class="wrap">
+    <h2 id="t-notch">The dynamic notch.</h2>
+    <p class="lead">A small pill at the top of your screen. <b>It shows what is going on now, and opens when you point at it.</b></p>
+  </div>
+  <video id="notch-film" data-play="loop" muted playsinline loop preload="none" width="1640" height="640" data-poster="assets/img/notch.avif" src="assets/video/notch.mp4" aria-label="The notch shows a sung line, opens into music and notifications, lists the volume of each app, then times a call."></video>
+  <ul class="wrap moments">
+    <li><button type="button" data-at="0" aria-pressed="true">At rest</button><p>Track buttons, the line being sung, notifications and battery.</p></li>
+    <li><button type="button" data-at="3.6" aria-pressed="false">Pointed at</button><p>Your widgets, side by side. Drop any widget at the top centre and it joins them.</p></li>
+    <li><button type="button" data-at="6.4" aria-pressed="false">App volume</button><p>One slider for every app that makes sound. Game down, call up.</p></li>
+    <li><button type="button" data-at="10.2" aria-pressed="false">On a call</button><p>A timer while an app uses your microphone. Click it to mute.</p></li>
+  </ul>
+  <p class="wrap small">It also keeps your files on a shelf, stays on top of borderless games, and has a padlock so clicks pass through. Lyrics are off until you turn them on.</p>
+</section>
+<section class="inside" id="widgets" aria-labelledby="t-widgets">
+  <div class="wrap">
+    <h2 id="t-widgets">All 67 widgets.</h2>
+    <p class="lead">Every one comes with the app. <b>Put them on the bar, on the desktop or in the notch.</b></p>
+  </div>
+  <div class="wrap wall">
+    <h3 id="w-apps">Apps, games and media</h3>
+    <ul tabindex="0" aria-labelledby="w-apps">
+      <li><img src="assets/img/w/apps.avif" width="480" height="110" alt="" loading="lazy" decoding="async">Pinned &amp; Running Apps</li>
+      <li><img src="assets/img/w/games.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Gaming Hub</li>
+      <li><img src="assets/img/w/launcher.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Games</li>
+      <li><img src="assets/img/w/media.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Now Playing</li>
+      <li><img src="assets/img/w/media-frame.avif" width="184" height="110" alt="" loading="lazy" decoding="async">Image Frame</li>
+    </ul>
+    <h3 id="w-ai">AI</h3>
+    <ul tabindex="0" aria-labelledby="w-ai">
+      <li><img src="assets/img/w/ai-chat.avif" width="598" height="110" alt="" loading="lazy" decoding="async">AI Chat</li>
+      <li><img src="assets/img/w/ai-usage.avif" width="598" height="110" alt="" loading="lazy" decoding="async">AI Usage</li>
+      <li><img src="assets/img/w/claude.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Claude</li>
+      <li><img src="assets/img/w/chatgpt.avif" width="598" height="110" alt="" loading="lazy" decoding="async">ChatGPT</li>
+      <li><img src="assets/img/w/gemini.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Gemini</li>
+      <li><img src="assets/img/w/antigravity.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Antigravity</li>
+      <li><img src="assets/img/w/grok.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Grok</li>
+      <li><img src="assets/img/w/deepseek.avif" width="598" height="110" alt="" loading="lazy" decoding="async">DeepSeek</li>
+      <li><img src="assets/img/w/glm.avif" width="598" height="110" alt="" loading="lazy" decoding="async">GLM</li>
+      <li><img src="assets/img/w/minimax.avif" width="598" height="110" alt="" loading="lazy" decoding="async">MiniMax</li>
+    </ul>
+    <h3 id="w-productivity">Productivity</h3>
+    <ul tabindex="0" aria-labelledby="w-productivity">
+      <li><img src="assets/img/w/screen-time.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Screen Time</li>
+      <li><img src="assets/img/w/calendar.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Calendar</li>
+      <li><img src="assets/img/w/pomodoro.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Pomodoro</li>
+      <li><img src="assets/img/w/todos.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Todos</li>
+      <li><img src="assets/img/w/day-timeline.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Day Timeline</li>
+      <li><img src="assets/img/w/notifications.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Notifications</li>
+      <li><img src="assets/img/w/clipboard.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Clipboard</li>
+      <li><img src="assets/img/w/notes.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Quick Notes</li>
+      <li><img src="assets/img/w/folder.avif" width="114" height="110" alt="" loading="lazy" decoding="async">App Folder</li>
+      <li><img src="assets/img/w/shelf.avif" width="598" height="110" alt="" loading="lazy" decoding="async">File Shelf</li>
+    </ul>
+    <h3 id="w-system">System</h3>
+    <ul tabindex="0" aria-labelledby="w-system">
+      <li><img src="assets/img/w/quick-toggles.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Quick Toggles</li>
+      <li><img src="assets/img/w/wifi.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Wi-Fi</li>
+      <li><img src="assets/img/w/cpu.avif" width="598" height="110" alt="" loading="lazy" decoding="async">CPU</li>
+      <li><img src="assets/img/w/ram.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Memory</li>
+      <li><img src="assets/img/w/mic.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Microphone</li>
+      <li><img src="assets/img/w/top-cpu.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Top CPU</li>
+      <li><img src="assets/img/w/top-ram.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Top RAM</li>
+      <li><img src="assets/img/w/gpu.avif" width="598" height="110" alt="" loading="lazy" decoding="async">GPU</li>
+      <li><img src="assets/img/w/cpu-temp.avif" width="598" height="110" alt="" loading="lazy" decoding="async">CPU Temp</li>
+      <li><img src="assets/img/w/network.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Network</li>
+      <li><img src="assets/img/w/device-battery.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Device batteries</li>
+      <li><img src="assets/img/w/battery.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Battery</li>
+      <li><img src="assets/img/w/storage.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Free Storage</li>
+      <li><img src="assets/img/w/hidden-tray.avif" width="114" height="110" alt="" loading="lazy" decoding="async">Hidden Icons</li>
+      <li><img src="assets/img/w/usb.avif" width="124" height="110" alt="" loading="lazy" decoding="async">USB Eject</li>
+      <li><img src="assets/img/w/brightness.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Brightness</li>
+      <li><img src="assets/img/w/volume.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Volume</li>
+      <li><img src="assets/img/w/keyboard.avif" width="290" height="110" alt="" loading="lazy" decoding="async">Keyboard Layout</li>
+      <li><img src="assets/img/w/desktops.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Virtual Desktops</li>
+    </ul>
+    <h3 id="w-utilities">Utilities</h3>
+    <ul tabindex="0" aria-labelledby="w-utilities">
+      <li><img src="assets/img/w/clock.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Clock</li>
+      <li><img src="assets/img/w/search.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Search</li>
+      <li><img src="assets/img/w/world-clocks.avif" width="598" height="110" alt="" loading="lazy" decoding="async">World Clocks</li>
+      <li><img src="assets/img/w/weather.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Weather</li>
+      <li><img src="assets/img/w/prayer.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Prayer Times</li>
+      <li><img src="assets/img/w/recent.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Recently Opened</li>
+      <li><img src="assets/img/w/sun.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Sunrise &amp; Sunset</li>
+      <li><img src="assets/img/w/folders.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Quick Folders</li>
+      <li><img src="assets/img/w/stopwatch.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Stopwatch</li>
+      <li><img src="assets/img/w/links.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Lucent links</li>
+      <li><img src="assets/img/w/desk-widgets.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Desktop widgets</li>
+    </ul>
+    <h3 id="w-social">Social</h3>
+    <ul tabindex="0" aria-labelledby="w-social">
+      <li><img src="assets/img/w/gmail.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Gmail</li>
+      <li><img src="assets/img/w/x.avif" width="598" height="110" alt="" loading="lazy" decoding="async">X</li>
+      <li><img src="assets/img/w/youtube.avif" width="598" height="110" alt="" loading="lazy" decoding="async">YouTube</li>
+      <li><img src="assets/img/w/instagram.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Instagram</li>
+      <li><img src="assets/img/w/tiktok.avif" width="598" height="110" alt="" loading="lazy" decoding="async">TikTok</li>
+    </ul>
+    <h3 id="w-revenue">Revenue</h3>
+    <ul tabindex="0" aria-labelledby="w-revenue">
+      <li><img src="assets/img/w/stripe.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Stripe</li>
+      <li><img src="assets/img/w/polar.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Polar</li>
+      <li><img src="assets/img/w/dodo.avif" width="598" height="110" alt="" loading="lazy" decoding="async">Dodo Payments</li>
+      <li><img src="assets/img/w/datafast.avif" width="598" height="110" alt="" loading="lazy" decoding="async">DataFast</li>
+    </ul>
+    <h3 id="w-developer">Developer</h3>
+    <ul tabindex="0" aria-labelledby="w-developer">
+      <li><img src="assets/img/w/github.avif" width="598" height="110" alt="" loading="lazy" decoding="async">GitHub</li>
+      <li><img src="assets/img/w/leetcode.avif" width="598" height="110" alt="" loading="lazy" decoding="async">LeetCode</li>
+      <li><img src="assets/img/w/api-counter.avif" width="598" height="110" alt="" loading="lazy" decoding="async">API Counter</li>
+    </ul>
+  </div>
+  <p class="wrap small">Drawn by the app with sample data. Services such as Stripe or YouTube show your own numbers once you connect them.</p>
+</section>
+
+<section class="edges" id="edges" aria-labelledby="t-edges">
+  <div class="wrap split">
+    <div>
+      <h2 id="t-edges">Any edge. Every screen.</h2>
+      <p class="lead">Bottom, top, left or right, on every monitor you own. <b>Choose a side and the bar on this page moves there.</b></p>
+    </div>
+    <div class="screen" role="radiogroup" aria-label="Edge of the screen">
+      <label class="e-top"><input type="radio" name="edge" value="top"><span>Top</span></label>
+      <label class="e-left"><input type="radio" name="edge" value="left"><span>Left</span></label>
+      <label class="e-right"><input type="radio" name="edge" value="right"><span>Right</span></label>
+      <label class="e-bottom"><input type="radio" name="edge" value="bottom" checked><span>Bottom</span></label>
+    </div>
+  </div>
+</section>
+
+<section class="games" id="games" aria-labelledby="t-games">
+  <h2 id="t-games" class="center">It leaves when you play.</h2>
+  <p class="lead center">A game goes full screen, the bar hides and gives its memory back. <b>Leave the game and it returns.</b></p>
+</section>
+
+<section class="specs" id="specs" aria-labelledby="t-specs">
+  <div class="wrap">
+    <h2 id="t-specs">The details.</h2>
+    <dl class="table">
+      <div><dt>Price</dt><dd>Free. The code is open under the MIT license.</dd></div>
+      <div><dt>Windows</dt><dd>Windows 10 and 11, 64-bit. Live glass needs Windows 10 version 2004 or newer.</dd></div>
+      <div><dt>Heights</dt><dd>34, 40, 48 or 58 pixels</dd></div>
+      <div><dt>Languages</dt><dd>17</dd></div>
+      <div><dt>Privacy</dt><dd>No account and no telemetry. Your settings stay on your PC.</dd></div>
+      <div><dt>Updates</dt><dd>Installed when you ask. Each one is checked against a <span class="nb">SHA-256</span> hash and a signature first.</dd></div>
+      <div><dt>Way back</dt><dd><kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>Shift</kbd> <kbd>R</kbd> brings the Windows taskbar back at any time.</dd></div>
+    </dl>
+  </div>
+</section>
+
+<section class="order" id="order" aria-labelledby="t-order">
+  <div class="wrap">
+    <h2 id="t-order">Make it yours.</h2>
+    <form class="shop" id="shop">
+      <div class="shot" id="shot"><picture><source type="image/avif" srcset="assets/img/wide-liquid-glass.avif"><img src="assets/img/wide-liquid-glass.jpg" width="2560" height="1280" loading="lazy" alt="Lucent Obsidian in Liquid Glass, over a black mirror, in front of poured black glass"></picture></div>
+      <div class="steps">
+        <fieldset><legend>Finish <output data-out="finish"></output></legend><div class="swatches" data-radios="shop-finish"></div></fieldset>
+        <fieldset><legend>Edge <output data-out="edge"></output></legend><div class="seg" data-options="shop-edge"></div></fieldset>
+        <fieldset><legend>Size <output data-out="size"></output></legend><div class="seg" data-options="shop-size"></div></fieldset>
+        <div class="total"><p><b>Free</b><span data-release>For Windows 10 and 11</span></p>
+          <a class="cta" data-download href="https://github.com/Ayoub-Yone/Lucent-Obsidian/releases/latest">Download for Windows</a>
+          <button class="link" type="button" id="save">Save this setup as a file</button>
+          <p class="small" id="save-help">After installing, open Settings and choose “Save or share your bar” to load the file. It replaces your current settings, and Lucent keeps a backup of them.</p>
+        </div>
+      </div>
+    </form>
+  </div>
+</section>
+
+<section class="support" id="support" aria-labelledby="t-support">
+  <div class="wrap">
+    <h2 id="t-support">Keep it going.</h2>
+    <div class="give">
+      <article class="premium">
+        <picture><source type="image/avif" srcset="assets/img/film-ember.avif"><img src="assets/img/film-ember.jpg" width="1920" height="1080" loading="lazy" alt=""></picture>
+        <h3>Lucent Obsidian Premium</h3>
+        <p>For people who want to back the app every month, on Patreon.</p>
+        <p data-patreon class="soon">Opens soon</p>
+      </article>
+      <ul class="links">
+        <li><a href="https://ko-fi.com/ayoubyone" rel="noopener"><span class="app kofi"><svg><use href="#i-kofi"/></svg></span><span><b>Ko-fi</b>Give once, any amount.</span></a></li>
+        <li><a href="https://discord.gg/y2U57CQ5CC" rel="noopener"><span class="app discord"><svg><use href="#i-discord"/></svg></span><span><b>Discord</b>Get help, show your setup, suggest the next thing.</span></a></li>
+        <li><a href="https://www.tiktok.com/@winglass_windows" rel="noopener"><span class="app tiktok"><svg><use href="#i-tiktok"/></svg></span><span><b>TikTok</b>Every new version, in short videos.</span></a></li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section class="faq" id="faq" aria-labelledby="t-faq">
+  <div class="wrap">
+    <h2 id="t-faq">Before you ask.</h2>
+    <details><summary>Can I get the Windows taskbar back?</summary><p>Yes, at any time. Press Ctrl + Alt + Shift + R, or quit Lucent from its menu. The Windows taskbar returns as it was.</p></details>
+    <details><summary>Why does Windows show a blue warning when I install it?</summary><p>The installer is not signed with a paid certificate, so SmartScreen does not know it yet. Choose “More info”, then “Run anyway”. The <span class="nb">SHA-256</span> of every installer is in its release notes, and the code is public if you want to check it first.</p></details>
+    <details><summary>Is it safe with games and anti-cheat?</summary><p>Lucent does not inject code into other programs and never reads their memory. When a game goes full screen, the bar hides.</p></details>
+    <details><summary>What does it send over the internet?</summary><p>No telemetry. Lucent asks GitHub for updates and open-meteo.com for the weather in the city you set. Lyrics, calendars and accounts reach their service only once you turn them on. The <a href="privacy.html">privacy page</a> has the full list.</p></details>
+    <details><summary>I am on my phone. Now what?</summary><p>Lucent Obsidian runs on Windows. Send this page to your PC and download it there.</p><button class="link" type="button" data-send>Send this page to my PC</button></details>
+  </div>
+</section>
+
+</main>
+
+<footer>
+  <div class="wrap">
+    <ol class="notes">
+      <li id="note-1">Measured by us on 10 December 2026 on one Windows 11 PC (Ryzen 7 7800X3D, 32 GB of memory, network off), median of three runs, Lucent Obsidian 3.0 against Lucent 2.1.5. Your figures will differ.</li>
+      <li id="note-2">Lyrics come from LRCLIB, a free public service. With lyrics on, Lucent sends it the artist, title, album and length of the song that is playing.</li>
+    </ol>
+    <nav aria-label="Footer"><a href="https://github.com/Ayoub-Yone/Lucent-Obsidian" rel="noopener">Source code</a><a href="https://github.com/Ayoub-Yone/Lucent-Obsidian/releases" rel="noopener">All versions</a><a href="legal.html">Legal notice</a><a href="privacy.html">Privacy</a></nav>
+    <p>Lucent Obsidian is an independent project. Windows is a trademark of Microsoft. App names and icons belong to their owners.</p>
+  </div>
+</footer>
+
+<nav id="bar" aria-label="Lucent bar">
+  <button class="tile start" type="button" popovertarget="menu" aria-label="Menu"><img src="assets/img/start-transparent.png" width="132" height="132" alt=""></button>
+  <ul class="apps">
+    <li><a class="app discord" href="https://discord.gg/y2U57CQ5CC" rel="noopener" data-tip="Discord"><svg aria-hidden="true"><use href="#i-discord"/></svg><span class="sr">Discord</span></a></li>
+    <li><a class="app tiktok" href="https://www.tiktok.com/@winglass_windows" rel="noopener" data-tip="TikTok"><svg aria-hidden="true"><use href="#i-tiktok"/></svg><span class="sr">TikTok</span></a></li>
+    <li><a class="app kofi" href="https://ko-fi.com/ayoubyone" rel="noopener" data-tip="Ko-fi"><svg aria-hidden="true"><use href="#i-kofi"/></svg><span class="sr">Ko-fi</span></a></li>
+    <li><a class="app patreon" href="#support" data-tip="Premium"><svg aria-hidden="true"><use href="#i-patreon"/></svg><span class="sr">Premium on Patreon</span></a></li>
+    <li class="wide-only"><a class="app github" href="https://github.com/Ayoub-Yone/Lucent-Obsidian" rel="noopener" data-tip="GitHub"><svg aria-hidden="true"><use href="#i-github"/></svg><span class="sr">GitHub</span></a></li>
+  </ul>
+  <i class="sep" aria-hidden="true"></i>
+  <div class="tile song" aria-hidden="true"><img src="assets/img/cover-1.jpg" width="360" height="360" loading="lazy" alt=""><b>Low Tide</b><span></span></div>
+  <a class="tile get" data-download href="https://github.com/Ayoub-Yone/Lucent-Obsidian/releases/latest"><svg class="i" aria-hidden="true"><use href="#i-down"/></svg><span><b>Download</b><small>Free for Windows</small></span></a>
+  <time class="tile clock" aria-hidden="true"><b>21:41</b><small>12/20/2026</small></time>
+</nav>
+
+<nav id="menu" popover aria-label="Sections">
+  <a href="#top">Overview</a><a href="#finishes">Finishes</a><a href="#music">Music</a><a href="#notch">The notch</a><a href="#widgets">Widgets</a><a href="#edges">Edges and screens</a><a href="#specs">Details</a><a href="#order">Make it yours</a><a href="#support">Support and Premium</a><a href="#faq">Questions</a>
+  <button type="button" id="halt" aria-pressed="false" hidden>Still the light</button>
+</nav>
+<p id="toast" role="status"></p>
+</body>
+</html>
