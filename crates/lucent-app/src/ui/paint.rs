@@ -168,6 +168,9 @@ impl Painter {
 
 /// `text` cut to fit `max` px (measured by `width`), with « … » when shortened.
 pub fn ellipsize(text: &str, max: f32, mut width: impl FnMut(&str) -> f32) -> String {
+    // A box made for its text (`width + 24`, drawn in `- 24`) can come back a rounding error narrower at 125 % or
+    // 150 %, and « Discord » showed as « Disc… ». Far under one physical pixel, so nothing sticks out.
+    let max = max + 0.01;
     if width(text) <= max {
         return text.to_string();
     }
@@ -199,6 +202,23 @@ mod tests {
         assert_eq!(ellipsize("abc", 30.0, w), "abc");
         assert_eq!(ellipsize("abcdef", 40.0, w), "abc…");
         assert_eq!(ellipsize("abcdef", 5.0, w), "");
+    }
+
+    /// A box sized to its text (« width + padding ») and drawn less the padding is the text's width again, give or take
+    /// the float rounding of a scale like 125 %.
+    #[test]
+    fn a_box_sized_to_its_text_never_shortens_it() {
+        for s in [1.0, 1.25, 1.5, 1.75, 2.0, 2.25] {
+            for px in 10..800 {
+                let w = |t: &str| px as f32 * t.chars().count() as f32 / 7.0 / s;
+                for pad in [10.0, 16.0, 24.0] {
+                    let room = (w("Discord") + pad) - pad;
+                    assert_eq!(ellipsize("Discord", room, w), "Discord", "{px} px at {s}, padding {pad}");
+                }
+                // One physical pixel short is still too narrow.
+                assert_ne!(ellipsize("Discord", w("Discord") - 1.0 / s, w), "Discord", "{px} px at {s}");
+            }
+        }
     }
 
     #[test]
