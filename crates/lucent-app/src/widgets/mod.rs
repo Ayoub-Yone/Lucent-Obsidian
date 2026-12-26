@@ -39,7 +39,7 @@ mod notifications;
 pub mod prayer;
 mod provider;
 mod revenue;
-mod search;
+pub(crate) mod search;
 mod social;
 pub mod start;
 pub(crate) use start::has_location;

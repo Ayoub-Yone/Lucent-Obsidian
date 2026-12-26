@@ -60,6 +60,8 @@ pub enum Act {
     TrayMenu(String, String, bool, bool),
     /// Not run: the dock opens its glass menu with the power choices, at the cursor.
     PowerMenu,
+    /// Not run: main.rs opens (or closes) the search in the middle of the screen (`spotlight`).
+    Spotlight,
     /// A Start menu quick tile slot gets this switch ("" empties it).
     StartTile(usize, String),
     /// A website tile has no icon yet: fetch it from the site (`siteicon` once saved, so the tile is drawn again).
@@ -928,7 +930,7 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
                 poller.now(Need::Usb);
             })
         }
-        Act::TrayMenu(..) | Act::PowerMenu => {}
+        Act::TrayMenu(..) | Act::PowerMenu | Act::Spotlight => {}
         Act::Tray(id, action) => {
             let poller = poller.clone();
             slow("tray", move || {

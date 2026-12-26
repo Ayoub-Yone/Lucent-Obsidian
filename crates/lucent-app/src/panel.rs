@@ -88,6 +88,9 @@ pub struct Panel {
     pub live: Option<String>,
     inner: [f32; 4],
     lum: f32,
+    /// WCAG relative luminance of the card in the last captured frame (0..1): over a bright backdrop the text goes dark
+    /// (`ink_target`), as the dock's does.
+    pub rel_lum: f32,
     /// Deep matte frost over the live desktop (Settings, System Settings style): heavy blur, no lens refraction.
     pub matte: bool,
 }
@@ -158,6 +161,7 @@ impl Panel {
             live: None,
             inner: [0.0, 0.0, 32.0, 16.0],
             lum: 0.0,
+            rel_lum: 0.0,
         };
         panel.place(pos);
         Ok(panel)
@@ -235,15 +239,17 @@ impl Panel {
             let x = (inner[0].max(0.0) as u32).min(f.width);
             let y = (inner[1].max(0.0) as u32).min(f.height);
             let on = [x, y, ((inner[0] + inner[2]).max(0.0) as u32).min(f.width).saturating_sub(x), ((inner[1] + inner[3]).max(0.0) as u32).min(f.height).saturating_sub(y)];
-            (inner, crate::pill_luminance(&f.bgra, f.width, on).0)
+            let (lum, rel_lum) = crate::pill_luminance(&f.bgra, f.width, on);
+            (inner, lum, rel_lum)
         });
-        let Some((inner, lum)) = got else { return };
+        let Some((inner, lum, rel_lum)) = got else { return };
         // Live glass is excluded from screenshots: this line is the proof a card gets its capture.
         if cfg!(debug_assertions) && !self.is_live() {
             eprintln!("lucent-obsidian: {label} first frame");
         }
         self.inner = inner;
         self.lum = lum;
+        self.rel_lum = rel_lum;
         self.dirty = true;
         self.window.request_redraw();
     }
@@ -268,6 +274,11 @@ impl Panel {
     /// Showing a captured desktop (else the flat frosted frame).
     pub fn is_live(&self) -> bool {
         self.live.is_some() && self.inner != [0.0, 0.0, 32.0, 16.0]
+    }
+
+    /// Live glass: the held frame is stale (the card was hidden): not live again until its capture sends one.
+    pub fn forget_frame(&mut self) {
+        self.inner = [0.0, 0.0, 32.0, 16.0];
     }
 
 
@@ -362,6 +373,10 @@ impl Panel {
             }
             self.dirty = true;
             self.window.request_redraw();
+            // Live glass: the capture of what is behind the card starts now, not on its next look.
+            if let Some(label) = &self.live {
+                lucent_core::graphics::dxgi_capture::ping_overlay(label);
+            }
         }
     }
 
@@ -377,6 +392,10 @@ impl Panel {
             self.shown = false;
             overlay::hide(self.hwnd);
             self.input = Input::default();
+            // Live glass: its capture stops now (the exclusion with it), not up to 250 ms later.
+            if let Some(label) = &self.live {
+                lucent_core::graphics::dxgi_capture::ping_overlay(label);
+            }
         }
     }
 

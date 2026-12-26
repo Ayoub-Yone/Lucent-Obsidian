@@ -1329,6 +1329,7 @@ fn build() -> Table {
     b.row(K("settings.adminKeys"), Some("settings.adminKeysHint"), toggle!(admin_keys)).show = |s| s.alt_tab || s.win_key_menu;
     b.row(K("settings.searchHotkey"), Some("settings.searchHotkeyHint"), toggle!(search_hotkey));
     b.row(K("settings.winKeyOpensSearch"), Some("settings.winKeyOpensSearchHint"), toggle!(win_key_opens_search));
+    b.row(K("settings.spotlight"), Some("settings.spotlightHint"), toggle!(spotlight));
 
     // ------------------------------------------------ Appearance
     b.tab = Tab::Appearance;
