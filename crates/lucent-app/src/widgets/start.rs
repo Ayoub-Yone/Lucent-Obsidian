@@ -33,8 +33,11 @@ use crate::dock::Button;
 use crate::ui::paint::Align;
 use crate::ui::theme::{ink_on, with_alpha};
 
+#[path = "start_v2.rs"]
+mod v2;
+
 pub fn make() -> Box<dyn DockWidget> {
-    Box::new(StartMenu::default())
+    Box::new(StartMenu { v2: v2::enabled(), ..StartMenu::default() })
 }
 
 const WIDTH: f32 = 600.0;
@@ -282,6 +285,8 @@ enum Adding {
 
 #[derive(Default)]
 struct StartMenu {
+    /// Opt-in v2 layout; false (default) keeps the original menu's draw, input and data behaviour.
+    v2: bool,
     groups: Vec<Group>,
     /// Grid order (keys) and its note text.
     order: Vec<String>,
@@ -2275,7 +2280,7 @@ impl DockWidget for StartMenu {
     }
 
     fn opened(&mut self, acts: &mut Vec<Act>) {
-        *self = StartMenu { held: self.held, groups: std::mem::take(&mut self.groups), raw: self.raw.take(), order: std::mem::take(&mut self.order), order_raw: self.order_raw.take(), modes: self.modes.reopened(), ..StartMenu::default() };
+        *self = StartMenu { v2: self.v2, held: self.held, groups: std::mem::take(&mut self.groups), raw: self.raw.take(), order: std::mem::take(&mut self.order), order_raw: self.order_raw.take(), modes: self.modes.reopened(), ..StartMenu::default() };
         acts.push(Act::AllApps);
         acts.push(Act::LoadNote(NOTE.into()));
         acts.push(Act::LoadNote(ORDER_NOTE.into()));
@@ -2284,6 +2289,9 @@ impl DockWidget for StartMenu {
     }
 
     fn flyout(&mut self, ui: &mut Ui, r: [f32; 4]) -> f32 {
+        if self.v2 {
+            return self.flyout_v2(ui, r);
+        }
         if SHOW_ALL.swap(false, Ordering::Relaxed) {
             self.all_apps = true;
             self.letters_open = false;
