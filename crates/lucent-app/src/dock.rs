@@ -4572,6 +4572,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_action_of_a_right_clicked_app_launches_nothing_under_it() {
+        let hits: Vec<_> = (0..6).map(|i| serde_json::json!({ "name": format!("cmd {i}"), "path": format!(r"C:\Apps\cmd{i}.exe"), "kind": "app" })).collect();
+        for start in [true, false] {
+            for label in ["menu.pinStart", "menu.runAsAdmin", "apps.openLocation", "close"] {
+                let mut d = dock(Lang::En);
+                d.set_window(1920.0, 1080.0);
+                if start {
+                    assert!(d.toggle_start());
+                } else {
+                    d.reload_layout(vec![Item { instance: "search-test".into(), widget: "search".into(), span: Span::One }]);
+                    d.frame(0.05, &mut Fixed, 1.0);
+                    d.widgets.open_widget("search");
+                }
+                for _ in 0..10 {
+                    d.frame(0.05, &mut Fixed, 1.0);
+                }
+                d.key_input(KeyIn::Text("cmd".into()));
+                d.frame(0.05, &mut Fixed, 1.0);
+                d.widgets.data.apply("search", serde_json::json!({ "query": "cmd", "hits": hits, "files": [] }));
+                let f = d.frame(0.05, &mut Fixed, 1.0);
+                let t = f.texts.iter().find(|t| t.text == "cmd 0").unwrap();
+                let p = (t.x + 3.0, t.y + 3.0);
+                d.pointer_move(p);
+                d.pointer_down(Button::Right, p, None);
+                d.frame(0.05, &mut Fixed, 1.0);
+                d.pointer_up(Button::Right, p, &mut Fixed, 1.0);
+                for _ in 0..10 {
+                    d.frame(0.05, &mut Fixed, 1.0);
+                }
+                let label = if label == "close" { crate::widgets::ui::glyph::CLOSE.to_string() } else { i18n::ui(Lang::En, label).to_string() };
+                let acts = click_text(&mut d, &label);
+                assert!(!acts.iter().any(|a| matches!(a, Act::Launch(_))), "« {label} » (start={start}) also launched: {acts:?}");
+            }
+        }
+    }
+
     /// The Start menu open with these modes in its note.
     fn start_with_modes(lang: Lang, note: &str) -> Dock {
         let mut d = dock(lang);

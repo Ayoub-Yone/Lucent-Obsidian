@@ -811,6 +811,7 @@ impl StartMenu {
             if ui.icon_button([ui.at(r, r[2] - 24.0, 24.0), cy - crate::widgets::ls(12.0), 24.0, 24.0], glyph::CLOSE, 10.0, muted, None) {
                 self.pin_bar = None;
                 self.uninstall_armed = false;
+                ui.input.release = None;
                 return 28.0;
             }
             #[derive(PartialEq)]
@@ -887,6 +888,8 @@ impl StartMenu {
                 None => {}
             }
             if self.pin_bar.is_none() {
+                // The list moves up under the pointer in this same frame: it must not take the click too (#290).
+                ui.input.release = None;
                 return 28.0;
             }
             let used = ly - cy + 14.0;
