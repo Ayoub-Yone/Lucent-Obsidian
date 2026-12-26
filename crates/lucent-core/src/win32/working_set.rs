@@ -36,7 +36,6 @@ pub fn set_quiet(on: bool) {
     }
     if on {
         trim_own_working_set();
-        trim_child_working_sets();
     }
 }
 

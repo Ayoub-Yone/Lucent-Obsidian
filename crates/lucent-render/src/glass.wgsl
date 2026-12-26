@@ -27,9 +27,11 @@ fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
 struct BlurU {
     halfpixel: vec2f, // 0.5 / input size
     offset: f32,      // Kawase offset in half texels
-    sigma: f32,       // Gaussian sigma in taps
+    center_w: f32,    // normalized center weight for linear-sampled Gaussian
     dir: vec2f,       // Gaussian texel step along one axis
-    _pad: vec2f,
+    pairs: u32,       // active bilinear tap pairs (1..=9)
+    _pad: u32,
+    taps: array<vec4f, 9>, // (offset_in_texels, normalized_weight, 0, 0)
 }
 
 @group(0) @binding(0) var t_in: texture_2d<f32>;
@@ -67,18 +69,14 @@ fn fs_up(v: VsOut) -> @location(0) vec4f {
 
 @fragment
 fn fs_gauss(v: VsOut) -> @location(0) vec4f {
-    var sum = tap(v.uv);
-    var wsum = 1.0;
-    let k = -0.5 / (bu.sigma * bu.sigma);
-    // Beyond 3.5 sigma, Gaussian weight is < 0.0022 (< 1/255 in 8-bit colour); skip zero-weight taps.
-    let taps = clamp(i32(ceil(3.5 * bu.sigma)), 1, 12);
-    for (var i = 1; i <= taps; i++) {
-        let x = f32(i);
-        let w = exp(k * x * x);
-        sum += (tap(v.uv + bu.dir * x) + tap(v.uv - bu.dir * x)) * w;
-        wsum += 2.0 * w;
+    var sum = tap(v.uv) * bu.center_w;
+    let count = min(bu.pairs, 9u);
+    for (var i = 0u; i < count; i++) {
+        let t = bu.taps[i];
+        let step = bu.dir * t.x;
+        sum += (tap(v.uv + step) + tap(v.uv - step)) * t.y;
     }
-    return sum / wsum;
+    return sum;
 }
 
 // ------------------------------------------------------------------ composite
@@ -137,12 +135,16 @@ fn sdRoundedBox(p: vec2f, b: vec2f, r: f32) -> f32 {
     // to a circle as the shape becomes a pill (no room for the longer corner).
     let m = min(b.x, b.y);
     let t = clamp((m - r) / max(0.528 * r, 1e-4), 0.0, 1.0);
-    let n = 2.0 + 3.0 * t;
     let k = r * (1.0 + 0.528 * t);
     let q = abs(p) - b + k;
-    let a = max(q, vec2f(0.0)) / max(k, 1e-4);
+    let outside = max(q, vec2f(0.0));
+    if (k <= 1e-3 || outside.x == 0.0 || outside.y == 0.0) {
+        return length(outside) + min(max(q.x, q.y), 0.0) - k;
+    }
+    let n = 2.0 + 3.0 * t;
+    let a = outside / max(k, 1e-4);
     let corner = k * pow(pow(a.x, n) + pow(a.y, n) + 1e-12, 1.0 / n);
-    return select(length(max(q, vec2f(0.0))), corner, k > 1e-3) + min(max(q.x, q.y), 0.0) - k;
+    return corner + min(max(q.x, q.y), 0.0) - k;
 }
 
 // Pill-space uv -> captured-frame uv (the frame has a capture margin around the pill).

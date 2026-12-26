@@ -25,7 +25,9 @@ fn buttons_down() -> bool {
 }
 
 const FULLSCREEN_POLL: Duration = Duration::from_millis(150);
+const GAMING_POLL: Duration = Duration::from_millis(400);
 const MONITOR_POLL: Duration = Duration::from_millis(500);
+const MONITOR_POLL_GAMING: Duration = Duration::from_millis(1500);
 /// Cursor polls stay fast within this many physical px of a dock (as the Tauri watcher's `POLL_NEAR_PX`).
 const NEAR_PX: i32 = 240;
 /// Debounce leaving « Mode jeu » so a brief foreground drop or overlay popup never flashes a topmost dock over a game.
@@ -442,7 +444,9 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             let edge = d.edge.unwrap_or(edge);
             // What hides the bar is the window in front; what keeps it stretched may sit behind it.
             let front_max = maximized_on(fg.as_ref(), d.monitor);
-            let maximized = if adaptive_keep_stretched || adaptive_split_stretch {
+            let maximized = if gaming {
+                st.maximized
+            } else if adaptive_keep_stretched || adaptive_split_stretch {
                 let transient_focus = fg.as_ref().is_none_or(|f| f.own_process);
                 let raw = if transient_focus {
                     st.maximized
@@ -575,7 +579,8 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             }
             fast |= st.auto.is_leaving() || near_any(c, &[d.window], NEAR_PX);
         }
-        if now.duration_since(last_tick) >= MONITOR_POLL {
+        let tick_every = if was_gaming { MONITOR_POLL_GAMING } else { MONITOR_POLL };
+        if now.duration_since(last_tick) >= tick_every {
             last_tick = now;
             let fresh = monitor_rects();
             if fresh != monitors {
@@ -589,7 +594,7 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
                 return;
             }
         }
-        let wait = if fast { AUTO_HIDE_POLL } else if !auto_hide && !desktop_only { FULLSCREEN_POLL } else { AUTO_HIDE_IDLE_POLL };
+        let wait = if fast { AUTO_HIDE_POLL } else if was_gaming { GAMING_POLL } else if !auto_hide && !desktop_only { FULLSCREEN_POLL } else { AUTO_HIDE_IDLE_POLL };
         match poke.recv_timeout(wait) {
             Err(RecvTimeoutError::Disconnected) => return,
             _ => while poke.try_recv().is_ok() {},
