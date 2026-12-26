@@ -1224,11 +1224,11 @@ impl Dock {
         r
     }
 
-    /// The whole dock's opacity (auto-hide Â« Fondu Â» / Â« Moderne Â»).
+    /// The whole dock's opacity (auto-hide Â« Fondu Â» / Â« Moderne Â», and a soft bottom-edge fade on Â« Glissement Â»).
     pub fn opacity(&self) -> f32 {
         match self.settings.auto_hide_style.as_str() {
             "fade" | "scale" => 1.0 - self.slide,
-            _ => 1.0,
+            _ => ((1.0 - self.slide) / 0.35).clamp(0.0, 1.0),
         }
     }
 
@@ -1290,6 +1290,17 @@ impl Dock {
     /// Auto-hide has it slid away, or on its way out.
     pub fn slid_away(&self) -> bool {
         self.slide_target > 0.5
+    }
+
+    /// Jump straight to the slid-out state (`slide = 1.0`) so the next reveal glides in smoothly.
+    pub fn snap_hidden(&mut self) {
+        self.slide = 1.0;
+        self.slide_target = 1.0;
+    }
+
+    /// True once a slide-out animation has settled off-screen.
+    pub fn is_slid_out(&self) -> bool {
+        self.slide_target > 0.5 && self.slide >= 0.99
     }
 
     /// Auto-hide: slide out (true) or back in.
@@ -5160,6 +5171,33 @@ mod tests {
         d.set_hidden(false);
         while d.frame(1.0 / 60.0, &mut Fixed, 1.0).moving {}
         assert_eq!(d.pill(), rest);
+    }
+
+    #[test]
+    fn snap_hidden_starts_a_smooth_slide_in_and_out() {
+        let mut d = dock(Lang::En);
+        d.snap_hidden();
+        assert_eq!(d.slide_amount(), 1.0);
+        assert_eq!(d.opacity(), 0.0);
+        d.set_hidden(false);
+        let first = d.frame(1.0 / 60.0, &mut Fixed, 1.0);
+        assert!(first.moving && d.slide_amount() > 0.6, "first frame should not jump most of the slide");
+        let mut frames = 1;
+        while d.frame(1.0 / 60.0, &mut Fixed, 1.0).moving {
+            frames += 1;
+            assert!(frames < 120, "slide-in settles");
+        }
+        assert!(frames >= 6);
+        assert_eq!(d.slide_amount(), 0.0);
+        assert_eq!(d.opacity(), 1.0);
+        d.set_hidden(true);
+        for _ in 0..60 {
+            if d.is_slid_out() {
+                break;
+            }
+            d.frame(1.0 / 60.0, &mut Fixed, 1.0);
+        }
+        assert!(d.is_slid_out());
     }
 
     #[test]

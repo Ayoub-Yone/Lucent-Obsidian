@@ -126,6 +126,8 @@ pub struct ForegroundInfo {
     pub game: bool,
     /// A live wallpaper (Wallpaper Engine, Lively): it covers the screen but is the desktop, never a fullscreen app.
     pub wallpaper: bool,
+    /// Windows' own Start menu or Search host (`StartMenuExperienceHost`, `SearchHost`, `SearchApp`).
+    pub native_start: bool,
 }
 
 /// Pure decision: hide the dock **only** while the *current* foreground window is a fullscreen
@@ -161,6 +163,31 @@ pub fn should_hide_for(fg: Option<&ForegroundInfo>, dock_monitor: RECT, d3d_full
     !fg.has_caption || d3d_fullscreen || fg.rect == fg.monitor
 }
 
+/// Whether an already-fullscreen window still covers `dock_monitor` when defocused.
+/// Some borderless fullscreen games (e.g. Valorant / Unreal) shrink by 1 px on deactivation
+/// so DWM leaves flip-model fullscreen without minimizing the window (#269).
+pub fn still_covers_monitor(fg: Option<&ForegroundInfo>, dock_monitor: RECT) -> bool {
+    let Some(fg) = fg else { return false };
+    if fg.own_process || fg.wallpaper || SHELL_CLASSES.contains(&fg.class.as_str()) || fg.monitor != dock_monitor {
+        return false;
+    }
+    const SLACK: i32 = 2;
+    let covers = fg.rect.left <= fg.monitor.left + SLACK
+        && fg.rect.top <= fg.monitor.top + SLACK
+        && fg.rect.right >= fg.monitor.right - SLACK
+        && fg.rect.bottom >= fg.monitor.bottom - SLACK;
+    if !covers {
+        return false;
+    }
+    if fg.game {
+        return true;
+    }
+    if fg.zoomed {
+        return !fg.has_caption && !fg.has_thick_frame;
+    }
+    true
+}
+
 /// Inspect a window for `should_hide_for`. `None` when it is gone or has no monitor.
 pub fn foreground_info(hwnd: HWND) -> Option<ForegroundInfo> {
     if hwnd.is_invalid() {
@@ -180,6 +207,7 @@ pub fn foreground_info(hwnd: HWND) -> Option<ForegroundInfo> {
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
         let mut rect = RECT::default();
         GetWindowRect(hwnd, &mut rect).ok()?;
+        let (game, wallpaper, native_start) = kind_pid(pid);
         Some(ForegroundInfo {
             class: class_name(hwnd),
             own_process: pid == GetCurrentProcessId(),
@@ -188,8 +216,9 @@ pub fn foreground_info(hwnd: HWND) -> Option<ForegroundInfo> {
             has_thick_frame: style & WS_THICKFRAME.0 != 0,
             rect,
             monitor: monitor_rect_of(hwnd)?,
-            game: kind_pid(pid).0,
-            wallpaper: kind_pid(pid).1,
+            game,
+            wallpaper,
+            native_start,
         })
     }
 }
@@ -235,16 +264,17 @@ pub fn is_wallpaper_path(path: &str) -> bool {
         || p.contains("\\lively wallpaper\\")
 }
 
-/// (`is_game_path`, `is_wallpaper_path`) for a process, remembered per pid (the foreground poll runs every 150 ms).
-fn kind_pid(pid: u32) -> (bool, bool) {
+/// (`is_game_path`, `is_wallpaper_path`, `is_start_host`) for a process, remembered per pid (the foreground poll runs every 150 ms).
+fn kind_pid(pid: u32) -> (bool, bool, bool) {
     use std::sync::Mutex;
-    static LAST: Mutex<(u32, (bool, bool))> = Mutex::new((0, (false, false)));
+    static LAST: Mutex<(u32, (bool, bool, bool))> = Mutex::new((0, (false, false, false)));
     if let Ok(l) = LAST.lock() {
         if l.0 == pid && pid != 0 {
             return l.1;
         }
     }
-    let kind = super::apps_enum::process_image_path(pid).map_or((false, false), |p| (is_game_path(&p), is_wallpaper_path(&p)));
+    let kind = super::apps_enum::process_image_path(pid)
+        .map_or((false, false, false), |p| (is_game_path(&p), is_wallpaper_path(&p), super::win_key::is_start_host(&p)));
     if let Ok(mut l) = LAST.lock() {
         *l = (pid, kind);
     }
@@ -619,7 +649,7 @@ mod fullscreen_tests {
 
     fn win(rect: RECT, zoomed: bool, caption: bool, frame: bool) -> ForegroundInfo {
         let monitor = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
-        ForegroundInfo { class: "App".into(), own_process: false, zoomed, has_caption: caption, has_thick_frame: frame, rect, monitor, game: false, wallpaper: false }
+        ForegroundInfo { class: "App".into(), own_process: false, zoomed, has_caption: caption, has_thick_frame: frame, rect, monitor, game: false, wallpaper: false, native_start: false }
     }
 
     #[test]
@@ -646,5 +676,20 @@ mod fullscreen_tests {
         // Per-monitor isolation: fullscreen on monitor 1 never hides monitor 2.
         let m2 = RECT { left: 1920, top: 0, right: 3840, bottom: 1080 };
         assert!(!should_hide_for(Some(&win(m, false, false, false)), m2, true));
+    }
+
+    #[test]
+    fn a_defocused_fullscreen_game_shrunk_by_one_pixel_still_covers() {
+        let m = RECT { left: 0, top: 0, right: 1600, bottom: 900 };
+        let shrunk = RECT { left: 0, top: 0, right: 1600, bottom: 899 };
+        let mut g = ForegroundInfo { class: "VALORANTUnrealWindow".into(), monitor: m, game: true, ..win(shrunk, false, false, false) };
+        assert!(!should_hide_for(Some(&g), m, true));
+        assert!(still_covers_monitor(Some(&g), m));
+        // A normal windowed game does not count as covering.
+        g.rect = RECT { left: 200, top: 150, right: 1280, bottom: 720 };
+        assert!(!still_covers_monitor(Some(&g), m));
+        // A normal maximized desktop app does not count as covering.
+        let max_app = ForegroundInfo { monitor: m, ..win(m, true, true, true) };
+        assert!(!still_covers_monitor(Some(&max_app), m));
     }
 }
