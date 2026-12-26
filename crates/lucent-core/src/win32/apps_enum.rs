@@ -1685,6 +1685,7 @@ pub fn new_window_flag(exe: &str) -> Option<&'static str> {
 pub fn launch_new_window(target: &str) -> Result<(), String> {
     let target = target.to_string();
     on_launch_thread(move || {
+        launch_sound(&target);
         unsafe {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
         }
@@ -1724,6 +1725,7 @@ fn with_flag(args: &str, flag: &str) -> String {
 pub fn launch_elevated(target: &str) -> Result<(), String> {
     let target = target.to_string();
     on_launch_thread(move || {
+        launch_sound(&target);
         unsafe {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
         }
@@ -1839,6 +1841,7 @@ pub fn browser_profiles(target: &str) -> Vec<BrowserProfile> {
 pub fn launch_browser_profile(target: &str, profile: Option<String>) -> Result<(), String> {
     let target = target.to_string();
     on_launch_thread(move || {
+        launch_sound(&target);
         unsafe {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
         }
@@ -1861,6 +1864,7 @@ pub fn launch_browser_profile(target: &str, profile: Option<String>) -> Result<(
 pub fn open_files_with(target: &str, files: Vec<String>) -> Result<(), String> {
     let target = target.to_string();
     on_launch_thread(move || {
+        launch_sound(&target);
         unsafe {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
         }
@@ -1879,6 +1883,7 @@ pub fn open_files_with(target: &str, files: Vec<String>) -> Result<(), String> {
 pub fn launch_with(target: &str, file: &str, args: &str) -> Result<(), String> {
     let (target, file, args) = (target.to_string(), file.to_string(), args.to_string());
     on_launch_thread(move || {
+        launch_sound(&target);
         unsafe {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
         }
@@ -1940,7 +1945,38 @@ fn on_launch_thread(job: impl FnOnce() -> Result<(), String> + Send + 'static) -
 
 const LAUNCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// The click of an app that starts: heard only when it was not running at all. Before the launch, or its own process
+/// would count. Needs COM on this thread for a shortcut or a Start entry.
+pub fn launch_sound(target: &str) {
+    if Path::new(target).is_dir() {
+        return;
+    }
+    let exe = if is_script(target) { Some(target.to_string()) } else { desktop_exe(target) };
+    let exe = pin_exe(&Pin { target: target.into(), name: String::new(), icon_key: String::new(), exe });
+    let processes: Vec<String> = super::tray_icons::processes().into_iter().map(|(_, path)| path).collect();
+    if !is_open(exe.as_deref(), target.strip_prefix(APPS_FOLDER_PREFIX), &enumerate_windows(), &processes) {
+        super::sfx::play(super::sfx::Sfx::Launch);
+    }
+}
+
+/// Is this app running, in the tray included? By its windows as the dock groups them, then by its processes.
+// shortcut: a `steam://` game, or a web app started from its `.lnk`, names no program and counts as closed; match them by
+// their window if a click on an open one is ever reported.
+fn is_open(exe: Option<&str>, aumid: Option<&str>, windows: &[RawWindow], processes: &[String]) -> bool {
+    if windows.iter().any(|w| pin_claims(exe, aumid, w)) {
+        return true;
+    }
+    // Explorer always runs, as the desktop: only its folder windows count.
+    let exe = exe.filter(|e| !e.to_ascii_lowercase().ends_with("explorer.exe"));
+    let family = aumid.and_then(|a| a.split_once('!')).map(|(family, _)| family);
+    processes.iter().any(|p| {
+        exe.is_some_and(|e| exe_matches(e, p) || super::tray_icons::is_exe(p, &e.to_ascii_lowercase()))
+            || family.is_some_and(|f| package_family(p).is_some_and(|of| of.eq_ignore_ascii_case(f)))
+    })
+}
+
 fn launch_on_sta(target: &str, focus_existing: bool) -> Result<(), String> {
+    launch_sound(target);
     // The click on the dock was the last input, so this process may set the foreground: pass that
     // right on. The dock is never activated, and a consent prompt or window requested from the
     // background only flashes a button on the (hidden) taskbar: the "nothing happens" launch bug.
@@ -2310,7 +2346,7 @@ mod tests {
 
 #[cfg(test)]
 mod aumid_tests {
-    use super::{RawWindow, own_app_id, Pin, pin_claims, pin_named_like};
+    use super::{RawWindow, is_open, own_app_id, Pin, pin_claims, pin_named_like};
     use windows::Win32::Foundation::HWND;
 
     #[test]
@@ -2352,6 +2388,32 @@ mod aumid_tests {
         assert!(!pin_named_like(&pin(r"C:\Pins\Notes.lnk", "Notes", None), &claude));
         assert!(!pin_named_like(&pin(r"C:\Projects\Claude", "Claude", None), &claude), "a folder");
         assert!(!pin_named_like(&pin(r"C:\Pins\msedge.lnk", "msedge", None), &tiktok), "a web app keeps its own icon");
+    }
+
+    #[test]
+    fn only_a_closed_app_clicks_as_it_opens() {
+        let window = |exe: &str, app_id: Option<&str>| RawWindow { hwnd: HWND::default(), title: String::new(), exe: exe.into(), aumid: None, app_id: app_id.map(Into::into), script: None };
+        // As `processes` gives them: lower case, a bare name when the path is hidden.
+        let running = |paths: &[&str]| paths.iter().map(|p| p.to_ascii_lowercase()).collect::<Vec<_>>();
+        let (discord, update) = (r"C:\Users\me\AppData\Local\Discord\app-1.0.9\Discord.exe", r"C:\Users\me\AppData\Local\Discord\Update.exe");
+        assert!(!is_open(Some(discord), None, &[], &[]), "closed: it clicks");
+        assert!(is_open(Some(discord), None, &[window(discord, None)], &[]), "a window, minimized or not");
+        assert!(is_open(Some(update), None, &[], &running(&[discord])), "in the tray, no window");
+        assert!(is_open(Some(discord), None, &[], &running(&["Discord.exe"])), "its path is hidden");
+        assert!(!is_open(Some(discord), None, &[window(r"C:\Apps\Notes.exe", None)], &running(&[r"C:\Apps\Notes.exe"])), "another app");
+
+        // Explorer always runs as the desktop: closed until a folder is open.
+        let explorer = r"C:\Windows\explorer.exe";
+        assert!(!is_open(Some(explorer), None, &[], &running(&[explorer])));
+        assert!(is_open(Some(explorer), None, &[window(explorer, None)], &running(&[explorer])));
+
+        // A Store app by its package, a web app by its own window and not by its browser's.
+        let (notes, web) = ("Vendor.Notes_8wekyb3d8bbwe!App", "Chrome._crx_abcdef");
+        let chrome = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
+        assert!(is_open(None, Some(notes), &[], &running(&[r"C:\Program Files\WindowsApps\Vendor.Notes_2.1.0.0_x64__8wekyb3d8bbwe\Notes.exe"])));
+        assert!(!is_open(None, Some(notes), &[], &running(&[r"C:\Program Files\WindowsApps\Vendor.Other_1.0.0.0_x64__8wekyb3d8bbwe\Other.exe"])));
+        assert!(!is_open(None, Some(web), &[window(chrome, None)], &running(&[chrome])));
+        assert!(is_open(None, Some(web), &[window(chrome, Some(web))], &running(&[chrome])));
     }
 
     #[test]

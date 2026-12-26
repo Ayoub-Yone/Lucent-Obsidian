@@ -544,7 +544,7 @@ async fn fetch_cli_json(ctx: &Ctx, p: &'static accounts::AiProvider, args: &'sta
         return Ok(Outcome::Unconfigured(format!("Turn on « Use local CLI credentials » in Settings › Accounts to read {}'s quota", p.name)));
     }
     let Some(exe) = accounts::find_cli(p.id) else {
-        return Ok(Outcome::Unconfigured(format!("Install the official {} CLI and sign in with it", p.name)));
+        return Ok(Outcome::Unconfigured(format!("Sign in with {} in Settings › Accounts", p.name)));
     };
     let (ok, out) = tokio::task::spawn_blocking(move || accounts::run_cli(&exe, args, Duration::from_secs(90)))
         .await

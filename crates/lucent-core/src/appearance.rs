@@ -59,6 +59,28 @@ pub fn sync_accent(old: &Settings, new: &mut Settings, windows: Option<String>) 
     }
 }
 
+/// « Take the color from »: `found` is the theme made from the source `old` was following (None: not read yet). A theme
+/// picked by hand turns it off, and so do day and night themes; turning it on turns those off.
+pub fn sync_follow(old: &Settings, new: &mut Settings, found: Option<&str>) {
+    if new.bar_follow == "off" {
+        return;
+    }
+    if new.auto_theme != "off" {
+        if new.auto_theme != old.auto_theme {
+            new.bar_follow = "off".into();
+            return;
+        }
+        new.auto_theme = "off".into();
+    }
+    // Another source: what was read before is not its colour.
+    let Some(found) = found.filter(|_| old.bar_follow == new.bar_follow) else { return };
+    if new.theme != old.theme && new.theme != found {
+        new.bar_follow = "off".into();
+    } else {
+        new.theme = found.into();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -101,6 +123,34 @@ mod tests {
         let mut off = Settings { theme: "teal".into(), auto_theme: "off".into(), ..morning.clone() };
         sync_day_night(&morning, &mut off, None);
         assert_eq!((off.theme.as_str(), off.day_theme.as_str()), ("teal", "frost"));
+    }
+
+    #[test]
+    fn the_bar_follows_a_source_until_a_theme_is_picked() {
+        let off = on("black");
+        // Just turned on: nothing read yet, day and night themes stop.
+        let mut new = Settings { bar_follow: "wallpaper".into(), auto_theme: "off".into(), ..off.clone() };
+        sync_follow(&off, &mut new, Some("custom/#111111"));
+        assert_eq!((new.theme.as_str(), new.bar_follow.as_str()), ("black", "wallpaper"));
+        // The colour arrives, then another one.
+        for id in ["custom/#202A44/#33506B", "custom/#3A1010/#6B3030"] {
+            let old = new.clone();
+            sync_follow(&old, &mut new, Some(id));
+            assert_eq!((new.theme.as_str(), new.bar_follow.as_str()), (id, "wallpaper"));
+        }
+        // A theme picked by hand wins.
+        let old = new.clone();
+        let mut picked = Settings { theme: "beige".into(), ..new.clone() };
+        sync_follow(&old, &mut picked, Some(&old.theme));
+        assert_eq!((picked.theme.as_str(), picked.bar_follow.as_str()), ("beige", "off"));
+        // Day and night themes and a source never fight: the last one turned on stays.
+        let mut night = Settings { auto_theme: "sun".into(), ..old.clone() };
+        sync_follow(&old, &mut night, Some(&old.theme));
+        assert_eq!((night.auto_theme.as_str(), night.bar_follow.as_str()), ("sun", "off"));
+        let sun = Settings { auto_theme: "sun".into(), ..off.clone() };
+        let mut source = Settings { bar_follow: "lights".into(), ..sun.clone() };
+        sync_follow(&sun, &mut source, None);
+        assert_eq!((source.auto_theme.as_str(), source.bar_follow.as_str()), ("off", "lights"));
     }
 
     #[test]

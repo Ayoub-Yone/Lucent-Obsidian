@@ -17,7 +17,7 @@ pub use text::{DISPLAY, FONTS, Text, TextDraw, TextStyle, set_font};
 pub use ui::{ICON_LAYERS, ICON_MIPS, ICON_SIZE, NO_CLIP, PICTURE_LAYERS, PICTURE_MIPS, PICTURE_SIZE, Quad, Rgba};
 
 /// Uniform slot stride for the blur passes (the minimum dynamic-offset alignment wgpu guarantees).
-const SLOT: u64 = 256;
+const SLOT: u64 = 512;
 /// 6 levels down + 5 up + 2 Gaussian passes.
 const MAX_PASSES: u64 = 13;
 /// Glass shapes drawn in one frame: the capsule and the open cards over it (a flyout, a menu).
@@ -55,6 +55,9 @@ pub struct Look {
     pub lum: f32,
     /// Solid surface colour painted when `frost.pure` is 1.
     pub body: [f32; 3],
+    /// The body runs from `body` to this colour along the capsule's long side; `body_shift` slides it (0 = at rest).
+    pub body_end: Option<[f32; 3]>,
+    pub body_shift: f32,
     /// 0 keeps the capsule rigid (« Effet de bulle » off).
     pub bulge: f32,
     /// +1 docked at the bottom, −1 at the top.
@@ -74,6 +77,41 @@ pub struct Look {
     pub blob_ext: f32,
     /// Extra room above and below the capsule in `viewport` (CSS px), for the drop.
     pub reach: f32,
+    /// Joined to another shape (`join`).
+    pub join: Option<Join>,
+}
+
+/// The other half of two glass shapes drawn as one, from this shape's centre (px, y up).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Join {
+    center: [f32; 2],
+    half: [f32; 2],
+    radius: f32,
+    width: f32,
+    at: [f32; 2],
+}
+
+/// The bar and an open card as one piece of glass, held by a neck `width` px wide around `at` (px in the target).
+pub fn join(bar: &mut GlassDraw, card: &mut GlassDraw, at: [f32; 2], width: f32) {
+    if width <= 0.0 {
+        return;
+    }
+    // (centre, half size) of a shape inside its viewport.
+    let shape = |g: &GlassDraw| {
+        let [x, y, w, h] = g.viewport;
+        ([x + w / 2.0, y + h / 2.0], [w / 2.0 - g.look.pad * g.look.dpr, h / 2.0 - (g.look.pad + g.look.reach) * g.look.dpr])
+    };
+    let (b, c) = (shape(bar), shape(card));
+    let half = |(_, half): ([f32; 2], [f32; 2]), look: &Look, me: [f32; 2], other: [f32; 2], width| Join {
+        center: [other[0] - me[0], me[1] - other[1]],
+        half,
+        radius: (look.radius * look.dpr).min(half[0].min(half[1])).max(0.0),
+        width,
+        at: [at[0] - me[0], me[1] - at[1]],
+    };
+    let (for_bar, for_card) = (half(c, &card.look, b.0, c.0, -width), half(b, &bar.look, c.0, b.0, width));
+    bar.look.join = Some(for_bar);
+    card.look.join = Some(for_card);
 }
 
 /// Where the glass goes this frame.
@@ -105,6 +143,7 @@ struct CompU {
     inner: [f32; 4],
     tint: [f32; 4],
     body: [f32; 4],
+    body_end: [f32; 4],
     amb: [[f32; 4]; 3],
     p0: [f32; 4],
     p1: [f32; 4],
@@ -113,6 +152,8 @@ struct CompU {
     geo: [f32; 4],
     blob: [f32; 4],
     fx: [f32; 4],
+    mate: [f32; 4],
+    join: [f32; 4],
 }
 
 #[derive(Clone)]
@@ -184,7 +225,11 @@ pub struct GlassRenderer {
     /// Bytes handed to `write_texture` since the last submit. Each upload sits in a staging buffer until a submit: a
     /// bar that draws nothing (behind a fullscreen game) while its captures keep coming filled the GPU and froze the PC.
     staged: u64,
+    /// How far below the window's top the picture starts (px).
+    drop: i32,
     ui: ui::UiPipeline,
+    /// First quad of the top layer and how many there are, as last prepared (None: they must be prepared again).
+    layers: Option<(u32, u32)>,
     text_cache: glyphon::Cache,
     text: Text,
 }
@@ -201,6 +246,16 @@ pub fn instance() -> wgpu::Instance {
     desc.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
     desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
     wgpu::Instance::new(desc)
+}
+
+/// A surface on a window known by its handle only (it must outlive the surface).
+pub fn surface_of(instance: &wgpu::Instance, hwnd: isize) -> Result<wgpu::Surface<'static>, String> {
+    let handle = wgpu::rwh::Win32WindowHandle::new(std::num::NonZeroIsize::new(hwnd).ok_or("no window")?);
+    let target = wgpu::SurfaceTargetUnsafe::RawHandle {
+        raw_display_handle: Some(wgpu::rwh::RawDisplayHandle::Windows(wgpu::rwh::WindowsDisplayHandle::new())),
+        raw_window_handle: wgpu::rwh::RawWindowHandle::Win32(handle),
+    };
+    unsafe { instance.create_surface_unsafe(target) }.map_err(|e| format!("surface: {e}"))
 }
 
 fn target(device: &wgpu::Device, w: u32, h: u32, format: wgpu::TextureFormat, usage: wgpu::TextureUsages, label: &str) -> Target {
@@ -527,6 +582,7 @@ impl GlassRenderer {
         let text = Text::with_cache(&device, &queue, format, locale, &text_cache);
         Ok(GlassRenderer {
             ui,
+            layers: None,
             text_cache,
             text,
             device,
@@ -546,27 +602,45 @@ impl GlassRenderer {
             blurs,
             frame_seq: 0,
             staged: 0,
+            drop: 0,
         })
     }
 
     /// New window size (physical px): resize, DPI change, other monitor. `squeeze`: on a stretched screen the picture is
     /// drawn `width / squeeze` wide, in its real shape, and the compositor narrows it to the window.
     pub fn resize(&mut self, width: u32, height: u32, squeeze: f64) {
+        self.resize_in(width, height, squeeze, height, 0);
+    }
+
+    /// `resize` for a picture `drop` px below the top of its window, on a surface `tall` px high whatever the picture's
+    /// height. A surface that changes size is empty until its next picture, and a window that moves does not wait for it:
+    /// the bar was gone for a frame. `drop` changes together with the next picture, and the window cuts what is below it.
+    pub fn resize_in(&mut self, width: u32, height: u32, squeeze: f64, tall: u32, drop: i32) {
         let (width, height) = (width.max(1), height.max(1));
         let drawn = ((width as f64 / squeeze).round() as u32).max(1);
         let narrow = width as f32 / drawn as f32;
-        if (drawn, height, narrow) != (self.config.width, self.config.height, self.narrow) {
+        let tall = tall.max(height);
+        let moved = std::mem::replace(&mut self.drop, drop) != drop;
+        if (drawn, tall, narrow) != (self.config.width, self.config.height, self.narrow) {
             self.config.width = drawn;
-            self.config.height = height;
+            self.config.height = tall;
             self.narrow = narrow;
+            self.layers = None;
             self.configure();
+        } else if moved {
+            self.seat();
         }
     }
 
     fn configure(&self) {
-        use windows::Win32::Graphics::Dxgi::DXGI_MATRIX_3X2_F;
         self.surface.configure(&self.device, &self.config);
-        let transform = DXGI_MATRIX_3X2_F { _11: self.narrow, _22: 1.0, ..Default::default() };
+        self.seat();
+    }
+
+    /// `drop` and `narrow`, from the next picture on.
+    fn seat(&self) {
+        use windows::Win32::Graphics::Dxgi::DXGI_MATRIX_3X2_F;
+        let transform = DXGI_MATRIX_3X2_F { _11: self.narrow, _22: 1.0, _32: self.drop as f32, ..Default::default() };
         // SAFETY: the swapchain is only given its transform, wgpu keeps owning it.
         if let Some(chain) = unsafe { self.surface.as_hal::<wgpu::hal::api::Dx12>() }.and_then(|s| s.swap_chain()) {
             if let Err(e) = unsafe { chain.SetMatrixTransform(&transform) } {
@@ -575,8 +649,7 @@ impl GlassRenderer {
         }
     }
 
-    /// Block (at most 50 ms) until the GPU has finished the last submitted frame, so a present lands before a
-    /// window move that depends on it.
+    /// Block (at most 50 ms) until the GPU has finished the last submitted frame (the timing checks).
     pub fn finish(&self) {
         let _ = self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(std::time::Duration::from_millis(50)) });
     }
@@ -627,11 +700,13 @@ impl GlassRenderer {
     /// The UI language changed: a new font system for its CJK fallback (the window and its GPU state stay).
     pub fn set_locale(&mut self, locale: &str) {
         self.text = Text::with_cache(&self.device, &self.queue, self.config.format, locale, &self.text_cache);
+        self.layers = None;
     }
 
     /// Drop scratch resources for a hidden dock. Keep the captured input and live
     /// image layers so the very first frame after a game has the correct contents.
     pub fn release_transient(&mut self) {
+        self.layers = None;
         self.text.release_layouts();
         self.ui.release_transient(&self.device);
         self.blurs.iter_mut().for_each(|b| b.clear());
@@ -792,7 +867,8 @@ impl GlassRenderer {
             inner: [ix / sw, (iy + ih) / sh, iw / sw, -ih / sh],
             tint: [f.tint_rgb[0], f.tint_rgb[1], f.tint_rgb[2], f.tint],
             body: [look.body[0], look.body[1], look.body[2], f.pure],
-            amb: [[a[0][0], a[0][1], a[0][2], 0.0], [a[1][0], a[1][1], a[1][2], 0.0], [a[2][0], a[2][1], a[2][2], 0.0]],
+            body_end: look.body_end.map_or([0.0; 4], |[r, g, b]| [r, g, b, 1.0 + look.body_shift.clamp(-0.5, 0.5)]),
+            amb: [[a[0][0], a[0][1], a[0][2], 0.0], [a[1][0], a[1][1], a[1][2], f.pure_light], [a[2][0], a[2][1], a[2][2], 0.0]],
             p0: [look.radius * dpr, dpr, f.refraction * dpr, f.clarity],
             p1: [f.rim, f.vibrancy, look.lum.max(0.0), hover.active * look.bulge],
             p2: [(hover.x + look.pad) * dpr, hover.y, hover.vel, hover.radius * dpr],
@@ -806,6 +882,8 @@ impl GlassRenderer {
             // y down (CSS) -> y up (GL).
             blob: [look.blob[0] * dpr, -look.blob[1] * dpr, look.blob[2] * dpr, look.blob[3] * dpr],
             fx: [look.opacity.clamp(0.0, 1.0), if look.hollow { 1.0 } else { 0.0 }, look.blob_ext * dpr, hover.phase],
+            mate: look.join.map_or([0.0; 4], |j| [j.center[0], j.center[1], j.half[0], j.half[1]]),
+            join: look.join.map_or([0.0; 4], |j| [j.radius, j.width, j.at[0], j.at[1]]),
         };
         ([vx, vy, w, h], u)
     }
@@ -817,6 +895,24 @@ impl GlassRenderer {
     /// (no backdrop) or the surface is unavailable this time (minimised, occluded, lost: reconfigured for the
     /// next call).
     pub fn render(&mut self, glass: &GlassDraw, cards: &[GlassDraw], quads: &[Quad], texts: &[TextDraw], over: (usize, usize)) -> bool {
+        let drawn = self.present(|r, view| r.encode(view, glass, cards, quads, texts, over));
+        if drawn {
+            self.text.trim();
+        }
+        drawn
+    }
+
+    /// The quads and texts of the last `render` are still on the GPU: `render_glass` can draw them.
+    pub fn holds_items(&self) -> bool {
+        self.layers.is_some()
+    }
+
+    /// Only the glass changed (the music wave): the quads and texts of the last `render`, as they are, over it.
+    pub fn render_glass(&mut self, glass: &GlassDraw) -> bool {
+        self.present(|r, view| r.encode_glass(view, glass, &[]))
+    }
+
+    fn present(&mut self, encode: impl FnOnce(&mut Self, &wgpu::TextureView) -> wgpu::CommandEncoder) -> bool {
         if self.source.is_none() {
             return false;
         }
@@ -829,6 +925,58 @@ impl GlassRenderer {
             _ => return false,
         };
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let commands = encode(self, &view).finish();
+        self.queue.submit([commands]);
+        self.staged = 0;
+        self.queue.present(frame);
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        true
+    }
+
+    /// The same picture read back instead of shown (premultiplied RGBA): what the visual checks look at.
+    pub fn snapshot(&mut self, glass: &GlassDraw, cards: &[GlassDraw], quads: &[Quad], texts: &[TextDraw], over: (usize, usize)) -> Result<(u32, u32, Vec<u8>), String> {
+        self.read_back(|r, view| r.encode(view, glass, cards, quads, texts, over))
+    }
+
+    fn read_back(&mut self, encode: impl FnOnce(&mut Self, &wgpu::TextureView) -> wgpu::CommandEncoder) -> Result<(u32, u32, Vec<u8>), String> {
+        let (w, h) = (self.config.width, self.config.height);
+        let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("snapshot"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.config.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let row = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("snapshot"), size: u64::from(row) * u64::from(h), usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+        let mut encoder = encode(self, &tex.create_view(&Default::default()));
+        encoder.copy_texture_to_buffer(tex.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) } }, size);
+        self.queue.submit([encoder.finish()]);
+        self.staged = 0;
+        buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        self.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| e.to_string())?;
+        let mapped = buffer.slice(..).get_mapped_range().map_err(|e| e.to_string())?;
+        let mut out: Vec<u8> = mapped.chunks_exact(row as usize).flat_map(|line| line[..w as usize * 4].iter().copied()).collect();
+        if self.config.format == wgpu::TextureFormat::Bgra8Unorm {
+            out.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+        }
+        Ok((w, h, out))
+    }
+
+    fn encode(&mut self, view: &wgpu::TextureView, glass: &GlassDraw, cards: &[GlassDraw], quads: &[Quad], texts: &[TextDraw], over: (usize, usize)) -> wgpu::CommandEncoder {
+        self.ui.prepare(&self.device, &self.queue, [self.config.width as f32, self.config.height as f32], quads);
+        self.text.prepare(&self.device, &self.queue, [self.config.width, self.config.height], texts, over.1);
+        self.layers = Some((over.0 as u32, quads.len() as u32));
+        self.encode_glass(view, glass, cards)
+    }
+
+    /// The glass, then the quads and texts last prepared.
+    fn encode_glass(&mut self, view: &wgpu::TextureView, glass: &GlassDraw, cards: &[GlassDraw]) -> wgpu::CommandEncoder {
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("glass") });
         self.encode_blur(0, &mut encoder, &glass.look.frost);
         let cards = &cards[..cards.len().min(MAX_GLASS - 1)];
@@ -850,13 +998,11 @@ impl GlassRenderer {
             })
             .collect();
         self.queue.write_buffer(&self.comp_uniforms, 0, &slots);
-        self.ui.prepare(&self.device, &self.queue, [tw, th], quads);
-        self.text.prepare(&self.device, &self.queue, [self.config.width, self.config.height], texts, over.1);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("composite"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
@@ -870,18 +1016,13 @@ impl GlassRenderer {
                 pass.draw(0..3, 0..1);
             }
             pass.set_viewport(0.0, 0.0, tw, th, 0.0, 1.0);
-            let (split, end) = (over.0 as u32, quads.len() as u32);
+            let (split, end) = self.layers.unwrap_or_default();
             for (layer, range) in [0..split, split..end].into_iter().enumerate() {
                 self.ui.draw(&mut pass, range);
                 self.text.draw(&mut pass, layer);
             }
         }
-        self.queue.submit([encoder.finish()]);
-        self.staged = 0;
-        self.queue.present(frame);
-        let _ = self.device.poll(wgpu::PollType::Poll);
-        self.text.trim();
-        true
+        encoder
     }
 }
 
@@ -920,12 +1061,7 @@ mod tests {
         use windows::core::w;
         let hwnd = unsafe { CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, w!("STATIC"), w!(""), WS_POPUP, 0, 0, 1440, 200, None, None, None, None) }.unwrap();
         let instance = super::instance();
-        let handle = wgpu::rwh::Win32WindowHandle::new(std::num::NonZeroIsize::new(hwnd.0 as isize).unwrap());
-        let target = wgpu::SurfaceTargetUnsafe::RawHandle {
-            raw_display_handle: Some(wgpu::rwh::RawDisplayHandle::Windows(wgpu::rwh::WindowsDisplayHandle::new())),
-            raw_window_handle: wgpu::rwh::RawWindowHandle::Win32(handle),
-        };
-        let surface = unsafe { instance.create_surface_unsafe(target) }.unwrap();
+        let surface = super::surface_of(&instance, hwnd.0 as isize).unwrap();
         let gpu = super::Gpu::new(&instance, &surface, None).unwrap();
         let mut r = super::GlassRenderer::new(&gpu, surface, 1440, 200, "en").unwrap();
         // (width given to the window, squeeze, width drawn)
@@ -937,6 +1073,59 @@ mod tests {
             unsafe { chain.GetMatrixTransform(&mut m) }.unwrap();
             assert_eq!((m._11, m._22, m._31), (squeeze as f32, 1.0, 0.0));
         }
+        drop(r);
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+    }
+
+    /// The sound wave's light path draws exactly what a whole redraw does, icons and texts included.
+    #[test]
+    #[ignore = "requires a Windows DX12 adapter"]
+    fn the_glass_alone_redraws_the_same_picture() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP};
+        use windows::core::w;
+        let hwnd = unsafe { CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, w!("STATIC"), w!(""), WS_POPUP, 0, 0, 900, 260, None, None, None, None) }.unwrap();
+        let instance = super::instance();
+        let surface = super::surface_of(&instance, hwnd.0 as isize).unwrap();
+        let gpu = super::Gpu::new(&instance, &surface, None).unwrap();
+        let mut r = super::GlassRenderer::new(&gpu, surface, 900, 260, "en").unwrap();
+        r.upload(900, 200, &(0..900 * 200 * 4u32).map(|i| (i * 7 % 251) as u8).collect::<Vec<_>>());
+        let look = super::Look {
+            frost: super::frost_preset("liquid-glass", 0.2),
+            radius: 30.0,
+            pad: 22.0,
+            dpr: 1.0,
+            lum: 0.4,
+            body: [0.0; 3],
+            body_end: None,
+            body_shift: 0.0,
+            bulge: 1.0,
+            edge_dir: 1.0,
+            ambient: [[1.0; 3]; 3],
+            ambient_mix: 0.0,
+            tint_fill: 0.0,
+            opacity: 1.0,
+            hollow: false,
+            blob: [0.0; 4],
+            blob_ext: 0.0,
+            reach: 70.0,
+            join: None,
+        };
+        let glass = |wave, phase| super::GlassDraw { look, hover: super::Hover { wave, phase, ..Default::default() }, viewport: [28.0, 8.0, 844.0, 244.0], inner: [50.0, 70.0, 800.0, 60.0] };
+        let style = super::TextStyle { size: 18.0, weight: 600, icons: false };
+        let text = |t: &str, x| super::TextDraw { text: t.into(), style, x, y: 118.0, color: [1.0; 4], clip: [0.0, 0.0, 900.0, 260.0] };
+        let quads = [super::Quad::new(120.0, 110.0, 40.0, 40.0, [0.9, 0.3, 0.2, 1.0]), super::Quad::new(400.0, 105.0, 90.0, 50.0, [0.1, 0.1, 0.1, 0.8]).radius(12.0)];
+        let texts = [text("13:52", 600.0), text("Menu", 420.0)];
+        let over = (1, 1);
+        assert!(!r.holds_items());
+        let first = r.snapshot(&glass(4.0, 0.3), &[], &quads, &texts, over).unwrap();
+        for (wave, phase) in [(18.0, 1.1), (40.0, 2.7), (0.0, 0.0)] {
+            assert!(r.holds_items());
+            let light = r.read_back(|r, view| r.encode_glass(view, &glass(wave, phase), &[])).unwrap();
+            let whole = r.snapshot(&glass(wave, phase), &[], &quads, &texts, over).unwrap();
+            assert!(light == whole && light != first, "wave {wave}");
+        }
+        r.release_transient();
+        assert!(!r.holds_items());
         drop(r);
         unsafe { DestroyWindow(hwnd) }.unwrap();
     }

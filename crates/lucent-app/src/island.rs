@@ -198,9 +198,11 @@ impl Island {
         text(self.media(), "status") == "Playing"
     }
 
-    /// Show or hide for the current track and fullscreen state.
+    /// Show or hide for the current track; Lucent Stage shows it already.
     pub fn sync_visible(&mut self) {
-        if self.has_track() {
+        if self.has_track() && crate::stage::covers(crate::pinned::monitor_at(self.panel.pos)) {
+            self.panel.hide();
+        } else if self.has_track() {
             self.panel.show();
         } else {
             self.panel.hide();

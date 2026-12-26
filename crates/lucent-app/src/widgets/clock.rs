@@ -24,7 +24,7 @@ const TIMER_MINUTES: [u32; 3] = [5, 15, 25];
 const DEFAULT_ZONES: [(&str, &str); 3] = [("NYC", "America/New_York"), ("LDN", "Europe/London"), ("TYO", "Asia/Tokyo")];
 
 /// Seconds to the next wall-clock minute.
-pub(super) fn to_next_minute(cx: &Cx) -> f32 {
+pub fn to_next_minute(cx: &Cx) -> f32 {
     60.0 - cx.now.second() as f32 - cx.now.nanosecond().min(999_999_999) as f32 / 1e9 + 0.02
 }
 

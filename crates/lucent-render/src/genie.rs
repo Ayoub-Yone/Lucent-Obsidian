@@ -151,10 +151,8 @@ impl GeniePipeline {
     /// snapshot's BGRA mip chain, level 0 first, each `(w, h, pixels)` top-down and half the previous one.
     pub fn surface(&self, hwnd: isize, width: u32, height: u32, levels: &[(u32, u32, &[u8])]) -> Result<GenieSurface, String> {
         let gpu = &self.gpu;
-        let raw = std::num::NonZeroIsize::new(hwnd).ok_or("no window")?;
-        let handle = wgpu::rwh::RawWindowHandle::Win32(wgpu::rwh::Win32WindowHandle::new(raw));
         // SAFETY: the caller keeps `hwnd` alive until the returned surface is dropped (it destroys the window after).
-        let surface = unsafe { gpu.instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle { raw_display_handle: Some(wgpu::rwh::RawDisplayHandle::Windows(wgpu::rwh::WindowsDisplayHandle::new())), raw_window_handle: handle }) }.map_err(|e| format!("genie surface: {e}"))?;
+        let surface = crate::surface_of(&gpu.instance, hwnd)?;
         let caps = surface.get_capabilities(&gpu.adapter);
         if !caps.formats.contains(&FORMAT) || !caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::PreMultiplied) {
             return Err("genie: no BGRA premultiplied surface".into());

@@ -317,6 +317,32 @@ pub fn from_event(topic: &str, v: &Value, usb: &Value, lang: Lang) -> Option<Toa
             let action = ui_dyn(lang, &format!("act.{what}")).unwrap_or(what);
             Some(Toast::new(format!("act-{what}"), "warning", ui_fill(lang, "sysmenu.failed", &[("action", action)]), Some(text(v, "error").to_string())))
         }
+        // The text went to the clipboard only: the user moved to another window meanwhile.
+        "dictation:copied" => Some(Toast::new("dictation", "success", ui(lang, "dictation.copied"), Some(ui(lang, "dictation.copiedHint").to_string()))),
+        "dictation:failed" => {
+            let why = ui_dyn(lang, &format!("dictation.err.{}", text(v, "why"))).unwrap_or_default();
+            Some(Toast::new("dictation", "warning", ui(lang, "dictation.failed"), Some(why.to_string())))
+        }
+        // The sign-in ends in the browser: say here that it reached Lucent.
+        "account:connected" => {
+            let id = text(v, "provider");
+            let name = lucent_core::providers::accounts::ai(id).map_or(id, |p| p.name);
+            Some(Toast::new(format!("signin-{id}"), "success", name.to_string(), Some(ui(lang, "account.connected").into())))
+        }
+        "signin:failed" => {
+            let (id, ai) = (text(v, "id"), [("ai", text(v, "name"))]);
+            let title = ui_fill(lang, "signin.failed", &ai);
+            if text(v, "why") != "noTool" {
+                return Some(Toast::new(format!("signin-{id}"), "warning", title, Some(ui(lang, "signin.unfinished").into())).lasting(15_000));
+            }
+            Some(Toast {
+                action_label: Some(ui(lang, "signin.page").into()),
+                action: Some(ToastAction::Open { target: text(v, "page").into() }),
+                secondary_label: Some(ui(lang, "common.close").into()),
+                secondary_action: Some(ToastAction::Dismiss),
+                ..Toast::new(format!("signin-{id}"), "warning", title, Some(ui_fill(lang, "signin.noTool", &ai))).lasting(20_000)
+            })
+        }
         "mode:done" => {
             let title = bi(lang, "Mode {name} lancé", "{name} mode is on").replace("{name}", text(v, "name"));
             let errors: Vec<&str> = v.get("errors").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
@@ -548,5 +574,14 @@ mod tests {
         assert_eq!((mode.kind.as_deref(), mode.subtitle.as_deref()), (Some("warning"), Some("a · b")));
         let failed = from_event("act:failed", &json!({ "what": "volume", "error": "no device" }), &Value::Null, Lang::En).unwrap();
         assert_eq!(failed.title, "volume failed");
+        let v = json!({ "id": "antigravity", "name": "Antigravity", "why": lucent_core::providers::accounts::SignInError::NoTool, "page": "https://x" });
+        let no_tool = from_event("signin:failed", &v, &Value::Null, Lang::Fr).unwrap();
+        assert_eq!(no_tool.title, "Antigravity n'est pas connecté");
+        assert!(no_tool.subtitle.is_some_and(|s| s.contains("Antigravity") && !s.contains("Node")));
+        assert_eq!(no_tool.action, Some(ToastAction::Open { target: "https://x".into() }));
+        let closed = from_event("signin:failed", &json!({ "id": "claude", "name": "Claude", "why": "unfinished" }), &Value::Null, Lang::En).unwrap();
+        assert_eq!((closed.title.as_str(), closed.action), ("Claude is not connected", None));
+        let connected = from_event("account:connected", &json!({ "provider": "chatgpt", "connected": true }), &Value::Null, Lang::Fr).unwrap();
+        assert_eq!((connected.title.as_str(), connected.kind.as_deref(), connected.subtitle.as_deref()), ("ChatGPT", Some("success"), Some("Connecté")));
     }
 }

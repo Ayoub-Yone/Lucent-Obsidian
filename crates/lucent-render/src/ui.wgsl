@@ -150,7 +150,8 @@ fn fs_ui(v: VsOut) -> @location(0) vec4f {
     let q = (v.local - inset) / max(size - 2.0 * inset, vec2f(1.0));
     let tuv = mix(v.uv.xy, v.uv.zw, q);
     // tex.x = 1 + sharpening (`ICON_SHARPEN`) for an icon.
-    let icon = textureSampleBias(t_icons, s_ui, tuv, i32(v.tex.y + 0.5), clamp(1.0 - v.tex.x, -0.5, 0.0));
+    // Below 1, tex.x = 1 - blur / 10: the icon's shadow (`Quad::icon_shadow`), `blur` mip levels down.
+    let icon = textureSampleBias(t_icons, s_ui, tuv, i32(v.tex.y + 0.5), select(clamp(1.0 - v.tex.x, -0.5, 0.0), 10.0 - 10.0 * v.tex.x, v.tex.x < 1.0));
     let media = textureSample(t_media, s_ui, tuv);
     // tex.x = 3 + mip bias: a blurred picture (the mini player's backdrop).
     let picture = textureSampleBias(t_pictures, s_ui, tuv, i32(v.tex.y + 0.5), max(v.tex.x - 3.0, 0.0));
@@ -159,6 +160,11 @@ fn fs_ui(v: VsOut) -> @location(0) vec4f {
     if v.tex.w > 0.5 {
         // Mask: the icon's coverage in the fill colour, nothing under it.
         col = col * texel.a;
+        if v.tex.x < 1.0 {
+            // An icon drawn up to its border has nothing to blur into there: the shadow ends softly by itself.
+            let past = length(max(abs(tuv - 0.5) - 0.44, vec2f(0.0))) / 0.14;
+            col = col * (1.0 - smoothstep(0.0, 1.0, past));
+        }
     } else {
         col = texel + col * (1.0 - texel.a);
     }

@@ -115,6 +115,16 @@ impl Quad {
         self.tex = [1.0, layer as f32, 0.0, 1.0];
         self
     }
+    /// The soft shadow of icon `layer`, in the quad's fill colour. It spreads past the icon's own rect: the quad grows.
+    pub fn icon_shadow(mut self, layer: u32) -> Quad {
+        const SPREAD: f32 = 0.1;
+        const BLUR: f32 = 2.4;
+        let [x, y, w, h] = self.rect;
+        self.rect = [x - w * SPREAD, y - h * SPREAD, w * (1.0 + 2.0 * SPREAD), h * (1.0 + 2.0 * SPREAD)];
+        self.uv = [-SPREAD, -SPREAD, 1.0 + SPREAD, 1.0 + SPREAD];
+        self.tex = [1.0 - BLUR / 10.0, layer as f32, 0.0, 1.0];
+        self
+    }
     /// The media texture over the rect inset by `inset` px, `uv` = the part of the picture shown.
     pub fn media(mut self, inset: f32, uv: [f32; 4]) -> Quad {
         self.tex = [2.0, 0.0, inset, 0.0];

@@ -189,6 +189,7 @@ pub fn focus_or_launch() -> Result<OpenOutcome, String> {
         .map(|w| PathBuf::from(&w.exe))
         .or_else(install_target)
         .ok_or_else(|| "Liner is not installed".to_string())?;
+    apps_enum::launch_sound(&target.to_string_lossy());
     apps_enum::shell_open(&target.to_string_lossy(), None)?;
     Ok(OpenOutcome::Launched)
 }

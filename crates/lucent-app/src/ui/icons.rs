@@ -4,6 +4,7 @@
 //! premultiplied -> a 2x2 box-filtered mip chain, one layer of the renderer's icon array. Layers are handed out
 //! least-recently-used once all 64 are taken.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::time::Duration;
@@ -89,6 +90,27 @@ fn fit_square(img: &RgbaImage, n: u32, filter: FilterType) -> RgbaImage {
     level
 }
 
+/// Encoded image -> one premultiplied `ICON_SIZE` square, aspect kept (what the icon packs redraw).
+pub fn icon_square(bytes: &[u8]) -> Option<RgbaImage> {
+    let mut img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    if img.width() == 0 || img.height() == 0 {
+        return None;
+    }
+    premultiply(&mut img);
+    let filter = if img.width().max(img.height()) < ICON_SIZE { FilterType::CatmullRom } else { FilterType::Lanczos3 };
+    Some(fit_square(&img, ICON_SIZE, filter))
+}
+
+/// The mip chain under a full-size premultiplied icon.
+pub fn mip_chain(mut level: RgbaImage) -> Vec<Vec<u8>> {
+    (0..ICON_MIPS)
+        .map(|_| {
+            let next = half(&level);
+            std::mem::replace(&mut level, next).into_raw()
+        })
+        .collect()
+}
+
 pub fn icon_mips(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
     let mut img = image::load_from_memory(bytes).ok()?.to_rgba8();
     if img.width() == 0 || img.height() == 0 {
@@ -150,6 +172,9 @@ pub struct Layers {
     /// Asked of the loader and not answered yet, or failed (never asked again this session).
     asked: HashSet<String>,
     cap: u32,
+    /// The icon pack in use (`iconpack::prefix`), and the one before: its icons stay on show until the new ones are drawn.
+    pack: String,
+    pack_before: String,
 }
 
 impl Default for Layers {
@@ -160,27 +185,54 @@ impl Default for Layers {
 
 impl Layers {
     pub fn with_cap(cap: u32) -> Layers {
-        Layers { slots: HashMap::new(), tick: 0, asked: HashSet::new(), cap }
+        Layers { slots: HashMap::new(), tick: 0, asked: HashSet::new(), cap, pack: String::new(), pack_before: String::new() }
+    }
+
+    /// The icon pack every app icon is asked in from now on.
+    pub fn set_pack(&mut self, pack: String) {
+        if pack != self.pack {
+            self.pack_before = std::mem::replace(&mut self.pack, pack);
+            // The loader skips styles that were already replaced: they may be asked again.
+            self.asked.retain(|k| !k.starts_with("pack:") || self.slots.contains_key(k));
+        }
+    }
+
+    /// The key `key` is loaded and kept under: an app icon's own one in the icon pack.
+    pub fn real<'a>(&self, key: &'a str) -> Cow<'a, str> {
+        Self::styled(&self.pack, key)
+    }
+
+    fn styled<'a>(pack: &str, key: &'a str) -> Cow<'a, str> {
+        if pack.is_empty() || !super::iconpack::is_app(key) { Cow::Borrowed(key) } else { Cow::Owned(format!("{pack}{key}")) }
     }
 
     /// The layer of `key`, marked as just used.
     pub fn get(&mut self, key: &str) -> Option<u32> {
         self.tick += 1;
         let tick = self.tick;
-        self.slots.get_mut(key).map(|s| {
+        let key = Self::styled(&self.pack, key);
+        self.slots.get_mut(key.as_ref()).map(|s| {
             s.1 = tick;
             s.0
         })
     }
 
-    /// The layer of `key`, without touching its age.
+    /// The layer to draw `key` from, without touching its age: a new icon pack's icon once it is drawn, the one it
+    /// replaces until then.
     pub fn peek(&self, key: &str) -> Option<u32> {
-        self.slots.get(key).map(|s| s.0)
+        let real = self.real(key);
+        self.slots.get(real.as_ref()).or_else(|| self.slots.get(Self::styled(&self.pack_before, key).as_ref())).map(|s| s.0)
     }
 
     /// True the first time a key is seen: the caller asks the loader for it.
     pub fn should_load(&mut self, key: &str) -> bool {
-        !self.slots.contains_key(key) && self.asked.insert(key.to_string())
+        let real = self.real(key);
+        !self.slots.contains_key(real.as_ref()) && self.asked.insert(real.into_owned())
+    }
+
+    /// The key to ask the loader for `key` with, the first time it is seen.
+    pub fn ask(&mut self, key: &str) -> Option<String> {
+        self.should_load(key).then(|| self.real(key).into_owned())
     }
 
     /// Do not populate unrelated windows when a shared decode completes.
@@ -193,6 +245,7 @@ impl Layers {
         if let Some(layer) = self.get(key) {
             return layer;
         }
+        let key = self.real(key);
         let layer = if (self.slots.len() as u32) < self.cap {
             self.slots.len() as u32
         } else {
@@ -202,7 +255,7 @@ impl Layers {
             self.asked.remove(&old);
             layer
         };
-        self.slots.insert(key.to_string(), (layer, self.tick));
+        self.slots.insert(key.into_owned(), (layer, self.tick));
         layer
     }
 }
@@ -460,6 +513,30 @@ mod tests {
         assert_eq!(layers.peek("neighbour"), Some(b));
         assert_eq!(layers.assign("new"), b);
         assert!(!layers.wants("neighbour"));
+    }
+
+    #[test]
+    fn an_icon_pack_has_its_own_layers_and_the_old_icon_stays_until_the_new_one_is_drawn() {
+        let mut l = Layers::default();
+        assert!(l.should_load("app.exe"));
+        let plain = l.assign("app.exe");
+        l.set_pack("pack:bar,1,2|".into());
+        assert_eq!(l.real("app.exe"), "pack:bar,1,2|app.exe");
+        assert_eq!(l.real("lucide:x"), "lucide:x", "Lucent's own icons are never redrawn");
+        assert!(l.get("app.exe").is_none(), "asked again in the new style");
+        assert_eq!(l.peek("app.exe"), Some(plain), "no empty tile meanwhile");
+        assert!(l.should_load("app.exe") && l.wants("pack:bar,1,2|app.exe"));
+        let redrawn = l.assign("pack:bar,1,2|app.exe");
+        assert_ne!(redrawn, plain);
+        assert_eq!(l.peek("app.exe"), Some(redrawn));
+        // Back to the original: it is still there. A style nobody drew can be asked again.
+        l.set_pack(String::new());
+        assert_eq!(l.get("app.exe"), Some(plain));
+        l.set_pack("pack:tint,1,2|".into());
+        assert!(l.should_load("app.exe") && !l.should_load("app.exe"));
+        l.set_pack(String::new());
+        l.set_pack("pack:tint,1,2|".into());
+        assert!(l.should_load("app.exe"));
     }
 
     #[test]

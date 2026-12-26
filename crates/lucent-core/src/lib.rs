@@ -7,6 +7,7 @@
 pub mod appearance;
 pub mod automations;
 pub mod diagnostics;
+pub mod dictation;
 pub mod events;
 pub mod graphics;
 pub mod host;

@@ -216,6 +216,18 @@ pub fn place(hwnd: HWND, r: RECT) {
     }
 }
 
+/// Cut the window to its rows `top .. top + height` (client px): the rest of it neither shows nor takes the pointer.
+pub fn clip(hwnd: HWND, width: i32, top: i32, height: i32) {
+    use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn};
+    unsafe {
+        let rgn = CreateRectRgn(0, top, width, top + height);
+        // Windows owns the region from here on, unless it refused it.
+        if SetWindowRgn(hwnd, Some(rgn), false) == 0 {
+            let _ = DeleteObject(rgn.into());
+        }
+    }
+}
+
 /// Where the window really is (physical px): Windows moves top-level windows by itself on a resolution change.
 pub fn actual_rect(hwnd: HWND) -> Option<RECT> {
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic};
@@ -789,6 +801,14 @@ pub fn game_screen() -> Option<(RECT, bool)> {
     let f = foreground_info(unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() })?;
     let shell = matches!(f.class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd");
     (!f.own_process && !shell && (f.game || should_hide_for(Some(&f), f.monitor, false))).then_some((f.monitor, f.game))
+}
+
+/// Lucent can show something: no game or fullscreen app is in front, or the notch is over it or on another screen.
+pub fn can_show() -> bool {
+    let Some((screen, _)) = game_screen() else { return true };
+    let notch = HWND(NOTCH.load(std::sync::atomic::Ordering::Relaxed) as *mut core::ffi::c_void);
+    let shown = !notch.is_invalid() && unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(notch) }.as_bool();
+    shown && (notch_over_game() || !on_screen(notch, screen))
 }
 
 /// Sends this process's visible always-on-top floating windows on `screen` to the bottom of the stack (that also
