@@ -334,6 +334,8 @@ pub struct Settings {
     pub keep_other_screens: bool,
     /// Widgets on the bar cannot be dragged, resized, pulled off or removed.
     pub lock_widgets: bool,
+    /// The right-click of an app icon opens the menu Windows draws for the app's shortcut instead of Lucent's.
+    pub app_menu_native: bool,
     /// The bar's ends, inner rim and Start button cannot be dragged to resize it (Settings still can).
     pub lock_bar_size: bool,
     /// Family name of the interface font (`lucent_render::FONTS`).
@@ -586,6 +588,7 @@ impl Default for Settings {
             gpu_preference: "auto".into(),
             keep_other_screens: false,
             lock_widgets: false,
+            app_menu_native: false,
             lock_bar_size: false,
             font: "Inter".into(),
             fullscreen_dwell_reveal: false,
