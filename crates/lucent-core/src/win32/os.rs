@@ -10,7 +10,13 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
 use windows::core::{HRESULT, s, w};
+
+/// Shift is down right now (the dock's app icons: Shift+right-click keeps Lucent's own menu).
+pub fn shift_down() -> bool {
+    unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 }
+}
 
 #[link(name = "ntdll")]
 unsafe extern "system" {

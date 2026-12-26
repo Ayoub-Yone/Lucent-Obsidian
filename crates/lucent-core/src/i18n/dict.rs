@@ -172,6 +172,12 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ("net.connectedShort", "Connected", "Connecté"),
     ("settings.thanks", "Thanks to everyone who reported bugs", "Merci à tous ceux qui ont signalé des bugs"),
     ("menu.unpinStart", "Unpin from Start menu", "Détacher du menu Démarrer"),
+    ("settings.appMenu", "App icon right-click", "Clic droit des icônes"),
+    (
+        "settings.appMenuHint",
+        "The menu of an app icon: Lucent's own, or the one Windows shows for the app's shortcut. Shift+right-click always opens Lucent's.",
+        "Le menu d'une icône: celui de Lucent ou celui que Windows affiche pour le raccourci de l'application. Maj+clic droit ouvre toujours celui de Lucent.",
+    ),
     ("menu.pinBoth", "Pin to dock and Start menu", "Épingler au dock et au menu Démarrer"),
     ("menu.startPicture", "Image or GIF…", "Image ou GIF…"),
     ("menu.startPictureReset", "Back to the Lucent mark", "Revenir au logo Lucent"),

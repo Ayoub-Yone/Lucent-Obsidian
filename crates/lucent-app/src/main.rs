@@ -692,6 +692,10 @@ fn run(cmd: Command, icon: Option<[i32; 4]>, wake: Sender<()>) {
                 s.save(&db)
             }),
             Command::ShowDesktop => apps_enum::toggle_desktop(),
+            Command::AppMenu(path) => {
+                spawn_shell_menu(path);
+                Ok(())
+            }
             // The Start menu is drawn by the dock (widgets/start.rs); Settings come with Step 4.
             Command::Start(_) | Command::TrayOrder { .. } => Ok(()),
             Command::Quit | Command::AddWidgets | Command::Settings | Command::Undo => Ok(()),
@@ -5634,6 +5638,14 @@ fn kill_windows(hwnds: &[i64]) -> Result<(), String> {
     Ok(())
 }
 
+/// The shell menu of an app runs in a helper copy of this exe: the shell extensions it loads (and that crash) never
+/// touch the dock.
+fn spawn_shell_menu(path: &str) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let Ok(exe) = std::env::current_exe() else { return };
+    let _ = std::process::Command::new(exe).arg(lucent_core::win32::shell_menu::FLAG).arg(path).creation_flags(CREATE_NO_WINDOW).spawn();
+}
 fn main() {
     // The key helper copy (`--lucent-winkey …`) only hooks the keyboard for the dock. First of all: it may run as
     // administrator, where nothing below may touch the user's files.
@@ -5643,6 +5655,10 @@ fn main() {
     }
     if args.first().is_some_and(|a| a == win_key::WINKEY_FLAG) {
         return win_key::run_helper(&args[1..]);
+    }
+    // The shell menu helper (`--lucent-shell-menu <path>`): the app's own menu, isolated from the dock.
+    if args.first().is_some_and(|a| a == lucent_core::win32::shell_menu::FLAG) {
+        std::process::exit(lucent_core::win32::shell_menu::run_helper(&args[1..]));
     }
     // Own settings / layout / db, apart from the Tauri Lucent's.
     lucent_core::storage::db::set_data_folder("lucent-obsidian");

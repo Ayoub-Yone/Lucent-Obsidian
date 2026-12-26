@@ -219,6 +219,9 @@ pub enum Command {
     /// An app pinned to Lucent's Start menu (Â« Ã‰pingler au menu DÃ©marrer Â»).
     PinStart { target: String, name: String, icon_key: String },
     UnpinStart(String),
+    /// « Menu système »: the shell's own menu for the app (its shortcut or exe). It runs in a helper copy of the
+    /// exe, where the shell extensions it loads can crash without taking the dock down.
+    AppMenu(String),
     /// Run the app's uninstaller (launch target, name), confirmed in the menu.
     Uninstall(String, String),
     /// The app's folder, its path on the clipboard, its Windows properties page.
@@ -3449,6 +3452,16 @@ impl Dock {
                 if let Some(Key::Widget(k)) = press.key.as_ref().filter(|_| self.key_at(p) == press.key) {
                     if self.widgets.takes_right_click(*k, p) {
                         return None;
+                    }
+                }
+                // « Menu système »: the shell draws the app's own menu (in a helper copy); Shift always keeps Lucent's.
+                if self.settings.app_menu_native
+                    && !lucent_core::win32::os::shift_down()
+                    && let Some(Key::App(id)) = press.key.as_ref().filter(|_| self.key_at(p) == press.key)
+                {
+                    let path = self.apps.iter().find(|a| &a.id == id).and_then(|a| a.launch_path.clone());
+                    if let Some(path) = path.filter(|path| std::path::Path::new(path).is_absolute()) {
+                        return Some(Command::AppMenu(path));
                     }
                 }
                 // Shift + right click on an icon: the shell's own menu, in the bar's style. A tray icon's pin is
