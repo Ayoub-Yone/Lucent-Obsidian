@@ -34,6 +34,16 @@ struct Index {
 
 static INDEX: Mutex<Index> = Mutex::new(Index { built: None, building: false, entries: Vec::new() });
 
+/// Release the in-memory file name index (rebuilt asynchronously on the next search).
+pub fn clear_cache() {
+    if let Ok(mut i) = INDEX.lock() {
+        if !i.building {
+            i.entries = Vec::new();
+            i.built = None;
+        }
+    }
+}
+
 const MAX_ENTRIES: usize = 200_000;
 const MAX_DEPTH: usize = 8;
 const FRESH: Duration = Duration::from_secs(600);

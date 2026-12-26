@@ -236,6 +236,7 @@ impl Switcher {
             let _ = window_previews::show_live(self.panel.hwnd.0 as isize, (self.panel.sx(), self.panel.scale), Vec::new());
         }
         self.panel.hide();
+        self.wins.clear();
         self.open = false;
         self.due = None;
         closed();

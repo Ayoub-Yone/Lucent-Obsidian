@@ -104,6 +104,8 @@ pub struct Island {
     grip: [f32; 4],
     /// A hand drag: the cursor and the card's position at the press (screen px).
     hold: Option<((i32, i32), (i32, i32))>,
+    /// Carried smoothly in `about_to_wait`: cursor minus card top-left (screen px).
+    carry: Option<(i32, i32)>,
     /// The held press moved the card (a drag, not a click).
     moved: bool,
     /// The large player (a click on the art or title switches).
@@ -177,12 +179,56 @@ pub fn cover_key(src: &str) -> String {
 
 impl Island {
     pub fn new(event_loop: &ActiveEventLoop, gpus: &mut Vec<Gpu>, lang: Lang, pos: (i32, i32), exclude: bool) -> Result<Island, String> {
-        let mut panel = Panel::new(event_loop, gpus, pos, (W, H), RADIUS, lang, "LucentObsidianIsland", exclude)?;
-        panel.live = Some(LABEL.into());
-        panel.sync_capture();
+        let panel = Panel::new(event_loop, gpus, pos, (W, H), RADIUS, lang, "LucentObsidianIsland", exclude)?;
         // The music player stays over every other app.
         crate::overlay::keep_on_top(panel.hwnd, true);
-        Ok(Island { panel, data: Data::default(), grip: [0.0; 4], dragged: false, save_at: None, asked: String::new(), lyrics: Vec::new(), line_on: None, line_prev: String::new(), line_at: None, lyrics_pause: Default::default(), vol: Default::default(), hold: None, moved: false, big: false, shown: Value::Null, leaving: None, swap_at: None, dir: 1.0, waiting: None })
+        Ok(Island { panel, data: Data::default(), grip: [0.0; 4], dragged: false, save_at: None, asked: String::new(), lyrics: Vec::new(), line_on: None, line_prev: String::new(), line_at: None, lyrics_pause: Default::default(), vol: Default::default(), hold: None, carry: None, moved: false, big: false, shown: Value::Null, leaving: None, swap_at: None, dir: 1.0, waiting: None })
+    }
+
+    pub fn is_carried(&self) -> bool {
+        self.carry.is_some() || self.hold.is_some()
+    }
+
+    pub fn start_carry(&mut self, grip: (i32, i32), cursor: (i32, i32)) {
+        self.dragged = true;
+        self.moved = true;
+        self.hold = None;
+        self.carry = Some(grip);
+        self.panel.shift((cursor.0 - grip.0, cursor.1 - grip.1), true);
+    }
+
+    /// Advance a held or carried drag frame-by-frame. Returns `true` when the card actually moved.
+    pub fn step_carry(&mut self, cursor: (i32, i32), held: bool, now: Instant) -> bool {
+        if !held {
+            if self.carry.take().is_some() {
+                self.hold = None;
+                self.panel.sync_capture();
+                self.panel.redraw();
+                self.save_at = Some(now);
+            } else if self.hold.take().is_some() && !self.moved {
+                self.big = !self.big;
+                self.panel.redraw();
+            }
+            return false;
+        }
+        if let Some((start, from)) = self.hold {
+            let dx = cursor.0 - start.0;
+            let dy = cursor.1 - start.1;
+            if dx * dx + dy * dy > 25 {
+                self.carry = Some((start.0 - from.0, start.1 - from.1));
+                self.hold = None;
+                self.dragged = true;
+                self.moved = true;
+            }
+        }
+        if let Some((gx, gy)) = self.carry {
+            let target = (cursor.0 - gx, cursor.1 - gy);
+            if self.panel.pos != target {
+                self.panel.shift(target, true);
+                return true;
+            }
+        }
+        false
     }
 
     fn media(&self) -> &Value {
@@ -235,16 +281,10 @@ impl Island {
         }
     }
 
-    /// Input for the island's window; true = right-clicked, put it back on the dock. A left press on the art or text
-    /// starts Windows' move loop.
+    /// Input for the island's window; true = right-clicked, put it back on the dock.
     pub fn window_event(&mut self, event: &WindowEvent) -> bool {
         if let WindowEvent::Moved(p) = event {
             self.panel.moved((p.x, p.y));
-            // Only a move by hand is saved (and checked against the dock): a resize on a new track or the large player
-            // also moves the window, and once sent the island back to the dock under it.
-            if self.dragged && self.hold.is_some() {
-                self.save_at = Some(Instant::now() + std::time::Duration::from_millis(80));
-            }
             return false;
         }
         if let WindowEvent::MouseInput { state: ElementState::Pressed, button, .. } = event {
@@ -252,8 +292,7 @@ impl Island {
                 return true;
             }
             if *button == MouseButton::Left && crate::widgets::ui::inside(self.grip, self.panel.input.cursor) {
-                // Moved by hand, not by Windows' move loop: that loop activated the card and freed the cursor of the
-                // game in front (League of Legends lost its lock on the screen).
+                // Moved by hand in `about_to_wait`, not by Windows' move loop (which activates the card and breaks game cursor locks).
                 if let Some(c) = crate::overlay::cursor() {
                     self.hold = Some((c, self.panel.pos));
                     self.moved = false;
@@ -261,28 +300,23 @@ impl Island {
                 return false;
             }
         }
-        if let Some((start, from)) = self.hold {
-            match event {
-                WindowEvent::CursorMoved { .. } => {
-                    if let Some(c) = crate::overlay::cursor() {
-                        let to = (from.0 + c.0 - start.0, from.1 + c.1 - start.1);
-                        if to != self.panel.pos {
-                            self.dragged = true;
-                            self.moved = true;
-                            self.panel.place(to);
-                            self.save_at = Some(Instant::now() + std::time::Duration::from_millis(80));
-                        }
-                    }
+        if self.carry.is_some() && matches!(event, WindowEvent::CursorMoved { .. }) {
+            return false;
+        }
+        if matches!(event, WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. }) {
+            if self.carry.take().is_some() {
+                self.hold = None;
+                self.panel.sync_capture();
+                self.panel.redraw();
+                self.save_at = Some(Instant::now());
+                return false;
+            }
+            if self.hold.take().is_some() {
+                if !self.moved {
+                    self.big = !self.big;
+                    self.panel.redraw();
                 }
-                WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
-                    self.hold = None;
-                    // A click that did not move the card: small player <-> large one.
-                    if !self.moved {
-                        self.big = !self.big;
-                        self.panel.redraw();
-                    }
-                }
-                _ => {}
+                return false;
             }
         }
         if self.panel.window_event(event, None) {
