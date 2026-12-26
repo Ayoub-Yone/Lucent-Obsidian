@@ -42,6 +42,7 @@ mod hover;
 mod island;
 mod preview_actions;
 mod pinned;
+mod spotlight;
 
 /// `kv` key of the media widget floating as the LiveIsland (its layout item; empty = closed).
 const KV_ISLAND: &str = "island_widget";
@@ -224,6 +225,8 @@ struct Options {
     demo_toasts: bool,
     /// Live check of the widget picker: open it once the dock shows.
     open_picker: bool,
+    /// Live check of Spotlight: the search in the middle of the screen once the dock shows.
+    open_spotlight: bool,
     /// `--open-settings [tab]`: Settings once the dock shows.
     open_settings: Option<settings::Tab>,
     /// `--setup-wizard`, or a profile that never finished it: the guide once the dock shows.
@@ -286,6 +289,7 @@ fn parse_args() -> Result<Options, String> {
             "--cpu-genie" => o.cpu_genie = true,
             "--demo-toasts" => o.demo_toasts = true,
             "--open-picker" => o.open_picker = true,
+            "--open-spotlight" => o.open_spotlight = true,
             "--setup-wizard" => o.setup_wizard = true,
             RESTART_FLAG => {}
             "--open-settings" => {
@@ -1386,6 +1390,10 @@ struct App {
     toast_due: Option<Instant>,
     /// The Alt+Tab switcher, built once the dock shows and kept hidden.
     switcher: Option<switcher::Switcher>,
+    /// The search in the middle of the screen; built once the dock shows and kept hidden.
+    spotlight: Option<spotlight::Spotlight>,
+    /// The bar whose theme, size and data Spotlight uses while open (the one under the cursor when opened).
+    spotlight_bar: usize,
     /// When the Windows key last opened Start: a second press soon after shows All apps instead of closing it.
     win_opened: Option<Instant>,
     /// The widget picker while it is open.
@@ -1701,6 +1709,10 @@ impl App {
         if let Some(p) = &self.picker {
             needs.extend(p.needs());
         }
+        // The search in the middle of the screen reads the launcher's index while it is open.
+        if let Some(s) = &self.spotlight {
+            needs.extend(s.needs());
+        }
         // The automations read the calendar, prayer, AI and revenue feeds even with no such widget (the poller only fetches
         // the providers the user configured, like the Tauri app's).
         let (a, p) = (&self.settings.automations, &self.settings.prayer);
@@ -1720,6 +1732,8 @@ impl App {
         if on {
             self.toasts.dismiss_all();
             self.reset_toasts.dismiss_all();
+            // Nothing of ours shows over a game: a new topmost window throws an exclusive fullscreen game to the desktop.
+            self.spotlight = None;
         } else {
             // A timer that ended during the game says so now, on a bar that stays hidden too.
             for bar in self.bars.iter_mut().filter(|b| !b.shown) {
@@ -2131,7 +2145,7 @@ impl App {
     fn sync_keys(&self) {
         // Win + digit opens the apps of the Windows taskbar, which is not there any more: the bar's instead.
         let numbers = self.taskbar.is_some() && TaskbarMode::parse(&self.settings.taskbar_mode) == TaskbarMode::CompletelyHidden;
-        win_key::set_enabled(self.bars.first().map(|b| b.hwnd), self.settings.win_key_menu, numbers, self.settings.alt_tab, self.settings.takes_volume_keys(), self.settings.screenshot_dock, self.settings.admin_keys);
+        win_key::set_enabled(self.bars.first().map(|b| b.hwnd), self.settings.win_key_menu || self.settings.win_key_search, numbers, self.settings.alt_tab, self.settings.takes_volume_keys(), self.settings.screenshot_dock, self.settings.admin_keys);
         graphics::dxgi_capture::set_screenshots(self.settings.screenshot_dock);
         VOLUME_STEP.store(self.settings.volume_step.round().max(1.0) as i32, Ordering::Relaxed);
     }
@@ -2247,10 +2261,31 @@ impl App {
         self.apply_ambient();
     }
 
-    /// A lone Win press toggles Lucent's Start menu (press 1 opens, 2 closes, 3 opens); a lone press never opens
-    /// Windows' own Start (Tauri parity: the second press used to close ours and open native Start).
-    fn on_win_key(&mut self, press: u64) {
+    /// A lone Win press toggles Lucent's Start menu (press 1 opens, 2 closes, 3 opens), or Search when configured
+    /// (winKeySearch, or winKeyOpensSearch with a Search tile). A lone press never opens Windows' own
+    /// Start except over a fullscreen game.
+    fn on_win_key(&mut self, event_loop: &ActiveEventLoop, press: u64) {
         win_key::answered(press);
+        let search_target = self.settings.win_key_search
+            || (self.settings.win_key_opens_search && self.bars.iter().any(|b| b.dock.widgets.has_search()));
+        if search_target {
+            if self.spotlight.as_ref().is_some_and(|s| s.is_open()) {
+                return self.close_spotlight(true);
+            }
+            // Over a fullscreen game the bar stays behind it: the press opens Windows' Start, a real switch away.
+            if self.bars.first().is_some_and(|b| b.full && watch::fullscreen_in_front(b.monitor_rect)) {
+                win_key::open_native_start();
+                return;
+            }
+            if self.settings.spotlight {
+                return self.toggle_spotlight(event_loop, None);
+            }
+            if self.settings.win_key_search {
+                // winKeySearch without Spotlight: the Search tile's list (the Start list without a Search tile), and come back.
+                return self.toggle_search_list(None);
+            }
+            // winKeyOpensSearch with Spotlight off: fall through to the Search widget's toggle below.
+        }
         let open: Vec<usize> = (0..self.bars.len()).filter(|&i| self.bars[i].dock.win_target_open()).collect();
         if open.is_empty() {
             let Some(bar) = self.bars.first_mut() else { return };
@@ -2301,28 +2336,178 @@ impl App {
         bar_index_for_point(&rects, (pt.x, pt.y))
     }
 
-    /// Opt-in Alt+Space hotkey (`searchHotkey`): toggles Lucent search on the screen under the cursor.
-    fn on_search_hotkey(&mut self) {
+    /// Hidden, ready for the next search (a window and its renderer take too long to build on the key press).
+    fn prepare_spotlight(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.settings.spotlight {
+            return;
+        }
+        let exclude = self.panels_excluded();
+        if self.spotlight.as_ref().is_some_and(|s| s.excluded == exclude) {
+            return;
+        }
+        match spotlight::Spotlight::new(event_loop, &mut self.gpus, self.lang, exclude) {
+            Ok(mut s) => {
+                s.panel.set_topmost(self.settings.settings_always_on_top);
+                self.spotlight = Some(s);
+            }
+            Err(e) => eprintln!("lucent-obsidian: spotlight: {e}"),
+        }
+    }
+
+    /// The Search tile, Alt+Space or a lone Win press: the field in the middle of the screen, or gone when it is there.
+    /// Spotlight off: the Search tile's list (Dock::toggle_search falls back to Start).
+    fn toggle_spotlight(&mut self, event_loop: &ActiveEventLoop, bar: Option<usize>) {
+        if !self.settings.spotlight {
+            return self.toggle_search_list(bar);
+        }
+        if self.spotlight.as_ref().is_some_and(|s| s.is_open()) {
+            return self.close_spotlight(true);
+        }
+        // Nothing of ours shows over a game: a new topmost window throws an exclusive fullscreen one to the desktop.
+        if self.gaming.is_some() {
+            return;
+        }
+        let idx = bar.unwrap_or_else(|| self.bar_under_cursor());
+        let Some((work, scale)) = self.bars.get(idx).and_then(|b| overlay::areas(hmonitor(&b.monitor)).map(|(work, _)| (work, b.scale))) else { return };
+        self.spotlight_bar = idx;
+        self.prepare_spotlight(event_loop);
+        let live = self.spotlight_live(idx);
+        let mut acts = Vec::new();
+        if let Some(s) = self.spotlight.as_mut() {
+            // Before it opens: the field waits for its first captured frame (it must know to).
+            s.panel.set_live(live.then(|| spotlight::LABEL.to_string()));
+            s.open(work, scale, &mut acts);
+        }
+        for a in acts {
+            self.spotlight_act(event_loop, a);
+        }
+        // The launcher's index starts at once (the open field needs it for the first typed letter).
+        self.sync_demand();
+    }
+
+    /// The search above the bar (Spotlight off), on the screen under the cursor (or a chosen bar).
+    fn toggle_search_list(&mut self, bar: Option<usize>) {
+        // A list the hotkey opened closes from any screen, as before: the bars that show one, not the one under the cursor.
         let open: Vec<usize> = (0..self.bars.len()).filter(|&i| self.bars[i].dock.search_open()).collect();
-        if open.is_empty() {
-            let idx = self.bar_under_cursor();
-            let Some(bar) = self.bars.get_mut(idx) else { return };
-            bar.dock.toggle_search();
+        if bar.is_none() && !open.is_empty() {
+            for i in open {
+                let bar = &mut self.bars[i];
+                bar.dock.toggle_search();
+                bar.sync_hit(i, &self.watch);
+                bar.redraw();
+            }
+            return;
+        }
+        let idx = bar.unwrap_or_else(|| self.bar_under_cursor());
+        let Some(bar) = self.bars.get_mut(idx) else { return };
+        let open = bar.dock.toggle_search();
+        if open {
+            // As the Start menu on a Win press: a slid-away bar comes back, and shows over a fullscreen app until the list closes.
             bar.auto_hidden = false;
             bar.dock.set_hidden(false);
             bar.peek = bar.full;
             bar.show();
             bar.sync_hit(idx, &self.watch);
+            // Else it still believes the bar slid away, and never hides it again.
             self.watch.update(idx, |d| d.revealed = true);
-            bar.redraw();
-            return;
         }
-        for i in open {
-            let bar = &mut self.bars[i];
-            bar.dock.toggle_search();
-            bar.sync_hit(i, &self.watch);
-            bar.redraw();
+        bar.redraw();
+    }
+
+    /// `restore`: Escape, the window that had the keyboard gets it back (not after a launch, nor a click elsewhere).
+    fn close_spotlight(&mut self, restore: bool) {
+        if let Some(s) = self.spotlight.as_mut() {
+            s.close(restore);
         }
+    }
+
+    fn spotlight_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
+        let Some(s) = self.spotlight.as_mut() else { return };
+        match &event {
+            WindowEvent::CloseRequested => return self.close_spotlight(true),
+            WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
+            WindowEvent::RedrawRequested => {}
+            WindowEvent::KeyboardInput { event: k, .. } => {
+                let key = (k.state == ElementState::Pressed).then(|| key_in(k, self.mods)).flatten();
+                if s.window_event(&event, key) {
+                    self.close_spotlight(false);
+                }
+                return;
+            }
+            _ => {
+                // A click in another window took the keyboard: the field goes.
+                if s.window_event(&event, None) {
+                    self.close_spotlight(false);
+                }
+                return;
+            }
+        }
+        self.draw_spotlight(event_loop);
+    }
+
+    /// Live liquid glass for the field of bar `idx`, as the floating cards': on a liquid-glass theme whose dock
+    /// captures its desktop, never over a game. The cards' capture runs with the main dock's, whatever bar is under
+    /// the field: it must be live too.
+    fn spotlight_live(&self, idx: usize) -> bool {
+        let glass = self.bars.get(idx).or_else(|| self.bars.first()).is_some_and(|bar| matches!(bar.dock.theme.id.as_str(), "liquid-glass" | "matte-glass") && bar.live());
+        glass && self.bars.first().is_some_and(|main| main.live()) && self.gaming.is_none()
+    }
+
+    fn draw_spotlight(&mut self, event_loop: &ActiveEventLoop) {
+        let idx = self.spotlight_bar;
+        let live = self.spotlight_live(idx);
+        let frame = {
+            let Some(s) = self.spotlight.as_mut() else { return };
+            let Some(bar) = self.bars.get(idx).or_else(|| self.bars.first()) else { return };
+            s.panel.set_live(live.then(|| spotlight::LABEL.to_string()));
+            let style = panel::Style { settings: &self.settings, theme: &bar.dock.theme, size: &bar.dock.size, lang: self.lang };
+            s.draw(&style, &bar.dock.widgets.data, &self.settings.disabled_modules)
+        };
+        for a in frame.acts {
+            self.spotlight_act(event_loop, a);
+        }
+        let Some(s) = self.spotlight.as_mut() else { return };
+        for key in frame.icons {
+            match self.icon_cache.get(&key) {
+                Some(mips) => {
+                    s.panel.set_icon(&key, mips);
+                    s.panel.redraw();
+                }
+                None => {
+                    if self.requested.insert(key.clone()) {
+                        let _ = self.icons.send(key);
+                    }
+                }
+            }
+        }
+        if frame.moving {
+            s.panel.redraw();
+        }
+        s.wake = frame.wake.map(|w| Instant::now() + Duration::from_secs_f32(w));
+    }
+
+    /// What a Spotlight row asked for: as from the dock's menus (Settings, a toast, a profile are main.rs's).
+    fn spotlight_act(&mut self, event_loop: &ActiveEventLoop, a: Act) {
+        if let Act::Launch(t) | Act::RunAsAdmin(t) = &a
+            && t != widgets::act::GAMES_APP
+        {
+            self.launched(t);
+        }
+        match a {
+            Act::LucentSettings => self.open_settings(event_loop, None),
+            Act::Toast(t) => self.toast(event_loop, t),
+            Act::Profile(op) => self.profile(op, event_loop),
+            a => self.runner.send(a),
+        }
+    }
+
+    /// Opt-in Alt+Space hotkey (`searchHotkey`): toggles Spotlight (or the Search list when Spotlight is off) on the
+    /// screen under the cursor. `win32::sentinel` owns the registration; this is its event handler.
+    fn on_search_hotkey(&mut self, event_loop: &ActiveEventLoop) {
+        if self.settings.spotlight {
+            return self.toggle_spotlight(event_loop, None);
+        }
+        self.toggle_search_list(None);
     }
 
     /// A new copy of Lucent takes over: it closes this one, taskbar first.
@@ -2390,6 +2575,13 @@ impl App {
         if let Some(s) = &mut self.switcher {
             s.excluded = exclude;
             overlay::set_excluded(s.panel.hwnd, exclude);
+        }
+        if let Some(s) = &mut self.spotlight {
+            s.excluded = exclude;
+            // With live glass its capture loop owns the exclusion (only while the field is on screen).
+            if s.panel.live.is_none() {
+                overlay::set_excluded(s.panel.hwnd, exclude);
+            }
         }
         self.toasts.set_excluded(exclude);
         self.reset_toasts.set_excluded(exclude);
@@ -2664,6 +2856,9 @@ impl App {
     fn on_watch(&mut self, event: watch::Event, event_loop: &ActiveEventLoop) {
         match event {
             watch::Event::Fullscreen(i, hwnd, full) => {
+                if full && self.spotlight_bar == i {
+                    self.spotlight = None;
+                }
                 let Some(bar) = self.bars.get_mut(i).filter(|b| b.hwnd.0 as isize == hwnd) else { return };
                 bar.full = full;
                 if full {
@@ -2910,6 +3105,7 @@ impl App {
         self.pinned.iter_mut().map(|p| &mut p.panel)
             .chain(self.floaters.iter_mut().map(|f| &mut f.panel))
             .chain(self.island.as_mut().map(|i| &mut i.panel))
+            .chain(self.spotlight.as_mut().map(|s| &mut s.panel))
             .chain(self.picker.as_mut().map(|p| &mut p.panel))
             .chain(self.settings_panel.as_mut().map(|p| &mut p.panel))
             .chain(self.wizard.as_mut().map(|w| &mut w.panel))
@@ -3325,13 +3521,14 @@ impl App {
         let style = panel::Style { settings: &self.settings, theme: &theme, size: &bar.dock.size, lang: self.lang };
         let frame = self.pinned[k].draw(&style, &bar.dock.widgets.data);
         let p = &mut self.pinned[k];
-        // The notch's Settings button.
+        // The notch's Settings button; a Search widget in a pinned card opens Spotlight.
         let mut settings = false;
+        let mut spotlight = false;
         for a in frame.acts {
-            if matches!(a, Act::LucentSettings) {
-                settings = true;
-            } else {
-                self.runner.send(a);
+            match a {
+                Act::LucentSettings => settings = true,
+                Act::Spotlight => spotlight = true,
+                a => self.runner.send(a),
             }
         }
         for key in frame.icons {
@@ -3360,6 +3557,9 @@ impl App {
         p.wake = frame.wake.map(|w| Instant::now() + Duration::from_secs_f32(w));
         if settings {
             self.open_settings(event_loop, None);
+        }
+        if spotlight {
+            self.toggle_spotlight(event_loop, None);
         }
         if notch && self.pinned[k].locked != self.settings.notch_locked {
             let mut s = self.settings.clone();
@@ -3852,6 +4052,9 @@ impl App {
             if let Some(is) = &mut self.island {
                 is.panel.set_locale(lang);
             }
+            if let Some(s) = &mut self.spotlight {
+                s.panel.set_locale(lang);
+            }
             // The picker's names and search are in the old language: it opens again in the new one.
             self.picker = None;
             if let Some(p) = &mut self.settings_panel {
@@ -3990,7 +4193,7 @@ impl App {
             }
             self.set_admin_keys(new.admin_keys, false);
         }
-        let keys = |s: &Settings| (s.win_key_menu, s.alt_tab, s.takes_volume_keys(), s.screenshot_dock, s.volume_step);
+        let keys = |s: &Settings| (s.win_key_menu, s.win_key_search, s.alt_tab, s.takes_volume_keys(), s.screenshot_dock, s.volume_step);
         if keys(&new) != keys(&old) {
             self.sync_keys();
             if !new.alt_tab {
@@ -4029,6 +4232,10 @@ impl App {
         }
         if !same(&new.automations, &old.automations) {
             self.calendar_alerts(event_loop, None);
+        }
+        if let Some(s) = &mut self.spotlight {
+            s.panel.set_topmost(new.settings_always_on_top);
+            s.panel.redraw();
         }
         if let Some(p) = &mut self.picker {
             p.panel.set_topmost(new.settings_always_on_top);
@@ -4467,6 +4674,12 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     return;
                 }
+                if label == spotlight::LABEL {
+                    if let Some(s) = &mut self.spotlight {
+                        s.panel.on_frame();
+                    }
+                    return;
+                }
                 let Some(i) = self.bars.iter().position(|b| b.label == label) else { return };
                 self.bars[i].on_frame();
             }
@@ -4561,6 +4774,10 @@ impl ApplicationHandler<UserEvent> for App {
                         s.panel.set_icon(&key, &mips);
                         s.panel.redraw();
                     }
+                    if let Some(s) = self.spotlight.as_mut().filter(|p| p.panel.icons.wants(&key)) {
+                        s.panel.set_icon(&key, &mips);
+                        s.panel.redraw();
+                    }
                     if let Some(p) = self.picker.as_mut().filter(|p| p.panel.icons.wants(&key)) {
                         p.panel.set_icon(&key, &mips);
                         p.panel.redraw();
@@ -4639,7 +4856,7 @@ impl ApplicationHandler<UserEvent> for App {
                 switcher::note_foreground();
                 self.watch.poke();
             }
-            UserEvent::Shell(shell::Event::SearchHotkey) => self.on_search_hotkey(),
+            UserEvent::Shell(shell::Event::SearchHotkey) => self.on_search_hotkey(event_loop),
             UserEvent::Shell(shell::Event::DevicesChanged) => self.poller.refresh_if_wanted(widgets::Need::Usb),
             UserEvent::Shell(shell::Event::BrightnessChanged) => self.poller.refresh_if_wanted(widgets::Need::Brightness),
             UserEvent::Shell(shell::Event::WindowState) => {
@@ -4953,6 +5170,9 @@ impl ApplicationHandler<UserEvent> for App {
                         p.panel.redraw();
                     }
                 }
+                if let Some(s) = self.spotlight.as_mut().filter(|_| changed) {
+                    s.panel.redraw();
+                }
                 if let Some(p) = self.picker.as_ref().filter(|_| changed) {
                     p.panel.redraw();
                 }
@@ -4964,7 +5184,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.sync_ambient();
                 }
             }
-            UserEvent::WinKey(press) => self.on_win_key(press),
+            UserEvent::WinKey(press) => self.on_win_key(event_loop, press),
             UserEvent::MasterVolume(volume, muted) => {
                 if let Some(bar) = self.bars.iter_mut().find_map(|b| b.dock.show_master_volume(volume, muted).then_some(b)) {
                     bar.redraw();
@@ -5045,6 +5265,9 @@ impl ApplicationHandler<UserEvent> for App {
         if self.toasts.owns(id) || self.reset_toasts.owns(id) {
             return self.toast_event(id, event);
         }
+        if self.spotlight.as_ref().is_some_and(|s| s.panel.window.id() == id) {
+            return self.spotlight_event(event_loop, event);
+        }
         if self.switcher.as_ref().is_some_and(|s| s.panel.window.id() == id) {
             return self.switcher_event(event);
         }
@@ -5082,6 +5305,11 @@ impl ApplicationHandler<UserEvent> for App {
                         Act::Pin(target, name) => Command::Pin { icon_key: target.clone(), target, name },
                         Act::PinStart(target, name) => Command::PinStart { icon_key: target.clone(), target, name },
                         Act::UnpinStart(target) => Command::UnpinStart(target),
+                        // « Recherche au milieu de l'écran » (the Search tile in the bar).
+                        Act::Spotlight => {
+                            self.toggle_spotlight(event_loop, Some(i));
+                            continue;
+                        }
                         Act::LucentSettings => Command::Settings,
                         Act::Profile(op) => {
                             self.profile(op, event_loop);
@@ -5142,6 +5370,9 @@ impl ApplicationHandler<UserEvent> for App {
                     if i == 0 && std::mem::take(&mut self.options.open_picker) {
                         self.open_picker(event_loop);
                     }
+                    if i == 0 && std::mem::take(&mut self.options.open_spotlight) {
+                        self.toggle_spotlight(event_loop, Some(i));
+                    }
                     if i == 0 && std::mem::take(&mut self.options.setup_wizard) {
                         self.open_wizard(event_loop);
                     }
@@ -5152,6 +5383,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.sync_icon_rects();
                     if i == 0 {
                         self.prepare_switcher(event_loop);
+                        self.prepare_spotlight(event_loop);
                     }
                 }
                 // Ongoing media animations need never settle; the first successful present is enough.
@@ -5433,6 +5665,10 @@ impl ApplicationHandler<UserEvent> for App {
             self.prayer_due = None;
             self.prayer_alerts(event_loop);
         }
+        if let Some(s) = self.spotlight.as_mut().filter(|s| s.wake.is_some_and(|w| now >= w)) {
+            s.wake = None;
+            s.panel.redraw();
+        }
         if let Some(p) = self.picker.as_mut().filter(|p| p.wake.is_some_and(|w| now >= w)) {
             p.wake = None;
             p.panel.redraw();
@@ -5484,7 +5720,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.windows_open = windows;
         }
         let save = self.island.as_ref().and_then(|is| is.save_at);
-        let next = self.bars.iter().filter_map(|b| b.wake_at).chain(self.media_due).chain(self.anims.values().map(|a| a.2)).chain(self.floaters.iter().filter_map(|f| f.due)).chain(self.pinned.iter().flat_map(|p| [p.wake, p.save_at]).flatten()).chain(self.island_wake).chain(save).chain(self.toast_due).chain(self.prayer_due).chain(self.calendar_due).chain(self.picker.as_ref().and_then(|p| p.wake)).chain(self.settings_panel.as_ref().and_then(|p| p.wake)).chain(self.settings_save).chain(self.look_due.filter(|_| self.settings.auto_theme != "off" || self.settings.accent_windows)).chain(self.switcher.as_ref().and_then(|s| s.due)).min();
+        let next = self.bars.iter().filter_map(|b| b.wake_at).chain(self.media_due).chain(self.anims.values().map(|a| a.2)).chain(self.floaters.iter().filter_map(|f| f.due)).chain(self.pinned.iter().flat_map(|p| [p.wake, p.save_at]).flatten()).chain(self.island_wake).chain(save).chain(self.toast_due).chain(self.prayer_due).chain(self.calendar_due).chain(self.spotlight.as_ref().and_then(|s| s.wake)).chain(self.picker.as_ref().and_then(|p| p.wake)).chain(self.settings_panel.as_ref().and_then(|p| p.wake)).chain(self.settings_save).chain(self.look_due.filter(|_| self.settings.auto_theme != "off" || self.settings.accent_windows)).chain(self.switcher.as_ref().and_then(|s| s.due)).min();
         let next = next.into_iter().chain(self.ambiance.due()).chain(self.ambient_cover_due).min();
         // A card carried by hand is moved here, not by Windows: the loop has to come back for it even when nothing
         // else is due.
@@ -5804,6 +6040,7 @@ fn main() {
         settings_target: 0,
         edit_bar: 0,
         picker_bar: 0,
+        spotlight_bar: 0,
         lang,
         media,
         body,
@@ -5848,6 +6085,7 @@ fn main() {
         reset_toasts: toast::Toasts::default(),
         toast_due: None,
         switcher: None,
+        spotlight: None,
         win_opened: None,
         picker: None,
         settings_panel: None,

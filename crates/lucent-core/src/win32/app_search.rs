@@ -201,6 +201,25 @@ pub fn sort_key(name: &str) -> (char, String) {
     (index_letter(name), if py.is_empty() { name_f } else { py })
 }
 
+/// True when the name or its pinyin starts with the query: what Enter treats as « the name typed ».
+/// Accepts initials, full syllables and any mix ("wx", "weix", "weixin"); the last syllable may be cut short.
+/// Spaces inside a pinyin query are ignored (« wang yi » -> "wangyi").
+pub fn starts_with(name: &str, query: &str) -> bool {
+    let q = fold(query.trim());
+    if q.is_empty() {
+        return false;
+    }
+    if fold(name).starts_with(&q) {
+        return true;
+    }
+    let compact: String = q.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    if compact.is_empty() {
+        return false;
+    }
+    let py = readings(&fold(name));
+    !py.is_empty() && spells(&py, &compact)
+}
+
 fn words(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty())
 }

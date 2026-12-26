@@ -488,6 +488,9 @@ pub struct Settings {
     pub tray_icon_size: String,
     /// Alt+Space opens Lucent search (off by default: it is Windows' window menu and PowerToys Run's shortcut).
     pub search_hotkey: bool,
+    /// « Recherche au milieu de l'écran »: the Search tile and the search shortcuts open one field in the middle of the
+    /// screen, like macOS Spotlight, instead of the list above the bar. Off by default.
+    pub spotlight: bool,
     /// "float": windows go under the dock (full-height work area); "reserve": the dock's band is taken off the
     /// work area so maximized windows stop above it (only while the dock does not auto-hide).
     pub window_overlap: String,
@@ -663,6 +666,7 @@ impl Default for Settings {
             tray_icon_size: "medium".into(),
             win_key_menu: true, // on by default (also for WinGlass users, whose settings never had the key)
             search_hotkey: false,
+            spotlight: false,
             window_overlap: "float".into(),
             dock_offset: DEFAULT_DOCK_OFFSET,
             window_gap: 0.0,
@@ -1122,6 +1126,7 @@ mod tests {
     fn dock_offset_and_overlap_are_clamped_and_reserve_needs_a_dock_that_stays() {
         let d = Settings::default();
         assert_eq!((d.dock_offset, d.window_overlap.as_str(), d.search_hotkey), (10.0, "float", false));
+        assert!(!d.spotlight, "the centred search is off by default");
         let (s, _) = Settings::parse(r#"{"schema":8,"dockOffset":9999,"windowOverlap":"half","autoHideDock":false}"#);
         assert_eq!((s.dock_offset, s.window_overlap.as_str()), (4000.0, "float"));
         assert!(!s.reserves_space());

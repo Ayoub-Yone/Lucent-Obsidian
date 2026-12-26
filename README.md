@@ -18,6 +18,7 @@ A glass bar that replaces the Windows 10 and 11 taskbar (x64). It is the next ve
 - **Volume by scrolling.** Turn the wheel over an app's icon or over the music to change that app's volume only.
 - **Pin by dragging.** Drag shortcuts (`.lnk` or `.url`), programs (`.exe`) or folders from the desktop or Explorer onto the bar. Release at the insertion marker to pin them. Keep the originals in place so the pins can open them.
 - **File Shelf.** Drop files directly on the shelf to keep them one click away.
+- **Spotlight search.** The dock's Search tile, Alt+Space or a lone Win press can open the Start menu's search as one glass field in the middle of the screen, like macOS 26's. Off by default: Settings › Dock › « Search in the middle of the screen ».
 - **Games.** The bar hides in front of a game and gives its memory back while you play.
 - **Your look.** Thirteen themes in glass, stone and plain colours, your own picture or GIF as the Start button or as an app's icon, a bar on any edge and on every screen.
 - Pinned and open apps, search, calendar, weather, prayer times, system stats, clipboard history and the other widgets of Lucent.

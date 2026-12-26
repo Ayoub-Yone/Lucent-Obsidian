@@ -396,6 +396,12 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ("setup.tip.tools", "Right-click the Start button for Terminal, Device Manager, Control Panel and the other Windows tools.", "Clic droit sur le bouton Démarrer pour le Terminal, le Gestionnaire de périphériques, le Panneau de configuration et les autres outils de Windows."),
     ("setup.tip.modulesTitle", "More widgets", "Plus de widgets"),
     ("setup.tip.modules", "Settings › Modules turns each widget on or off. A widget turned off leaves the bar and the widget list.", "Paramètres › Modules active ou désactive chaque widget. Un widget désactivé quitte la barre et la liste des widgets."),
+    ("settings.spotlight", "Search in the middle of the screen", "Rechercher au milieu de l'écran"),
+    (
+        "settings.spotlightHint",
+        "The Search tile and the search shortcuts open one field in the middle of the screen, like macOS Spotlight: type, the results open below. Off: the list above the bar.",
+        "La tuile Recherche et les raccourcis de recherche ouvrent un champ au milieu de l'écran, comme le Spotlight de macOS : saisissez, les résultats s'affichent dessous. Désactivé : la liste au-dessus de la barre.",
+    ),
 ];
 
 /// Values are leaked: a dictionary lives for the whole process (one per language used, about 100 KB).

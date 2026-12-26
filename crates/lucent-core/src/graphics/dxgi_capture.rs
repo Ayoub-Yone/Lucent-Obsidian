@@ -34,7 +34,7 @@
 //! * « Verre liquide sur tous les écrans » (off by default): each extra dock (`dock-1`…, one per other
 //!   monitor) gets its own thread, D3D device and duplication of its own output (`extra_loop`), excluded
 //!   from capture like the main dock, served as `glass://capture?dock=<label>`. Same idle gating, at most 30 fps (15 in eco mode); it polls
-//!   every 250 ms instead of parking while its dock is hidden. Snapshot mode: one still of its screen edge. Off: threads end, exclusions are dropped.
+//!   every 250 ms instead of parking while its dock is hidden, and pinged at once when a floating card shows (`ping_overlay`). Snapshot mode: one still of its screen edge. Off: threads end, exclusions are dropped.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Weak};
@@ -393,6 +393,17 @@ struct ExtraSlot {
     rect: Mutex<RECT>,
     frame: Mutex<FrameBuffer>,
     force: AtomicBool,
+    /// The loop parks here while its card is hidden, until the card shows and pings it (250 ms at most).
+    parked: (Mutex<()>, Condvar),
+}
+
+impl ExtraSlot {
+    /// Its card was shown (or placed): look again now.
+    fn ping(&self) {
+        // Taken and given back: the loop is in its wait (it holds nothing), so the call below reaches it.
+        drop(self.parked.0.lock());
+        self.parked.1.notify_all();
+    }
 }
 
 pub fn set_extra_enabled(enabled: bool) {
@@ -431,11 +442,18 @@ pub fn set_overlay_rect(label: &str, hwnd: isize, rect: RECT) {
         return;
     }
     // New dock, or its window was rebuilt (monitor change): a fresh slot; the old thread sees it replaced.
-    let slot = Arc::new(ExtraSlot { hwnd, rect: Mutex::new(rect), frame: Mutex::new(FrameBuffer::empty()), force: AtomicBool::new(true) });
+    let slot = Arc::new(ExtraSlot { hwnd, rect: Mutex::new(rect), frame: Mutex::new(FrameBuffer::empty()), force: AtomicBool::new(true), parked: (Mutex::new(()), Condvar::new()) });
     map.insert(label.to_string(), slot.clone());
     drop(map);
     let label = label.to_string();
     let _ = std::thread::Builder::new().name(format!("lucent-dxgi-{label}")).spawn(move || extra_loop(label, slot));
+}
+
+/// A live-glass card was just shown: its capture starts at once, not on the next look (250 ms).
+pub fn ping_overlay(label: &str) {
+    if let Some(slot) = EXTRAS.lock().get(label).cloned() {
+        slot.ping();
+    }
 }
 
 /// A floating card closed or left live glass: end its capture (its thread sees the slot gone).
@@ -515,7 +533,12 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
             continue;
         }
         if !active {
-            std::thread::sleep(Duration::from_millis(250));
+            // Parked until its card shows and pings (250 ms at most). Looked at again under the lock: a show between the
+            // test above and the wait is not missed.
+            let mut shown = slot.parked.0.lock();
+            if !(glass.load(Ordering::SeqCst) && unsafe { IsWindowVisible(hwnd) }.as_bool()) {
+                slot.parked.1.wait_for(&mut shown, Duration::from_millis(250));
+            }
             continue;
         }
         let rect = *slot.rect.lock();

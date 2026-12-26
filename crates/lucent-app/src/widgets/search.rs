@@ -6,13 +6,13 @@
 // shortcut: the palette's calculator, window titles, clipboard texts and « kill » (hung apps) are not ported yet
 // (Step 3b); the rows below are the launcher itself.
 
-use lucent_core::i18n::{self, Dock};
+use lucent_core::i18n::{self, Dock, Lang};
 use lucent_core::win32::app_search::fold;
 use lucent_core::win32::power::PowerAction;
 use serde_json::Value;
 
 use super::answer::{self, Answer};
-use super::data::{flag, list, text};
+use super::data::{Data, flag, list, text};
 use super::caret::{self, Caret};
 use super::say::{self, Say};
 use super::ui::{KeyIn, RED, Ui, glyph};
@@ -58,7 +58,7 @@ fn matches_word(q: &str, words: &[&str]) -> bool {
 }
 
 /// `C:\…`, `C:`, `d:/…`, `~\…`, `%VAR%…` (network shares are not listed).
-fn looks_like_path(q: &str) -> bool {
+pub(crate) fn looks_like_path(q: &str) -> bool {
     let b = q.as_bytes();
     (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b.len() == 2 || b[2] == b'\\' || b[2] == b'/')) || q.starts_with('~') || q.starts_with('%')
 }
@@ -76,14 +76,14 @@ fn looks_like_url(q: &str) -> bool {
 }
 
 /// `encodeURIComponent`.
-pub(super) fn encode(q: &str) -> String {
+pub(crate) fn encode(q: &str) -> String {
     q.bytes()
         .map(|b| if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
         .collect()
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) enum Item {
+pub(crate) enum Item {
     /// A computed answer, a dock setting said in words, a Windows settings page (`answer.rs`).
     Answer(Answer),
     /// A command said in words (`say.rs`).
@@ -124,7 +124,7 @@ pub(super) fn admin_button(ui: &mut Ui, r: [f32; 4], cy: f32) -> bool {
 
 /// The query really says this command (a computed value, a setting in words, a path, a whole command word), not a guess
 /// from its first letters: the Start menu runs it on Enter before a loosely matching app.
-pub(super) fn said(item: &Item, q: &str) -> bool {
+pub(crate) fn said(item: &Item, q: &str) -> bool {
     match item {
         Item::Answer(Answer::Value { .. } | Answer::Tweak { .. }) | Item::Path { .. } | Item::Say(_) => true,
         Item::Action(i) => ACTIONS[*i].3.iter().any(|w| fold(q.trim()).starts_with(&fold(w))),
@@ -200,8 +200,8 @@ impl History {
 }
 
 #[derive(Default)]
-pub(super) struct Search {
-    pub(super) query: String,
+pub(crate) struct Search {
+    pub(crate) query: String,
     caret: Caret,
     selected: usize,
     /// Key of the row waiting for its confirming second Enter.
@@ -224,13 +224,18 @@ fn is_pinned(cx: &Cx, target: &str) -> bool {
 
 impl Search {
     pub(super) fn items(&self, cx: &Cx) -> Vec<Item> {
-        let q = self.query.trim();
+        self.find(cx.data, cx.lang, &cx.settings.disabled_modules, &self.query)
+    }
+
+    /// The rows of `query` from the current data: shared by the bar's search, the Start menu and Spotlight.
+    pub(crate) fn find(&self, data: &Data, lang: Lang, disabled: &[String], query: &str) -> Vec<Item> {
+        let q = query.trim();
         if q.is_empty() {
             return Vec::new();
         }
-        let r = cx.data.get("search");
+        let r = data.get("search");
         // Results for another query (still typing) are not shown.
-        let fresh = text(r, "query") == self.query;
+        let fresh = text(r, "query") == query;
         let hits: &[Value] = if fresh { list(r, "hits") } else { &[] };
         if looks_like_path(q) {
             return hits
@@ -238,10 +243,10 @@ impl Search {
                 .map(|h| Item::Path { path: text(h, "path").into(), name: text(h, "name").into(), is_dir: flag(h, "isDir"), exact: flag(h, "exact") })
                 .collect();
         }
-        let rates: Option<std::collections::HashMap<String, f64>> = serde_json::from_value(cx.data.get("rates").clone()).ok();
-        let answers = answer::answers(q, cx.lang, chrono::Utc::now(), rates.as_ref());
+        let rates: Option<std::collections::HashMap<String, f64>> = serde_json::from_value(data.get("rates").clone()).ok();
+        let answers = answer::answers(q, lang, chrono::Utc::now(), rates.as_ref());
         // A setting both understood is listed once.
-        let says: Vec<Say> = say::rows(q, cx.lang).into_iter().filter(|s| !answers.iter().any(|a| matches!(a, Answer::Tweak { tweak, .. } if s.act == Act::Tweak(tweak.clone())))).collect();
+        let says: Vec<Say> = say::rows(q, lang).into_iter().filter(|s| !answers.iter().any(|a| matches!(a, Answer::Tweak { tweak, .. } if s.act == Act::Tweak(tweak.clone())))).collect();
         let said = |c: Cmd| says.iter().any(|s| s.act == c.act());
         let actions: Vec<Item> = ACTIONS.iter().enumerate().filter(|(_, a)| matches_word(q, a.3) && !said(a.0)).map(|(i, _)| Item::Action(i)).collect();
         let mut out: Vec<Item> = says.into_iter().map(Item::Say).collect();
@@ -255,8 +260,7 @@ impl Search {
         }
         // Installed apps rank ahead of generic Windows settings pages, an exact name ahead of both (« Bluetooth » is
         // the page, not Bluetooth File Transfer), and user-trained picks float to the top.
-        let history = cx
-            .data
+        let history = data
             .get(&format!("note:{HISTORY_NOTE}"))
             .as_str()
             .filter(|raw| self.history_raw.as_deref() != Some(*raw))
@@ -283,7 +287,7 @@ impl Search {
         out.extend(files.iter().map(|h| Item::File { name: text(h, "name").into(), path: text(h, "path").into(), is_dir: flag(h, "isDir") }));
         // Widgets work right inside search: « weather » offers to put the weather on the dock.
         if q.chars().count() >= 3 {
-            out.extend(crate::picker::search(q, None, cx.lang, &cx.settings.disabled_modules).into_iter().take(2).map(|d| Item::Widget(d.id)));
+            out.extend(crate::picker::search(q, None, lang, disabled).into_iter().take(2).map(|d| Item::Widget(d.id)));
         }
         out.extend(actions);
         if looks_like_url(q) {
@@ -308,15 +312,22 @@ impl Search {
 
     /// Run a row. False: it waits for a second Enter (Restart, Shut down).
     pub(super) fn run(&mut self, ui: &mut Ui, item: &Item) -> bool {
-        if let Some(raw) = ui.cx.data.get(&format!("note:{HISTORY_NOTE}")).as_str() {
+        let data = ui.cx.data.clone();
+        self.run_acts(item, &data, ui.acts)
+    }
+
+    /// `run` without a frame in hand (Spotlight reads its keys before it draws): what the row asks for goes to `acts`.
+    /// History ranking is updated and saved exactly as the bar's flyout does.
+    pub(crate) fn run_acts(&mut self, item: &Item, data: &Data, acts: &mut Vec<Act>) -> bool {
+        if let Some(raw) = data.get(&format!("note:{HISTORY_NOTE}")).as_str() {
             if self.history_raw.as_deref() != Some(raw) {
                 self.history_raw = Some(raw.to_string());
                 self.history = History::parse(raw);
             }
         }
         match item {
-            Item::Path { path, .. } => ui.act(Act::OpenPath(path.clone())),
-            Item::App { path, .. } => ui.act(Act::Launch(path.clone())),
+            Item::Path { path, .. } => acts.push(Act::OpenPath(path.clone())),
+            Item::App { path, .. } => acts.push(Act::Launch(path.clone())),
             Item::Action(i) => {
                 let cmd = ACTIONS[*i].0;
                 let confirm = matches!(cmd, Cmd::Power(PowerAction::Restart | PowerAction::Shutdown));
@@ -325,7 +336,7 @@ impl Search {
                     self.armed = Some(key);
                     return false;
                 }
-                ui.act(cmd.act());
+                acts.push(cmd.act());
             }
             Item::Say(s) => {
                 let key = Self::key_of(item);
@@ -333,17 +344,17 @@ impl Search {
                     self.armed = Some(key);
                     return false;
                 }
-                ui.act(s.act.clone());
+                acts.push(s.act.clone());
             }
-            Item::Answer(Answer::Value { copy, .. }) => ui.act(Act::CopyText(copy.clone())),
-            Item::Answer(Answer::Tweak { tweak, .. }) => ui.act(Act::Tweak(tweak.clone())),
-            Item::Answer(Answer::Page { uri, .. }) => ui.act(Act::Open((*uri).into())),
-            Item::Widget(id) => ui.act(Act::AddWidget(id)),
+            Item::Answer(Answer::Value { copy, .. }) => acts.push(Act::CopyText(copy.clone())),
+            Item::Answer(Answer::Tweak { tweak, .. }) => acts.push(Act::Tweak(tweak.clone())),
+            Item::Answer(Answer::Page { uri, .. }) => acts.push(Act::Open((*uri).into())),
+            Item::Widget(id) => acts.push(Act::AddWidget(id)),
             // A folder opens in Explorer, a file in its own app.
-            Item::File { path, is_dir: true, .. } => ui.act(Act::OpenPath(path.clone())),
-            Item::File { path, .. } => ui.act(Act::Open(path.clone())),
-            Item::Url(u) => ui.act(Act::Open(if u.starts_with("http://") || u.starts_with("https://") { u.clone() } else { format!("https://{u}") })),
-            Item::Web(q) => ui.act(Act::Open(format!("https://www.bing.com/search?q={}", encode(q)))),
+            Item::File { path, is_dir: true, .. } => acts.push(Act::OpenPath(path.clone())),
+            Item::File { path, .. } => acts.push(Act::Open(path.clone())),
+            Item::Url(u) => acts.push(Act::Open(if u.starts_with("http://") || u.starts_with("https://") { u.clone() } else { format!("https://{u}") })),
+            Item::Web(q) => acts.push(Act::Open(format!("https://www.bing.com/search?q={}", encode(q)))),
         }
         // Only what the ranking reads is kept: no file or folder name goes into the note.
         if matches!(item, Item::App { .. } | Item::Answer(Answer::Page { .. })) {
@@ -351,26 +362,40 @@ impl Search {
             self.history.record(&self.query, &key);
             if let Ok(json) = serde_json::to_string(&self.history) {
                 self.history_raw = Some(json.clone());
-                ui.act(Act::NoteSave(HISTORY_NOTE.into(), json));
+                acts.push(Act::NoteSave(HISTORY_NOTE.into(), json));
             }
         }
         true
     }
 
     /// One result row in `b` (the bar's search and the Start menu). True: clicked.
-    pub(super) fn draw_item(&self, ui: &mut Ui, item: &Item, b: [f32; 4], selected: bool) -> bool {
+    pub(crate) fn draw_item(&self, ui: &mut Ui, item: &Item, b: [f32; 4], selected: bool) -> bool {
+        self.draw_row(ui, item, b, selected, false)
+    }
+
+    /// The same row at Spotlight's size: a 30 px icon, a 14 px title over its 11.5 px subtitle. True: clicked.
+    pub(crate) fn spotlight_row(&self, ui: &mut Ui, item: &Item, b: [f32; 4], selected: bool) -> bool {
+        self.draw_row(ui, item, b, selected, true)
+    }
+
+    fn draw_row(&self, ui: &mut Ui, item: &Item, b: [f32; 4], selected: bool, spotlight: bool) -> bool {
         let cx = ui.cx;
         let (text_c, muted_c, track, hover) = (cx.theme.text, cx.theme.muted, cx.theme.track, cx.theme.card_hover);
         let (font, small) = (cx.size.font, cx.size.small);
+        let (icon_s, inset, gap, icon_up, title_size, sub_size, tile_r, glyph_s, up, down, row_r) = if spotlight {
+            (30.0, 16.0, 12.0, 15.0, 14.0, 11.5, 8.0, 15.0, 9.0, 10.0, 10.0)
+        } else {
+            (24.0, 8.0, 10.0, crate::widgets::ls(12.0), font, small, 6.0, 13.0, crate::widgets::ls(7.0), crate::widgets::ls(8.0), 8.0)
+        };
         let is_armed = self.armed.as_deref() == Some(&Self::key_of(item));
         if selected {
-            ui.quad(lucent_render::Quad::new(b[0], b[1], b[2], b[3], if is_armed { with_alpha(RED, 0.25) } else { hover }).radius(8.0));
+            ui.quad(lucent_render::Quad::new(b[0], b[1], b[2], b[3], if is_armed { with_alpha(RED, 0.25) } else { hover }).radius(row_r));
         }
         let clicked = ui.row(b);
         let cy = b[1] + b[3] / 2.0;
-        let icon = [ui.at(b, 8.0, 24.0), cy - crate::widgets::ls(12.0), 24.0, 24.0];
-        let tx = 8.0 + 24.0 + 10.0;
-        let tw = b[2] - tx - 8.0;
+        let icon = [ui.at(b, inset, icon_s), cy - icon_up, icon_s, icon_s];
+        let tx = inset + icon_s + gap;
+        let tw = b[2] - tx - inset;
         let (title, sub, g): (String, String, Option<char>) = match item {
             Item::App { name, path, folder } => {
                 ui.app_icon(path, icon);
@@ -410,14 +435,14 @@ impl Search {
             Item::Web(q) => (cx.tf("search.web", &[("q", q)]), String::new(), Some(glyph::SEARCH)),
         };
         if let Some(g) = g {
-            ui.quad(lucent_render::Quad::new(icon[0], icon[1], 24.0, 24.0, track).radius(6.0));
-            ui.glyph(g, 13.0, icon[0] + 12.0, cy, if is_armed { RED } else { text_c });
+            ui.quad(lucent_render::Quad::new(icon[0], icon[1], icon_s, icon_s, track).radius(tile_r));
+            ui.glyph(g, glyph_s, icon[0] + icon_s / 2.0, cy, if is_armed { RED } else { text_c });
         }
         if sub.is_empty() {
-            ui.label(&title, font, 500, ui.at(b, tx, tw), tw, cy, Align::Start, text_c);
+            ui.label(&title, title_size, 500, ui.at(b, tx, tw), tw, cy, Align::Start, text_c);
         } else {
-            ui.label(&title, font, 500, ui.at(b, tx, tw), tw, cy - crate::widgets::ls(7.0), Align::Start, text_c);
-            ui.label(&sub, small, 400, ui.at(b, tx, tw), tw, cy + crate::widgets::ls(8.0), Align::Start, muted_c);
+            ui.label(&title, title_size, 500, ui.at(b, tx, tw), tw, cy - up, Align::Start, text_c);
+            ui.label(&sub, sub_size, 400, ui.at(b, tx, tw), tw, cy + down, Align::Start, muted_c);
         }
         clicked
     }
@@ -512,20 +537,46 @@ impl Search {
         bottom - r[1]
     }
 
+    /// The trait `opened` without a frame in hand: Spotlight calls it when its field opens, so the learned ranking
+    /// note is loaded even when no Search widget was opened.
+    pub(crate) fn opened_acts(&mut self, acts: &mut Vec<Act>) {
+        if self.seen.is_some_and(|t| t.elapsed() >= std::time::Duration::from_secs(60)) {
+            self.query.clear();
+            self.caret = Caret::default();
+        }
+        self.selected = 0;
+        self.armed = None;
+        self.picked = None;
+        if !self.history_asked {
+            self.history_asked = true;
+            acts.push(Act::LoadNote(HISTORY_NOTE.into()));
+        }
+    }
+
     pub(super) fn set_query(&mut self, ui: &mut Ui, q: String) {
+        self.query_acts(q, ui.acts);
+        ui.moving = true;
+    }
+
+    /// `set_query` without a frame in hand (Spotlight): what it asks for goes to `acts`.
+    pub(crate) fn query_acts(&mut self, q: String, acts: &mut Vec<Act>) {
         self.query = q;
         self.selected = 0;
         self.armed = None;
         self.picked = None;
         if !self.query.trim().is_empty() {
-            ui.act(Act::Search(self.query.clone()));
+            acts.push(Act::Search(self.query.clone()));
             // Money: the day's rates, once per run (they change once a day).
             if answer::wants_rates(&self.query) && !self.rates_asked {
                 self.rates_asked = true;
-                ui.act(Act::Rates);
+                acts.push(Act::Rates);
             }
         }
-        ui.moving = true;
+    }
+
+    /// Escape: takes back a confirmation waiting for its second Enter. True when there was one.
+    pub(crate) fn disarm(&mut self) -> bool {
+        self.armed.take().is_some()
     }
 }
 
@@ -539,7 +590,12 @@ impl DockWidget for Search {
         let cx = ui.cx;
         let (muted, faint, text_c, accent) = (cx.theme.muted, cx.theme.faint, cx.theme.text, cx.theme.accent);
         if ui.card(r, true) {
-            ui.toggle_flyout = true;
+            // « Recherche au milieu de l'écran »: the field opens in the middle of the screen (main.rs), not above the bar.
+            if cx.settings.spotlight {
+                ui.act(Act::Spotlight);
+            } else {
+                ui.toggle_flyout = true;
+            }
         }
         let cy = r[1] + r[3] / 2.0;
         let compact = if cx.settings.auto_balance_search { r[2] < 64.0 } else { span == Span::One };
@@ -563,6 +619,11 @@ impl DockWidget for Search {
         let x = 8.0 + 24.0 + 8.0;
         let w = r[2] - x - 10.0;
         let font = cx.size.font;
+        // With Spotlight the keys go to its field: the tile shows the magnifier and its placeholder, nothing else.
+        if cx.settings.spotlight {
+            ui.label(cx.t("search.placeholder"), font, 400, ui.at(r, x, w), w, cy, Align::Start, faint);
+            return;
+        }
         if self.query.is_empty() {
             ui.label(cx.t("search.placeholder"), font, 400, ui.at(r, x, w), w, cy, Align::Start, faint);
             if ui.open {
@@ -611,17 +672,7 @@ impl DockWidget for Search {
     }
 
     fn opened(&mut self, acts: &mut Vec<Act>) {
-        if self.seen.is_some_and(|t| t.elapsed() >= std::time::Duration::from_secs(60)) {
-            self.query.clear();
-            self.caret = Caret::default();
-        }
-        self.selected = 0;
-        self.armed = None;
-        self.picked = None;
-        if !self.history_asked {
-            self.history_asked = true;
-            acts.push(Act::LoadNote(HISTORY_NOTE.into()));
-        }
+        self.opened_acts(acts);
     }
 
     fn flyout(&mut self, ui: &mut Ui, r: [f32; 4]) -> f32 {
