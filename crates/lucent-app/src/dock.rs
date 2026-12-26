@@ -3165,22 +3165,25 @@ impl Dock {
         }
         self.widgets.input.pointer_down(button, p);
         if in_capsule(self.pill(), self.radius(), p) {
-            let mut key = self.key_at(p).or_else(|| self.separator_at(p).then_some(Key::Separator));
+            let key = self.key_at(p).or_else(|| self.separator_at(p).then_some(Key::Separator));
             if button == Button::Left {
                 // Its top and bottom rims grab the bar too: icons and widgets fill the whole height otherwise.
+                // Keep `key` on `self.press` so a plain click still opens the icon; dragging the rim moves the dock.
                 let pill = self.pill();
-                if !self.settings.full_bar() && !self.settings.side() && (p.1 < pill[1] + GRAB_RIM || p.1 > pill[1] + pill[3] - GRAB_RIM) {
-                    key = None;
+                let rim = !self.settings.full_bar() && !self.settings.side() && (p.1 < pill[1] + GRAB_RIM || p.1 > pill[1] + pill[3] - GRAB_RIM);
+                if rim {
                     // The widget under the rim must not read this press as its own click.
                     self.widgets.input.press_at = None;
                     self.widgets.input.press = None;
                 }
-                if let Some(rz) = self.edge_at(p).filter(|rz| (key.is_some() || rz.bar.is_some()) && !self.settings.side()) {
-                    self.resize = Some(rz);
-                    return;
+                if !rim {
+                    if let Some(rz) = self.edge_at(p).filter(|rz| (key.is_some() || rz.bar.is_some()) && !self.settings.side()) {
+                        self.resize = Some(rz);
+                        return;
+                    }
                 }
                 // The bar's own background (not a full-width taskbar): grab it to move the dock.
-                if key.is_none() && !self.settings.full_bar() {
+                if (key.is_none() || rim) && !self.settings.full_bar() {
                     let free = self.free_position().then(|| FreeGrab {
                         left: pill[0],
                         top: pill[1] + self.window_y,
@@ -3264,6 +3267,11 @@ impl Dock {
     /// The pointer shows a resize cursor: over a handle, or while one is dragged.
     pub fn resize_cursor(&self) -> bool {
         self.resize.is_some() || (self.press.is_none() && self.menu.is_none() && (self.bar_handle(self.cursor).is_some() || self.edge_at(self.cursor).is_some()))
+    }
+
+    /// Whether a dock-move grab (background or rim) is armed.
+    pub fn grabbing(&self) -> bool {
+        self.grab.is_some()
     }
 
     /// A pulled widget past `PULL_OUT` leaves the bar at once: its floating window takes over and follows the pointer
@@ -4356,6 +4364,22 @@ mod tests {
         assert_eq!((beat_contrast(0.4, 0.0), beat_contrast(1.0, 1.0)), (0.4, 1.0));
         // Tallest crest, the droplet on it (its 13.71 - 5.21 px peak) and the soft shadow: nothing cut at the window top.
         assert!(WAVE_MAX + 8.5 + 8.0 <= PAD + COMPACT_ROOM);
+    }
+
+    #[test]
+    fn clicking_in_the_grab_rim_opens_the_app_while_dragging_moves_the_dock() {
+        let mut d = dock(Lang::En);
+        let pill = d.pill();
+        let (x, _) = centre(&d, "a");
+        let p = (x, pill[1] + pill[3] - 2.0);
+        // Stationary click inside the bottom grab rim still launches the app.
+        assert!(matches!(click(&mut d, Button::Left, p), Some(Command::Launch(ref path)) if path == "a.lnk"));
+        // Pressing in the rim and dragging vertically still moves the dock without launching the app.
+        d.pointer_move(p);
+        d.pointer_down(Button::Left, p, None);
+        let moved = (p.0, p.1 - 12.0);
+        d.pointer_move(moved);
+        assert!(matches!(d.pointer_up(Button::Left, moved, &mut Fixed, 1.0), Some(Command::Apply(_))));
     }
 
     #[test]
