@@ -58,7 +58,7 @@ fn letter(ui: &mut Ui, x: f32, y: f32, s: f32, bg: Rgba, l: &str, ink: Rgba) {
 }
 
 /// Provider tiles drawn from their SVG artwork (`svg`); the rest are letter / glyph tiles.
-const SVG_IDS: [&str; 16] = ["claude", "gemini", "chatgpt", "grok", "deepseek", "glm", "stripe", "dodo", "x", "gmail", "youtube", "instagram", "tiktok", "github", "leetcode", "minimax"];
+const SVG_IDS: [&str; 17] = ["claude", "gemini", "chatgpt", "grok", "deepseek", "glm", "stripe", "dodo", "x", "gmail", "youtube", "instagram", "tiktok", "github", "leetcode", "minimax", "kimi"];
 
 /// Tiles with a second artwork for dark themes (`svgBgDark` in brandLogos.json).
 const DUAL_TONE_IDS: [&str; 1] = ["minimax"];
@@ -141,6 +141,11 @@ pub fn brand(ui: &mut Ui, id: &str, x: f32, y: f32, s: f32) {
                 p(u, 12.0 + 6.0 * (u / 24.0 * std::f32::consts::TAU * 1.5).sin())
             }).collect();
             polyline(ui, &wave, 1.4 * k, rgba(0xF0, 0x50, 0x5D, 1.0));
+        }
+        "kimi" => {
+            tile(ui, x, y, s, rgba(0x11, 0x18, 0x27, 1.0));
+            polyline(ui, &[p(6.0, 4.0), p(6.0, 20.0)], 2.6 * k, white);
+            polyline(ui, &[p(18.0, 4.0), p(8.5, 12.0), p(18.0, 20.0)], 2.4 * k, white);
         }
         "stripe" => letter(ui, x, y, s, rgba(0x63, 0x5B, 0xFF, 1.0), "S", white),
         "polar" => {
@@ -247,6 +252,7 @@ pub fn usage_base(t: &Theme, id: &str) -> Rgba {
         "glm" => rgba(0x8A, 0xB4, 0xFF, 1.0),
         // The pink end of its gradient: the orange one looks like a limit running out.
         "minimax" => rgba(0xE2, 0x16, 0x80, 1.0),
+        "kimi" => rgba(0x3B, 0x82, 0xF6, 1.0),
         // Grok is black.
         _ => return t.text,
     };
@@ -412,7 +418,7 @@ mod tests {
     use super::*;
 
     /// The AI services with artwork.
-    const AI: [&str; 7] = ["claude", "chatgpt", "gemini", "grok", "deepseek", "glm", "minimax"];
+    const AI: [&str; 8] = ["claude", "chatgpt", "gemini", "grok", "deepseek", "glm", "minimax", "kimi"];
 
     #[test]
     fn a_symbol_is_a_white_mask_without_a_tile() {
