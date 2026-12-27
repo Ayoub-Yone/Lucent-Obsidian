@@ -390,6 +390,8 @@ struct Row {
     hint: Option<&'static str>,
     ctl: Ctl,
     show: GetB,
+    /// Control under its label even when it would fit beside it, to line up with its neighbours.
+    stacked: bool,
 }
 
 impl Row {
@@ -596,7 +598,7 @@ impl B {
 
     fn row(&mut self, label: Label, hint: Option<&'static str>, ctl: Ctl) -> &mut Row {
         let sec = self.t.secs.len() - 1;
-        self.t.rows.push(Row { tab: self.tab, sec, label, hint, ctl, show: |_| true });
+        self.t.rows.push(Row { tab: self.tab, sec, label, hint, ctl, show: |_| true, stacked: false });
         self.t.rows.last_mut().expect("just pushed")
     }
 }
@@ -1545,6 +1547,26 @@ fn build() -> Table {
     b.sec(K("settings.addWidgets"), Some("settings.addWidgetsDesc"));
     b.row(Label::None, None, Ctl::Custom(Custom::Screens));
     b.row(Label::None, None, Ctl::Actions(&[(K("menu.addWidgets"), Cmd::Picker)]));
+    b.sec(Label::Bi("Widget Luminosité", "Brightness widget"), None);
+    // Both under their labels: only one of them is too wide to sit beside its own.
+    b.row(
+        Label::Bi("Raccourci de réveil", "Wake shortcut"),
+        None,
+        seg(&["ctrl-alt-m", "ctrl-alt-w", "ctrl-alt-shift-m", "f9"], |s| s.screens_wake_key.clone(), |s, v| s.screens_wake_key = v.into(), |_, v| lucent_core::win32::screen_off::wake_key_label(v).into()),
+    )
+    .stacked = true;
+    b.row(
+        Label::Bi("Clic de réveil (tous les écrans éteints)", "Wake click (all screens off)"),
+        None,
+        seg(&["off", "middle", "left", "right", "any"], |s| s.screens_wake_click.clone(), |s, v| s.screens_wake_click = v.into(), |l, v| match v {
+            "off" => lucent_core::i18n::bi(l, "Aucun", "None").into(),
+            "left" => lucent_core::i18n::bi(l, "Clic gauche", "Left click").into(),
+            "right" => lucent_core::i18n::bi(l, "Clic droit", "Right click").into(),
+            "any" => lucent_core::i18n::bi(l, "N'importe lequel", "Any button").into(),
+            _ => lucent_core::i18n::bi(l, "Clic central", "Middle click").into(),
+        }),
+    )
+    .stacked = true;
     b.sec(K("settings.dock"), None);
     b.row(K("settings.lockWidgets"), Some("settings.lockWidgetsHint"), toggle!(lock_widgets));
     b.row(K("settings.lockBarSize"), Some("settings.lockBarSizeHint"), toggle!(lock_bar_size));
@@ -2828,7 +2850,7 @@ impl State {
         let inner = cw - 2.0 * INSET;
         let labelled = !matches!(row.label, Label::None);
         let natural = self.natural(ui, row, s, c);
-        let below = !labelled || natural.0 > inner * 0.58;
+        let below = row.stacked || !labelled || natural.0 > inner * 0.58;
         let label_w = if below { inner } else { inner - natural.0 - 18.0 };
         let hint_lines = match self.hint(row, c.lang, s) {
             Some((h, _)) => self.wrap_text(ui, &h, 11.5, label_w).len(),

@@ -1,4 +1,4 @@
-//! Volume (VolumeWidget.tsx), Brightness (BrightnessWidget.tsx) and Microphone (ActivityWidgets.tsx).
+//! Volume (VolumeWidget.tsx) and Microphone (ActivityWidgets.tsx).
 //! Writes are optimistic: the tile shows the asked level at once and keeps it until the core reports one that
 //! agrees (or a short timeout), so a fast wheel or a drag never jumps back.
 
@@ -9,8 +9,7 @@ use lucent_render::Quad;
 use serde_json::Value;
 
 use super::data::{flag, list, num, text};
-use super::format;
-use super::ui::{AMBER, GREEN, RED, Ui, glyph, text_w};
+use super::ui::{GREEN, RED, Ui, glyph, text_w};
 use super::{Act, Cx, DockWidget, Need, Span, span_width};
 use crate::dock::Measure;
 use crate::ui::paint::Align;
@@ -19,7 +18,6 @@ use crate::ui::theme::Size;
 pub fn make(id: &str) -> Option<Box<dyn DockWidget>> {
     match id {
         "volume" => Some(Box::new(Volume::default())),
-        "brightness" => Some(Box::new(Brightness::default())),
         "mic" => Some(Box::new(Mic::default())),
         _ => None,
     }
@@ -268,135 +266,6 @@ fn devices(ui: &mut Ui, r: [f32; 4], y: f32, title: &str, rows: &[Value], n: u64
         ui.act(Act::AudioDevice(id));
     }
     top + view + 10.0
-}
-
-/// Screens: the laptop panel (WMI) and DDC/CI monitors. Wheel over the tile: ±5 % on every display.
-#[derive(Default)]
-struct Brightness {
-    local: HashMap<String, Pending>,
-}
-
-impl Brightness {
-    /// The displays with any local level applied: (id, label, percent).
-    fn displays(&mut self, cx: &Cx) -> Vec<(String, String, f64)> {
-        let all = cx.data.get("brightness");
-        let all = all.as_array().map_or(&[][..], Vec::as_slice);
-        let first_internal = all.first().is_some_and(|d| flag(d, "internal"));
-        all.iter()
-            .enumerate()
-            .map(|(i, d)| {
-                let id = text(d, "id").to_string();
-                let mut p = self.local.get(&id).copied();
-                let v = resolve(&mut p, num(d, "percent"), 2.0).unwrap_or(0.0);
-                match p {
-                    Some(p) => self.local.insert(id.clone(), p),
-                    None => self.local.remove(&id),
-                };
-                let name = text(d, "name");
-                let label = if flag(d, "internal") {
-                    cx.t("brightness.internal").to_string()
-                } else if all.len() > 1 || name.is_empty() || name.starts_with('#') {
-                    cx.tf("brightness.monitor", &[("n", &(i + 1 - usize::from(first_internal)).to_string())])
-                } else {
-                    name.to_string()
-                };
-                (id, label, v)
-            })
-            .collect()
-    }
-
-    fn set(&mut self, ui: &mut Ui, id: &str, v: f64) {
-        let v = v.clamp(0.0, 100.0).round();
-        self.local.insert(id.to_string(), Pending { value: v, at: Instant::now() });
-        ui.act(Act::Brightness(id.to_string(), v as u32));
-    }
-}
-
-impl DockWidget for Brightness {
-    /// The smallest tile holds its name and "100%" whole at every bar size.
-    fn width(&mut self, cx: &Cx, m: &mut dyn Measure, span: Span, size: &Size) -> f32 {
-        let fixed = span_width(size, span);
-        if span != Span::One {
-            return fixed;
-        }
-        let name = text_w(m, cx.t("brightness.short"), size.small, 400);
-        fixed.max(name.max(text_w(m, &format::percent(cx.lang, 100.0), size.font + 4.0, 600)) + 48.0)
-    }
-
-    fn tile(&mut self, ui: &mut Ui, r: [f32; 4], span: Span) {
-        let cx = ui.cx;
-        let list = self.displays(cx);
-        if !self.local.is_empty() {
-            ui.wake_in(0.5);
-        }
-        if ui.card(r, !list.is_empty()) {
-            ui.toggle_flyout = true;
-        }
-        let lines = ui.wheel(r);
-        if lines != 0.0 {
-            for (id, _, v) in &list {
-                self.set(ui, id, v + if lines > 0.0 { 5.0 } else { -5.0 });
-            }
-        }
-        let main = list.first().map(|d| d.2);
-        let cy = r[1] + r[3] / 2.0;
-        let pad = 10.0;
-        let sun = if main.is_some_and(|v| v < 40.0) { '\u{EC8A}' } else { glyph::SUN };
-        let big = main.map_or_else(|| "–".to_string(), |v| format::percent(cx.lang, v));
-        if let Some((x, y)) = ui.stacked(r, span, &big, cx.theme.text) {
-            ui.glyph(sun, 16.0, x, y, AMBER);
-            return;
-        }
-        ui.glyph(sun, 18.0, ui.at(r, pad, 18.0) + 9.0, cy, AMBER);
-        let w = r[2] - pad * 2.0 - 26.0;
-        let x = ui.at(r, pad + 26.0, w);
-        let loaded = !cx.data.get("brightness").is_null();
-        if span == Span::One {
-            ui.label_ltr(&big, cx.size.font + 4.0, 600, x, w, cy - crate::widgets::ls(5.0), if cx.rtl { Align::End } else { Align::Start }, cx.theme.text);
-            let sub = if main.is_none() && loaded { cx.t("brightness.none") } else { cx.t("brightness.short") };
-            ui.label(sub, cx.size.small, 400, x, w, cy + crate::widgets::ls(10.0), Align::Start, cx.theme.muted);
-            return;
-        }
-        let Some(v) = main else {
-            ui.label(if loaded { cx.t("brightness.none") } else { "–" }, cx.size.small, 400, x, w, cy, Align::Start, cx.theme.muted);
-            return;
-        };
-        let vw = 38.0;
-        let sw = w - vw - 8.0;
-        if let Some(nv) = ui.slider(1, [ui.at([x, 0.0, w, 0.0], 0.0, sw), cy - crate::widgets::ls(2.0), sw, 4.0], v as f32 / 100.0, AMBER, cx.rtl, 0.05) {
-            for (id, _, _) in &list {
-                self.set(ui, id, nv as f64 * 100.0);
-            }
-        }
-        ui.label_ltr(&format::percent(cx.lang, v), cx.size.font, 600, ui.at([x, 0.0, w, 0.0], w - vw, vw), vw, cy, if cx.rtl { Align::Start } else { Align::End }, cx.theme.text);
-    }
-
-    fn flyout_width(&self, _cx: &Cx) -> Option<f32> {
-        Some(300.0)
-    }
-
-    fn flyout(&mut self, ui: &mut Ui, r: [f32; 4]) -> f32 {
-        let cx = ui.cx;
-        let small = cx.size.small;
-        ui.label(cx.t("widget.brightness.name"), 13.0, 600, r[0], r[2], r[1] + 9.0, Align::Start, cx.theme.text);
-        let mut y = r[1] + 30.0;
-        for (k, (id, label, v)) in self.displays(cx).into_iter().enumerate() {
-            let pct = format::percent(cx.lang, v);
-            let pw = text_w(ui.m, &pct, small, 400);
-            ui.label(&label, small, 400, ui.at(r, 0.0, r[2] - pw - 8.0), r[2] - pw - 8.0, y + 7.0, Align::Start, cx.theme.text);
-            ui.label_ltr(&pct, small, 400, ui.at(r, r[2] - pw, pw), pw + 1.0, y + 7.0, Align::Start, cx.theme.muted);
-            if let Some(nv) = ui.slider(10 + k as u64, [r[0] + 7.0, y + 22.0, r[2] - 14.0, 4.0], v as f32 / 100.0, AMBER, cx.rtl, 0.05) {
-                self.set(ui, &id, nv as f64 * 100.0);
-            }
-            y += 40.0;
-        }
-        ui.label(cx.t("brightness.hint"), small - 1.0, 400, r[0], r[2], y + 6.0, Align::Start, cx.theme.faint);
-        y + 14.0 - r[1]
-    }
-
-    fn needs(&self, _open: bool) -> Vec<Need> {
-        vec![Need::Brightness]
-    }
 }
 
 /// Mute switch, live level and who is listening; polled every second while on the dock.

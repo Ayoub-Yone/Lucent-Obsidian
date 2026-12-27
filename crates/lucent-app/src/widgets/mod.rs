@@ -23,6 +23,7 @@ pub mod ai;
 mod chat;
 pub(crate) mod audio;
 pub mod brand;
+mod brightness;
 mod calendar;
 mod clipboard;
 mod clock;
@@ -407,6 +408,7 @@ pub fn make(id: &str) -> Option<Box<dyn DockWidget>> {
     system::make(id)
         .or_else(|| devices::make(id))
         .or_else(|| audio::make(id))
+        .or_else(|| brightness::make(id))
         .or_else(|| media::make(id))
         .or_else(|| clock::make(id))
         .or_else(|| search::make(id))

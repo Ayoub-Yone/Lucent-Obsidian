@@ -31,6 +31,7 @@ pub mod notify;
 pub mod os;
 pub mod power;
 pub mod recent;
+pub mod screen_off;
 pub mod screen_time;
 pub mod sentinel;
 pub mod sfx;
