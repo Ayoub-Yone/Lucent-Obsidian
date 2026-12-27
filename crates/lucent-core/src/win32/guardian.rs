@@ -125,8 +125,13 @@ pub fn install_crash_guards() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let thread = std::thread::current();
-        exit_log(&format!("panic on thread {}: {info}", thread.name().unwrap_or("?")));
-        taskbar::restore();
+        let name = thread.name().unwrap_or("?");
+        exit_log(&format!("panic on thread {name}: {info}"));
+        // Only a main-thread panic exits the process; a worker unwind leaves Lucent running,
+        // so restoring here would put the native taskbar back permanently behind the live dock.
+        if name == "main" {
+            taskbar::restore();
+        }
         previous(info);
     }));
     unsafe {
