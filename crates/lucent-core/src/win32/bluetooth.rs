@@ -108,9 +108,10 @@ fn keys(keys: &[&str]) -> IIterable<HSTRING> {
 /// connected one, else the one whose kind is known (keeping a known battery level when both are connected).
 fn tidy(mut out: Vec<BtDevice>) -> Vec<BtDevice> {
     out.sort_by(|a, b| {
-        b.connected
-            .cmp(&a.connected)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| b.connected.cmp(&a.connected))
             .then((a.kind == "other").cmp(&(b.kind == "other")))
             .then(b.battery.is_some().cmp(&a.battery.is_some()))
     });
@@ -124,6 +125,7 @@ fn tidy(mut out: Vec<BtDevice>) -> Vec<BtDevice> {
             false
         }
     });
+    out.sort_by(|a, b| b.connected.cmp(&a.connected).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     out
 }
 
