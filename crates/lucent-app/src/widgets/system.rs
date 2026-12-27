@@ -997,6 +997,25 @@ impl DockWidget for Wifi {
     }
 }
 
+fn battery_glyph_for(pct: u8) -> char {
+    if pct >= 95 { '\u{E83F}' } else { char::from_u32(glyph::BATTERY as u32 + (pct / 10) as u32).unwrap_or(glyph::BATTERY) }
+}
+
+fn bt_battery(it: &Value) -> Option<u8> {
+    let p = num(it, "battery")?;
+    (0.0..=100.0).contains(&p).then(|| p.round() as u8)
+}
+
+fn bt_battery_colors(pct: u8, text_c: Rgba) -> (Rgba, Rgba) {
+    if pct < 20 {
+        (RED, RED)
+    } else if pct < 50 {
+        (AMBER, text_c)
+    } else {
+        (GREEN, text_c)
+    }
+}
+
 /// The Wi-Fi networks (`i` 0) or Bluetooth devices (1) from `start` down, then « More settings »; the bottom y.
 /// Shared by Quick Toggles and the Start menu's radio pills.
 pub(super) fn radio_list(ui: &mut Ui, r: [f32; 4], start: f32, i: usize, on: Option<bool>) -> f32 {
@@ -1034,6 +1053,19 @@ pub(super) fn radio_list(ui: &mut Ui, r: [f32; 4], start: f32, i: usize, on: Opt
                         let (b, go) = ui.pill_button(end, ry + 17.0, cx.t("net.disconnect"), 11.0, !cx.rtl);
                         tw -= b[2] + 8.0;
                         leave = go;
+                    } else if i == 1 && connected {
+                        if let Some(pct) = bt_battery(it) {
+                            let pct_text = format!("{pct}%");
+                            let pw = text_w(ui.m, &pct_text, TS, 600).ceil();
+                            const GW: f32 = 14.0;
+                            const GAP: f32 = 4.0;
+                            let bw = GW + GAP + pw;
+                            tw = (tw - (bw + 8.0)).max(0.0);
+                            let bx = ui.at(inner, inner[2] - bw, bw);
+                            let (icon_c, label_c) = bt_battery_colors(pct, text_c);
+                            ui.glyph(battery_glyph_for(pct), 13.0, bx + GW / 2.0, ry + 17.0, icon_c);
+                            ui.label_ltr(&pct_text, TS, 600, bx + GW + GAP, pw + 2.0, ry + 17.0, Align::Start, label_c);
+                        }
                     }
                     if leave {
                         ui.act(Act::WifiDisconnect);
@@ -1090,5 +1122,40 @@ mod options_tests {
         assert_eq!(chosen_toggles(&s, "a"), ["mic", "dark"]);
         s.widget_options.get_mut("b").unwrap().insert("toggles".into(), String::new());
         assert_eq!(chosen_toggles(&s, "b"), ["wifi", "bluetooth", "hotspot", "focus"]);
+    }
+}
+
+#[cfg(test)]
+mod bt_battery_tests {
+    use super::{AMBER, GREEN, RED, battery_glyph_for, bt_battery, bt_battery_colors, glyph};
+    use serde_json::json;
+
+    #[test]
+    fn parses_valid_battery_percentages_only() {
+        assert_eq!(bt_battery(&json!({ "battery": 0 })), Some(0));
+        assert_eq!(bt_battery(&json!({ "battery": 19 })), Some(19));
+        assert_eq!(bt_battery(&json!({ "battery": 85.4 })), Some(85));
+        assert_eq!(bt_battery(&json!({ "battery": 100 })), Some(100));
+        assert_eq!(bt_battery(&json!({ "battery": 101 })), None);
+        assert_eq!(bt_battery(&json!({ "battery": -1 })), None);
+        assert_eq!(bt_battery(&json!({})), None);
+        assert_eq!(bt_battery(&json!({ "battery": null })), None);
+    }
+
+    #[test]
+    fn warns_below_twenty_and_picks_expected_glyphs() {
+        let text = [1.0, 1.0, 1.0, 1.0];
+        assert_eq!(bt_battery_colors(0, text), (RED, RED));
+        assert_eq!(bt_battery_colors(19, text), (RED, RED));
+        assert_eq!(bt_battery_colors(20, text), (AMBER, text));
+        assert_eq!(bt_battery_colors(49, text), (AMBER, text));
+        assert_eq!(bt_battery_colors(50, text), (GREEN, text));
+        assert_eq!(bt_battery_colors(100, text), (GREEN, text));
+
+        assert_eq!(battery_glyph_for(0), glyph::BATTERY);
+        assert_eq!(battery_glyph_for(19), char::from_u32(glyph::BATTERY as u32 + 1).unwrap());
+        assert_eq!(battery_glyph_for(85), char::from_u32(glyph::BATTERY as u32 + 8).unwrap());
+        assert_eq!(battery_glyph_for(95), '\u{E83F}');
+        assert_eq!(battery_glyph_for(100), '\u{E83F}');
     }
 }
