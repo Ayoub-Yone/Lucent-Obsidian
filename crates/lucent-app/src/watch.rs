@@ -270,6 +270,12 @@ fn resolve_gaming(was_gaming: bool, game_mode: bool, fg: Option<&ForegroundInfo>
     (hold, hold)
 }
 
+/// Whether game mode hides the dock on `monitor`: during `GAME_LEAVE_GRACE` (`fg` is not a game), keep an
+/// already-hidden bar hidden, but never hide a bar on another screen just because focus moved there (#282).
+fn gaming_hides(gaming: bool, keep_others: bool, fg: Option<&ForegroundInfo>, monitor: RECT, was_hidden: bool) -> bool {
+    gaming && (!keep_others || fg.is_some_and(|f| f.monitor == monitor && (f.game || was_hidden)))
+}
+
 /// « Seulement sur le bureau » (Lucent 2.1.5 `desktop_in_front`): the desktop, a shell surface (Start, Alt+Tab, the
 /// tray) or Lucent itself is in front.
 
@@ -496,7 +502,7 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             // Only a maximized window hides it (no fullscreen app, no game): a long rest at the edge shows it.
             let only_max = hide_max && front_max && !(hide_full && fullscreen) && !gaming;
             let mut full = (hide_full && fullscreen) || (hide_max && front_max);
-            full |= gaming && (!keep_others || fg.as_ref().is_some_and(|f| f.monitor == d.monitor));
+            full |= gaming_hides(gaming, keep_others, fg.as_ref(), d.monitor, st.full == Some(true));
             // No foreground or a Lucent window in front is no switch away from the game: the dock stays behind it while
             // it still covers the screen, and another app must stay in front a moment (games flicker focus as they load).
             let real = fg.as_ref().is_some_and(|f| !f.own_process);
@@ -752,6 +758,27 @@ mod tests {
         // Lucent's own foreground (e.g. Win key Search) leaves immediately.
         let own = ForegroundInfo { own_process: true, ..chrome };
         assert_eq!(resolve_gaming(true, true, Some(&own), &mut since, t0), (false, false));
+    }
+
+    #[test]
+    fn game_leave_grace_never_flashes_bar_on_other_screen() {
+        let m1 = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let m2 = RECT { left: 1920, top: 0, right: 3840, bottom: 1080 };
+        let game = ForegroundInfo { game: true, monitor: m1, ..fg("UnrealWindow", m1, false) };
+        let chrome_m2 = ForegroundInfo { monitor: m2, ..fg("Chrome_WidgetWin_1", m2, false) };
+        let overlay_m1 = ForegroundInfo { monitor: m1, ..fg("Chrome_WidgetWin_1", m1, false) };
+        // Active game on m1 with keep_others on hides only m1.
+        assert!(gaming_hides(true, true, Some(&game), m1, false));
+        assert!(!gaming_hides(true, true, Some(&game), m2, false));
+        // Clicking a non-game window on m2 during GAME_LEAVE_GRACE hides neither bar
+        // (`covered_elsewhere` keeps m1 behind the game without stealing m1's cover HWND).
+        assert!(!gaming_hides(true, true, Some(&chrome_m2), m2, false));
+        assert!(!gaming_hides(true, true, Some(&chrome_m2), m1, true));
+        // Non-game flicker on m1 while m1 was already hidden keeps m1 hidden.
+        assert!(gaming_hides(true, true, Some(&overlay_m1), m1, true));
+        // With keep_others off, game mode still hides both screens.
+        assert!(gaming_hides(true, false, Some(&chrome_m2), m1, true));
+        assert!(gaming_hides(true, false, Some(&chrome_m2), m2, false));
     }
     #[test]
     fn split_screen_windows_count_as_maximized_coverage() {
