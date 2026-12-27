@@ -203,3 +203,18 @@ unsafe extern "system" fn key_proc(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     }
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cursor_jumps_over_a_dark_screen() {
+        let screen = |left: i32, dark: bool| (RECT { left, top: 0, right: left + 100, bottom: 100 }, dark);
+        let layout = [screen(0, false), screen(100, true), screen(200, false)];
+        let to = skip(&layout, POINT { x: 99, y: 50 }, POINT { x: 105, y: 50 }).map(|p| (p.x, p.y));
+        assert_eq!(to, Some((200, 50)));
+        // Nothing lit further that way: it stays where it is.
+        assert!(skip(&layout[..2], POINT { x: 99, y: 50 }, POINT { x: 105, y: 50 }).is_none());
+    }
+}

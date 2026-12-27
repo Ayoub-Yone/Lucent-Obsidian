@@ -193,25 +193,31 @@ fn changed() {
 
 /// Light every screen and wait for it (app exit). No-op when none are dark.
 pub fn wake() {
+    // Held until the worker is done, so a second caller waits too instead of exiting mid-restore.
+    let mut thread = THREAD.lock();
     send(Command::Quit);
-    let handle = THREAD.lock().take();
-    if let Some(handle) = handle {
+    if let Some(handle) = thread.take() {
         let _ = handle.join();
     }
 }
 
 /// At startup: light what a crash or a power cut left dark.
 pub fn recover() {
-    if STORE.lock().dark.is_empty() {
-        return;
+    {
+        let s = STORE.lock();
+        if s.dark.is_empty() && s.unrestored.is_empty() {
+            return;
+        }
     }
     let _ = std::thread::Builder::new().name("lucent-screens-recover".into()).spawn(|| {
         display::reattach();
         std::thread::sleep(Duration::from_secs(2));
-        let dark = STORE.lock().dark.clone();
-        relight_all(&dark);
-        let ids: Vec<String> = dark.iter().map(|d| d.id.clone()).collect();
-        remember(|s| s.dark.retain(|d| !ids.contains(&d.id)));
+        let dark: Vec<Dark> = {
+            let s = STORE.lock();
+            s.dark.iter().chain(&s.unrestored).cloned().collect()
+        };
+        let failed = relight_all(&dark);
+        remember(|s| s.relit(&dark, &failed));
         changed();
     });
 }
@@ -244,17 +250,18 @@ fn start() -> Result<(), String> {
 }
 
 /// All at once: each monitor takes a second or more to answer, and they need not wait for each other.
-fn relight_all(dark: &[Dark]) {
+/// Returns the ids of those that did not take their state back.
+fn relight_all(dark: &[Dark]) -> Vec<String> {
     std::thread::scope(|scope| {
-        for d in dark {
-            scope.spawn(move || relight(d));
-        }
-    });
+        let running: Vec<_> = dark.iter().map(|d| (d, scope.spawn(move || relight(d)))).collect();
+        running.into_iter().filter_map(|(d, t)| (!t.join().unwrap_or(false)).then(|| d.id.clone())).collect()
+    })
 }
 
 /// The monitor's own state back (power, backlight). Disconnected ones must be back on the desktop first.
-fn relight(d: &Dark) {
+fn relight(d: &Dark) -> bool {
     let device = display::active().into_iter().find(|m| m.id == d.id).map_or_else(|| d.device.clone(), |m| m.device);
+    let mut powered = true;
     if d.method == Method::Power {
         let lit = (0..4).any(|attempt| {
             if attempt > 0 {
@@ -262,6 +269,7 @@ fn relight(d: &Dark) {
             }
             brightness::set_power(&device, true) && brightness::power(&device) != Some(false)
         });
+        powered = lit;
         if !lit {
             STUCK.store(d.number, SeqCst);
             // Never trusted with a power-off again.
@@ -270,7 +278,7 @@ fn relight(d: &Dark) {
             });
         }
     }
-    brightness::undim(&device, d.internal, &d.levels);
+    brightness::undim(&device, d.internal, &d.levels) && powered
 }
 
 #[derive(Default)]
@@ -283,7 +291,8 @@ struct Worker {
     homes: Homes,
     /// Power-offs to check: (id, when, the monitor refused the message).
     verify: Vec<(String, Instant, bool)>,
-    key: Option<String>,
+    /// The registered wake shortcut: (id in `WAKE_KEYS`, hotkey id).
+    key: Option<(String, i32)>,
     /// The monitors on the desktop at the last look.
     seen: Vec<String>,
     last_tick: Option<Instant>,
@@ -351,8 +360,8 @@ fn worker(ready: mpsc::Sender<Result<(), String>>) {
         let all: Vec<String> = STORE.lock().dark.iter().map(|d| d.id.clone()).collect();
         w.light(&all);
         let _ = KillTimer(None, timer);
-        if w.key.is_some() {
-            let _ = UnregisterHotKey(None, 1);
+        if let Some((_, id)) = w.key.take() {
+            let _ = UnregisterHotKey(None, id);
         }
     }
 }
@@ -360,20 +369,20 @@ fn worker(ready: mpsc::Sender<Result<(), String>>) {
 impl Worker {
     /// The way back comes first: without the shortcut, nothing goes dark.
     fn arm(&mut self, wake_on: &Wake) -> Result<(), String> {
-        input::set_click(wake_on.click.as_deref());
         let k = wake_key(&wake_on.key);
-        input::set_key(k.2.0, k.3);
-        if self.key.as_deref() == Some(wake_on.key.as_str()) {
-            return Ok(());
-        }
-        unsafe {
-            if self.key.take().is_some() {
-                let _ = UnregisterHotKey(None, 1);
+        if self.key.as_ref().is_none_or(|(id, _)| *id != wake_on.key) {
+            // The new shortcut is registered before the old one goes: if it is taken, the old one still wakes.
+            let next = if self.key.as_ref().is_some_and(|(_, n)| *n == 1) { 2 } else { 1 };
+            unsafe {
+                RegisterHotKey(None, next, k.2 | MOD_NOREPEAT, u32::from(k.3))
+                    .map_err(|_| "the wake shortcut is used by another app: pick another one in Settings".to_string())?;
+                if let Some((_, old)) = self.key.replace((wake_on.key.clone(), next)) {
+                    let _ = UnregisterHotKey(None, old);
+                }
             }
-            RegisterHotKey(None, 1, k.2 | MOD_NOREPEAT, u32::from(k.3))
-                .map_err(|_| "the wake shortcut is used by another app: pick another one in Settings".to_string())?;
         }
-        self.key = Some(wake_on.key.clone());
+        input::set_click(wake_on.click.as_deref());
+        input::set_key(k.2.0, k.3);
         Ok(())
     }
 
@@ -400,13 +409,16 @@ impl Worker {
             } else {
                 Method::Cover
             };
+            // A screen still dimmed from a failed restore: its real levels are the saved ones.
+            // Read on its own line, so the store is not locked while the monitor is asked.
+            let saved = STORE.lock().unrestored.iter().find(|d| d.id == m.id).map(|d| d.levels.clone());
             fresh.push(Dark {
                 id: m.id.clone(),
                 number: screen.number,
                 device: m.device.clone(),
                 internal: m.internal,
                 method,
-                levels: brightness::levels(&m.device, m.internal),
+                levels: saved.unwrap_or_else(|| brightness::levels(&m.device, m.internal)),
             });
         }
         if fresh.is_empty() {
@@ -414,7 +426,10 @@ impl Worker {
         }
         // Save every selected screen and its original brightness in one transaction. If this fails, nothing
         // has been changed yet, so the user can safely retry without being left with a dark display.
-        update(|s| s.dark.extend(fresh.clone()))?;
+        update(|s| {
+            s.unrestored.retain(|d| !fresh.iter().any(|f| f.id == d.id));
+            s.dark.extend(fresh.clone());
+        })?;
 
         // Windows leave and covers go up first, so nothing shows while the hardware catches up.
         self.refresh();
@@ -479,8 +494,8 @@ impl Worker {
             }
         });
         self.refresh();
-        relight_all(&leaving);
-        remember(|s| s.dark.retain(|d| !ids.contains(&d.id)));
+        let failed = relight_all(&leaving);
+        remember(|s| s.relit(&leaving, &failed));
         self.refresh();
         self.homes.restore(ids);
         changed();

@@ -299,13 +299,13 @@ pub(crate) fn dim(device: &str, internal_panel: bool, levels: &Levels) {
 }
 
 /// Gives back what `dim` took.
-pub(crate) fn undim(device: &str, internal_panel: bool, levels: &Levels) {
+pub(crate) fn undim(device: &str, internal_panel: bool, levels: &Levels) -> bool {
+    if levels.brightness.is_none() && levels.contrast.is_none() {
+        return true;
+    }
     if internal_panel {
         let _com = Com::init();
-        if let Some(percent) = levels.brightness {
-            let _ = internal_write(percent);
-        }
-        return;
+        return levels.brightness.is_none_or(|percent| internal_write(percent).is_ok());
     }
     // A monitor that is still waking drops writes, or takes one and then reloads its old level: write until both
     // read back twice in a row (about 7 s at most). The bus is free while waiting, so sliders stay responsive.
@@ -330,11 +330,12 @@ pub(crate) fn undim(device: &str, internal_panel: bool, levels: &Levels) {
         });
         held = if found && matches { held + 1 } else { 0 };
         if held == 2 {
-            return;
+            return true;
         }
         std::thread::sleep(std::time::Duration::from_millis(700));
     }
     super::exit_log("[lucent] a monitor did not take its level back");
+    false
 }
 
 // ---------------------------------------------------------------------------------------------
