@@ -287,6 +287,8 @@ enum Adding {
 struct StartMenu {
     /// Opt-in v2 layout; false (default) keeps the original menu's draw, input and data behaviour.
     v2: bool,
+    /// v2 shared `⋯` / right-click menu; its state lives in `start_v2.rs`.
+    v2_menu: Option<v2::Menu>,
     groups: Vec<Group>,
     /// Grid order (keys) and its note text.
     order: Vec<String>,
@@ -598,6 +600,7 @@ impl StartMenu {
         self.selected = 0;
         self.picked = false;
         self.pin_bar = None;
+        self.v2_menu = None;
         self.cmds.set_query(ui, self.query.clone());
     }
 
@@ -1002,12 +1005,20 @@ impl StartMenu {
         match item {
             Item::App(app, _) => {
                 if !dragging && ui.clicked(b) {
-                    self.launch(ui, app);
+                    if self.v2 && self.v2_menu.as_ref().is_some_and(|m| m.pair.is_some()) {
+                        self.v2_pair_target(ui, app);
+                    } else {
+                        self.launch(ui, app);
+                    }
                 }
                 if !dragging && ui.clicked_with(b, Button::Right) {
-                    self.folder_bar = None;
-                    self.uninstall_armed = false;
-                    self.pin_bar = Some(app.clone());
+                    if self.v2 {
+                        self.v2_menu = Some(v2::Menu::app(app.clone(), b));
+                    } else {
+                        self.folder_bar = None;
+                        self.uninstall_armed = false;
+                        self.pin_bar = Some(app.clone());
+                    }
                 }
                 if is_source(&self.drag, app) {
                     ui.alpha *= 0.3;
@@ -1027,8 +1038,12 @@ impl StartMenu {
                     self.open_folder(ui, *i, b);
                 }
                 if !dragging && ui.clicked_with(b, Button::Right) {
-                    self.pin_bar = None;
-                    self.folder_bar = Some((*i, b));
+                    if self.v2 {
+                        self.v2_menu = Some(v2::Menu::folder(*i, b));
+                    } else {
+                        self.pin_bar = None;
+                        self.folder_bar = Some((*i, b));
+                    }
                 }
                 // A drag hovering the folder swells it, like it is about to take the app.
                 let over = dragging && ui.hovered(b);
@@ -1036,6 +1051,19 @@ impl StartMenu {
                 let f = [b[0] + (b[2] - s) / 2.0, b[1] + 12.0 + (ICON - s) / 2.0, s, s];
                 folder_icon(ui, &g, f);
                 cell_name(ui, &g.name, b);
+            }
+        }
+        // v2: one shared `⋯` on hovered apps and folders, opening the same menu as right-click.
+        if self.v2 && !dragging && ui.enabled && ui.hovered(b) && self.v2_menu.is_none() {
+            let dots = [ui.at(b, b[2] - 24.0, 20.0), b[1] + 4.0, 20.0, 20.0];
+            let (fill, ink) = (v2::palette(ui.cx.theme).panel, ui.cx.theme.text);
+            ui.quad(lucent_render::Quad::new(dots[0], dots[1], dots[2], dots[3], fill).radius(10.0).border(1.0, ui.cx.theme.border));
+            ui.label("\u{22EF}", 12.0, 600, dots[0], dots[2], dots[1] + 10.0, Align::Center, ink);
+            if ui.clicked(dots) {
+                self.v2_menu = Some(match item {
+                    Item::App(app, _) => v2::Menu::app(app.clone(), b),
+                    Item::Folder(i) => v2::Menu::folder(*i, b),
+                });
             }
         }
         ui.alpha = saved;
