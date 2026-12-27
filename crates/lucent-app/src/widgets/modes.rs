@@ -58,6 +58,8 @@ pub struct Modes {
     delete_armed: bool,
     /// Height of the mode's page as last drawn (its choices unfold).
     content_h: f32,
+    /// v2 draws the same Modes behaviour inside its own unified tab/frame/footer.
+    v2: bool,
 }
 
 fn icon(m: &Mode) -> char {
@@ -80,7 +82,7 @@ fn untri(i: usize) -> Option<bool> {
 impl Modes {
     /// The menu opens: back to its own page, the list kept until the note is read again.
     pub fn reopened(&mut self) -> Modes {
-        Modes { raw: self.raw.take(), list: std::mem::take(&mut self.list), ..Modes::default() }
+        Modes { raw: self.raw.take(), list: std::mem::take(&mut self.list), v2: self.v2, ..Modes::default() }
     }
 
     pub fn is_open(&self) -> bool {
@@ -89,7 +91,50 @@ impl Modes {
 
     /// Open the Modes list page (used by v2's Modes tab).
     pub fn open_list(&mut self, ui: &mut Ui) {
+        self.v2 = true;
         self.go(ui, Page::List);
+    }
+
+    /// Leave Modes from v2's Pinned tab.
+    pub fn close(&mut self, ui: &mut Ui) {
+        self.v2 = false;
+        self.go(ui, Page::Closed);
+    }
+
+    /// The same Modes content inside v2's unified frame: no own header, no full-height page.
+    pub fn v2_page(&mut self, ui: &mut Ui, r: [f32; 4], top: f32, height: f32) {
+        self.keys(ui);
+        let r = [r[0], top, r[2], height];
+        // V13 has no back button inside Modes, but v2 reuses the original Modes edit/apps subpages:
+        // give them a back arrow in the unified body so pointer users can step back without Esc.
+        if self.v2 && !matches!(self.page, Page::Closed | Page::List) {
+            let g = if ui.cx.rtl { glyph::CHEVRON_RIGHT } else { glyph::CHEVRON_LEFT };
+            let back = [ui.at(r, 10.0, 26.0), r[1] + 10.0, 26.0, 26.0];
+            if ui.icon_button(back, g, 12.0, ui.cx.theme.text, None) {
+                self.back(ui);
+            }
+        }
+        match self.page {
+            Page::Closed => {}
+            Page::List => self.list_page(ui, r),
+            Page::Edit(id) | Page::Apps(id) => match self.list.iter().find(|m| m.id == id).cloned() {
+                Some(m) if self.page == Page::Edit(id) => self.edit_page(ui, r, m),
+                Some(m) => self.apps_page(ui, r, m),
+                None => self.go(ui, Page::List),
+            },
+        }
+    }
+
+    /// Start a new mode from v2's « + New mode » tab pill.
+    pub fn new_mode(&mut self, ui: &mut Ui) {
+        let id = self.list.iter().map(|m| m.id).max().unwrap_or(0) + 1;
+        let name = (1..).map(|n| format!("Mode {n}")).find(|n| !self.list.iter().any(|m| m.name == *n)).unwrap_or_default();
+        self.edit(ui, id);
+        self.field = Some(Field::Name);
+        self.caret.sync(&name);
+        self.caret.anchor = Some(0);
+        self.list.push(Mode { id, name, ..Mode::default() });
+        self.save(ui);
     }
 
     pub fn sync(&mut self, ui: &Ui) {
@@ -129,6 +174,9 @@ impl Modes {
             _ => Page::Closed,
         };
         self.go(ui, to);
+        if to == Page::Closed {
+            self.v2 = false;
+        }
     }
 
     fn edit(&mut self, ui: &mut Ui, id: u64) {
@@ -233,6 +281,9 @@ impl Modes {
 
     /// « ‹ » and the page's title (a mode's own page puts its name field there).
     fn head(&mut self, ui: &mut Ui, r: [f32; 4], title: Option<&str>) {
+        if self.v2 {
+            return;
+        }
         let cx = ui.cx;
         let cy = r[1] + 17.0;
         if let Some(t) = title {
@@ -246,28 +297,20 @@ impl Modes {
 
     fn list_page(&mut self, ui: &mut Ui, r: [f32; 4]) {
         let cx = ui.cx;
-        let cy = r[1] + 17.0;
+        let cy = r[1] + if self.v2 { 14.0 } else { 17.0 };
         self.head(ui, r, Some("Modes"));
         let end = if cx.rtl { r[0] } else { r[0] + r[2] };
-        if ui.pill_button(end, cy, s(cx.lang, "Nouveau mode", "New mode"), 12.0, !cx.rtl).1 {
-            let id = self.list.iter().map(|m| m.id).max().unwrap_or(0) + 1;
-            let name = (1..).map(|n| format!("Mode {n}")).find(|n| !self.list.iter().any(|m| m.name == *n)).unwrap_or_default();
-            // The name is selected: typing replaces it.
-            self.edit(ui, id);
-            self.field = Some(Field::Name);
-            self.caret.sync(&name);
-            self.caret.anchor = Some(0);
-            self.list.push(Mode { id, name, ..Mode::default() });
-            return self.save(ui);
+        if !self.v2 && ui.pill_button(end, cy, s(cx.lang, "Nouveau mode", "New mode"), 12.0, !cx.rtl).1 {
+            return self.new_mode(ui);
         }
-        let top = r[1] + HEAD_H;
+        let top = if self.v2 { r[1] } else { r[1] + HEAD_H };
         if self.list.is_empty() {
             let msg = s(cx.lang, "Un mode ouvre tes apps et règle le son, le micro et la musique en un clic.", "A mode opens your apps and sets the sound, the microphone and the music in one click.");
             ui.wrapped(msg, 13.0, 400, r[0] + 60.0, r[2] - 120.0, top + 40.0, 19.0, cx.theme.muted);
             return;
         }
         let row_h = 58.0;
-        let view = [r[0], top, r[2], r[3] - HEAD_H];
+        let view = [r[0], top, r[2], if self.v2 { r[3] } else { r[3] - HEAD_H }];
         let mut hit = None;
         ui.scroll(40, view, self.list.len() as f32 * row_h, |ui, off| {
             let enabled = in_view(ui, view);
@@ -304,13 +347,13 @@ impl Modes {
         let cx = ui.cx;
         self.head(ui, r, Some(s(cx.lang, "Apps à ouvrir", "Apps to open")));
         let end = if cx.rtl { r[0] } else { r[0] + r[2] };
-        if ui.pill_button(end, r[1] + 17.0, s(cx.lang, "Terminé", "Done"), 12.0, !cx.rtl).1 {
+        if ui.pill_button(end, r[1] + if self.v2 { 14.0 } else { 17.0 }, s(cx.lang, "Terminé", "Done"), 12.0, !cx.rtl).1 {
             return self.back(ui);
         }
-        let y = r[1] + HEAD_H;
+        let y = if self.v2 { r[1] + 36.0 } else { r[1] + HEAD_H };
         ui.text_field([r[0], y, r[2], 34.0], &self.query, s(cx.lang, "Rechercher une app", "Search apps"), Some(&mut self.caret), 13.0);
         let has = |m: &Mode, p: &str| m.apps.iter().position(|a| a.path.eq_ignore_ascii_case(p));
-        let (_, picked) = folder::pick_list(ui, r, y + 42.0, r[3] - HEAD_H - 42.0, &self.query, |p| has(&m, p).is_some());
+        let (_, picked) = folder::pick_list(ui, r, y + 42.0, r[3] - (y - r[1]) - 42.0, &self.query, |p| has(&m, p).is_some());
         if let Some(a) = picked {
             match has(&m, &a.path) {
                 Some(i) => drop(m.apps.remove(i)),
@@ -323,7 +366,7 @@ impl Modes {
 
     fn edit_page(&mut self, ui: &mut Ui, r: [f32; 4], mut m: Mode) {
         let cx = ui.cx;
-        let cy = r[1] + 17.0;
+        let cy = r[1] + if self.v2 { 14.0 } else { 17.0 };
         self.head(ui, r, None);
         if self.page != Page::Edit(m.id) {
             return;
@@ -346,8 +389,9 @@ impl Modes {
         self.delete_armed |= delete;
         let nw = r[2] - 36.0 - go[2] - del[2] - 24.0;
         let before = m.clone();
-        self.text(ui, [ui.at(r, 36.0, nw), r[1], nw, 34.0], Field::Name, &m.name, s(cx.lang, "Nom du mode", "Mode name"));
-        let view = [r[0], r[1] + HEAD_H, r[2], r[3] - HEAD_H];
+        let name_y = r[1] + if self.v2 { 38.0 } else { 0.0 };
+        self.text(ui, [ui.at(r, 36.0, nw), name_y, nw, 34.0], Field::Name, &m.name, s(cx.lang, "Nom du mode", "Mode name"));
+        let view = [r[0], name_y + if self.v2 { 0.0 } else { HEAD_H }, r[2], r[3] - (name_y - r[1]) - if self.v2 { 0.0 } else { HEAD_H }];
         let h = self.content_h;
         let used = ui.scroll(41, view, h, |ui, off| {
             let enabled = in_view(ui, view);

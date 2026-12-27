@@ -19,6 +19,7 @@ pub fn show_all_apps() {
 }
 
 use lucent_core::i18n::{self, Dock, Text, tr};
+use lucent_render::Quad;
 use lucent_core::providers::site_icon;
 use lucent_core::storage::settings::custom_start_tile;
 use lucent_core::win32::power::PowerAction;
@@ -990,13 +991,16 @@ impl StartMenu {
         if pinned { used + 40.0 } else { used + 14.0 }
     }
 
-    /// One grid cell (app or folder). `from` is the folder an app sits in (drag source).
-    fn cell(&mut self, ui: &mut Ui, item: &Item, b: [f32; 4]) {
+    /// One grid cell (app or folder). `dots` is v2's stable `⋯` hit rect, which has its own click priority:
+    /// pressing or releasing on it never starts a drag, launches an app, or opens a folder.
+    fn cell(&mut self, ui: &mut Ui, item: &Item, b: [f32; 4], dots: Option<[f32; 4]>) {
         let cx = ui.cx;
         let dragging = self.drag.as_ref().is_some_and(|d| d.live);
-        // A press starts a possible drag (pins and folder apps only, never search results).
+        let dot_press = ui.input.press_at.is_some_and(|(x, y, _)| dots.is_some_and(|d| inside(d, (x, y))));
+        let dot_hit = dots.is_some_and(|d| ui.clicked(d) || ui.clicked_with(d, Button::Right));
+        // A press starts a possible drag (pins and folder apps only, never search results or the `⋯` button).
         if let Some((x, y, Button::Left)) = ui.input.press {
-            if ui.enabled && self.query.trim().is_empty() && inside(b, (x, y)) {
+            if ui.enabled && self.query.trim().is_empty() && inside(b, (x, y)) && !dot_press {
                 let (app, from) = match item {
                     Item::App(a, f) => (Some(a.clone()), *f),
                     Item::Folder(_) => (None, None),
@@ -1008,14 +1012,14 @@ impl StartMenu {
         let saved = ui.alpha;
         match item {
             Item::App(app, _) => {
-                if !dragging && ui.clicked(b) {
+                if !dragging && !dot_hit && ui.clicked(b) {
                     if self.v2 && self.v2_menu.as_ref().is_some_and(|m| m.pair.is_some()) {
                         self.v2_pair_target(ui, app);
                     } else {
                         self.launch(ui, app);
                     }
                 }
-                if !dragging && ui.clicked_with(b, Button::Right) {
+                if !dragging && !dot_hit && ui.clicked_with(b, Button::Right) {
                     if self.v2 {
                         self.v2_menu = Some(v2::Menu::app(app.clone(), b));
                     } else {
@@ -1038,10 +1042,10 @@ impl StartMenu {
             }
             Item::Folder(i) => {
                 let Some(g) = self.groups.get(*i).cloned() else { return };
-                if !dragging && ui.clicked(b) {
+                if !dragging && !dot_hit && ui.clicked(b) {
                     self.open_folder(ui, *i, b);
                 }
-                if !dragging && ui.clicked_with(b, Button::Right) {
+                if !dragging && !dot_hit && ui.clicked_with(b, Button::Right) {
                     if self.v2 {
                         self.v2_menu = Some(v2::Menu::folder(*i, b));
                     } else {
@@ -1057,13 +1061,15 @@ impl StartMenu {
                 cell_name(ui, &g.name, b);
             }
         }
-        // v2: one shared `⋯` on hovered apps and folders, opening the same menu as right-click.
-        if self.v2 && !dragging && ui.enabled && ui.hovered(b) && self.v2_menu.is_none() {
-            let dots = [ui.at(b, b[2] - 24.0, 20.0), b[1] + 4.0, 20.0, 20.0];
-            let (fill, ink) = (v2::palette(ui.cx.theme).panel, ui.cx.theme.text);
-            ui.quad(lucent_render::Quad::new(dots[0], dots[1], dots[2], dots[3], fill).radius(10.0).border(1.0, ui.cx.theme.border));
-            ui.label("\u{22EF}", 12.0, 600, dots[0], dots[2], dots[1] + 10.0, Align::Center, ink);
-            if ui.clicked(dots) {
+        // v2: one stable `⋯` on hovered apps and folders. Its rect is strictly inside `b`, so moving the pointer
+        // from the card into the button never leaves the card's hover region (no flicker), and its click has priority.
+        if let Some(d) = dots {
+            if !dragging && ui.enabled && inside(b, ui.input.cursor) {
+                let p = v2::palette(cx.theme);
+                ui.quad(lucent_render::Quad::new(d[0], d[1], d[2], d[3], p.panel).radius(10.0).border(1.0, cx.theme.border));
+                ui.label("\u{22EF}", 12.0, 600, d[0], d[2], d[1] + d[3] / 2.0, Align::Center, cx.theme.text);
+            }
+            if dot_hit {
                 self.v2_menu = Some(match item {
                     Item::App(app, _) => v2::Menu::app(app.clone(), b),
                     Item::Folder(i) => v2::Menu::folder(*i, b),
@@ -1325,7 +1331,8 @@ impl StartMenu {
             glow.draw(ui, target);
             self.fold_glow = glow;
             for (app, b) in g.apps.iter().zip(&rects) {
-                self.cell(ui, &Item::App(app.clone(), Some(fi)), *b);
+                let dots = self.v2.then(|| v2::dots_rect(ui, *b));
+                self.cell(ui, &Item::App(app.clone(), Some(fi)), *b, dots);
             }
             ui.enabled = enabled;
             rects
@@ -1555,15 +1562,32 @@ impl StartMenu {
                         ui.label(&c.to_string(), 12.0, 600, ui.at(b, 10.0, 40.0), 40.0, cy, Align::Start, accent);
                     }
                     Ok(app) => {
-                        if ui.row(b) {
+                        let dots = self.v2.then(|| v2::dots_rect(ui, b));
+                        let dot_hit = dots.is_some_and(|d| ui.clicked(d) || ui.clicked_with(d, Button::Right));
+                        let dot_press = ui.input.press_at.is_some_and(|(x, y, _)| dots.is_some_and(|d| inside(d, (x, y))));
+                        if !dot_press && ui.row(b) {
                             picked = Some(((*app).clone(), false));
                         }
-                        if ui.clicked_with(b, Button::Right) {
-                            picked = Some(((*app).clone(), true));
+                        if !dot_hit && ui.clicked_with(b, Button::Right) {
+                            if self.v2 {
+                                self.v2_menu = Some(v2::Menu::app((*app).clone(), b));
+                            } else {
+                                picked = Some(((*app).clone(), true));
+                            }
                         }
                         ui.app_icon(&app.icon, [ui.at(b, 8.0, 24.0), cy - crate::widgets::ls(12.0), 24.0, 24.0]);
-                        let tw = b[2] - 48.0;
+                        let tw = b[2] - 80.0;
                         ui.label(&app.name, 13.0, 400, ui.at(b, 42.0, tw), tw, cy, Align::Start, text_c);
+                        if let Some(d) = dots {
+                            if ui.enabled && inside(b, ui.input.cursor) {
+                                let p = v2::palette(cx.theme);
+                                ui.quad(Quad::new(d[0], d[1], d[2], d[3], p.panel).radius(10.0).border(1.0, cx.theme.border));
+                                ui.label("\u{22EF}", 12.0, 600, d[0], d[2], d[1] + d[3] / 2.0, Align::Center, cx.theme.text);
+                            }
+                            if dot_hit {
+                                self.v2_menu = Some(v2::Menu::app((*app).clone(), b));
+                            }
+                        }
                     }
                 }
             }
@@ -2535,7 +2559,7 @@ impl DockWidget for StartMenu {
                     if covered(*b) {
                         continue;
                     }
-                    self.cell(ui, item, *b);
+                    self.cell(ui, item, *b, None);
                 }
                 ui.alpha = saved;
                 ui.enabled = enabled;
