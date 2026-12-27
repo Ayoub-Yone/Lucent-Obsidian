@@ -116,6 +116,39 @@ fn new_order(shown: &[String], old: &[String]) -> Vec<String> {
 /// Folder open / close time (s).
 const FOLD_S: f32 = 0.32;
 
+/// Shared frame metrics derived from the original Start menu's home layout (`flyout` below).
+/// Both v1 and v2 use these exact constants; v2 never introduces its own fixed frame height.
+pub(super) struct Frame {
+    pub search_h: f32,
+    pub search_gap: f32,
+    pub head_h: f32,
+    pub head_gap: f32,
+    pub grid_h: f32,
+    pub body_gap: f32,
+    pub quick_h: f32,
+    pub band_h: f32,
+}
+
+pub(super) fn frame() -> Frame {
+    Frame {
+        search_h: SEARCH_H,
+        search_gap: 16.0,
+        head_h: 28.0,
+        head_gap: 6.0,
+        grid_h: ROWS as f32 * CELL_H,
+        body_gap: 14.0,
+        quick_h: 2.0 * (TILE_H + 6.0) + 8.0,
+        band_h: 52.0,
+    }
+}
+
+impl Frame {
+    /// Content height of the original Pinned home (540; the card adds 2 × `FLYOUT_PAD`).
+    pub(super) fn content_h(&self) -> f32 {
+        self.search_h + self.search_gap + self.head_h + self.head_gap + self.grid_h + self.body_gap + self.quick_h + self.band_h
+    }
+}
+
 /// A grid cell: an app (with the folder it sits in) or a folder.
 #[derive(Clone, Debug, PartialEq)]
 enum Item {
@@ -294,6 +327,10 @@ struct StartMenu {
     v2_gear: bool,
     v2_gear_just_opened: bool,
     v2_scenes: v2::Scenes,
+    /// Display-only hover hint for v2's dynamic status text (never stored).
+    v2_hint: Option<String>,
+    /// Display-only keyboard-selected grid cell (for showing the `⋯` button on keyboard focus).
+    v2_kbd_cell: Option<usize>,
     groups: Vec<Group>,
     /// Grid order (keys) and its note text.
     order: Vec<String>,
@@ -1047,7 +1084,7 @@ impl StartMenu {
                 }
                 if !dragging && !dot_hit && ui.clicked_with(b, Button::Right) {
                     if self.v2 {
-                        self.v2_menu = Some(v2::Menu::folder(*i, b));
+                        self.v2_menu = Some(v2::Menu::folder(self.groups.get(*i).map_or(0, |g| g.id), b));
                     } else {
                         self.pin_bar = None;
                         self.folder_bar = Some((*i, b));
@@ -1064,15 +1101,25 @@ impl StartMenu {
         // v2: one stable `⋯` on hovered apps and folders. Its rect is strictly inside `b`, so moving the pointer
         // from the card into the button never leaves the card's hover region (no flicker), and its click has priority.
         if let Some(d) = dots {
-            if !dragging && ui.enabled && inside(b, ui.input.cursor) {
+            if !dragging && ui.enabled {
                 let p = v2::palette(cx.theme);
                 ui.quad(lucent_render::Quad::new(d[0], d[1], d[2], d[3], p.panel).radius(10.0).border(1.0, cx.theme.border));
                 ui.label("\u{22EF}", 12.0, 600, d[0], d[2], d[1] + d[3] / 2.0, Align::Center, cx.theme.text);
+                if inside(b, ui.input.cursor) {
+                    self.v2_hint = Some(if inside(d, ui.input.cursor) {
+                        super::folder::s(cx.lang, "Options", "Options").to_string()
+                    } else {
+                        match item {
+                            Item::App(app, _) => app.name.clone(),
+                            Item::Folder(i) => self.groups.get(*i).map(|g| g.name.clone()).unwrap_or_default(),
+                        }
+                    });
+                }
             }
             if dot_hit {
                 self.v2_menu = Some(match item {
                     Item::App(app, _) => v2::Menu::app(app.clone(), b),
-                    Item::Folder(i) => v2::Menu::folder(*i, b),
+                    Item::Folder(i) => v2::Menu::folder(self.groups.get(*i).map_or(0, |g| g.id), b),
                 });
             }
         }
@@ -1358,7 +1405,7 @@ impl StartMenu {
         Some(p)
     }
 
-    fn all_list(&mut self, ui: &mut Ui, r: [f32; 4], y: f32, height: f32) -> f32 {
+    fn all_list(&mut self, ui: &mut Ui, r: [f32; 4], y: f32, height: f32, pop: Option<[f32; 4]>) -> f32 {
         let cx = ui.cx;
         let apps: Vec<App> = cx.data.get("apps:all").as_array().into_iter().flatten().map(hit).collect();
         if apps.is_empty() {
@@ -1553,6 +1600,9 @@ impl StartMenu {
                     continue;
                 }
                 let b = [r[0], ry, r[2] - 6.0, LIST_ROW - 2.0];
+                if pop.is_some_and(|c| c[0] < b[0] + b[2] && b[0] < c[0] + c[2] && c[1] < b[1] + b[3] && b[1] < c[1] + c[3]) {
+                    continue;
+                }
                 let cy = ry + (LIST_ROW - 2.0) / 2.0;
                 match row {
                     Err(c) => {
@@ -1562,7 +1612,8 @@ impl StartMenu {
                         ui.label(&c.to_string(), 12.0, 600, ui.at(b, 10.0, 40.0), 40.0, cy, Align::Start, accent);
                     }
                     Ok(app) => {
-                        let dots = self.v2.then(|| v2::dots_rect(ui, b));
+                        let dots = (self.v2 && (inside(b, ui.input.cursor)
+                            || self.v2_menu.as_ref().is_some_and(|m| m.anchor == b))).then(|| v2::dots_rect(ui, b));
                         let dot_hit = dots.is_some_and(|d| ui.clicked(d) || ui.clicked_with(d, Button::Right));
                         let dot_press = ui.input.press_at.is_some_and(|(x, y, _)| dots.is_some_and(|d| inside(d, (x, y))));
                         if !dot_press && ui.row(b) {
@@ -1579,10 +1630,17 @@ impl StartMenu {
                         let tw = b[2] - 80.0;
                         ui.label(&app.name, 13.0, 400, ui.at(b, 42.0, tw), tw, cy, Align::Start, text_c);
                         if let Some(d) = dots {
-                            if ui.enabled && inside(b, ui.input.cursor) {
+                            if ui.enabled {
                                 let p = v2::palette(cx.theme);
                                 ui.quad(Quad::new(d[0], d[1], d[2], d[3], p.panel).radius(10.0).border(1.0, cx.theme.border));
                                 ui.label("\u{22EF}", 12.0, 600, d[0], d[2], d[1] + d[3] / 2.0, Align::Center, cx.theme.text);
+                                if inside(b, ui.input.cursor) {
+                                    self.v2_hint = Some(if inside(d, ui.input.cursor) {
+                                        super::folder::s(cx.lang, "Options", "Options").to_string()
+                                    } else {
+                                        app.name.clone()
+                                    });
+                                }
                             }
                             if dot_hit {
                                 self.v2_menu = Some(v2::Menu::app((*app).clone(), b));
@@ -2397,7 +2455,7 @@ impl DockWidget for StartMenu {
         let taller = (head - 28.0).max(0.0);
         y += head + 6.0;
         if self.all_apps && !searching {
-            y += self.all_list(ui, r, y, LIST_H - taller);
+            y += self.all_list(ui, r, y, LIST_H - taller, None);
         } else {
             let pick = self.pick(cx, &cmds, &grid);
             let mut clicked = None;

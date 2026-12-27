@@ -167,7 +167,7 @@ impl Modes {
         ui.moving = true;
     }
 
-    fn back(&mut self, ui: &mut Ui) {
+    pub(super) fn back(&mut self, ui: &mut Ui) {
         let to = match self.page {
             Page::Apps(id) => Page::Edit(id),
             Page::Edit(_) => Page::List,

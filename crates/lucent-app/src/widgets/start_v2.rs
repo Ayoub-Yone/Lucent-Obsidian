@@ -2,9 +2,9 @@
 //! stays byte-for-byte in behaviour. All colours derive from the current theme and accent; no prototype
 //! hex values are copied.
 //!
-//! Layout: one unified frame (600 wide, 420 tall, +86 when more than 12 pinned items) shared by every view.
-//! Search, header tabs/back, body, quick row (home only) and footer are derived from the same metrics so the
-//! draw rects, hit rects, scroll viewports and footer never disagree.
+//! Layout: the original Start menu's frame (`start.rs::frame`) shared by every v2 view. Search, header tabs/back,
+//! body, quick row (home only) and footer are derived from the same metrics so the draw rects, hit rects, scroll
+//! viewports and footer never disagree.
 
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -16,38 +16,39 @@ use lucent_core::storage::settings::custom_start_tile;
 
 use crate::widgets::ui::{KeyIn, RED, Ui, glyph, inside};
 use crate::widgets::data::text;
-use super::{Act, Adding, App, Caret, Cx, StartMenu, CELL_H, COLS, CMD_H, FOLD_S, PIN_COLORS, SEARCH_H, SHIFT_DELAY, SHOW_ALL, has_location, is_pinned, key, pin_color, regroup, tile_glyph, tile_picture_key, unpin_from};
-use super::super::FLYOUT_PAD;
+use super::{Act, Adding, App, Caret, Cx, StartMenu, CELL_H, COLS, CMD_H, FOLD_S, PIN_COLORS, SHIFT_DELAY, SHOW_ALL, has_location, is_pinned, key, pin_color, regroup, tile_glyph, tile_picture_key, unpin_from};
 use crate::dock::Button;
 use crate::ui::paint::Align;
 use crate::ui::theme::{self, Theme, with_alpha};
 use crate::widgets::{folder, search, system};
+
+fn s(lang: lucent_core::i18n::Lang, fr: &'static str, en: &'static str) -> &'static str {
+    folder::s(lang, fr, en)
+}
 
 /// Read once when the widget is created; tests set `StartMenu.v2` directly instead of touching the process env.
 pub(super) fn enabled() -> bool {
     std::env::var("LUCENT_START_V2").is_ok_and(|v| v == "1")
 }
 
-/// V13's final effective frame: 600 x 420, plus a third grid row (86) when more than 12 pinned items.
-const V2_BASE_H: f32 = 420.0;
-const V2_THIRD_ROW: f32 = 86.0;
-const V2_SEARCH_GAP: f32 = 16.0;
-const V2_HEAD_GAP: f32 = 11.0;
-const V2_BODY_GAP: f32 = 9.0;
+/// V13's single-row quick bar and the gap above the footer; all other frame metrics come from `start.rs::frame`.
 const V2_QUICK_H: f32 = 44.0;
 const V2_QUICK_GAP: f32 = 8.0;
-const V2_BAND_H: f32 = 52.0;
-const V2_EDIT_BAND_H: f32 = 70.0;
+const V2_ROWS: usize = super::ROWS;
+/// V13 popover metrics: 220 logical px wide, 6 px padding, 30 px per row.
+const V2_POP_W: f32 = 220.0;
+const V2_POP_PAD: f32 = 6.0;
+const V2_MI_H: f32 = 30.0;
 
-/// One derived layout for every v2 view, in content coordinates (`r[1]` = 0).
+/// One derived layout for every v2 view, in content coordinates (`r[1]` is the top of the content rect).
 #[derive(Clone, Copy)]
 pub(super) struct Layout {
     pub content_h: f32,
     pub body_y: f32,
-    pub home_body_h: f32,
     pub body_h: f32,
+    pub quick_y: f32,
     pub footer_y: f32,
-    pub rows: usize,
+    pub grid_h: f32,
 }
 
 /// The three footer zones and the two operation button rects, in content coordinates.
@@ -107,14 +108,27 @@ pub(super) fn dots_rect(ui: &Ui, b: [f32; 4]) -> [f32; 4] {
 #[derive(Clone)]
 pub(super) enum MenuTarget {
     App(App),
-    Folder(usize),
+    /// The group's stable `id` from `Group::id`, never a transient grid index.
+    Folder(u64),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum MenuAction {
+    Start,
+    Dock,
+    Admin,
+    Location,
+    Pair,
+    Uninstall,
+    Rename,
+    Ungroup,
 }
 
 /// State of the v2 shared app/folder popover (display only; no stored format changes).
 #[derive(Clone)]
 pub(super) struct Menu {
     target: MenuTarget,
-    anchor: [f32; 4],
+    pub(super) anchor: [f32; 4],
     /// An app waiting for a second app click to make a folder with.
     pub(super) pair: Option<App>,
     uninstall_armed: bool,
@@ -127,35 +141,63 @@ impl Menu {
         Self { target: MenuTarget::App(app), anchor, pair: None, uninstall_armed: false, just_opened: true }
     }
 
-    pub(super) fn folder(i: usize, anchor: [f32; 4]) -> Self {
-        Self { target: MenuTarget::Folder(i), anchor, pair: None, uninstall_armed: false, just_opened: true }
+    pub(super) fn folder(id: u64, anchor: [f32; 4]) -> Self {
+        Self { target: MenuTarget::Folder(id), anchor, pair: None, uninstall_armed: false, just_opened: true }
+    }
+
+    /// The actual visible menu rows: height is derived only from these, never padded with empty slots.
+    fn actions(&self, cx: &Cx, query_empty: bool) -> Vec<(MenuAction, char, String, bool)> {
+        match &self.target {
+            MenuTarget::Folder(_) => vec![
+                (MenuAction::Rename, '\u{E70F}', s(cx.lang, "Renommer", "Rename").to_string(), false),
+                (MenuAction::Ungroup, glyph::DESKTOPS, s(cx.lang, "Dissocier", "Ungroup").to_string(), false),
+            ],
+            MenuTarget::App(app) => {
+                if self.pair.is_some() {
+                    return vec![(MenuAction::Pair, glyph::FOLDER, String::new(), false)];
+                }
+                let pinned = is_pinned(cx, &app.target);
+                let games = app.target == crate::widgets::act::GAMES_APP;
+                // Explicitly distinguish Start pins from Lucent dock pins (no duplicate "Pin to Lucent").
+                let mut rows = vec![(
+                    MenuAction::Start,
+                    if pinned { glyph::UNPIN } else { glyph::PIN },
+                    s(cx.lang, if pinned { "Désépingler du démarrage" } else { "Épingler au démarrage" },
+                      if pinned { "Unpin from Start" } else { "Pin to Start" }).to_string(),
+                    false,
+                )];
+                if !games {
+                    rows.push((MenuAction::Dock, glyph::PIN, i18n::dock(cx.lang, Dock::Pin).to_string(), false));
+                    if search::can_elevate(&app.target) {
+                        rows.push((MenuAction::Admin, glyph::CPU, i18n::ui(cx.lang, "apps.runAsAdmin").to_string(), false));
+                    }
+                }
+                if has_location(&app.target) {
+                    rows.push((MenuAction::Location, glyph::FOLDER, i18n::ui(cx.lang, "apps.openLocation").to_string(), false));
+                }
+                if pinned && query_empty {
+                    rows.push((MenuAction::Pair, glyph::FOLDER, s(cx.lang, "Créer un dossier avec…", "Make folder with…").to_string(), false));
+                }
+                if !games {
+                    let label = if self.uninstall_armed {
+                        i18n::ui_fill(cx.lang, "apps.uninstallConfirm", &[("name", &app.name)])
+                    } else {
+                        i18n::ui(cx.lang, "apps.uninstall").to_string()
+                    };
+                    rows.push((MenuAction::Uninstall, glyph::DELETE, label, true));
+                }
+                rows
+            }
+        }
     }
 
     fn height(&self, cx: &Cx, query_empty: bool) -> f32 {
-        match &self.target {
-            MenuTarget::Folder(_) => 28.0 + 6.0 + 2.0 * 28.0 + 8.0,
-            MenuTarget::App(app) => {
-                if self.pair.is_some() {
-                    return 28.0 + 6.0 + 28.0 + 8.0;
-                }
-                let games = app.target == crate::widgets::act::GAMES_APP;
-                let mut rows = 2; // Pin/Unpin Start, Pin to dock
-                if !games && search::can_elevate(&app.target) {
-                    rows += 1;
-                }
-                if has_location(&app.target) {
-                    rows += 1;
-                }
-                if !games {
-                    rows += 1; // Uninstall
-                }
-                let pair = query_empty && is_pinned(cx, &app.target);
-                if pair {
-                    rows += 1; // Make folder with…
-                }
-                28.0 + 6.0 + rows as f32 * 28.0 + if pair { 38.0 } else { 8.0 }
-            }
-        }
+        let rows = self.actions(cx, query_empty).len();
+        let swatches = matches!(self.target, MenuTarget::App(_)) && self.pair.is_none() && query_empty && match &self.target {
+            MenuTarget::App(app) => is_pinned(cx, &app.target),
+            _ => false,
+        };
+        V2_POP_PAD * 2.0 + (rows + swatches as usize) as f32 * V2_MI_H
     }
 }
 
@@ -175,68 +217,97 @@ pub(super) struct Scenes {
 }
 
 impl StartMenu {
-    /// The one frame geometry every v2 view uses. The pin count (ignoring the current query) keeps the outer
-    /// frame stable when switching Pinned / Modes / All apps / Search / Scenes.
-    fn v2_layout(&self, cx: &Cx) -> Layout {
-        // Query-independent pin count, matching V13's `PINS.length + S.groups.length > 12`:
-        // searching or switching views must never resize the outer frame.
-        let grouped = |p: &App| self.groups.iter().any(|g| g.apps.iter().any(|a| a.target.eq_ignore_ascii_case(&p.target)));
-        let pins = super::pins(cx).iter().filter(|p| !grouped(p)).count() + self.groups.len();
-        let rows = if pins > COLS * 2 { 3 } else { 2 };
-        let extra = if rows == 3 { V2_THIRD_ROW } else { 0.0 };
-        let content_h = V2_BASE_H + extra - 2.0 * FLYOUT_PAD;
-        let body_y = SEARCH_H + V2_SEARCH_GAP + 28.0 + V2_HEAD_GAP;
-        let home_body_h = rows as f32 * CELL_H + 14.0;
-        let quick_y = body_y + home_body_h + V2_BODY_GAP;
-        let footer_y = content_h - V2_BAND_H;
-        debug_assert!((quick_y + V2_QUICK_H + V2_QUICK_GAP - footer_y).abs() < 0.01);
-        Layout { content_h, body_y, home_body_h, body_h: footer_y - body_y - V2_QUICK_GAP, footer_y, rows }
+    /// The one frame geometry every v2 view uses, derived from the original home formula in `start.rs::frame`.
+    /// The outer frame is independent of the current view, query and pin count; extra content scrolls in `body_h`.
+    fn v2_layout(&self) -> Layout {
+        let f = super::frame();
+        let content_h = f.content_h();
+        let footer_y = content_h - f.band_h;
+        let quick_y = footer_y - V2_QUICK_H - V2_QUICK_GAP;
+        let body_y = f.search_h + f.search_gap + f.head_h + f.head_gap;
+        let body_h = quick_y - body_y - V2_QUICK_GAP;
+        Layout { content_h, body_y, body_h, quick_y, footer_y, grid_h: f.grid_h }
     }
 
-    /// Consume one Escape for a v2 layer that owns focus; returns true if consumed.
-    fn esc_layer(&mut self, ui: &mut Ui, close: impl FnOnce(&mut Self, &mut Ui)) -> bool {
+    /// One navigation step back, shared by the back arrow and Esc (the arrow calls this directly, never via an
+    /// injected key event). Every branch makes a real state change, including Modes subpages.
+    fn v2_back(&mut self, ui: &mut Ui) {
+        if self.v2_scenes.new_open {
+            self.v2_scenes.new_open = false;
+            self.v2_scenes.new_name.clear();
+            self.v2_scenes.new_caret = Caret::default();
+        } else if self.v2_scenes.rename.is_some() {
+            self.v2_scenes.rename = None;
+        } else if self.v2_scenes.bar.is_some() {
+            self.v2_scenes.bar = None;
+            self.v2_scenes.del_armed = false;
+        } else if self.v2_scenes.open {
+            self.v2_scenes.open = false;
+            self.v2_scenes.pending = None;
+        } else if self.v2_gear {
+            self.v2_gear = false;
+        } else if self.v2_menu.as_ref().is_some_and(|m| m.pair.is_some()) {
+            if let Some(menu) = self.v2_menu.as_mut() { menu.pair = None; }
+        } else if self.v2_menu.is_some() {
+            self.v2_menu = None;
+        } else if self.modes.is_open() {
+            self.modes.back(ui);
+        } else if self.radio_list.take().is_some() {
+        } else if self.picking.take().is_some() {
+        } else if self.letters_open {
+            self.letters_open = false;
+        } else if !self.query.is_empty() {
+            self.set_query(ui, String::new());
+        } else if self.all_apps {
+            self.all_apps = false;
+            self.letters_open = false;
+            self.jump = None;
+            self.jump_snap = None;
+        } else if self.editing {
+            self.editing = false;
+            self.reset_armed = false;
+        }
+        ui.moving = true;
+    }
+
+    /// Consume one Escape for a v2-owned layer and step back through the shared navigation rules.
+    fn v2_back_step(&mut self, ui: &mut Ui) -> bool {
         if let Some(i) = ui.input.keys.iter().position(|k| matches!(k, KeyIn::Escape)) {
             ui.input.keys.remove(i);
-            close(self, ui);
+            self.v2_back(ui);
             true
         } else {
             false
         }
     }
 
-    /// Step back one v2 layer. Shared by Esc and the top-left back button, so both unwind Scenes identically.
-    fn v2_back_step(&mut self, ui: &mut Ui) -> bool {
-        if self.v2_scenes.new_open {
-            self.esc_layer(ui, |m, _| { m.v2_scenes.new_open = false; m.v2_scenes.new_name.clear(); })
-        } else if self.v2_scenes.rename.is_some() {
-            self.esc_layer(ui, |m, _| { m.v2_scenes.rename = None; })
-        } else if self.v2_scenes.bar.is_some() {
-            self.esc_layer(ui, |m, _| { m.v2_scenes.bar = None; m.v2_scenes.del_armed = false; })
-        } else if self.v2_scenes.open {
-            self.esc_layer(ui, |m, _| { m.v2_scenes.open = false; m.v2_scenes.pending = None; })
-        } else if self.v2_gear {
-            self.esc_layer(ui, |m, _| { m.v2_gear = false; })
-        } else if self.v2_menu.as_ref().is_some_and(|m| m.pair.is_some()) {
-            self.esc_layer(ui, |m, _| { if let Some(menu) = m.v2_menu.as_mut() { menu.pair = None; } })
-        } else if self.v2_menu.is_some() {
-            self.esc_layer(ui, |m, _| { m.v2_menu = None; })
-        } else {
-            false
-        }
-    }
-
-    /// The popover's bounds, clamped to the content area below the header. Cells inside it are skipped so their
-    /// labels cannot bleed through the quad (the renderer draws all quads before all texts).
+    /// The app/folder popover's bounds: V13's 220 px width, 6 px padding, 30 px rows, no empty slots, never over
+    /// the anchor or the footer. Cells and rows under it are skipped so their labels cannot bleed through the quad.
     fn v2_menu_rect(&self, cx: &Cx, area: [f32; 4]) -> Option<[f32; 4]> {
         let m = self.v2_menu.as_ref()?;
-        let w = 216.0_f32.min(area[2] - 8.0);
+        let w = V2_POP_W.min(area[2] - 8.0);
         let h = m.height(cx, self.query.is_empty()).min(area[3] - 8.0);
         let x = if cx.rtl { m.anchor[0] + m.anchor[2] - w } else { m.anchor[0] }.clamp(area[0] + 4.0, area[0] + area[2] - w - 4.0);
-        let y = (m.anchor[1] - 40.0).clamp(area[1] + 4.0, area[1] + area[3] - h - 4.0);
+        let above = m.anchor[1] - h - 4.0;
+        let below = m.anchor[1] + m.anchor[3] + 4.0;
+        let y = if above >= area[1] + 4.0 { above } else { below };
+        let y = y.clamp(area[1] + 4.0, area[1] + area[3] - h - 4.0);
         Some([x, y, w, h])
     }
 
-    fn overlaps(a: [f32; 4], b: [f32; 4]) -> bool {
+    /// One popover rect for the whole frame (app/folder menu or ⚙), used for both occlusion and input routing.
+    fn v2_pop_rect(&self, cx: &Cx, r: [f32; 4], m: &Layout, grid_top: f32) -> Option<[f32; 4]> {
+        let area = [r[0], grid_top, r[2], m.footer_y - (grid_top - r[1])];
+        if self.v2_menu.is_some() {
+            self.v2_menu_rect(cx, area)
+        } else if self.v2_gear {
+            self.v2_gear_rect(cx, r, r[1] + m.footer_y)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn overlaps(a: [f32; 4], b: [f32; 4]) -> bool {
         a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
     }
 
@@ -252,7 +323,9 @@ impl StartMenu {
             if ui.enabled && inside(b, ui.input.cursor) {
                 ui.quad(Quad::new(b[0], b[1], b[2], b[3], p.hover).radius(14.0));
             }
-            let dots = (ui.enabled && !self.drag.as_ref().is_some_and(|d| d.live)).then(|| dots_rect(ui, b));
+            let visible = ui.enabled && !self.drag.as_ref().is_some_and(|d| d.live)
+                && (inside(b, ui.input.cursor) || self.v2_kbd_cell == Some(k) || self.v2_menu.as_ref().is_some_and(|m| m.anchor == b));
+            let dots = visible.then(|| dots_rect(ui, b));
             self.cell(ui, item, b, dots);
         }
     }
@@ -260,7 +333,7 @@ impl StartMenu {
     /// The home grid with the baseline drag state machine: insertion, merge, folder card, glide and `drag_step`.
     /// PR A does not add any new motion; it restores the exact input and save logic of `start.rs::flyout`.
     fn v2_grid_with_drag(&mut self, ui: &mut Ui, r: [f32; 4], y: f32, m: &Layout, grid: &[super::Item], pop: Option<[f32; 4]>, _p: &Palette) {
-        let area = [r[0], y, r[2], m.home_body_h];
+        let area = [r[0], y, r[2], m.grid_h];
         let cw = r[2] / COLS as f32;
         let slot = |ui: &Ui, k: usize| [ui.at(r, (k % COLS) as f32 * cw, cw), y + (k / COLS) as f32 * CELL_H, cw - 4.0, CELL_H - 4.0];
         if self.fold.is_some() {
@@ -298,11 +371,11 @@ impl StartMenu {
                         None => d.item.clone(),
                     };
                     v.insert(i.min(v.len()), it);
-                    v.truncate(COLS * m.rows);
+                    v.truncate(COLS * V2_ROWS);
                     v
                 }
                 None if live => base.clone(),
-                None => grid.iter().take(COLS * m.rows).cloned().collect(),
+                None => grid.iter().take(COLS * V2_ROWS).cloned().collect(),
             }
         };
         let mut shown = shown_of(&self.drag);
@@ -368,25 +441,32 @@ impl StartMenu {
         let mut glow = std::mem::take(&mut self.glow);
         glow.draw(ui, target);
         self.glow = glow;
-        for (item, b) in shown.iter().zip(&rects) {
+        for (k, (item, b)) in shown.iter().zip(&rects).enumerate() {
             if live && Some(key(item, &groups)) == dkey {
                 continue;
             }
             if card.is_some_and(|c| Self::overlaps(c, *b)) || pop.is_some_and(|c| Self::overlaps(c, *b)) {
                 continue;
             }
-            let dots = (!live && ui.enabled).then(|| dots_rect(ui, *b));
+            let visible = !live && ui.enabled
+                && (inside(*b, ui.input.cursor) || self.v2_kbd_cell == Some(k) || self.v2_menu.as_ref().is_some_and(|m| m.anchor == *b));
+            let dots = visible.then(|| dots_rect(ui, *b));
             self.cell(ui, item, *b, dots);
         }
         ui.enabled = enabled;
-        let panel = self.folder_panel(ui, area, t);
+        let panel = if pop.is_some_and(|c| card.is_some_and(|cc| Self::overlaps(c, cc))) {
+            None
+        } else {
+            self.folder_panel(ui, area, t)
+        };
         if live && self.fold_open && panel.is_some_and(|pp| !inside(pp, ui.input.cursor)) {
             self.close_folder(ui);
         }
         self.drag_step(ui, &shown, panel);
     }
 
-    /// The v2 shared `⋯` / right-click menu: app actions, folder actions, and a click-outside / Esc to close.
+    /// The v2 shared `⋯` / right-click menu: app and folder actions bound to real identities, with click-outside
+    /// and Esc to close. The pane is sized from the actual rows and never covers its anchor or the footer.
     fn v2_draw_menu(&mut self, ui: &mut Ui, area: [f32; 4], p: &Palette) {
         let Some(b) = self.v2_menu_rect(ui.cx, area) else { return };
         let cx = ui.cx;
@@ -402,166 +482,133 @@ impl StartMenu {
                 }
             }
         }
-        ui.quad(Quad::new(b[0], b[1], b[2], b[3], p.panel).radius(14.0).border(1.0, p.border));
-        let s = folder::s;
-        let title = match &self.v2_menu.as_ref().unwrap().target {
-            MenuTarget::App(app) => app.name.clone(),
-            MenuTarget::Folder(i) => self.groups.get(*i).map(|g| g.name.clone()).unwrap_or_default(),
-        };
-        let name_w = b[2] - 44.0;
-        ui.label(&title, 12.0, 600, ui.at(b, 10.0, name_w), name_w, b[1] + 15.0, Align::Start, p.text);
-        let close_r = [ui.at(b, b[2] - 26.0, 20.0), b[1] + 5.0, 20.0, 20.0];
-        let close = ui.icon_button(close_r, glyph::CLOSE, 9.0, p.muted, None);
-        let mut y = b[1] + 34.0;
+        ui.quad(Quad::new(b[0], b[1], b[2], b[3], p.panel).radius(12.0).border(1.0, p.border));
+        let mut y = b[1] + V2_POP_PAD;
         let row = |ui: &mut Ui, y: f32, g: char, label: &str, color: Rgba, danger: bool| -> bool {
-            let rb = [b[0] + 8.0, y, b[2] - 16.0, 26.0];
+            let rb = [b[0] + V2_POP_PAD, y, b[2] - 2.0 * V2_POP_PAD, V2_MI_H];
             if ui.hovered(rb) {
                 ui.quad(Quad::new(rb[0], rb[1], rb[2], rb[3], p.hover).radius(8.0));
             }
-            ui.glyph(g, 12.0, ui.at(rb, 10.0, 14.0) + 7.0, y + 13.0, color);
+            ui.glyph(g, 12.0, ui.at(rb, 10.0, 14.0) + 7.0, y + V2_MI_H / 2.0, color);
             let lw = rb[2] - 44.0;
-            ui.label(label, 12.0, 500, ui.at(rb, 32.0, lw), lw, y + 13.0, Align::Start, p.text);
+            ui.label(label, 12.0, 500, ui.at(rb, 32.0, lw), lw, y + V2_MI_H / 2.0, Align::Start, p.text);
             if danger {
                 ui.quad(Quad::new(rb[0], rb[1], rb[2], rb[3], [0.0; 4]).radius(8.0).border(1.0, with_alpha(RED, 0.9)));
             }
             ui.clicked(rb)
         };
-        #[derive(PartialEq)]
-        enum A { Start, Dock, Admin, Location, Pair, Uninstall }
-        let state = self.v2_menu.clone().map(|m| (m.target, m.anchor, m.pair, m.uninstall_armed));
-        match state {
-            Some((MenuTarget::App(_), _, Some(other), _)) => {
-                let label = format!("{} {}", s(cx.lang, "Créer un dossier avec", "Make folder with"), other.name);
-                if close || row(ui, y, glyph::FOLDER, &label, p.text, false) {
-                    self.v2_pair_target(ui, &other);
+        let state = self.v2_menu.clone().map(|m| (m.target, m.anchor, m.pair));
+        let mut hit = None;
+        let mut swatch_app = None;
+        if let Some((ref target, _, ref pair)) = state {
+            let actions = self.v2_menu.as_ref().unwrap().actions(cx, self.query.is_empty());
+            for (a, g, label, danger) in &actions {
+                let label = if *a == MenuAction::Pair && pair.is_some() {
+                    format!("{} {}", s(cx.lang, "Créer un dossier avec", "Make folder with"), pair.as_ref().unwrap().name)
+                } else {
+                    label.clone()
+                };
+                if row(ui, y, *g, &label, with_alpha(RED, 0.9), *danger) {
+                    hit = Some(*a);
+                }
+                y += V2_MI_H;
+            }
+            if let MenuTarget::App(app) = target {
+                if pair.is_none() && self.query.is_empty() && is_pinned(cx, &app.target) {
+                    swatch_app = Some(app.clone());
                 }
             }
-            Some((MenuTarget::App(app), _, None, armed)) => {
-                let pinned = is_pinned(cx, &app.target);
-                let games = app.target == crate::widgets::act::GAMES_APP;
-                let mut acts: Vec<(A, char, String, Rgba, bool)> = vec![(
-                    A::Start, if pinned { glyph::UNPIN } else { glyph::PIN },
-                    i18n::ui(cx.lang, if pinned { "apps.unpin" } else { "apps.pin" }).to_string(), p.text, false,
-                )];
-                if !games {
-                    acts.push((A::Dock, glyph::PIN, i18n::dock(cx.lang, Dock::Pin).to_string(), p.text, false));
-                    if search::can_elevate(&app.target) {
-                        acts.push((A::Admin, glyph::CPU, i18n::ui(cx.lang, "apps.runAsAdmin").to_string(), p.text, false));
+        }
+        if let Some(app) = swatch_app {
+            let current = pin_color(cx, &app.target);
+            let sy = y + V2_MI_H / 2.0;
+            for k in 0..=PIN_COLORS.len() {
+                let x = ui.at(b, V2_POP_PAD + 4.0 + k as f32 * 26.0, 20.0);
+                let sw = [x, sy - 10.0, 20.0, 20.0];
+                let chosen = PIN_COLORS.get(k).map(|c| c.to_string());
+                let on = current == chosen;
+                match chosen.as_deref().and_then(crate::ui::theme::hex) {
+                    Some(c) => ui.quad(Quad::new(sw[0], sw[1], 20.0, 20.0, c).radius(10.0)),
+                    None => {
+                        ui.quad(Quad::new(sw[0], sw[1], 20.0, 20.0, [0.0; 4]).radius(10.0).border(1.0, p.muted));
+                        ui.glyph(glyph::CLOSE, 8.0, sw[0] + 10.0, sy, p.muted);
                     }
                 }
-                if has_location(&app.target) {
-                    acts.push((A::Location, glyph::FOLDER, i18n::ui(cx.lang, "apps.openLocation").to_string(), p.text, false));
+                if on || ui.hovered(sw) {
+                    ui.quad(Quad::new(sw[0] - 3.0, sw[1] - 3.0, 26.0, 26.0, [0.0; 4]).radius(13.0).border(if on { 2.0 } else { 1.0 }, p.text));
                 }
-                if pinned && self.query.is_empty() {
-                    acts.push((A::Pair, glyph::FOLDER, s(cx.lang, "Créer un dossier avec…", "Make folder with…").to_string(), p.text, false));
-                }
-                if !games {
-                    let label = if armed {
-                        i18n::ui_fill(cx.lang, "apps.uninstallConfirm", &[("name", &app.name)])
-                    } else {
-                        i18n::ui(cx.lang, "apps.uninstall").to_string()
-                    };
-                    acts.push((A::Uninstall, glyph::DELETE, label, with_alpha(RED, 0.9), armed));
-                }
-                let mut hit = None;
-                for (a, g, label, color, danger) in &acts {
-                    if row(ui, y, *g, label, *color, *danger) {
-                        hit = Some(a);
-                    }
-                    y += 28.0;
-                }
-                if close {
+                if !on && ui.clicked(sw) {
+                    ui.act(Act::StartPinColor(app.target.clone(), chosen.unwrap_or_default()));
                     self.v2_menu = None;
-                } else if let Some(a) = hit {
-                    match a {
-                        A::Start => {
-                            if pinned {
-                                ui.act(Act::UnpinStart(app.target.clone()));
-                                let groups = unpin_from(self.groups.clone(), &app.target);
-                                if groups != self.groups {
-                                    self.save(ui, groups);
-                                }
-                            } else {
-                                ui.act(Act::PinStart(app.target.clone(), app.name.clone()));
+                }
+            }
+        }
+        match (hit, state) {
+            (Some(MenuAction::Pair), Some((MenuTarget::App(app), _, _))) => {
+                if let Some(m) = self.v2_menu.as_mut() { m.pair = Some(app.clone()); }
+            }
+            (Some(a), Some((MenuTarget::App(app), _, _))) => {
+                let pinned = is_pinned(cx, &app.target);
+                match a {
+                    MenuAction::Start => {
+                        if pinned {
+                            ui.act(Act::UnpinStart(app.target.clone()));
+                            let groups = unpin_from(self.groups.clone(), &app.target);
+                            if groups != self.groups {
+                                self.save(ui, groups);
                             }
-                            self.v2_menu = None;
+                        } else {
+                            ui.act(Act::PinStart(app.target.clone(), app.name.clone()));
                         }
-                        A::Dock => {
-                            ui.act(Act::Pin(app.target.clone(), app.name.clone()));
-                            self.v2_menu = None;
-                        }
-                        A::Admin => {
-                            ui.act(Act::RunAsAdmin(app.target.clone()));
-                            self.v2_menu = None;
-                            ui.close_flyout = true;
-                        }
-                        A::Location => {
-                            ui.act(Act::OpenPath(app.target.clone()));
-                            self.v2_menu = None;
-                            ui.close_flyout = true;
-                        }
-                        A::Pair => {
-                            if let Some(m) = self.v2_menu.as_mut() {
-                                m.pair = Some(app.clone());
-                            }
-                        }
-                        A::Uninstall if armed => {
+                        self.v2_menu = None;
+                    }
+                    MenuAction::Dock => {
+                        ui.act(Act::Pin(app.target.clone(), app.name.clone()));
+                        self.v2_menu = None;
+                    }
+                    MenuAction::Admin => {
+                        ui.act(Act::RunAsAdmin(app.target.clone()));
+                        self.v2_menu = None;
+                        ui.close_flyout = true;
+                    }
+                    MenuAction::Location => {
+                        ui.act(Act::OpenPath(app.target.clone()));
+                        self.v2_menu = None;
+                        ui.close_flyout = true;
+                    }
+                    MenuAction::Uninstall => {
+                        let armed = self.v2_menu.as_ref().is_some_and(|m| m.uninstall_armed);
+                        if armed {
                             ui.act(Act::Uninstall(app.target.clone(), app.name.clone()));
                             self.v2_menu = None;
                             ui.close_flyout = true;
-                        }
-                        A::Uninstall => {
-                            if let Some(m) = self.v2_menu.as_mut() {
-                                m.uninstall_armed = true;
-                            }
+                        } else if let Some(m) = self.v2_menu.as_mut() {
+                            m.uninstall_armed = true;
                         }
                     }
-                } else if pinned && self.query.is_empty() {
-                    // Tile colour swatches, only for Start pins.
-                    let current = pin_color(cx, &app.target);
-                    let sy = y + 6.0;
-                    for k in 0..=PIN_COLORS.len() {
-                        let x = ui.at(b, 10.0 + k as f32 * 26.0, 20.0);
-                        let sw = [x, sy - 10.0, 20.0, 20.0];
-                        let chosen = PIN_COLORS.get(k).map(|c| c.to_string());
-                        let on = current == chosen;
-                        match chosen.as_deref().and_then(crate::ui::theme::hex) {
-                            Some(c) => ui.quad(Quad::new(sw[0], sw[1], 20.0, 20.0, c).radius(10.0)),
-                            None => {
-                                ui.quad(Quad::new(sw[0], sw[1], 20.0, 20.0, [0.0; 4]).radius(10.0).border(1.0, p.muted));
-                                ui.glyph(glyph::CLOSE, 8.0, sw[0] + 10.0, sy, p.muted);
-                            }
-                        }
-                        if on || ui.hovered(sw) {
-                            ui.quad(Quad::new(sw[0] - 3.0, sw[1] - 3.0, 26.0, 26.0, [0.0; 4]).radius(13.0).border(if on { 2.0 } else { 1.0 }, p.text));
-                        }
-                        if !on && ui.clicked(sw) {
-                            ui.act(Act::StartPinColor(app.target.clone(), chosen.unwrap_or_default()));
-                        }
-                    }
+                    _ => {}
                 }
             }
-            Some((MenuTarget::Folder(i), anchor, _, _)) => {
-                let rename = row(ui, y, '\u{E70F}', s(cx.lang, "Renommer", "Rename"), p.text, false);
-                y += 28.0;
-                let ungroup = row(ui, y, glyph::DESKTOPS, s(cx.lang, "Dissocier", "Ungroup"), p.text, false);
-                if close || rename {
+            (Some(MenuAction::Rename), Some((MenuTarget::Folder(id), anchor, _))) => {
+                if let Some(i) = self.groups.iter().position(|g| g.id == id) {
+                    let name = self.groups[i].name.clone();
                     self.v2_menu = None;
-                    if rename {
-                        self.open_folder(ui, i, anchor);
-                        self.name_caret = Caret::default();
-                        self.renaming = Some(self.groups.get(i).map(|g| g.name.clone()).unwrap_or_default());
-                    }
-                } else if ungroup {
+                    self.open_folder(ui, i, anchor);
+                    self.name_caret = Caret::default();
+                    self.renaming = Some(name);
+                } else {
                     self.v2_menu = None;
+                }
+            }
+            (Some(MenuAction::Ungroup), Some((MenuTarget::Folder(id), _, _))) => {
+                self.v2_menu = None;
+                if let Some(i) = self.groups.iter().position(|g| g.id == id) {
                     let mut gs = self.groups.clone();
-                    if i < gs.len() {
-                        gs.remove(i);
-                        self.save(ui, gs);
-                    }
+                    gs.remove(i);
+                    self.save(ui, gs);
                 }
             }
-            _ => self.v2_menu = None,
+            _ => {}
         }
     }
 
@@ -588,30 +635,32 @@ impl StartMenu {
         let show_discord = cx.settings.start_show_discord;
         let rows = 2 + show_win as usize + show_discord as usize + matches!(text(cx.data.get("update"), "state"), "available" | "failed") as usize;
         let hidden = if self.editing { 2 - show_win as usize - show_discord as usize } else { 0 };
-        let w = 216.0_f32.min(r[2] - 8.0);
-        let h = (34.0 + (rows + hidden) as f32 * 28.0 + 8.0).min(footer_y - r[1] - 8.0);
+        let w = V2_POP_W.min(r[2] - 8.0);
+        let h = (V2_POP_PAD * 2.0 + (rows + hidden) as f32 * V2_MI_H).min(footer_y - r[1] - 8.0);
         let x = if cx.rtl { r[0] + 4.0 } else { r[0] + r[2] - w - 4.0 };
         let y = (footer_y - h - 4.0).max(r[1] + 4.0);
         Some([x, y, w, h])
     }
 
     /// Draw one ⚙ row icon (V13's semantic glyphs, using existing project icon resources).
-    fn v2_gear_icon(ui: &mut Ui, cx: &Cx, g: char, kind: &str, x: f32, cy: f32, p: &Palette) {
-        match kind {
-            "sliders" => {
-                let b = [x - 7.0, cy - 7.0, 14.0, 14.0];
-                if !ui.loaded_mask(&crate::ui::icons::lucide_key("sliders-horizontal"), b, p.text) {
-                    ui.glyph(g, 12.0, x, cy, p.text);
-                }
+    fn v2_gear_icon(ui: &mut Ui, g: char, kind: &str, x: f32, cy: f32, p: &Palette) {
+        let b = [x - 7.0, cy - 7.0, 14.0, 14.0];
+        let lucide = match kind {
+            "sliders" => Some("sliders-horizontal"),
+            "layers" => Some("layers"),
+            "discord" => Some("message-circle"),
+            _ => None,
+        };
+        if let Some(name) = lucide {
+            if ui.loaded_mask(&crate::ui::icons::lucide_key(name), b, p.text) {
+                return;
             }
-            "win" => ui.glyph(glyph::DESKTOPS, 12.0, x, cy, p.text),
-            "discord" => ui.app_icon(crate::settings::DISCORD_ICON, [x - 7.0, cy - 7.0, 14.0, 14.0]),
-            _ => ui.glyph(g, 12.0, x, cy, p.text),
         }
-        let _ = cx;
+        ui.glyph(g, 12.0, x, cy, p.text);
     }
 
-    /// Draw the ⚙ popover: Scenes, Lucent settings, Windows settings, Discord (and the update pill).
+    /// Draw the ⚙ popover: Scenes (with the current scene name and chevron on the right), Lucent settings,
+    /// Windows settings, Discord, and the upstream Update action. Row height follows V13's 30 px items.
     fn v2_draw_gear(&mut self, ui: &mut Ui, r: [f32; 4], footer_y: f32, p: &Palette) {
         let cx = ui.cx;
         let Some(b) = self.v2_gear_rect(cx, r, footer_y) else { return };
@@ -625,25 +674,29 @@ impl StartMenu {
                 }
             }
         }
-        ui.quad(Quad::new(b[0], b[1], b[2], b[3], p.panel).radius(14.0).border(1.0, p.border));
+        ui.quad(Quad::new(b[0], b[1], b[2], b[3], p.panel).radius(12.0).border(1.0, p.border));
         let s = folder::s;
         let active = cx.data.get("profiles").get("active").and_then(serde_json::Value::as_str).unwrap_or("");
-        let mut y = b[1] + 8.0;
-        let row = |ui: &mut Ui, y: f32, g: char, icon: &str, label: &str, sub: &str| -> bool {
-            let rb = [b[0] + 8.0, y, b[2] - 16.0, 26.0];
+        let mut y = b[1] + V2_POP_PAD;
+        let row = |ui: &mut Ui, y: f32, g: char, icon: &str, label: &str, right: &str| -> bool {
+            let rb = [b[0] + V2_POP_PAD, y, b[2] - 2.0 * V2_POP_PAD, V2_MI_H];
             if ui.hovered(rb) {
                 ui.quad(Quad::new(rb[0], rb[1], rb[2], rb[3], p.hover).radius(8.0));
             }
-            Self::v2_gear_icon(ui, cx, g, icon, ui.at(rb, 10.0, 14.0) + 7.0, y + 13.0, p);
-            let lw = rb[2] - 44.0;
-            ui.label(label, 12.0, 500, ui.at(rb, 32.0, lw), lw, y + 13.0, Align::Start, p.text);
-            if !sub.is_empty() {
-                ui.label(sub, 10.0, 400, ui.at(rb, 32.0, lw), lw, y + 24.0, Align::Start, p.muted);
+            Self::v2_gear_icon(ui, g, icon, ui.at(rb, 10.0, 14.0) + 7.0, y + V2_MI_H / 2.0, p);
+            let right_w = if right.is_empty() { 0.0 } else { (ui.measure(right, 11.0, 400) + 16.0).min(rb[2] * 0.45) };
+            let lw = rb[2] - 44.0 - right_w;
+            ui.label(label, 12.0, 500, ui.at(rb, 32.0, lw), lw, y + V2_MI_H / 2.0, Align::Start, p.text);
+            if right_w > 0.0 {
+                let rx = ui.at(rb, rb[2] - right_w, right_w);
+                ui.label(right, 11.0, 400, rx, right_w - 14.0, y + V2_MI_H / 2.0, Align::End, p.muted);
+                let chev = if cx.rtl { glyph::CHEVRON_LEFT } else { glyph::CHEVRON_RIGHT };
+                ui.glyph(chev, 10.0, ui.at(rb, rb[2] - 10.0, 12.0) + 6.0, y + V2_MI_H / 2.0, p.muted);
             }
             ui.clicked(rb)
         };
-        let label = if active.is_empty() { s(cx.lang, "Scènes", "Scenes").to_string() } else { active.to_string() };
-        if row(ui, y, glyph::LAYERS, "layers", s(cx.lang, "Scènes", "Scenes"), &label) {
+        let scenes_right = if active.is_empty() { String::new() } else { active.to_string() };
+        if row(ui, y, glyph::LAYERS, "layers", s(cx.lang, "Scènes", "Scenes"), &scenes_right) {
             self.v2_gear = false;
             self.v2_scenes.open = true;
             self.v2_menu = None;
@@ -651,43 +704,39 @@ impl StartMenu {
             self.v2_scenes.del_armed = false;
             ui.moving = true;
         }
-        y += 28.0;
+        y += V2_MI_H;
         if row(ui, y, glyph::SETTINGS, "sliders", s(cx.lang, "Paramètres Lucent", "Lucent settings"), "") {
             self.v2_gear = false;
             ui.act(Act::LucentSettings);
             ui.close_flyout = true;
         }
-        y += 28.0;
+        y += V2_MI_H;
         let (show_win, show_discord) = (cx.settings.start_show_windows_settings, cx.settings.start_show_discord);
         if show_win {
             let hit = row(ui, y, glyph::DESKTOPS, "win", s(cx.lang, "Paramètres Windows", "Windows settings"), "");
             if self.editing {
-                let rb = [b[0] + 8.0, y, b[2] - 16.0, 26.0];
+                let rb = [b[0] + V2_POP_PAD, y, b[2] - 2.0 * V2_POP_PAD, V2_MI_H];
                 super::edit_badge(ui, rb, true);
-                if hit {
-                    ui.act(Act::Flag("winsettings", false));
-                }
+                if hit { ui.act(Act::Flag("winsettings", false)); }
             } else if hit {
                 self.v2_gear = false;
                 ui.act(Act::Open("ms-settings:".into()));
                 ui.close_flyout = true;
             }
-            y += 28.0;
+            y += V2_MI_H;
         }
         if show_discord {
             let hit = row(ui, y, glyph::CHAT, "discord", "Discord", "");
             if self.editing {
-                let rb = [b[0] + 8.0, y, b[2] - 16.0, 26.0];
+                let rb = [b[0] + V2_POP_PAD, y, b[2] - 2.0 * V2_POP_PAD, V2_MI_H];
                 super::edit_badge(ui, rb, true);
-                if hit {
-                    ui.act(Act::Flag("discord", false));
-                }
+                if hit { ui.act(Act::Flag("discord", false)); }
             } else if hit {
                 self.v2_gear = false;
                 ui.act(Act::Open(crate::settings::DISCORD_URL.into()));
                 ui.close_flyout = true;
             }
-            y += 28.0;
+            y += V2_MI_H;
         }
         if matches!(text(cx.data.get("update"), "state"), "available" | "failed") {
             if row(ui, y, glyph::REFRESH, "update", s(cx.lang, "Mise à jour", "Update"), "") {
@@ -695,26 +744,22 @@ impl StartMenu {
                 ui.act(Act::UpdateNow);
                 ui.close_flyout = true;
             }
+            y += V2_MI_H;
         }
         // Hidden items can be restored from ⚙ while editing.
         if self.editing {
-            let mut ry = y + 28.0;
             if !show_win {
-                let hit = row(ui, ry, glyph::DESKTOPS, "win", s(cx.lang, "Paramètres Windows", "Windows settings"), "");
-                let rb = [b[0] + 8.0, ry, b[2] - 16.0, 26.0];
+                let hit = row(ui, y, glyph::DESKTOPS, "win", s(cx.lang, "Paramètres Windows", "Windows settings"), "");
+                let rb = [b[0] + V2_POP_PAD, y, b[2] - 2.0 * V2_POP_PAD, V2_MI_H];
                 super::edit_badge(ui, rb, false);
-                if hit {
-                    ui.act(Act::Flag("winsettings", true));
-                }
-                ry += 28.0;
+                if hit { ui.act(Act::Flag("winsettings", true)); }
+                y += V2_MI_H;
             }
             if !show_discord {
-                let hit = row(ui, ry, glyph::CHAT, "discord", "Discord", "");
-                let rb = [b[0] + 8.0, ry, b[2] - 16.0, 26.0];
+                let hit = row(ui, y, glyph::CHAT, "discord", "Discord", "");
+                let rb = [b[0] + V2_POP_PAD, y, b[2] - 2.0 * V2_POP_PAD, V2_MI_H];
                 super::edit_badge(ui, rb, false);
-                if hit {
-                    ui.act(Act::Flag("discord", true));
-                }
+                if hit { ui.act(Act::Flag("discord", true)); }
             }
         }
     }
@@ -737,13 +782,15 @@ impl StartMenu {
             let id = layout[i];
             rects.push((id, b));
             let idx = if id == "wifi" { 0 } else { 1 };
-            self.radio_tile(ui, b, idx, &network, false);
+            self.v2_radio_tile(ui, b, idx, &network);
         }
         for (k, &i) in customs.iter().enumerate().take(3) {
             let b = [ui.at(r, 2.0 * (radio_w + gap) + k as f32 * (round + gap), round), y, round, V2_QUICK_H];
             let id = layout[i];
             rects.push((id, b));
-            self.v2_quick_slot(ui, b, i);
+            // The saved layout id is "tile0"/"tile1"/"tile2": use its real slot, never the layout index.
+            let slot = id.strip_prefix("tile").and_then(|n| n.parse::<usize>().ok()).unwrap_or(k);
+            self.v2_quick_slot(ui, b, slot.min(2));
         }
         if self.editing {
             self.drag_swap(ui, false, &rects, |ui, item, at| {
@@ -766,6 +813,58 @@ impl StartMenu {
         V2_QUICK_H
     }
 
+    /// V13's single-row Wi-Fi / Bluetooth quick tile. Soft accent background, accent icon and a discernible border
+    /// when on (all derived from the current theme); separate hit rects for the toggle and the device-list chevron.
+    fn v2_radio_tile(&mut self, ui: &mut Ui, b: [f32; 4], i: usize, network: &str) {
+        let cx = ui.cx;
+        let p = palette(&cx.theme);
+        let link = i == 0 && network == "ethernet";
+        let on = self.radio(cx, i);
+        let on_off = |on: Option<bool>| cx.t(match on { None => "sysmenu.unavailable", Some(true) => "sysmenu.on", Some(false) => "sysmenu.off" });
+        let (g, key, status) = if link {
+            (glyph::ETHERNET, "sysmenu.ethernet", cx.t("sysmenu.connected"))
+        } else if i == 0 {
+            (glyph::WIFI, "sysmenu.wifi", if on == Some(true) && network == "wifi" { cx.t("sysmenu.connected") } else { on_off(on) })
+        } else {
+            (glyph::BLUETOOTH, "sysmenu.bluetooth", on_off(on))
+        };
+        let cy = b[1] + b[3] / 2.0;
+        let active = !link && on == Some(true);
+        let fill = if ui.hovered(b) { p.hover } else if active { p.accent_soft } else { p.panel };
+        let border = if active { with_alpha(p.accent, 0.45) } else { p.border };
+        ui.quad(Quad::new(b[0], b[1], b[2], b[3], fill).radius(cx.card_radius.min(12.0)).border(1.0, border));
+        let ix = ui.at(b, 12.0, 20.0) + 10.0;
+        ui.glyph(g, 15.0, ix, cy, if active { p.accent } else { p.muted });
+        let nw = (b[2] - 40.0 - 44.0) * 0.55;
+        let sw = b[2] - 40.0 - 44.0 - nw - 6.0;
+        ui.label(cx.t(key), 12.0, 500, ui.at(b, 38.0, nw), nw, cy, Align::Start, p.text);
+        ui.label(status, 10.5, 400, ui.at(b, 38.0 + nw + 6.0, sw), sw, cy, Align::Start, p.muted);
+        if self.editing {
+            return;
+        }
+        let chev = [ui.at(b, b[2] - 36.0, 32.0), cy - 18.0, 32.0, 36.0];
+        let arrow = if cx.rtl { glyph::CHEVRON_LEFT } else { glyph::CHEVRON_RIGHT };
+        if on.is_some() {
+            ui.glyph(arrow, 11.0, chev[0] + chev[2] / 2.0, cy, p.muted);
+            if ui.clicked(chev) || ui.clicked_with(b, Button::Right) {
+                self.radio_list = if self.radio_list == Some(i) { None } else { Some(i) };
+                return;
+            }
+        }
+        if ui.clicked(b) {
+            if link {
+                ui.act(Act::Open("ms-settings:network-ethernet".into()));
+                ui.close_flyout = true;
+            } else if let Some(v) = on {
+                self.held[i] = Some((!v, Instant::now()));
+                ui.act(Act::Radio(if i == 0 { "wifi" } else { "bluetooth" }, !v));
+            }
+        }
+        if ui.enabled && inside(b, ui.input.cursor) {
+            self.v2_hint = Some(format!("{}: {} · {}", cx.t(key), status, s(cx.lang, "clic pour basculer, › pour la liste", "click to toggle, › for the list")));
+        }
+    }
+
     /// Compact icon-only quick slot inside the single-row bar; all existing click, picker and edit behaviour stays.
     fn v2_quick_slot(&mut self, ui: &mut Ui, b: [f32; 4], slot: usize) {
         let cx = ui.cx;
@@ -784,6 +883,9 @@ impl StartMenu {
             if ui.clicked(b) || ui.clicked_with(b, Button::Right) {
                 self.picking = Some(slot);
             }
+            if ui.enabled && ui.hovered(b) {
+                self.v2_hint = Some(cx.t("sysmenu.addTile").to_string());
+            }
             return;
         }
         let (flag, on) = match id.as_str() {
@@ -795,10 +897,14 @@ impl StartMenu {
             "eco" => ("eco", st.eco_mode),
             _ => ("dnd", st.do_not_disturb),
         };
-        let disc = [b[0] + (b[2] - 32.0) / 2.0, cy - 16.0, 32.0, 32.0];
-        ui.quad(Quad::new(b[0], b[1], b[2], b[3], if ui.hovered(b) { cx.theme.card_hover } else { [0.0; 4] }).radius(12.0).border(1.0, cx.theme.border));
-        ui.quad(Quad::new(disc[0], disc[1], 32.0, 32.0, if custom.is_none() && on && !self.editing { cx.theme.accent } else { cx.theme.track }).radius(16.0));
+        let p = palette(&cx.theme);
+        let active = custom.is_none() && on && !self.editing;
+        let hover = ui.hovered(b);
+        let fill = if hover { p.hover } else if active { p.accent_soft } else { p.panel };
+        let border = if active { with_alpha(p.accent, 0.45) } else { p.border };
+        ui.quad(Quad::new(b[0], b[1], b[2], b[3], fill).radius(12.0).border(1.0, border));
         let glyph = if custom.is_some() { tile_glyph(&id) } else { g };
+        let ink = if active { p.accent } else { p.muted };
         if let Some(k) = &picture {
             let at = [b[0] + (b[2] - 20.0) / 2.0, cy - 10.0, 20.0, 20.0];
             if matches!(custom, Some(("app", ..))) {
@@ -807,7 +913,7 @@ impl StartMenu {
                 ui.loaded_icon(k, at);
             }
         } else {
-            ui.glyph(glyph, 15.0, b[0] + b[2] / 2.0, cy, if custom.is_none() && on && !self.editing { theme::ink_on(cx.theme.accent) } else { cx.theme.muted });
+            ui.glyph(glyph, 15.0, b[0] + b[2] / 2.0, cy, ink);
         }
         if let Some(("url", url, _)) = custom {
             if picture.is_none() && self.icons_asked.insert(url.to_string()) {
@@ -831,11 +937,16 @@ impl StartMenu {
                 ui.act(Act::Flag(flag, !on));
             }
         }
+        if ui.enabled && hover {
+            let label = custom.map_or_else(|| cx.t(_key), |(_, _, name)| name);
+            let state = if custom.is_none() && on { s(cx.lang, " (activé)", " (on)") } else { "" };
+            self.v2_hint = Some(format!("{}{}: {}", label, state, s(cx.lang, "clic droit pour changer", "right-click to change")));
+        }
     }
 
-    /// The three non-overlapping footer zones, shared by the draw and the layout regression tests.
-    fn v2_footer_zones(cx: &Cx, r: [f32; 4], ui: &mut Ui, user: &str) -> FooterZones {
-        let cy = r[1] + 26.0;
+    /// The three non-overlapping footer zones, in the footer band whose top is `y` (never `r[1]`).
+    fn v2_footer_zones(cx: &Cx, r: [f32; 4], y: f32, ui: &mut Ui, user: &str) -> FooterZones {
+        let cy = y + 26.0;
         let quick = 36.0;
         let ops_w = quick * 2.0 + 16.0;
         let power_r = [ui.at(r, r[2] - quick, quick), cy - quick / 2.0, quick, quick];
@@ -860,7 +971,7 @@ impl StartMenu {
     fn v2_footer_band(&mut self, ui: &mut Ui, r: [f32; 4], y: f32, p: &Palette) -> f32 {
         let cx = ui.cx;
         let s = folder::s;
-        let h = if self.editing && self.reset_armed { V2_EDIT_BAND_H } else { V2_BAND_H };
+        let h = super::frame().band_h;
         let band = [r[0] - 12.0, y, r[2] + 24.0, h];
         ui.quad(Quad::new(band[0], band[1], band[2], band[3], p.panel).radius(cx.card_radius.min(14.0)));
         ui.hairline(band[0] + 14.0, band[1], band[2] - 28.0);
@@ -884,12 +995,6 @@ impl StartMenu {
             ui.label(&done_label, 12.0, 600, done_r[0], done_r[2], cy, Align::Center, theme::ink_on(p.accent));
             ui.quad(Quad::new(reset_r[0], reset_r[1], reset_r[2], reset_r[3], [0.0; 4]).radius(13.0).border(1.0, if self.reset_armed { with_alpha(RED, 0.9) } else { p.border }));
             ui.label(reset_label, 12.0, 500, reset_r[0], reset_r[2], cy, Align::Center, p.text);
-            if self.reset_armed {
-                let hint = s(cx.lang,
-                    "Réinitialise les tuiles rapides, la disposition, l'ordre du pied et les éléments masqués",
-                    "Resets quick tiles, layout, footer order and hidden items");
-                ui.label(hint, 11.0, 400, ui.at(r, 14.0, r[2] - 28.0), r[2] - 28.0, cy + 24.0, Align::Start, p.muted);
-            }
             if ui.clicked(done_r) {
                 self.editing = false;
                 self.reset_armed = false;
@@ -910,7 +1015,7 @@ impl StartMenu {
         }
         self.reset_armed = false;
         let user = std::env::var("USERNAME").unwrap_or_default();
-        let z = Self::v2_footer_zones(cx, r, ui, &user);
+        let z = Self::v2_footer_zones(cx, r, y, ui, &user);
         let (power_r, gear_r, acc) = (z.power, z.gear, z.acc);
         ui.row(acc);
         if ui.clicked(acc) {
@@ -939,6 +1044,8 @@ impl StartMenu {
             s(cx.lang, "Verrouiller, veille, redémarrer, éteindre", "Lock, sleep, restart, shut down").to_string()
         } else if hovered(ui, gear_r) {
             s(cx.lang, "Scènes et paramètres", "Scenes and settings").to_string()
+        } else if let Some(hint) = self.v2_hint.clone() {
+            hint
         } else {
             let ssid = cx.data.get("wifi").as_array().and_then(|l| l.iter().find(|n| crate::widgets::data::flag(n, "connected"))).map(|n| text(n, "ssid")).filter(|s| !s.is_empty());
             match ssid {
@@ -1073,63 +1180,95 @@ impl StartMenu {
         let add_y = y + body_h - 48.0;
         let view_h = (add_y - 12.0 - ly).max(40.0);
         let view = [r[0], ly, r[2], view_h];
-        let open_extra = if self.v2_scenes.bar.is_some() { 34.0 } else { 0.0 };
-        let content = names.len() as f32 * row_h + open_extra;
+        let content = names.len() as f32 * row_h;
         ui.scroll(0xF02A, view, content, |ui, off| {
             let mut ry = ly - off;
             for name in &names {
                 let row = [r[0], ry, r[2], row_h - 4.0];
+                let cy = ry + (row_h - 4.0) / 2.0;
                 let is_active = active.as_deref() == Some(name.as_str());
+                let bar_open = self.v2_scenes.bar.as_deref() == Some(name.as_str());
                 if ui.hovered(row) {
                     ui.quad(Quad::new(row[0], row[1], row[2], row[3], p.hover).radius(10.0));
                 }
                 if is_active {
-                    ui.quad(Quad::new(row[0], row[1], row[2], row[3], [0.0; 4]).radius(10.0).border(1.5, p.accent));
+                    ui.quad(Quad::new(row[0], row[1], row[2], row[3], p.accent_soft).radius(10.0).border(1.5, p.accent));
                 }
-                let dots = [ui.at(r, r[2] - 34.0, 26.0), ry + 6.0, 26.0, 24.0];
-                let mut name_w = if cx.rtl { dots[0] } else { dots[0] - 8.0 } - (if cx.rtl { r[0] + r[2] } else { r[0] }) - 12.0;
+                // Chips live inside the row, right-aligned before the ⋯ / close button.
+                let dots = [ui.at(r, r[2] - 32.0, 26.0), cy - 12.0, 26.0, 24.0];
+                let mut edge = if cx.rtl { dots[0] + dots[2] + 8.0 } else { dots[0] - 8.0 };
+                let mut edit_hit = false;
+                let mut rename_hit = false;
+                let mut delete_hit = false;
+                let mut close_hit = false;
+                if is_active && !bar_open {
+                    let label = s(cx.lang, "Modifier la disposition", "Edit layout");
+                    let w = ui.measure(label, 11.0, 500) + 26.0;
+                    let cb = [if cx.rtl { edge } else { edge - w }, cy - 12.0, w, 24.0];
+                    ui.quad(Quad::new(cb[0], cb[1], cb[2], cb[3], p.panel).radius(8.0).border(1.0, p.border));
+                    ui.glyph('\u{E70F}', 10.0, ui.at(cb, 8.0, 12.0) + 6.0, cy, p.text);
+                    let lw = cb[2] - 28.0;
+                    ui.label(label, 11.0, 500, ui.at(cb, 22.0, lw), lw, cy, Align::Start, p.text);
+                    edit_hit = ui.clicked(cb);
+                    edge = if cx.rtl { cb[0] + cb[2] + 8.0 } else { cb[0] - 8.0 };
+                }
+                if bar_open {
+                    let xbtn = [dots[0], dots[1], dots[2], dots[3]];
+                    close_hit = ui.icon_button(xbtn, glyph::CLOSE, 11.0, p.muted, None);
+                    let del_label = s(cx.lang,
+                        if self.v2_scenes.del_armed { "Oui, supprimer" } else { "Supprimer" },
+                        if self.v2_scenes.del_armed { "Yes, delete" } else { "Delete" });
+                    let dw = ui.measure(del_label, 11.0, 500) + 26.0;
+                    let del = [if cx.rtl { edge } else { edge - dw }, cy - 12.0, dw, 24.0];
+                    ui.quad(Quad::new(del[0], del[1], del[2], del[3], [0.0; 4]).radius(8.0).border(1.0, with_alpha(RED, if self.v2_scenes.del_armed { 0.9 } else { 0.5 })));
+                    ui.glyph(glyph::DELETE, 10.0, ui.at(del, 8.0, 12.0) + 6.0, cy, with_alpha(RED, 0.9));
+                    ui.label(del_label, 11.0, 500, ui.at(del, 22.0, dw - 28.0), dw - 28.0, cy, Align::Start, p.text);
+                    delete_hit = ui.clicked(del);
+                    edge = if cx.rtl { del[0] + del[2] + 8.0 } else { del[0] - 8.0 };
+                    let ren_label = s(cx.lang, "Renommer", "Rename");
+                    let rw = ui.measure(ren_label, 11.0, 500) + 26.0;
+                    let ren = [if cx.rtl { edge } else { edge - rw }, cy - 12.0, rw, 24.0];
+                    ui.quad(Quad::new(ren[0], ren[1], ren[2], ren[3], p.panel).radius(8.0).border(1.0, p.border));
+                    ui.glyph('\u{E70F}', 10.0, ui.at(ren, 8.0, 12.0) + 6.0, cy, p.text);
+                    ui.label(ren_label, 11.0, 500, ui.at(ren, 22.0, rw - 28.0), rw - 28.0, cy, Align::Start, p.text);
+                    rename_hit = ui.clicked(ren);
+                    edge = if cx.rtl { ren[0] + ren[2] + 8.0 } else { ren[0] - 8.0 };
+                }
+                let dots_hit = if bar_open { false } else { ui.icon_button(dots, '\u{22EF}', 12.0, p.muted, None) };
+                let name_edge = edge;
+                let name_w = ((if cx.rtl { name_edge - (r[0] + 12.0) } else { r[0] + r[2] - 12.0 - name_edge }) - if is_active { 20.0 } else { 0.0 }).max(40.0);
+                let name_x = if cx.rtl { name_edge - name_w } else { r[0] + 12.0 + if is_active { 20.0 } else { 0.0 } };
                 if is_active {
-                    let (eb, edit) = ui.pill_button(if cx.rtl { dots[0] + dots[2] + 8.0 } else { dots[0] - 8.0 }, ry + 18.0, s(cx.lang, "Modifier la disposition", "Edit layout"), 11.0, !cx.rtl);
-                    let _ = eb;
-                    if edit {
-                        self.v2_scenes.open = false;
-                        self.editing = true;
-                        ui.moving = true;
-                    }
-                    name_w -= eb[2] + 8.0;
+                    let cx_check = if cx.rtl { r[0] + r[2] - 20.0 } else { r[0] + 20.0 };
+                    ui.glyph(glyph::CHECK, 11.0, cx_check, cy, p.accent);
                 }
-                name_w = name_w.max(40.0);
-                ui.label(name, 13.0, 600, ui.at(r, 12.0, name_w), name_w, ry + 19.0, Align::Start, p.text);
-                let bar_open = self.v2_scenes.bar.as_deref() == Some(name.as_str());
-                if ui.icon_button(dots, if bar_open { glyph::CLOSE } else { '\u{22EF}' }, 12.0, p.muted, None) {
+                ui.label(name, 13.0, 600, name_x, name_w, cy, Align::Start, p.text);
+                if edit_hit {
+                    self.v2_scenes.open = false;
+                    self.editing = true;
+                    ui.moving = true;
+                } else if close_hit {
+                    self.v2_scenes.bar = None;
+                    self.v2_scenes.del_armed = false;
+                } else if rename_hit {
+                    self.v2_scenes.bar = None;
+                    self.v2_scenes.rename_caret = Caret::default();
+                    self.v2_scenes.rename = Some((name.clone(), name.clone()));
+                } else if delete_hit {
+                    if self.v2_scenes.del_armed {
+                        ui.act(Act::Profile(crate::widgets::act::ProfileOp::Delete(name.clone())));
+                        self.v2_scenes.bar = None;
+                        self.v2_scenes.del_armed = false;
+                    } else {
+                        self.v2_scenes.del_armed = true;
+                    }
+                } else if dots_hit {
                     self.v2_scenes.bar = if bar_open { None } else { Some(name.clone()) };
                     self.v2_scenes.del_armed = false;
-                }
-                if !is_active && ui.clicked(row) {
+                } else if !is_active && !bar_open && ui.clicked(row) && !inside(dots, ui.input.cursor) {
                     ui.act(Act::Profile(crate::widgets::act::ProfileOp::Switch(name.clone())));
                 }
                 ry += row_h;
-                if bar_open {
-                    let (del, delete) = ui.pill_button(if cx.rtl { r[0] + 28.0 } else { r[0] + r[2] - 28.0 }, ry + 14.0,
-                        s(cx.lang, if self.v2_scenes.del_armed { "Oui, supprimer" } else { "Supprimer" }, if self.v2_scenes.del_armed { "Yes, delete" } else { "Delete" }), 11.0, !cx.rtl);
-                    ui.quad(Quad::new(del[0], del[1], del[2], del[3], [0.0; 4]).radius(6.0).border(1.0, with_alpha(RED, if self.v2_scenes.del_armed { 0.9 } else { 0.5 })));
-                    let (_ren, rename) = ui.pill_button(if cx.rtl { del[0] + del[2] + 8.0 } else { del[0] - 8.0 }, ry + 14.0,
-                        s(cx.lang, "Renommer", "Rename"), 11.0, !cx.rtl);
-                    if rename {
-                        self.v2_scenes.bar = None;
-                        self.v2_scenes.rename_caret = Caret::default();
-                        self.v2_scenes.rename = Some((name.clone(), name.clone()));
-                    } else if delete {
-                        if self.v2_scenes.del_armed {
-                            ui.act(Act::Profile(crate::widgets::act::ProfileOp::Delete(name.clone())));
-                            self.v2_scenes.bar = None;
-                            self.v2_scenes.del_armed = false;
-                        } else {
-                            self.v2_scenes.del_armed = true;
-                        }
-                    }
-                    ry += 34.0;
-                }
             }
         });
         let (_, add) = ui.pill_button(if cx.rtl { r[0] + r[2] } else { r[0] }, add_y, s(cx.lang, "+ Nouvelle scène", "+ New scene"), 12.0, cx.rtl);
@@ -1143,19 +1282,18 @@ impl StartMenu {
         body_h
     }
 
-    /// Back icon + title for a v2 secondary page. The back button schedules one Escape so it unwinds exactly
-    /// the same layers (including Scenes) as the keyboard.
+    /// Back icon + title for a v2 secondary page. The back button calls the same `v2_back` transition as Esc,
+    /// directly and in this frame (no synthetic key event, no one-frame delay).
     fn back_header(&mut self, ui: &mut Ui, r: [f32; 4], y: f32, title: &str, p: &Palette) -> f32 {
         let cx = ui.cx;
         let cy = y + 14.0;
         let g = if cx.rtl { glyph::CHEVRON_RIGHT } else { glyph::CHEVRON_LEFT };
         if ui.icon_button([ui.at(r, 0.0, 28.0), cy - 14.0, 28.0, 28.0], g, 12.0, p.text, None) {
-            ui.input.keys.push(KeyIn::Escape);
-            ui.moving = true;
+            self.v2_back(ui);
         }
         let tw = r[2] - 48.0;
         ui.label(title, 13.0, 600, ui.at(r, 36.0, tw), tw, cy, Align::Start, p.text);
-        28.0 + V2_HEAD_GAP
+        super::frame().head_h + super::frame().head_gap
     }
 
     /// Home tabs: `Pinned | Modes` and `All apps ›`. No `+` new-folder button in v2.
@@ -1200,7 +1338,7 @@ impl StartMenu {
                 ui.moving = true;
             }
         }
-        28.0 + V2_HEAD_GAP
+        super::frame().head_h + super::frame().head_gap
     }
 
     /// v2 entry point. The old menu's `flyout` returns immediately when `v2` is set.
@@ -1213,33 +1351,35 @@ impl StartMenu {
         self.prune(ui);
         self.modes.sync(ui);
         self.v2_finish_new(ui);
-        let m = self.v2_layout(ui.cx);
+        self.v2_hint = None;
+        let m = self.v2_layout();
+        let f = super::frame();
         let cx = ui.cx;
         let p = palette(&cx.theme);
         // One Escape per frame, consumed by the innermost v2-owned layer before the shared key chain.
-        if !self.modes.is_open() {
-            self.v2_back_step(ui);
-        }
+        self.v2_back_step(ui);
         self.v2_scenes_keys(ui);
         self.keys(ui);
-        let enabled = ui.enabled;
-        let blocked = self.v2_menu.is_some() || self.v2_gear;
+        // Preserve the flyout's original input permission: the popover may answer input only when the flyout does.
+        let input_ok = ui.enabled;
+        let blocked = (self.v2_menu.is_some() || self.v2_gear) && input_ok;
         if blocked {
             ui.enabled = false;
         }
         let mut y = r[1];
         // Search pill (present on every view, including Modes).
-        ui.quad(Quad::new(r[0], y, r[2], SEARCH_H, p.track).radius(SEARCH_H / 2.0).border(1.0, p.border));
-        ui.glyph(glyph::SEARCH, 14.0, ui.at(r, 18.0, 14.0) + 7.0, y + SEARCH_H / 2.0, p.muted);
+        ui.quad(Quad::new(r[0], y, r[2], f.search_h, p.track).radius(f.search_h / 2.0).border(1.0, p.border));
+        ui.glyph(glyph::SEARCH, 14.0, ui.at(r, 18.0, 14.0) + 7.0, y + f.search_h / 2.0, p.muted);
         ui.edit_line(
-            [ui.at(r, 42.0, r[2] - 60.0), y, r[2] - 60.0, SEARCH_H],
+            [ui.at(r, 42.0, r[2] - 60.0), y, r[2] - 60.0, f.search_h],
             &self.query,
             cx.t("sysmenu.searchPlaceholder"),
             if self.renaming.is_none() && self.adding != Some(Adding::Site) { Some(&mut self.caret) } else { None },
             14.0,
         );
-        y += SEARCH_H + V2_SEARCH_GAP;
+        y += f.search_h + f.search_gap;
         let (cmds, grid, searching) = self.results(cx);
+        self.v2_kbd_cell = self.pick(cx, &cmds, &grid).and_then(|i| i.checked_sub(cmds.len()));
         // V13 keeps the Pinned / Modes tab row (and its + New mode / All apps › pill) on both home views;
         // only the body and quick row differ.
         let tabs = self.query.is_empty() && self.radio_list.is_none() && self.picking.is_none() && !self.all_apps && !self.v2_scenes.open;
@@ -1262,50 +1402,42 @@ impl StartMenu {
         };
         debug_assert!((y - r[1] - m.body_y).abs() < 0.01);
         let grid_top = y;
-        let mut content_bottom = y;
+        let pop = self.v2_pop_rect(cx, r, &m, grid_top);
         if self.modes.is_open() {
             self.modes.v2_page(ui, r, y, m.body_h);
-            content_bottom += m.body_h;
         } else if self.v2_scenes.open {
-            content_bottom += self.v2_scenes_page(ui, r, y, m.body_h, &p);
-        } else if self.picking.is_some() {
-            if let Some(slot) = self.picking {
-                self.picker(ui, r, y, slot);
-            }
-            content_bottom += m.body_h;
+            self.v2_scenes_page(ui, r, y, m.body_h, &p);
+        } else if let Some(slot) = self.picking {
+            self.picker(ui, r, y, slot);
         } else if let Some(i) = self.radio_list {
             let on = self.radio(cx, i);
             system::radio_list(ui, r, y, i, on);
-            content_bottom += m.body_h;
         } else if self.all_apps && !searching {
-            content_bottom += self.all_list(ui, r, y, m.body_h);
+            self.all_list(ui, r, y, m.body_h, pop);
         } else if !home {
-            content_bottom = self.v2_results_body(ui, r, y, m.body_h, &cmds, &grid, searching, &p);
+            self.v2_results_body(ui, r, y, m.body_h, &cmds, &grid, searching, &p, pop);
         } else {
-            let pop = if self.v2_gear { self.v2_gear_rect(cx, r, r[1] + m.footer_y) } else { self.v2_menu_rect(cx, [r[0], grid_top, r[2], m.content_h - (grid_top - r[1])]) };
             self.v2_grid_with_drag(ui, r, y, &m, &grid, pop, &p);
-            y += m.home_body_h + V2_BODY_GAP;
+            y = r[1] + m.quick_y;
             if !blocked {
-                y += self.v2_quick_row(ui, r, y);
-            } else {
-                y += V2_QUICK_H;
+                self.v2_quick_row(ui, r, y);
             }
-            content_bottom = y;
         }
-        debug_assert!((content_bottom - (r[1] + m.footer_y - V2_QUICK_GAP)).abs() < 0.01);
-        self.v2_footer_band(ui, r, r[1] + m.footer_y, &p);
-        ui.enabled = enabled;
-        let pop_area = [r[0], grid_top, r[2], m.content_h - (grid_top - r[1])];
-        if self.v2_menu.is_some() {
+        let footer_y = r[1] + m.footer_y;
+        self.v2_footer_band(ui, r, footer_y, &p);
+        // Restore the exact original permission, never an unconditional `true`.
+        ui.enabled = input_ok;
+        let pop_area = [r[0], grid_top, r[2], m.footer_y - (grid_top - r[1])];
+        if self.v2_menu.is_some() && self.v2_menu_rect(cx, pop_area).is_some() {
             self.v2_draw_menu(ui, pop_area, &p);
         } else if self.v2_gear {
-            self.v2_draw_gear(ui, r, r[1] + m.footer_y, &p);
+            self.v2_draw_gear(ui, r, footer_y, &p);
         }
         m.content_h
     }
 
     /// Search results / commands body shared by home search and the v2 search page.
-    fn v2_results_body(&mut self, ui: &mut Ui, r: [f32; 4], y: f32, body_h: f32, cmds: &[search::Item], grid: &[super::Item], searching: bool, p: &Palette) -> f32 {
+    fn v2_results_body(&mut self, ui: &mut Ui, r: [f32; 4], y: f32, body_h: f32, cmds: &[search::Item], grid: &[super::Item], searching: bool, p: &Palette, pop: Option<[f32; 4]>) -> f32 {
         let cx = ui.cx;
         let pick = self.pick(cx, cmds, grid);
         let mut clicked = None;
@@ -1325,7 +1457,6 @@ impl StartMenu {
             let msg = if searching && text(cx.data.get("search"), "query") == self.query { cx.t("search.noResults") } else { "" };
             ui.wrapped(msg, 12.0, 400, r[0] + 40.0, r[2] - 80.0, gy + area / 2.0 - 16.0, 16.0, p.muted);
         }
-        let pop = self.v2_menu_rect(ui.cx, [r[0], gy, r[2], area]);
         self.v2_cells(ui, r, gy, grid, (area / CELL_H) as usize, pop, p);
         y + body_h
     }
@@ -1336,7 +1467,7 @@ mod tests {
     use super::*;
     use super::super::{DockWidget, WIDTH};
     use crate::ui::theme::{contrast, theme};
-    use crate::widgets::{Data, FLYOUT_MAX_H};
+    use crate::widgets::{Data, FLYOUT_MAX_H, FLYOUT_PAD};
 
     #[test]
     fn t01_switch_is_opt_in() {
@@ -1438,7 +1569,7 @@ mod tests {
             for pins in [3, 15] {
                 let data = data_with_pins(pins);
                 let cx = cx_for(&fx, lang, &data);
-                let expected = V2_BASE_H + if pins > COLS * 2 { V2_THIRD_ROW } else { 0.0 } - 2.0 * FLYOUT_PAD;
+                let expected = super::super::frame().content_h();
                 let states: Vec<(&str, StartMenu)> = vec![
                     ("home", StartMenu { v2: true, ..Default::default() }),
                     ("all apps", StartMenu { v2: true, all_apps: true, ..Default::default() }),
@@ -1467,8 +1598,16 @@ mod tests {
                     let mut acts = Vec::new();
                     let mut fixed = Fixed;
                     let used = m.flyout(&mut Ui::new(&mut p, &mut fixed, &mut input, &mut acts, &cx, 1.0), r);
-                    let layout = m.v2_layout(&cx);
-                    assert_eq!(used, expected, "{size_id}, {pins} pins, {name}: frame height");
+                    let layout = m.v2_layout();
+                    // Same configuration, same original Pinned home height (v1 is the frame reference).
+                    let mut v1 = StartMenu::default();
+                    let mut p1 = crate::ui::paint::Painter::new(1.0, (700.0, 900.0));
+                    let mut i1 = crate::widgets::ui::Input { cursor: (-9.0, -9.0), ..Default::default() };
+                    let mut a1 = Vec::new();
+                    let mut f1 = Fixed;
+                    let v1_h = v1.flyout(&mut Ui::new(&mut p1, &mut f1, &mut i1, &mut a1, &cx, 1.0), r);
+                    assert_eq!(v1_h, expected, "{size_id}, {pins} pins: original home frame");
+                    assert_eq!(used, v1_h, "{size_id}, {pins} pins, {name}: v2 matches original frame");
                     assert_eq!(layout.content_h, expected, "{size_id}, {pins} pins, {name}: derived layout");
                     assert!(used + 2.0 * FLYOUT_PAD <= FLYOUT_MAX_H, "{size_id}, {name}: {used} is cut off");
                 }
@@ -1489,7 +1628,7 @@ mod tests {
         let cx = fx.cx(&data);
         let r = [20.0, 20.0, WIDTH - 2.0 * FLYOUT_PAD, FLYOUT_MAX_H];
         let mut m = StartMenu { v2: true, ..Default::default() };
-        let layout = m.v2_layout(&cx);
+        let layout = m.v2_layout();
         let cell = [r[0], r[1] + layout.body_y, r[2] / COLS as f32 - 4.0, CELL_H - 4.0];
         let d = dots_rect(&Ui::new(
             &mut crate::ui::paint::Painter::new(1.0, (700.0, 900.0)),
@@ -1520,7 +1659,7 @@ mod tests {
         let cx = fx.cx(&data);
         let r = [20.0, 20.0, WIDTH - 2.0 * FLYOUT_PAD, FLYOUT_MAX_H];
         let mut m = StartMenu { v2: true, ..Default::default() };
-        let layout = m.v2_layout(&cx);
+        let layout = m.v2_layout();
         let cell = [r[0], r[1] + layout.body_y, r[2] / COLS as f32 - 4.0, CELL_H - 4.0];
         let d = dots_rect(&Ui::new(
             &mut crate::ui::paint::Painter::new(1.0, (700.0, 900.0)),
@@ -1554,7 +1693,7 @@ mod tests {
         let cx = fx.cx(&data);
         let r = [20.0, 20.0, WIDTH - 2.0 * FLYOUT_PAD, FLYOUT_MAX_H];
         let mut m = StartMenu { v2: true, ..Default::default() };
-        let layout = m.v2_layout(&cx);
+        let layout = m.v2_layout();
         let cw = r[2] / COLS as f32;
         let cell = |k: usize| [r[0] + k as f32 * cw, r[1] + layout.body_y, cw - 4.0, CELL_H - 4.0];
         let a = cell(0);
@@ -1589,7 +1728,8 @@ mod tests {
                 let mut acts = Vec::new();
                 let mut fixed = Fixed;
                 let mut u = Ui::new(&mut p, &mut fixed, &mut input, &mut acts, &cx, 1.0);
-                let z = StartMenu::v2_footer_zones(&cx, r, &mut u, user);
+                let footer_y = r[1] + StartMenu::default().v2_layout().footer_y;
+                let z = StartMenu::v2_footer_zones(&cx, r, footer_y, &mut u, user);
                 let ops = [z.power[0].min(z.gear[0]), z.status[1], (z.power[0] + z.power[2]).max(z.gear[0] + z.gear[2]) - z.power[0].min(z.gear[0]), 36.0];
                 assert!(!StartMenu::overlaps(z.acc, z.status), "account vs status ({rtl}, {})", user.len());
                 assert!(!StartMenu::overlaps(z.status, ops), "status vs operations ({rtl}, {})", user.len());
@@ -1597,6 +1737,9 @@ mod tests {
                 assert!(z.status[2] > 40.0, "status keeps usable width");
                 assert!(inside(ops, (z.power[0] + z.power[2] / 2.0, z.power[1] + z.power[3] / 2.0)));
                 assert!(inside(ops, (z.gear[0] + z.gear[2] / 2.0, z.gear[1] + z.gear[3] / 2.0)));
+                assert!(z.power[1] >= footer_y, "power button lives in the footer, not the search bar");
+                assert!(z.gear[1] >= footer_y, "settings button lives in the footer, not the search bar");
+                assert!(z.acc[1] >= footer_y, "account hit rect lives in the footer");
                 // Status text is ellipsized to the measured zone, never drawn over the account or buttons.
                 let (shot, _) = flyout(&mut StartMenu { v2: true, ..Default::default() }, &cx, r, crate::widgets::ui::Input::default());
                 let status: Vec<_> = shot.texts.iter().filter(|t| t.text.contains("Connected to") || t.text.contains("…")).collect();
@@ -1616,14 +1759,14 @@ mod tests {
         let cx = fx.cx(&data);
         let r = [20.0, 20.0, WIDTH - 2.0 * FLYOUT_PAD, FLYOUT_MAX_H];
         let mut m = StartMenu { v2: true, v2_scenes: Scenes { open: true, new_open: true, bar: Some("Scene 1".into()), ..Default::default() }, ..Default::default() };
-        let layout = m.v2_layout(&cx);
+        let layout = m.v2_layout();
         let y = r[1] + layout.body_y;
         let footer_y = r[1] + layout.footer_y;
         let (p, _) = flyout(&mut m, &cx, r, crate::widgets::ui::Input { cursor: (-9.0, -9.0), ..Default::default() });
         assert_eq!(y + m.v2_scenes_page(&mut Ui::new(
             &mut crate::ui::paint::Painter::new(1.0, (700.0, 900.0)), &mut Fixed,
             &mut crate::widgets::ui::Input::default(), &mut Vec::new(), &cx, 1.0,
-        ), r, y, layout.body_h, &palette(&fx.theme)), footer_y - V2_QUICK_GAP);
+        ), r, y, layout.body_h, &palette(&fx.theme)), footer_y - V2_QUICK_H - 2.0 * V2_QUICK_GAP);
         for t in &p.texts {
             // Scrolled rows may sit below the footer in unclipped coordinates, but their clip rect must end
             // above it; body text that is not clipped must stay above the footer. Footer text starts at/below it.
@@ -1652,7 +1795,7 @@ mod tests {
             StartMenu { v2: true, v2_scenes: Scenes { open: true, ..Default::default() }, ..Default::default() },
             StartMenu { v2: true, v2_gear: true, ..Default::default() },
             StartMenu { v2: true, v2_menu: Some(Menu::app(a.clone(), [30.0, 130.0, 80.0, 80.0])), ..Default::default() },
-            StartMenu { v2: true, v2_menu: Some(Menu::folder(0, [30.0, 130.0, 80.0, 80.0])), groups: vec![super::super::Group { name: "G".into(), apps: vec![a], id: 1 }], ..Default::default() },
+            StartMenu { v2: true, v2_menu: Some(Menu::folder(1, [30.0, 130.0, 80.0, 80.0])), groups: vec![super::super::Group { name: "G".into(), apps: vec![a], id: 1 }], ..Default::default() },
         ];
         for (i, mut m) in states.into_iter().enumerate() {
             let (p, _) = flyout(&mut m, &cx, r, crate::widgets::ui::Input { cursor: (-9.0, -9.0), ..Default::default() });
@@ -1736,13 +1879,13 @@ mod tests {
         let mut m = StartMenu {
             v2: true,
             groups: vec![Group { name: "G".into(), apps: vec![a.clone(), b.clone()], id: 1 }],
-            v2_menu: Some(Menu::folder(0, [20.0, 100.0, 80.0, 80.0])),
+            v2_menu: Some(Menu::folder(1, [20.0, 100.0, 80.0, 80.0])),
             ..Default::default()
         };
         let area = [20.0, 100.0, WIDTH - 2.0 * FLYOUT_PAD, 300.0];
         let b_pop = m.v2_menu_rect(&cx, area).unwrap();
         let mut p = crate::ui::paint::Painter::new(1.0, (700.0, 900.0));
-        let mut input = click_at(b_pop[0] + 40.0, b_pop[1] + 34.0 + 28.0 + 13.0);
+        let mut input = click_at(b_pop[0] + 40.0, b_pop[1] + V2_POP_PAD + V2_MI_H + V2_MI_H / 2.0);
         let mut acts = Vec::new();
         let mut fixed = Fixed;
         let mut u = Ui::new(&mut p, &mut fixed, &mut input, &mut acts, &cx, 1.0);
@@ -1767,7 +1910,7 @@ mod tests {
         };
         let b = m.v2_menu_rect(&cx, area).unwrap();
         let mut p = crate::ui::paint::Painter::new(1.0, (700.0, 900.0));
-        let mut input = click_at(b[0] + 40.0, b[1] + 34.0 + 4.0 * 28.0 + 13.0);
+        let mut input = click_at(b[0] + 40.0, b[1] + V2_POP_PAD + 4.0 * V2_MI_H + V2_MI_H / 2.0);
         let mut acts = Vec::new();
         let mut fixed = Fixed;
         let pal = palette(&fx.theme);
@@ -1776,7 +1919,7 @@ mod tests {
         assert!(!acts.iter().any(|a| matches!(a, Act::Uninstall(..))), "first click only arms");
         assert!(m.v2_menu.as_ref().is_some_and(|m| m.uninstall_armed));
 
-        let mut input = click_at(b[0] + 40.0, b[1] + 34.0 + 4.0 * 28.0 + 13.0);
+        let mut input = click_at(b[0] + 40.0, b[1] + V2_POP_PAD + 4.0 * V2_MI_H + V2_MI_H / 2.0);
         let mut u = Ui::new(&mut p, &mut fixed, &mut input, &mut acts, &cx, 1.0);
         m.v2_draw_menu(&mut u, area, &pal);
         assert!(acts.iter().any(|a| matches!(a, Act::Uninstall(..))), "second click executes");
@@ -1831,7 +1974,7 @@ mod tests {
         m.editing = true;
         m.v2_gear_just_opened = true;
         let gear = m.v2_gear_rect(&cx, r, footer_y).unwrap();
-        let mut input = click_at(gear[0] + 40.0, gear[1] + 8.0 + 3.0 * 28.0 + 13.0);
+        let mut input = click_at(gear[0] + 40.0, gear[1] + V2_POP_PAD + 2.0 * V2_MI_H + V2_MI_H / 2.0);
         let mut u = Ui::new(&mut p, &mut fixed, &mut input, &mut acts, &cx, 1.0);
         m.v2_draw_gear(&mut u, r, footer_y, &pal);
         assert!(acts.iter().any(|a| matches!(a, Act::Flag("winsettings", true))), "Windows settings can be restored in edit mode");
@@ -1870,7 +2013,7 @@ mod tests {
         let cx = fx.cx(&data);
         let r = [20.0, 20.0, WIDTH - 2.0 * FLYOUT_PAD, 600.0];
         let m0 = StartMenu { v2: true, ..Default::default() };
-        let layout = m0.v2_layout(&cx);
+        let layout = m0.v2_layout();
         let y = r[1] + layout.body_y;
         let pal = palette(&fx.theme);
         let mut acts = Vec::new();
@@ -1884,8 +2027,8 @@ mod tests {
         acts.clear();
         // Delete S1: first click arms, second emits Delete.
         let mut m = StartMenu { v2: true, v2_scenes: Scenes { open: true, bar: Some("S1".into()), ..Default::default() }, ..Default::default() };
-        let del_x = r[0] + r[2] - 60.0;
-        let del_y = y + 42.0 + 14.0;
+        let del_x = r[0] + r[2] - 70.0;
+        let del_y = y + 19.0;
         let mut p = crate::ui::paint::Painter::new(1.0, (700.0, 900.0));
         let mut input = click_at(del_x, del_y);
         m.v2_scenes_page(&mut Ui::new(&mut p, &mut fixed, &mut input, &mut acts, &cx, 1.0), r, y, layout.body_h, &pal);
@@ -1936,7 +2079,7 @@ mod tests {
         let cx = fx.cx(&data);
         let r = [20.0, 20.0, WIDTH - 2.0 * FLYOUT_PAD, 600.0];
         let m0 = StartMenu { v2: true, ..Default::default() };
-        let layout = m0.v2_layout(&cx);
+        let layout = m0.v2_layout();
         let y = r[1] + layout.body_y;
         let pal = palette(&fx.theme);
         let mut p = crate::ui::paint::Painter::new(1.0, (700.0, 900.0));
@@ -1981,7 +2124,7 @@ mod tests {
         let cx = fx.cx(&data);
         let r = [20.0, 20.0, WIDTH - 2.0 * FLYOUT_PAD, FLYOUT_MAX_H];
         let mut m = StartMenu { v2: true, ..Default::default() };
-        let layout = m.v2_layout(&cx);
+        let layout = m.v2_layout();
         let cw = r[2] / COLS as f32;
         let cell = |k: usize| [r[0] + k as f32 * cw, r[1] + layout.body_y, cw - 4.0, CELL_H - 4.0];
         let a = cell(0);
@@ -2017,14 +2160,224 @@ mod tests {
             v2_scenes: Scenes { open: true, new_open: true, new_name: "X".into(), ..Default::default() },
             ..Default::default()
         };
-        let layout = m.v2_layout(&cx);
-        let back = || click_at(r[0] + 14.0, r[1] + layout.body_y + 14.0);
+        let nav_y = r[1] + super::super::frame().search_h + super::super::frame().search_gap;
+        let back = || click_at(r[0] + 14.0, nav_y + 14.0);
         flyout(&mut m, &cx, r, back());
-        // The back button schedules one Escape, consumed on the following frame.
-        flyout(&mut m, &cx, r, crate::widgets::ui::Input { keys: vec![KeyIn::Escape], ..Default::default() });
-        assert!(!m.v2_scenes.new_open && m.v2_scenes.open, "back unwinds only one layer");
+        assert!(!m.v2_scenes.new_open && m.v2_scenes.open, "back unwinds only one layer, in the same frame");
         flyout(&mut m, &cx, r, back());
-        flyout(&mut m, &cx, r, crate::widgets::ui::Input { keys: vec![KeyIn::Escape], ..Default::default() });
         assert!(!m.v2_scenes.open, "a second back leaves Scenes");
+    }
+
+    // ---------------------------------------------------------------- second-round regression tests
+
+    fn nav_y(r: [f32; 4]) -> f32 {
+        let f = super::super::frame();
+        r[1] + f.search_h + f.search_gap + 14.0
+    }
+
+    #[test]
+    fn t03_footer_controls_are_in_footer_and_account_clickable() {
+        let fx = Fixture::new();
+        let mut data = data_with_pins(3);
+        data.apply("wifi", serde_json::json!([{ "name": "net", "ssid": "HomeWiFi", "connected": true }]).into());
+        let cx = fx.cx(&data);
+        let r = [20.0, 20.0, WIDTH - 2.0 * FLYOUT_PAD, FLYOUT_MAX_H];
+        let layout = StartMenu::default().v2_layout();
+        let footer_y = r[1] + layout.footer_y;
+        let (p, _) = flyout(&mut StartMenu { v2: true, ..Default::default() }, &cx, r, crate::widgets::ui::Input::default());
+        let band = p.quads.iter().find(|q| (q.rect[2] - (r[2] + 24.0)).abs() < 0.01 && (q.rect[3] - 52.0).abs() < 0.01)
+            .map(|q| q.rect);
+        assert!(band.is_some_and(|g| (g[1] - footer_y).abs() < 0.01), "footer band is at the shared footer_y");
+        assert!(p.texts.iter().any(|t| t.text.contains("Connected to HomeWiFi") && t.y >= footer_y - 20.0),
+            "status text is in the footer");
+
+        // Click the visible account avatar in the footer (previously its hit rect sat in the search bar).
+        let mut m = StartMenu { v2: true, ..Default::default() };
+        let (_, acts) = flyout(&mut m, &cx, r, click_at(r[0] + 20.0, footer_y + 26.0));
+        assert!(acts.iter().any(|a| matches!(a, Act::Open(s) if s == "ms-settings:yourinfo")), "account button is clickable");
+
+        // Click the settings button in the footer: opens ⚙ anchored above the footer.
+        let mut m = StartMenu { v2: true, ..Default::default() };
+        flyout(&mut m, &cx, r, click_at(r[0] + r[2] - 56.0, footer_y + 26.0));
+        assert!(m.v2_gear, "footer gear opens the settings popover");
+        let gb = m.v2_gear_rect(&cx, r, footer_y).unwrap();
+        assert!(gb[1] + gb[3] <= footer_y, "settings popover opens above the footer, never over its anchor");
+        assert_eq!(gb[2], V2_POP_W, "settings popover follows V13's 220 px width");
+
+        // Click the power button in the footer.
+        let mut m = StartMenu { v2: true, ..Default::default() };
+        let (_, acts) = flyout(&mut m, &cx, r, click_at(r[0] + r[2] - 18.0, footer_y + 26.0));
+        assert!(acts.iter().any(|a| matches!(a, Act::PowerMenu)), "footer power opens the power menu");
+    }
+
+    #[test]
+    fn t03_three_quick_slots_have_independent_identities() {
+        let mut fx = Fixture::new();
+        fx.settings.start_tiles = vec!["dnd".into(), "clear".into(), "ambiance".into()];
+        let data = Data::default();
+        let cx = fx.cx(&data);
+        let r = [20.0, 20.0, WIDTH - 2.0 * FLYOUT_PAD, FLYOUT_MAX_H];
+        let layout = StartMenu::default().v2_layout();
+        let qy = r[1] + layout.quick_y + V2_QUICK_H / 2.0;
+        let radio_w = (r[2] - 4.0 * 6.0 - 3.0 * 44.0) / 2.0;
+        let slot_x = |k: usize| r[0] + 2.0 * (radio_w + 6.0) + k as f32 * (44.0 + 6.0) + 22.0;
+        let cases = [
+            (0, "dnd"),
+            (1, "clear"),
+            (2, "ambiance"),
+        ];
+        for (k, expected_flag) in cases {
+            let mut m = StartMenu { v2: true, ..Default::default() };
+            let (_, acts) = flyout(&mut m, &cx, r, click_at(slot_x(k), qy));
+            assert_eq!(fx.settings.start_tile(k), expected_flag, "slot {k} reads its own setting");
+            let matched = acts.iter().any(|a| match a {
+                Act::Dnd(_) => expected_flag == "dnd",
+                Act::Flag(flag, _) => *flag == expected_flag,
+                _ => false,
+            });
+            assert!(matched, "clicking slot {k} dispatches its own action, got {acts:?}");
+        }
+        // Right-click on each slot opens its own picker index.
+        for k in 0..3 {
+            let mut m = StartMenu { v2: true, ..Default::default() };
+            let mut input = click_at(slot_x(k), qy);
+            input.release = Some((slot_x(k), qy, Button::Right));
+            input.press_at = Some((slot_x(k), qy, Button::Right));
+            flyout(&mut m, &cx, r, input);
+            assert_eq!(m.picking, Some(k), "slot {k} opens picker for slot {k}");
+        }
+    }
+
+    #[test]
+    fn t03_popover_text_never_bleeds_through_and_actions_dispatch() {
+        let fx = Fixture::new();
+        let mut data = data_with_pins(3);
+        data.apply("dock:pins", serde_json::json!([{ "name": "A", "path": "C:\\a.exe" }]).into());
+        let cx = fx.cx(&data);
+        let r = [20.0, 20.0, WIDTH - 2.0 * FLYOUT_PAD, FLYOUT_MAX_H];
+        let layout = StartMenu::default().v2_layout();
+        let cell = [r[0], r[1] + layout.body_y, r[2] / COLS as f32 - 4.0, CELL_H - 4.0];
+        let d = dots_rect(&Ui::new(
+            &mut crate::ui::paint::Painter::new(1.0, (700.0, 900.0)), &mut Fixed,
+            &mut crate::widgets::ui::Input::default(), &mut Vec::new(), &cx, 1.0,
+        ), cell);
+        let mut m = StartMenu { v2: true, ..Default::default() };
+        flyout(&mut m, &cx, r, click_at(d[0] + d[2] / 2.0, d[1] + d[3] / 2.0));
+        let pop = m.v2_menu_rect(&cx, [r[0], r[1] + layout.body_y, r[2], layout.footer_y - layout.body_y]).unwrap();
+        let (p, _) = flyout(&mut m, &cx, r, crate::widgets::ui::Input::default());
+        let pop_px = [pop[0], pop[1], pop[0] + pop[2], pop[1] + pop[3]];
+        let outside: Vec<_> = p.texts.iter().filter(|t| {
+            !(t.clip[0] < pop_px[2] && t.clip[2] > pop_px[0] && t.clip[1] < pop_px[3] && t.clip[3] > pop_px[1])
+        }).collect();
+        assert!(!outside.is_empty(), "menu drew its own texts");
+        assert!(p.texts.iter().any(|t| t.text == "Uninstall"), "app popover renders real rows");
+        assert!(p.texts.iter().any(|t| t.text == "Pin to Lucent"), "Dock pin label is present");
+        assert_eq!(p.texts.iter().filter(|t| t.text == "Pin to Lucent").count(), 1, "only one Pin to Lucent");
+        assert!(p.texts.iter().any(|t| t.text == "Unpin from Start"), "Start pin label is distinct");
+
+        // Click the popover's Uninstall row through the real flyout path (first click only arms).
+        let mut m = StartMenu { v2: true, v2_menu: Some(Menu::app(app("A", "C:\\a.exe"), cell)), ..Default::default() };
+        let b = m.v2_menu_rect(&cx, [r[0], r[1] + layout.body_y, r[2], layout.footer_y - layout.body_y]).unwrap();
+        let rows = m.v2_menu.as_ref().unwrap().actions(&cx, true).len();
+        let uninstall_row = || click_at(b[0] + 40.0, b[1] + V2_POP_PAD + (rows - 1) as f32 * V2_MI_H + V2_MI_H / 2.0);
+        let (_, acts) = flyout(&mut m, &cx, r, uninstall_row());
+        assert!(!acts.iter().any(|a| matches!(a, Act::Uninstall(..))), "first click arms only");
+        assert!(m.v2_menu.as_ref().is_some_and(|m| m.uninstall_armed));
+        // With the flyout's input permission off, the same click must not answer the popover.
+        let mut m = StartMenu { v2: true, v2_menu: Some(Menu::app(app("A", "C:\\a.exe"), cell)), ..Default::default() };
+        let mut p = crate::ui::paint::Painter::new(1.0, (700.0, 900.0));
+        let mut input = uninstall_row();
+        let mut acts = Vec::new();
+        let mut fixed = Fixed;
+        let mut u = Ui::new(&mut p, &mut fixed, &mut input, &mut acts, &cx, 1.0);
+        u.enabled = false;
+        m.flyout(&mut u, r);
+        assert!(m.v2_menu.as_ref().is_some_and(|m| !m.uninstall_armed), "popover respects the flyout's input permission");
+    }
+
+    #[test]
+    fn t03_back_arrow_changes_real_state_on_secondary_pages() {
+        let fx = Fixture::new();
+        let mut data = data_with_pins(3);
+        data.apply("dock:pins", serde_json::json!([{ "name": "A", "path": "C:\\a.exe" }]).into());
+        let cx = fx.cx(&data);
+        let r = [20.0, 20.0, WIDTH - 2.0 * FLYOUT_PAD, FLYOUT_MAX_H];
+        let back = || click_at(r[0] + 14.0, nav_y(r));
+        let mut m = StartMenu { v2: true, all_apps: true, ..Default::default() };
+        let (_, acts) = flyout(&mut m, &cx, r, back());
+        assert!(!m.all_apps, "All apps back returns to home");
+        assert!(acts.is_empty() && !m.v2_scenes.open);
+        let mut m = StartMenu { v2: true, radio_list: Some(0), ..Default::default() };
+        flyout(&mut m, &cx, r, back());
+        assert_eq!(m.radio_list, None, "Wi-Fi list back returns to home");
+        let mut m = StartMenu { v2: true, picking: Some(1), ..Default::default() };
+        flyout(&mut m, &cx, r, back());
+        assert_eq!(m.picking, None, "shortcut picker back returns to home");
+        let mut m = StartMenu { v2: true, query: "abc".into(), ..Default::default() };
+        flyout(&mut m, &cx, r, back());
+        assert!(m.query.is_empty(), "search back clears the query");
+    }
+
+    #[test]
+    fn t03_dynamic_status_follows_hover_and_recovers() {
+        let fx = Fixture::new();
+        let mut data = data_with_pins(3);
+        data.apply("wifi", serde_json::json!([{ "name": "net", "ssid": "HomeWiFi", "connected": true }]).into());
+        let cx = fx.cx(&data);
+        let r = [20.0, 20.0, WIDTH - 2.0 * FLYOUT_PAD, FLYOUT_MAX_H];
+        let layout = StartMenu::default().v2_layout();
+        let qy = r[1] + layout.quick_y + 20.0;
+        let radio_w = (r[2] - 4.0 * 6.0 - 3.0 * 44.0) / 2.0;
+        let (base, _) = flyout(&mut StartMenu { v2: true, ..Default::default() }, &cx, r, crate::widgets::ui::Input::default());
+        assert!(base.texts.iter().any(|t| t.text.contains("Connected to HomeWiFi")), "default status is the real network");
+        let (hover, _) = flyout(&mut StartMenu { v2: true, ..Default::default() }, &cx, r,
+            crate::widgets::ui::Input { cursor: (r[0] + radio_w / 2.0, qy), ..Default::default() });
+        assert!(hover.texts.iter().any(|t| t.text.contains("Wi-Fi")), "hovering Wi-Fi shows its description");
+        let (recovered, _) = flyout(&mut StartMenu { v2: true, ..Default::default() }, &cx, r, crate::widgets::ui::Input::default());
+        assert!(recovered.texts.iter().any(|t| t.text.contains("Connected to HomeWiFi")), "leaving restores the default status");
+        assert!(!recovered.texts.iter().any(|t| t.text.contains("Wi-Fi:")), "hover hint does not stick");
+    }
+
+    #[test]
+    fn t03_scenes_row_one_click_one_action_and_gear_active_name() {
+        let fx = Fixture::new();
+        let mut data = crate::widgets::Data::default();
+        data.apply("profiles", serde_json::json!({ "active": "Scene A", "names": ["Scene A", "Scene B"] }).into());
+        let cx = fx.cx(&data);
+        let r = [20.0, 20.0, WIDTH - 2.0 * FLYOUT_PAD, FLYOUT_MAX_H];
+        let layout = StartMenu::default().v2_layout();
+        let y = r[1] + layout.body_y;
+
+        // The gear popover shows the active scene name on the same row as "Scenes", not below it.
+        let (p, _) = flyout(&mut StartMenu { v2: true, v2_gear: true, ..Default::default() }, &cx, r, crate::widgets::ui::Input::default());
+        let scenes_y = p.texts.iter().find(|t| t.text == "Scenes").map(|t| t.y);
+        let name_y = p.texts.iter().find(|t| t.text == "Scene A").map(|t| t.y);
+        assert!(scenes_y.is_some() && name_y.is_some() && (scenes_y.unwrap() - name_y.unwrap()).abs() <= 1.0,
+            "active scene name sits beside the Scenes title");
+
+        // Clicking ⋯ on the non-active row via the real flyout path opens its chips without switching scenes.
+        let mut m = StartMenu { v2: true, v2_scenes: Scenes { open: true, ..Default::default() }, ..Default::default() };
+        let (_, acts) = flyout(&mut m, &cx, r, click_at(r[0] + r[2] - 19.0, y + 42.0 + 19.0));
+        assert_eq!(m.v2_scenes.bar.as_deref(), Some("Scene B"));
+        assert!(!acts.iter().any(|a| matches!(a, Act::Profile(ProfileOp::Switch(_)))), "one click triggers only the dots action");
+    }
+
+    #[test]
+    fn t03_radio_quick_tile_uses_soft_accent_and_separate_chevron() {
+        let fx = Fixture::new();
+        let data = data_with_pins(3);
+        let cx = fx.cx(&data);
+        let r = [20.0, 20.0, WIDTH - 2.0 * FLYOUT_PAD, FLYOUT_MAX_H];
+        let layout = StartMenu::default().v2_layout();
+        let qy = r[1] + layout.quick_y + V2_QUICK_H / 2.0;
+        let radio_w = (r[2] - 4.0 * 6.0 - 3.0 * 44.0) / 2.0;
+        let (p, _) = flyout(&mut StartMenu { v2: true, held: [Some((true, Instant::now())), None], ..Default::default() }, &cx, r,
+            crate::widgets::ui::Input::default());
+        let soft = palette(&fx.theme).accent_soft;
+        assert!(p.quads.iter().any(|q| q.rect[2] == radio_w && q.rect[3] == V2_QUICK_H && q.fill[0] == soft),
+            "on radio uses theme-derived soft accent fill, not a solid accent disc");
+        let mut m = StartMenu { v2: true, held: [Some((true, Instant::now())), None], ..Default::default() };
+        flyout(&mut m, &cx, r, click_at(r[0] + radio_w - 18.0, qy));
+        assert_eq!(m.radio_list, Some(0), "chevron opens the Wi-Fi list");
     }
 }
