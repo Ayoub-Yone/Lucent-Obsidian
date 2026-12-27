@@ -461,6 +461,10 @@ pub struct Settings {
     pub lights_out: bool,
     /// Volume change per wheel notch (%), on the media widget, the player and the app icons (fast spins: twice).
     pub volume_step: f64,
+    /// Brightness flyout « Turn screens off »: the wake shortcut (`screen_off::WAKE_KEYS`).
+    pub screens_wake_key: String,
+    /// The mouse button that also wakes when every screen is off: « middle », « left », « right », « any », « off ».
+    pub screens_wake_click: String,
     /// The volume of an app or of the music, after a wheel notch, on a drop of the bar's glass (else on a small badge).
     pub volume_drop: bool,
     /// The volume keys too: Lucent answers them, and Windows' own volume pop-up stays away.
@@ -682,6 +686,8 @@ impl Default for Settings {
             quick_toggles: ["wifi", "bluetooth", "hotspot", "focus"].map(String::from).to_vec(),
             widget_options: std::collections::BTreeMap::new(),
             volume_step: 2.0,
+            screens_wake_key: "ctrl-alt-m".into(),
+            screens_wake_click: "middle".into(),
             volume_drop: false,
             volume_keys: false,
             music_bulge: 1.0,
@@ -874,6 +880,12 @@ impl Settings {
         settings.floating_dock_anchor = settings.floating_dock_anchor.filter(|p| p.x.is_finite() && p.y.is_finite()).map(|p| DockAnchor { x: p.x.clamp(0.0, 1.0), y: p.y.clamp(0.0, 1.0) });
         settings.window_gap = if settings.window_gap.is_finite() { settings.window_gap.clamp(0.0, MAX_DOCK_OFFSET) } else { 0.0 };
         settings.dock_offset = if settings.dock_offset.is_finite() { settings.dock_offset.clamp(0.0, MAX_DRAG_OFFSET) } else { DEFAULT_DOCK_OFFSET };
+        if !crate::win32::screen_off::WAKE_KEYS.iter().any(|k| k.0 == settings.screens_wake_key) {
+            settings.screens_wake_key = "ctrl-alt-m".into();
+        }
+        if !matches!(settings.screens_wake_click.as_str(), "left" | "right" | "any" | "off") {
+            settings.screens_wake_click = "middle".into();
+        }
         if !matches!(settings.app_volume_step, 1 | 2 | 5) {
             settings.app_volume_step = 5;
         }

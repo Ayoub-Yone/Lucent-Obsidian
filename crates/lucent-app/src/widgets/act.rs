@@ -13,7 +13,7 @@ use lucent_core::win32::file_drag::Dropped;
 use lucent_core::win32::games;
 use lucent_core::win32::media_smtc::{self, MediaCommand};
 use lucent_core::win32::power::{self, PowerAction};
-use lucent_core::win32::{app_search, apps_enum, audio, bluetooth, brightness, clipboard, desktops, microphone, notifications, recent, telemetry, tray_icons, usb, wifi, working_set};
+use lucent_core::win32::{app_search, apps_enum, audio, bluetooth, brightness, clipboard, desktops, microphone, notifications, recent, screen_off, telemetry, tray_icons, usb, wifi, working_set};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -49,6 +49,9 @@ pub enum Act {
     Brightness(String, u32),
     /// Every display: a level, or (true) a step up or down.
     BrightnessAll(i32, bool),
+    /// Darken these monitors until they are brought back.
+    ScreensOff(Vec<String>, screen_off::Wake),
+    ScreensOn(Vec<String>),
     Radio(&'static str, bool),
     Hotspot(bool),
     KeyboardLayout(i64),
@@ -713,6 +716,8 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
             }
             poller.now(Need::Brightness);
         }
+        Act::ScreensOff(ids, wake) => report("screens off", screen_off::off(&ids, &wake)),
+        Act::ScreensOn(ids) => screen_off::on(ids),
         Act::MicMute(m) => match microphone::set_mute(m) {
             Ok(s) => emit("mic", value(&s)),
             Err(e) => report("microphone", Err(e)),

@@ -16,10 +16,10 @@
 
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use windows::Win32::Devices::Display::{
     DestroyPhysicalMonitors, GetMonitorBrightness, GetNumberOfPhysicalMonitorsFromHMONITOR, GetPhysicalMonitorsFromHMONITOR, PHYSICAL_MONITOR,
-    SetMonitorBrightness,
+    GetMonitorContrast, GetVCPFeatureAndVCPFeatureReply, SetMonitorBrightness, SetMonitorContrast, SetVCPFeature,
 };
 use windows::Win32::Foundation::{LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW};
@@ -137,6 +137,12 @@ fn ddc_read(m: &PHYSICAL_MONITOR) -> Option<(u32, u32, u32)> {
     None
 }
 
+/// (minimum, current) contrast.
+fn ddc_read_contrast(m: &PHYSICAL_MONITOR) -> Option<(u32, u32)> {
+    let (mut min, mut current, mut max) = (0u32, 0u32, 0u32);
+    ddc_retry(|| unsafe { GetMonitorContrast(m.hPhysicalMonitor, &mut min, &mut current, &mut max) } != 0).then_some((min, current))
+}
+
 fn ddc_displays() -> Vec<Display> {
     let mut out = Vec::new();
     for (n, p) in physical_monitors().iter().enumerate() {
@@ -194,6 +200,142 @@ fn ddc_set(id: &str, percent: u32) -> Result<Display, String> {
     KNOWN.lock().insert(id.to_string(), (min, max, after, std::time::Instant::now()));
     let description = { let raw = m.szPhysicalMonitorDescription; from_wide(&raw) };
     Ok(Display { id: id.to_string(), name: description, internal: false, percent: after })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Dark screens (`screen_off`): DDC/CI power mode, and the lowest brightness / contrast
+// ---------------------------------------------------------------------------------------------
+
+/// VCP code of the power mode: 1 = on, 4 = off (the video signal is left alone).
+const VCP_POWER: u8 = 0xD6;
+
+/// Retries a DDC/CI message with the usual gap.
+fn ddc_retry(mut message: impl FnMut() -> bool) -> bool {
+    (0..DDC_ATTEMPTS).any(|attempt| {
+        if attempt > 0 {
+            std::thread::sleep(DDC_GAP);
+        }
+        message()
+    })
+}
+
+/// Runs `f` on every physical monitor behind `device`, under the bus lock.
+fn on_device(device: &str, mut f: impl FnMut(&PHYSICAL_MONITOR)) {
+    let _bus = BUS.lock();
+    for p in physical_monitors().iter().filter(|p| p.device == device) {
+        p.monitors.iter().for_each(&mut f);
+    }
+}
+
+/// Whether the monitor says it is on. None: it does not answer (no DDC/CI, disabled, or deaf while off).
+pub(crate) fn power(device: &str) -> Option<bool> {
+    let mut on = None;
+    on_device(device, |m| {
+        let mut value = 0u32;
+        if ddc_retry(|| unsafe { GetVCPFeatureAndVCPFeatureReply(m.hPhysicalMonitor, VCP_POWER, None, &mut value, None) } != 0) {
+            on = Some(value == 1);
+        }
+    });
+    on
+}
+
+/// Powers the monitor on or off. False when it did not take the message (or is gone from the desktop).
+pub(crate) fn set_power(device: &str, on: bool) -> bool {
+    let mut done = false;
+    on_device(device, |m| {
+        done |= ddc_retry(|| unsafe { SetVCPFeature(m.hPhysicalMonitor, VCP_POWER, if on { 1 } else { 4 }) } != 0);
+    });
+    done
+}
+
+/// The levels a dimmed screen had (raw DDC values; percent for the laptop panel).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct Levels {
+    pub brightness: Option<u32>,
+    pub contrast: Option<u32>,
+}
+
+/// Reads the levels to restore before the recovery record is saved and the display is changed.
+pub(crate) fn levels(device: &str, internal_panel: bool) -> Levels {
+    let mut levels = Levels::default();
+    if internal_panel {
+        let _com = Com::init();
+        levels.brightness = internal_read().map(|panel| panel.percent);
+        return levels;
+    }
+    on_device(device, |m| {
+        if let Some((_, current, _)) = ddc_read(m) {
+            levels.brightness = Some(current);
+        }
+        if let Some((_, current)) = ddc_read_contrast(m) {
+            levels.contrast = Some(current);
+        }
+    });
+    levels
+}
+
+/// Takes the backlight (and contrast) as low as the screen allows, after its previous levels are persisted.
+pub(crate) fn dim(device: &str, internal_panel: bool, levels: &Levels) {
+    if internal_panel {
+        let _com = Com::init();
+        if levels.brightness.is_some() {
+            let _ = internal_write(0);
+        }
+        return;
+    }
+    on_device(device, |m| {
+        let h = m.hPhysicalMonitor;
+        if levels.brightness.is_some() {
+            if let Some((min, _, _)) = ddc_read(m) {
+                ddc_retry(|| unsafe { SetMonitorBrightness(h, min) } != 0);
+            }
+        }
+        if levels.contrast.is_some() {
+            if let Some((min, _)) = ddc_read_contrast(m) {
+                ddc_retry(|| unsafe { SetMonitorContrast(h, min) } != 0);
+            }
+        }
+    });
+}
+
+/// Gives back what `dim` took.
+pub(crate) fn undim(device: &str, internal_panel: bool, levels: &Levels) -> bool {
+    if levels.brightness.is_none() && levels.contrast.is_none() {
+        return true;
+    }
+    if internal_panel {
+        let _com = Com::init();
+        return levels.brightness.is_none_or(|percent| internal_write(percent).is_ok());
+    }
+    // A monitor that is still waking drops writes, or takes one and then reloads its old level: write until both
+    // read back twice in a row (about 7 s at most). The bus is free while waiting, so sliders stay responsive.
+    let mut held = 0;
+    for _ in 0..10 {
+        let (mut found, mut matches) = (false, true);
+        on_device(device, |m| {
+            let h = m.hPhysicalMonitor;
+            found = true;
+            if let Some(value) = levels.brightness {
+                if ddc_read(m).map(|r| r.1) != Some(value) {
+                    matches = false;
+                    unsafe { SetMonitorBrightness(h, value) };
+                }
+            }
+            if let Some(value) = levels.contrast {
+                if ddc_read_contrast(m).map(|r| r.1) != Some(value) {
+                    matches = false;
+                    unsafe { SetMonitorContrast(h, value) };
+                }
+            }
+        });
+        held = if found && matches { held + 1 } else { 0 };
+        if held == 2 {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(700));
+    }
+    super::exit_log("[lucent] a monitor did not take its level back");
+    false
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -426,6 +568,10 @@ pub fn list() -> Vec<Display> {
 }
 
 pub fn set(id: &str, percent: u32) -> Result<Display, String> {
+    // The wheel, modes and voice commands must not light a screen that was darkened.
+    if super::screen_off::holds(id) {
+        return Err("this screen is turned off".into());
+    }
     let _bus = BUS.lock();
     let _com = Com::init();
     if id == "internal" { internal_write(percent) } else { ddc_set(id, percent) }

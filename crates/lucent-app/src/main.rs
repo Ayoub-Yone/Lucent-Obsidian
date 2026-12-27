@@ -2595,6 +2595,7 @@ impl App {
             self.save_settings();
         }
         win_key::set_enabled(None, false, false, false, false, false, false);
+        lucent_core::win32::screen_off::wake();
         self.switcher = None;
         self.island = None;
         self.pinned.clear();
@@ -6082,6 +6083,11 @@ fn main() {
     lucent_core::win32::sentinel::set_search_hotkey(settings.search_hotkey);
     lucent_core::win32::sentinel::set_dictation_hotkey(settings.dictation.enabled.then_some(&settings.dictation.hotkey));
     shell::start_sentinel(proxy.clone());
+    let screens = parking_lot::Mutex::new(proxy.clone());
+    lucent_core::win32::screen_off::on_change(move || {
+        let _ = screens.lock().send_event(shell::Event::BrightnessChanged.into());
+    });
+    lucent_core::win32::screen_off::recover();
     let watch = watch::start(proxy.clone());
     let preview_actions = preview_actions::start(proxy.clone());
     let (wake, wake_rx) = mpsc::channel();

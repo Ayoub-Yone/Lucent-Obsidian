@@ -164,6 +164,7 @@ pub fn start_sentinel<E: From<Event> + 'static + Send + std::fmt::Debug>(proxy: 
                 if taskbar_modified() {
                     taskbar::restore_for_exit();
                 }
+                lucent_core::win32::screen_off::wake();
                 Event::Quit
             }
             SentinelEvent::TaskbarRecreated => Event::TaskbarRecreated,
