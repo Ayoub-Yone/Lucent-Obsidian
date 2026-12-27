@@ -45,10 +45,10 @@ pub(super) fn load() -> Store {
 }
 
 /// Written whole, then renamed: a crash mid-write keeps the previous file.
-pub(super) fn save(store: &Store) {
-    let (path, temp) = (path(), path().with_extension("tmp"));
-    let written = serde_json::to_vec(store).map_err(std::io::Error::other).and_then(|b| std::fs::write(&temp, b));
-    if written.and_then(|()| std::fs::rename(&temp, &path)).is_err() {
-        crate::win32::exit_log("[lucent] could not save screens.json");
-    }
+pub(super) fn save(store: &Store) -> std::io::Result<()> {
+    let path = path();
+    let temp = path.with_extension("tmp");
+    let bytes = serde_json::to_vec(store).map_err(std::io::Error::other)?;
+    std::fs::write(&temp, bytes)?;
+    std::fs::rename(temp, path)
 }

@@ -255,32 +255,47 @@ pub(crate) struct Levels {
     pub contrast: Option<u32>,
 }
 
-/// Takes the backlight (and contrast) as low as the screen allows.
-pub(crate) fn dim(device: &str, internal_panel: bool) -> Levels {
+/// Reads the levels to restore before the recovery record is saved and the display is changed.
+pub(crate) fn levels(device: &str, internal_panel: bool) -> Levels {
     let mut levels = Levels::default();
     if internal_panel {
         let _com = Com::init();
-        if let Some(panel) = internal_read() {
-            if internal_write(0).is_ok() {
-                levels.brightness = Some(panel.percent);
-            }
-        }
+        levels.brightness = internal_read().map(|panel| panel.percent);
         return levels;
     }
     on_device(device, |m| {
-        let h = m.hPhysicalMonitor;
-        if let Some((min, current, _)) = ddc_read(m) {
-            if ddc_retry(|| unsafe { SetMonitorBrightness(h, min) } != 0) {
-                levels.brightness = Some(current);
-            }
+        if let Some((_, current, _)) = ddc_read(m) {
+            levels.brightness = Some(current);
         }
-        if let Some((min, current)) = ddc_read_contrast(m) {
-            if ddc_retry(|| unsafe { SetMonitorContrast(h, min) } != 0) {
-                levels.contrast = Some(current);
-            }
+        if let Some((_, current)) = ddc_read_contrast(m) {
+            levels.contrast = Some(current);
         }
     });
     levels
+}
+
+/// Takes the backlight (and contrast) as low as the screen allows, after its previous levels are persisted.
+pub(crate) fn dim(device: &str, internal_panel: bool, levels: &Levels) {
+    if internal_panel {
+        let _com = Com::init();
+        if levels.brightness.is_some() {
+            let _ = internal_write(0);
+        }
+        return;
+    }
+    on_device(device, |m| {
+        let h = m.hPhysicalMonitor;
+        if levels.brightness.is_some() {
+            if let Some((min, _, _)) = ddc_read(m) {
+                ddc_retry(|| unsafe { SetMonitorBrightness(h, min) } != 0);
+            }
+        }
+        if levels.contrast.is_some() {
+            if let Some((min, _)) = ddc_read_contrast(m) {
+                ddc_retry(|| unsafe { SetMonitorContrast(h, min) } != 0);
+            }
+        }
+    });
 }
 
 /// Gives back what `dim` took.

@@ -81,7 +81,7 @@ impl Drop for Hook {
     }
 }
 
-pub(super) fn start(worker: u32) -> Option<Hook> {
+pub(super) fn start(worker: u32) -> Result<Hook, String> {
     WORKER.store(worker, SeqCst);
     PRESSED.store(false, SeqCst);
     let (ready, started) = std::sync::mpsc::channel();
@@ -90,16 +90,38 @@ pub(super) fn start(worker: u32) -> Option<Hook> {
         .spawn(move || unsafe {
             let mut msg = MSG::default();
             let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
-            let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0).ok();
-            let keys = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_proc), None, 0).ok();
-            let _ = ready.send(GetCurrentThreadId());
+            let mouse = match SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0) {
+                Ok(hook) => hook,
+                Err(error) => {
+                    let _ = ready.send(Err(format!("could not install the mouse input hook: {error}")));
+                    return;
+                }
+            };
+            let keys = match SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_proc), None, 0) {
+                Ok(hook) => hook,
+                Err(error) => {
+                    let _ = UnhookWindowsHookEx(mouse);
+                    let _ = ready.send(Err(format!("could not install the keyboard input hook: {error}")));
+                    return;
+                }
+            };
+            let _ = ready.send(Ok(GetCurrentThreadId()));
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
-            for hook in [hook, keys].into_iter().flatten() {
-                let _ = UnhookWindowsHookEx(hook);
-            }
+            let _ = UnhookWindowsHookEx(mouse);
+            let _ = UnhookWindowsHookEx(keys);
         })
-        .ok()?;
-    Some(Hook { thread: started.recv().ok()?, handle: Some(handle) })
+        .map_err(|error| format!("could not start the input-hook thread: {error}"))?;
+    match started.recv() {
+        Ok(Ok(thread)) => Ok(Hook { thread, handle: Some(handle) }),
+        Ok(Err(error)) => {
+            let _ = handle.join();
+            Err(error)
+        }
+        Err(_) => {
+            let _ = handle.join();
+            Err("the input-hook thread stopped before it was ready".into())
+        }
+    }
 }
 
 /// Where a cursor heading onto a dark screen goes instead: the next lit screen further that way, else nowhere.

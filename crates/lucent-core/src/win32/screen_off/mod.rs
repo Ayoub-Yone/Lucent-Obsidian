@@ -87,11 +87,28 @@ static STORE: Lazy<Mutex<Store>> = Lazy::new(|| Mutex::new(store::load()));
 /// The number of a monitor that did not answer the power-on (0: none): it needs its own power button.
 static STUCK: AtomicU32 = AtomicU32::new(0);
 
-/// Changes the store and writes it.
-fn update(change: impl FnOnce(&mut Store)) {
-    let mut s = STORE.lock();
-    change(&mut s);
-    store::save(&s);
+/// Persists a proposed store change before making it visible to the worker or touching a display.
+fn update(change: impl FnOnce(&mut Store)) -> Result<(), String> {
+    let mut current = STORE.lock();
+    let mut next = current.clone();
+    change(&mut next);
+    store::save(&next).map_err(|error| {
+        let message = format!("could not save screen recovery state: {error}");
+        crate::win32::exit_log(&message);
+        message
+    })?;
+    *current = next;
+    Ok(())
+}
+
+/// Changes in-memory state even if persistence fails. Used only after a recovery record already exists,
+/// where keeping the current session usable is safer and the old record remains a valid startup fallback.
+fn remember(change: impl FnOnce(&mut Store)) {
+    let mut current = STORE.lock();
+    change(&mut current);
+    if let Err(error) = store::save(&current) {
+        crate::win32::exit_log(&format!("[lucent] could not update screens.json: {error}"));
+    }
 }
 
 /// Every monitor on the desktop, plus the dark ones that left it, so each can be brought back from the menu.
@@ -191,9 +208,10 @@ pub fn recover() {
     let _ = std::thread::Builder::new().name("lucent-screens-recover".into()).spawn(|| {
         display::reattach();
         std::thread::sleep(Duration::from_secs(2));
-        let dark = std::mem::take(&mut STORE.lock().dark);
+        let dark = STORE.lock().dark.clone();
         relight_all(&dark);
-        update(|_| {});
+        let ids: Vec<String> = dark.iter().map(|d| d.id.clone()).collect();
+        remember(|s| s.dark.retain(|d| !ids.contains(&d.id)));
         changed();
     });
 }
@@ -208,7 +226,21 @@ fn start() -> Result<(), String> {
     }
     let (ready, started) = mpsc::channel();
     *thread = Some(std::thread::Builder::new().name("lucent-screens".into()).spawn(move || worker(ready)).map_err(|e| e.to_string())?);
-    started.recv().map_err(|_| "the screen worker did not start".to_string())
+    match started.recv() {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => {
+            if let Some(handle) = thread.take() {
+                let _ = handle.join();
+            }
+            Err(error)
+        }
+        Err(_) => {
+            if let Some(handle) = thread.take() {
+                let _ = handle.join();
+            }
+            Err("the screen worker did not start".into())
+        }
+    }
 }
 
 /// All at once: each monitor takes a second or more to answer, and they need not wait for each other.
@@ -233,7 +265,7 @@ fn relight(d: &Dark) {
         if !lit {
             STUCK.store(d.number, SeqCst);
             // Never trusted with a power-off again.
-            update(|s| {
+            remember(|s| {
                 s.no_power.insert(d.id.clone());
             });
         }
@@ -258,7 +290,7 @@ struct Worker {
     blanked_input: u32,
 }
 
-fn worker(ready: mpsc::Sender<()>) {
+fn worker(ready: mpsc::Sender<Result<(), String>>) {
     let mut w = Worker::default();
     let mut msg = MSG::default();
     unsafe {
@@ -271,10 +303,16 @@ fn worker(ready: mpsc::Sender<()>) {
         };
         RegisterClassW(&class);
         let thread = GetCurrentThreadId();
-        let hook = input::start(thread);
+        let hook = match input::start(thread) {
+            Ok(hook) => hook,
+            Err(error) => {
+                let _ = ready.send(Err(error));
+                return;
+            }
+        };
         let timer = SetTimer(None, 0, 500, None);
         THREAD_ID.store(thread, SeqCst);
-        let _ = ready.send(());
+        let _ = ready.send(Ok(()));
 
         let mut quit = false;
         while !quit && GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -284,7 +322,8 @@ fn worker(ready: mpsc::Sender<()>) {
                     for command in queued {
                         match command {
                             Command::Off(ids, wake_on, done) => {
-                                let _ = done.send(w.arm(&wake_on).map(|()| w.darken(&ids)));
+                                let result = w.arm(&wake_on).and_then(|()| w.darken(&ids));
+                                let _ = done.send(result);
                             }
                             Command::On(ids) => w.light(&ids),
                             Command::Quit => quit = true,
@@ -333,13 +372,13 @@ impl Worker {
         Ok(())
     }
 
-    fn darken(&mut self, ids: &[String]) {
+    fn darken(&mut self, ids: &[String]) -> Result<(), String> {
         STUCK.store(0, SeqCst);
-        self.apply(ids);
+        self.apply(ids)
     }
 
-    /// Puts screens in the dark, choosing each one's method.
-    fn apply(&mut self, ids: &[String]) {
+    /// Puts screens in the dark, choosing each one's method. Recovery state is committed before the first change.
+    fn apply(&mut self, ids: &[String]) -> Result<(), String> {
         let numbered = screens();
         let active = display::active();
         let no_power = STORE.lock().no_power.clone();
@@ -356,36 +395,46 @@ impl Worker {
             } else {
                 Method::Cover
             };
-            let dark = Dark { id: m.id.clone(), number: screen.number, device: m.device.clone(), internal: m.internal, method, levels: Default::default() };
-            // Written before the hardware is touched: a crash from here on is recovered.
-            update(|s| s.dark.push(dark));
-            fresh.push(m.id.clone());
+            fresh.push(Dark {
+                id: m.id.clone(),
+                number: screen.number,
+                device: m.device.clone(),
+                internal: m.internal,
+                method,
+                levels: brightness::levels(&m.device, m.internal),
+            });
         }
+        if fresh.is_empty() {
+            return Ok(());
+        }
+        // Save every selected screen and its original brightness in one transaction. If this fails, nothing
+        // has been changed yet, so the user can safely retry without being left with a dark display.
+        update(|s| s.dark.extend(fresh.clone()))?;
+
         // Windows leave and covers go up first, so nothing shows while the hardware catches up.
         self.refresh();
-        for id in fresh {
-            let Some(d) = STORE.lock().dark.iter().find(|d| d.id == id).cloned() else { continue };
-            if self.detached.contains(&id) {
+        for d in fresh {
+            if self.detached.contains(&d.id) {
                 continue;
             }
-            // Dimmed even before a power-off: a monitor that wakes by itself shows as little as it can.
-            let levels = brightness::dim(&d.device, d.internal);
-            update(|s| {
-                if let Some(d) = s.dark.iter_mut().find(|d| d.id == id) {
-                    d.levels = levels;
-                    // Windows refused to remove it: it is only covered.
-                    if d.method == Method::Disconnect {
-                        d.method = Method::Cover;
+            // The original levels are already on disk before we touch the backlight.
+            brightness::dim(&d.device, d.internal, &d.levels);
+            if d.method == Method::Disconnect {
+                remember(|s| {
+                    if let Some(saved) = s.dark.iter_mut().find(|saved| saved.id == d.id) {
+                        // Windows refused to remove it: it is only covered.
+                        saved.method = Method::Cover;
                     }
-                }
-            });
+                });
+            }
             if d.method == Method::Power {
                 let refused = !brightness::set_power(&d.device, false);
                 let when = if refused { Instant::now() } else { Instant::now() + VERIFY_AFTER };
-                self.verify.push((id, when, refused));
+                self.verify.push((d.id, when, refused));
             }
         }
         changed();
+        Ok(())
     }
 
     /// A monitor that refused the power-off, lit itself again or left the desktop goes dark the next best way.
@@ -398,13 +447,13 @@ impl Worker {
             if !failed {
                 continue;
             }
-            update(|s| {
+            remember(|s| {
                 s.no_power.insert(id.clone());
             });
             let ids = [id];
             self.light(&ids);
             if stuck().is_none() {
-                self.apply(&ids);
+                let _ = self.apply(&ids);
             }
         }
     }
@@ -415,7 +464,7 @@ impl Worker {
         if leaving.is_empty() {
             return;
         }
-        update(|s| s.dark.retain(|d| !ids.contains(&d.id)));
+        remember(|s| s.dark.retain(|d| !ids.contains(&d.id)));
         // Back on the desktop first: the monitor cannot be spoken to while detached.
         self.refresh();
         relight_all(&leaving);
