@@ -60,6 +60,7 @@ pub struct Notify {
     pub icon: Option<u32>,
     /// Live tooltip string (`szTip`, parsed when `NIF_TIP` is set).
     pub tip: Option<String>,
+    /// `NIS_HIDDEN`: the icon is in the overflow (`Hidden icons`), not on the taskbar. It is not a request to drop it.
     pub hidden: Option<bool>,
     pub version: u32,
 }
@@ -74,6 +75,7 @@ pub struct LiveIcon {
     pub png: Option<String>,
     /// The app has shown more than one picture: they tell its state (`tray_icons::sharpest`).
     pub repainted: bool,
+    /// `NIS_HIDDEN`: the icon is in the overflow (`Hidden icons`), not on the taskbar. It is not a request to drop it.
     pub hidden: bool,
     pub clickable: bool,
 }
@@ -120,6 +122,7 @@ struct Live {
     exe: String,
     callback: u32,
     version: u32,
+    /// `NIS_HIDDEN`: the icon is in the overflow (`Hidden icons`), not on the taskbar. It is not a request to drop it.
     hidden: bool,
     tip: Option<String>,
     png: Option<String>,
@@ -399,18 +402,18 @@ pub fn live_icons() -> Vec<LiveIcon> {
 
 /// Whether the live icon identified by `id` registered a callback message.
 pub fn clickable_id(id: &str) -> bool {
-    LIVE.lock().iter().find(|l| l.id == id && !l.hidden).is_some_and(|l| l.callback != 0)
+    LIVE.lock().iter().find(|l| l.id == id).is_some_and(|l| l.callback != 0)
 }
 
 /// The icon an app shows: the one it changed last when it has several.
 fn with_icon<T>(exe_lower: &str, f: impl FnOnce(&Live) -> T) -> Option<T> {
     let live = LIVE.lock();
-    live.iter().filter(|l| l.exe == exe_lower && !l.hidden).max_by_key(|l| l.changed).map(f)
+    live.iter().filter(|l| l.exe == exe_lower).max_by_key(|l| l.changed).map(f)
 }
 
 /// Executables (lower case) that show a tray icon now, as the apps told the host.
 pub fn shown_exes() -> Vec<String> {
-    let mut out: Vec<String> = LIVE.lock().iter().filter(|l| !l.hidden).map(|l| l.exe.clone()).collect();
+    let mut out: Vec<String> = LIVE.lock().iter().map(|l| l.exe.clone()).collect();
     out.sort();
     out.dedup();
     out
@@ -486,7 +489,7 @@ fn send_click(hwnd: isize, pid: u32, callback: u32, version: u32, uid: u32, clic
 pub fn click_by_id(id: &str, click: Click) -> bool {
     let found = {
         let live = LIVE.lock();
-        live.iter().find(|l| l.id == id && !l.hidden).map(|l| (l.hwnd, l.pid, l.callback, l.version, l.uid))
+        live.iter().find(|l| l.id == id).map(|l| (l.hwnd, l.pid, l.callback, l.version, l.uid))
     };
     let Some((hwnd, pid, callback, version, uid)) = found else { return false };
     send_click(hwnd, pid, callback, version, uid, click)
@@ -914,5 +917,31 @@ mod tests {
             s.callback = 0;
         }
         assert!(restore_saved(no_cb, now, 1_500, |_| true).is_empty());
+    }
+
+    #[test]
+    fn an_icon_in_the_hidden_overflow_is_still_shown_and_clickable() {
+        // NIS_HIDDEN only places the icon in the overflow (the Hidden icons card's contents): never drop it for that.
+        let id = "live:overflow.exe:1";
+        LIVE.lock().push(Live {
+            id: id.into(),
+            hwnd: 0x100,
+            uid: 1,
+            guid: None,
+            pid: 42,
+            exe: r"c:\x\overflow.exe".into(),
+            callback: 0x8001,
+            version: 4,
+            hidden: true,
+            tip: None,
+            png: None,
+            repainted: false,
+            changed: Instant::now(),
+        });
+        let (shown, clickable, found) = (shown_exes(), clickable_id(id), with_icon(r"c:\x\overflow.exe", |_| ()).is_some());
+        LIVE.lock().clear();
+        assert!(shown.contains(&r"c:\x\overflow.exe".to_string()), "it is listed among the tray icons");
+        assert!(clickable, "its callback is still clickable");
+        assert!(found, "its current picture is still known");
     }
 }

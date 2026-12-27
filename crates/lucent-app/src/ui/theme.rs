@@ -353,6 +353,11 @@ pub struct Size {
     pub small: f32,
     /// Room added around the content by the bar's top rim (`size` « H/E »): taller bar, same tiles.
     pub extra: f32,
+    /// Edge of the app icons in the bar, in logical px (`layout::app_icon`). Normally 1.15 × `icon`; the
+    /// « App icon size » setting scales this token only, leaving the bar height and every other tile as they are.
+    pub app_icon: f32,
+    /// Distance between app icons only, in logical px (the « App icon spacing » setting); `gap` is the generic gutter.
+    pub app_gap: f32,
 }
 
 pub fn size(id: &str) -> Size {
@@ -367,7 +372,7 @@ pub fn size(id: &str) -> Size {
         let h = h.clamp(MIN_BAR_HEIGHT as f32, MAX_BAR_HEIGHT as f32);
         let m = size("medium");
         let k = h / m.height;
-        return Size { height: h, padding: m.padding * k, pad_x: m.pad_x * k, gap: m.gap * k, icon: m.icon * k, font: m.font * k, small: m.small * k, extra: 0.0 };
+        return Size { height: h, padding: m.padding * k, pad_x: m.pad_x * k, gap: m.gap * k, icon: m.icon * k, font: m.font * k, small: m.small * k, extra: 0.0, app_icon: m.app_icon * k, app_gap: m.app_gap };
     }
     let (height, padding, pad_x, gap, icon, font, small) = match id {
         "xs" => (34.0, 3.0, 6.0, 4.0, 20.0, 11.0, 9.0),
@@ -375,7 +380,7 @@ pub fn size(id: &str) -> Size {
         "large" => (58.0, 6.0, 12.0, 7.0, 36.0, 14.0, 12.0),
         _ => (48.0, 5.0, 10.0, 6.0, 30.0, 13.0, 11.0),
     };
-    Size { height, padding, pad_x, gap, icon, font, small, extra: 0.0 }
+    Size { height, padding, pad_x, gap, icon, font, small, extra: 0.0, app_icon: icon * 1.15, app_gap: 2.0 }
 }
 
 /// `GLASS_TINTS[tint]` as three sRGB colours; None for « clear ».

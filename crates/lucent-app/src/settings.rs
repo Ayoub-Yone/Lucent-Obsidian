@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use lucent_core::graphics;
 use lucent_core::i18n::{Lang, Text, tr as native, ui as tr, ui_dyn, ui_fill};
 use lucent_core::providers::prayer_times;
-use lucent_core::storage::settings::{LaunchMethod, MAX_BAR_EXTRA, MAX_BAR_HEIGHT, MAX_TRAY_ICON_SIZE, MIN_BAR_HEIGHT, MIN_TRAY_ICON_SIZE, Settings, WorldClock};
+use lucent_core::storage::settings::{LaunchMethod, MAX_APP_ICON_GAP, MAX_APP_ICON_SCALE, MAX_BAR_EXTRA, MAX_BAR_HEIGHT, MAX_TRAY_ICON_SIZE, MIN_APP_ICON_GAP, MIN_APP_ICON_SCALE, MIN_BAR_HEIGHT, MIN_TRAY_ICON_SIZE, Settings, WorldClock};
 use lucent_render::{Gpu, Quad, Rgba};
 use windows::Win32::Foundation::RECT;
 use winit::event::{ElementState, MouseButton, WindowEvent};
@@ -1272,6 +1272,7 @@ fn build() -> Table {
     b.row(K("settings.stretchFix"), Some("settings.stretchFixHint"), toggle!(stretch_fix));
     b.row(K("settings.hideFullscreen"), Some("settings.hideFullscreenHint"), toggle!(hide_on_fullscreen));
     b.row(K("settings.hideMaximized"), None, toggle!(hide_on_maximized));
+    b.row(K("settings.dwellReveal"), None, toggle!(fullscreen_dwell_reveal)).show = |s| (s.hide_on_fullscreen || s.hide_on_maximized) && !(s.keep_other_screens && s.dock_all_monitors);
     b.row(K("settings.keepOtherScreens"), Some("settings.keepOtherScreensHint"), toggle!(keep_other_screens)).show = |s| s.dock_all_monitors && s.game_mode;
     b.row(K("settings.macosWindowAnimation"), Some("settings.macosWindowAnimationHint"), toggle!(macos_window_animation));
     b.row(
@@ -1467,6 +1468,16 @@ fn build() -> Table {
         ),
     );
     b.row(K("settings.dockHeight"), None, dock_height);
+    b.row(
+        K("settings.appIconSize"),
+        Some("settings.appIconSizeHint"),
+        Ctl::Slider { get: |s| s.app_icon_scale, set: |s, v| s.app_icon_scale = v, min: MIN_APP_ICON_SCALE, max: MAX_APP_ICON_SCALE, step: 0.05, fmt: |_, v| format!("{} %", (v * 100.0).round()) },
+    );
+    b.row(
+        K("settings.appIconGap"),
+        Some("settings.appIconGapHint"),
+        Ctl::Slider { get: |s| s.app_icon_gap, set: |s, v| s.app_icon_gap = v, min: MIN_APP_ICON_GAP, max: MAX_APP_ICON_GAP, step: 1.0, fmt: px },
+    );
     b.row(K("sysmenu.bulge"), Some("sysmenu.bulgeHint"), toggle!(glass_bulge));
     b.row(K("settings.iconMagnify"), Some("settings.iconMagnifyHint"), toggle!(icon_magnify));
     b.row(K("settings.iconMagnifyInPlace"), Some("settings.iconMagnifyInPlaceHint"), toggle!(icon_magnify_in_place)).show = |s| s.icon_magnify;
