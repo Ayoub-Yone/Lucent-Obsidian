@@ -160,6 +160,7 @@ pub const AI_PROVIDERS: &[AiProvider] = &[
     AiProvider { id: "deepseek", name: "DeepSeek", login: None, manual_secrets: &["deepseek_api_key"], usage: Usage::Builtin },
     AiProvider { id: "glm", name: "GLM", login: None, manual_secrets: &["glm_api_key"], usage: Usage::Builtin },
     AiProvider { id: "minimax", name: "MiniMax", login: None, manual_secrets: &["minimax_api_key"], usage: Usage::Builtin },
+    AiProvider { id: "kimi", name: "Kimi", login: None, manual_secrets: &["kimi_api_key"], usage: Usage::Builtin },
 ];
 
 pub fn ai(id: &str) -> Option<&'static AiProvider> {

@@ -442,6 +442,7 @@ pub fn setup_row(provider: &str) -> Option<usize> {
         "deepseek" => ("deepseek_api_key", ""),
         "glm" => ("glm_api_key", ""),
         "minimax" => ("minimax_api_key", ""),
+        "kimi" => ("kimi_api_key", ""),
         "stripe" => ("stripe_api_key", ""),
         "polar" => ("polar_access_token", ""),
         "dodo" => ("dodo_api_key", ""),
@@ -973,7 +974,7 @@ fn set_clock_zone<const N: usize>(s: &mut Settings, v: &str) {
 type Account = (&'static str, &'static [(&'static str, &'static str)], Option<&'static str>);
 
 /// `AI_ACCOUNTS` / `OTHER_ACCOUNTS`: name, (secret, label) fields, note.
-const AI_ACCOUNTS: [Account; 8] = [
+const AI_ACCOUNTS: [Account; 9] = [
     ("Claude", &[("claude_session_key", "account.claude.session"), ("claude_oauth_token", "account.claude.oauth")], Some("account.claude.note")),
     ("ChatGPT", &[("chatgpt_access_token", "account.chatgpt.token"), ("chatgpt_account_id", "account.chatgpt.account")], Some("account.chatgpt.note")),
     ("Gemini", &[("gemini_api_key", "account.gemini.chatKey"), ("gemini_oauth_token", "account.gemini.token"), ("gemini_project_id", "account.gemini.project")], None),
@@ -982,6 +983,7 @@ const AI_ACCOUNTS: [Account; 8] = [
     ("DeepSeek", &[("openrouter_api_key", "account.deepseek.openrouter"), ("deepseek_api_key", "account.apiKey")], None),
     ("GLM (Z.ai)", &[("glm_api_key", "account.glm.key")], None),
     ("MiniMax", &[("minimax_api_key", "account.minimax.key")], None),
+    ("Kimi (Moonshot)", &[("kimi_api_key", "account.kimi.key")], None),
 ];
 /// « Sign in with … » for the AI accounts whose official CLI can sign in (`accounts::AI_PROVIDERS`).
 fn sign_in_button(section: &str) -> Option<&'static [(Label, Cmd)]> {
@@ -1777,6 +1779,7 @@ fn build() -> Table {
     b.row(K("settings.revenueGoal"), Some("settings.revenueGoalHint"), Ctl::Text(number!("0", 0, 1.0e12, f64, providers.revenue_goal)));
     b.row(K("settings.deepseekBudget"), Some("settings.deepseekBudgetHint"), Ctl::Text(number!("0", 0, 1.0e9, f64, providers.deepseek_budget)));
     b.row(K("settings.grokBudget"), None, Ctl::Text(number!("0", 0, 1.0e9, f64, providers.grok_budget)));
+    b.row(K("settings.kimiBudget"), None, Ctl::Text(number!("0", 0, 1.0e9, f64, providers.kimi_budget)));
 
     // ------------------------------------------------ Automations & shortcuts
     b.tab = Tab::Automations;
@@ -1794,6 +1797,7 @@ fn build() -> Table {
     b.row(Raw("Antigravity"), None, toggle!(automations.ai_reset.antigravity));
     b.row(Raw("GLM (Z.ai)"), None, toggle!(automations.ai_reset.glm));
     b.row(Raw("MiniMax"), None, toggle!(automations.ai_reset.minimax));
+    b.row(Raw("Kimi (Moonshot)"), None, toggle!(automations.ai_reset.kimi));
     b.sec(K("settings.rule2"), Some("settings.rule2Desc"));
     b.row(K("common.enabled"), None, Ctl::Rule("aiLimitWarning", |s| s.automations.ai_limit_warning.enabled, |s, v| s.automations.ai_limit_warning.enabled = v));
     b.row(

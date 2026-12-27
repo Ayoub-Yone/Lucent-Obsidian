@@ -102,7 +102,7 @@ impl Automations {
         if text(event, "status") != "ok" || settings.simulation { return; }
         let Some((id, provider)) = ai::provider(id) else { return };
         let data = &event["data"];
-        if !matches!(id, "claude" | "chatgpt" | "gemini" | "glm" | "antigravity" | "minimax") { return; }
+        if !matches!(id, "claude" | "chatgpt" | "gemini" | "glm" | "antigravity" | "minimax" | "kimi") { return; }
         let name = if id == "chatgpt" { "Codex" } else { provider };
         for t in list(data, "tiers") {
             let key = text(t, "key");

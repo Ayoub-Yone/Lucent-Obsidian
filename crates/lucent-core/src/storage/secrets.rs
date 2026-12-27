@@ -20,6 +20,7 @@ pub const KNOWN_SECRETS: &[&str] = &[
     "deepseek_api_key",
     "glm_api_key",
     "minimax_api_key",
+    "kimi_api_key",
     "gemini_api_key",
     "openrouter_api_key",
     "stripe_api_key",

@@ -27,12 +27,13 @@ pub struct AiResetRule {
     pub gemini: bool,
     pub glm: bool,
     pub minimax: bool,
+    pub kimi: bool,
     pub antigravity: bool,
 }
 
 impl Default for AiResetRule {
     fn default() -> Self {
-        Self { enabled: true, sound: false, claude: true, chatgpt: true, gemini: true, antigravity: true, glm: true, minimax: true }
+        Self { enabled: true, sound: false, claude: true, chatgpt: true, gemini: true, antigravity: true, glm: true, minimax: true, kimi: true }
     }
 }
 
@@ -44,6 +45,7 @@ impl AiResetRule {
             "gemini" => self.gemini,
             "glm" => self.glm,
             "minimax" => self.minimax,
+            "kimi" => self.kimi,
             "antigravity" => self.antigravity,
             _ => false,
         }
@@ -162,6 +164,7 @@ pub struct ProviderConfig {
     pub revenue_goal: f64,
     pub deepseek_budget: f64,
     pub grok_budget: f64,
+    pub kimi_budget: f64,
     /// MiniMax API site: `cn` (api.minimaxi.com) or `global` (api.minimax.io).
     pub minimax_region: String,
     /// Read Gemini CLI / Codex CLI credentials from the user's profile when no token is set.
@@ -188,6 +191,7 @@ impl Default for ProviderConfig {
             revenue_goal: 15000.0,
             deepseek_budget: 50.0,
             grok_budget: 50.0,
+            kimi_budget: 50.0,
             minimax_region: "cn".into(),
             use_local_cli_credentials: false,
             poll_minutes: 5,
