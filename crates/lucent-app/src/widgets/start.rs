@@ -289,6 +289,10 @@ struct StartMenu {
     v2: bool,
     /// v2 shared `⋯` / right-click menu; its state lives in `start_v2.rs`.
     v2_menu: Option<v2::Menu>,
+    /// v2 gear popover and Scenes page state; lives in `start_v2.rs`.
+    v2_gear: bool,
+    v2_gear_just_opened: bool,
+    v2_scenes: v2::Scenes,
     groups: Vec<Group>,
     /// Grid order (keys) and its note text.
     order: Vec<String>,
