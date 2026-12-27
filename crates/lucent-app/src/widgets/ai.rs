@@ -2,6 +2,7 @@
 //! (green, amber / red near the limit) with reset times and an alert ring past the Settings › Automations thresholds;
 //! a click opens the telemetry flyout: every tier, this window's burn chart with its projection to 100 %, the plan
 //! and a Refresh that re-reads the provider at once. `ai-usage` puts Claude and ChatGPT in one tile, a row each.
+//! Its two rows can be pinned to chosen limits in its flyout, and « Service colors » turns every bar into a gradient.
 //
 // shortcut: the burn chart's history lives in memory (the WebView kept it in localStorage), so after a restart the
 // chart starts as a straight line from the window's start; persist the samples in `kv` if that matters.
@@ -13,10 +14,11 @@ use serde_json::Value;
 
 use super::data::{list, num, text};
 use super::provider::{self, Mark, parts};
-use super::ui::{AMBER, RED, Ui, glyph};
-use super::{Act, Cx, DockWidget, Need, Span, brand, format};
+use super::ui::{AMBER, RED, Ui, glyph, text_w};
+use super::{Act, Cx, DockWidget, Need, Span, brand, format, option_choice, span_width};
+use crate::dock::Measure;
 use crate::ui::paint::Align;
-use crate::ui::theme::{rgba, with_alpha};
+use crate::ui::theme::{Size, rgba, with_alpha};
 
 const GREEN: Rgba = rgba(0x22, 0xC5, 0x5E, 1.0);
 const CORAL: Rgba = rgba(0xEF, 0x44, 0x44, 1.0);
@@ -101,7 +103,32 @@ fn most_used<'t, 'a>(tiers: &'t [Tier<'a>]) -> Option<&'t Tier<'a>> {
 
 /// The bar colour of a service far from its limits.
 fn usage_accent(cx: &Cx, id: &str) -> Rgba {
-    if id == "chatgpt" { cx.theme.accent } else { GREEN }
+    if cx.settings.ai_colors {
+        brand::usage_base(cx.theme, id)
+    } else if id == "chatgpt" {
+        cx.theme.accent
+    } else {
+        GREEN
+    }
+}
+
+/// Where the service's colour ends, amber sits and red begins, as shares of the whole track: a short bar never has a
+/// red tip, and from 70 % the heat spreads back as the limit gets close.
+fn heat_stops(p: f64) -> [f32; 3] {
+    let k = ((p - 70.0) / 25.0).clamp(0.0, 1.0) as f32;
+    [0.55 - 0.40 * k, 0.70 - 0.15 * k, 1.0 - 0.10 * k]
+}
+
+/// The usage bar of service `id` in `r`: one colour, or the service's own warming up with « Service colors » on.
+fn usage_bar(ui: &mut Ui, r: [f32; 4], percent: f64, id: &str) {
+    let base = usage_accent(ui.cx, id);
+    let share = (percent / 100.0) as f32;
+    if ui.cx.settings.ai_colors {
+        let [warm, hot] = brand::usage_heat(ui.cx.theme);
+        ui.progress_ramp(r, share, heat_stops(percent), [base, warm, hot]);
+    } else {
+        ui.progress(r, share, usage_color(percent, base));
+    }
 }
 
 /// Known tiers are localized by key; others keep the backend's English label.
@@ -145,23 +172,86 @@ fn percentage(cx: &Cx, t: &Tier) -> String {
     if t.missing { "--".into() } else { format::percent(cx.lang, t.percent) }
 }
 
+/// The limits of the combined tile's two services, None without data.
+type Limits<'a> = [Option<Vec<Tier<'a>>>; 2];
+
+/// The weekly limit of one model: its key changes with the model's name.
+fn scoped(key: &str) -> bool {
+    key.starts_with("weekly_scoped:")
+}
+
+/// Service `id`'s keys among the `pins` (`service/tier_key`, one per line).
+fn pin_keys<'a>(pins: &'a str, id: &'a str) -> impl Iterator<Item = &'a str> {
+    pins.lines().filter_map(move |p| p.split_once('/').filter(|(s, _)| *s == id).map(|(_, k)| k))
+}
+
+/// Whether limit `i` of service `id` is pinned: by its own key, or for a model that is gone.
+fn pinned(pins: &str, id: &str, tiers: &[Tier], i: usize) -> bool {
+    let own = |t: &Tier| pin_keys(pins, id).any(|k| k == t.key);
+    own(&tiers[i])
+        || tiers.iter().position(|t| scoped(t.key) && !own(t)) == Some(i)
+            && pin_keys(pins, id).any(|k| scoped(k) && tiers.iter().all(|t| t.key != k))
+}
+
+/// Every pinned limit there is data for, with its service's index, in the order of the flyout.
+fn pinned_limits<'a>(pins: &'a str, ids: [&'static str; 2], all: &'a Limits<'a>) -> impl Iterator<Item = (usize, &'a Tier<'a>)> {
+    (0..2).flat_map(move |s| {
+        let tiers = all[s].as_deref().unwrap_or_default();
+        (0..tiers.len()).filter(move |&i| pinned(pins, ids[s], tiers, i)).map(move |i| (s, &tiers[i]))
+    })
+}
+
+/// The tile's two lines: (service, limit; None = no data, or no limit at all). Two pins take both, one takes its
+/// service's; the rest is the most used limit of each service.
+fn tile_lines<'a>(pins: &'a str, ids: [&'static str; 2], all: &'a Limits<'a>) -> [(usize, Option<&'a Tier<'a>>); 2] {
+    let auto = |s: usize| (s, all[s].as_deref().and_then(|ts| most_used(ts).or(ts.first())));
+    let mut chosen = pinned_limits(pins, ids, all).map(|(s, t)| (s, Some(t)));
+    match (chosen.next(), chosen.next()) {
+        (Some(a), Some(b)) => [a, b],
+        (Some(a), None) if a.0 == 0 => [a, auto(1)],
+        (Some(a), None) => [auto(0), a],
+        _ => [auto(0), auto(1)],
+    }
+}
+
+/// Both lines are pinned: no other limit can be.
+fn pins_full(pins: &str, ids: [&'static str; 2], all: &Limits) -> bool {
+    pinned_limits(pins, ids, all).nth(1).is_some()
+}
+
+/// `pins` with limit `i` of service `id` pinned or not. Limits missing from the data stay remembered, except a gone
+/// model's another limit stands for: that one takes its place.
+fn toggled(pins: &str, id: &str, tiers: &[Tier], i: usize) -> String {
+    let on = |k: usize| pinned(pins, id, tiers, k);
+    let replaced = scoped(tiers[i].key) || (0..tiers.len()).any(|k| on(k) && pin_keys(pins, id).all(|key| key != tiers[k].key));
+    let kept = pins.lines().filter(|p| match p.split_once('/') {
+        Some((s, k)) if s == id => tiers.iter().all(|t| t.key != k) && !(replaced && scoped(k)),
+        other => other.is_some(),
+    });
+    let now = (0..tiers.len()).filter(|&k| on(k) != (k == i)).map(|k| format!("{id}/{}", tiers[k].key));
+    kept.map(str::to_string).chain(now).collect::<Vec<_>>().join("\n")
+}
+
 /// `TierRow`: label, bar, pace warning, reset (or balance), percent.
 #[allow(clippy::too_many_arguments)]
-fn tier_row(ui: &mut Ui, r: [f32; 4], x: f32, w: f32, cy: f32, t: &Tier, now: i64, long: bool, balance: Option<&str>, base: Rgba) {
+fn tier_row(ui: &mut Ui, r: [f32; 4], x: f32, w: f32, cy: f32, t: &Tier, now: i64, long: bool, balance: Option<&str>, id: &str) {
     let cx = ui.cx;
     let small = cx.size.small;
     let (muted, faint, text_c) = (cx.theme.muted, cx.theme.faint, cx.theme.text);
     let row = [ui.at(r, x, w), cy - crate::widgets::ls(7.0), w, 14.0];
-    ui.label(tier_label(cx, t), small, 400, ui.at(row, 0.0, 44.0), 44.0, cy, Align::Start, muted);
+    // The columns were drawn for the medium bar's 11 px text: they widen with it (« 60% » read « 6… » on a big bar).
+    let k = (small / 11.0).max(1.0);
+    let (label_w, bar_x, pct_w) = (44.0 * k, 50.0 * k, 34.0 * k);
+    ui.label(tier_label(cx, t), small, 400, ui.at(row, 0.0, label_w), label_w, cy, Align::Start, muted);
     let pct = percentage(cx, t);
-    ui.label_ltr(&pct, small, 700, ui.at(row, w - 34.0, 34.0), 34.0, cy, if cx.rtl { Align::Start } else { Align::End }, text_c);
-    let mut end = w - 34.0 - 6.0;
+    ui.label_ltr(&pct, small, 700, ui.at(row, w - pct_w, pct_w), pct_w, cy, if cx.rtl { Align::Start } else { Align::End }, text_c);
+    let mut end = w - pct_w - 6.0;
     let pace = ahead_of_pace(t, now);
     let reset = balance.map_or_else(|| reset_label(cx, t, now, long), str::to_string);
     let rw = if reset.is_empty() { 0.0 } else { ui.measure(&reset, small, 400) + 2.0 };
     // A Small / Extra small dock has no room for it beside the 14 px bar (it was drawn under the bar): the
     // flyout still shows it.
-    if rw > 0.0 && end - rw - 6.0 - if pace { 14.0 } else { 0.0 } - 50.0 >= 14.0 {
+    if rw > 0.0 && end - rw - 6.0 - if pace { 14.0 } else { 0.0 } - bar_x >= 14.0 {
         end -= rw;
         ui.label_ltr(&reset, small, 400, ui.at(row, end, rw), rw, cy, Align::Start, faint);
         end -= 6.0;
@@ -171,8 +261,8 @@ fn tier_row(ui: &mut Ui, r: [f32; 4], x: f32, w: f32, cy: f32, t: &Tier, now: i6
         ui.glyph(glyph::WARNING, 9.0, ui.at(row, end, 10.0) + 5.0, cy, AMBER);
         end -= 4.0;
     }
-    let bw = (end - 50.0).max(14.0);
-    ui.progress([ui.at(row, 50.0, bw), cy - crate::widgets::ls(2.0), bw, 4.0], (t.percent / 100.0) as f32, usage_color(t.percent, base));
+    let bw = (end - bar_x).max(14.0);
+    usage_bar(ui, [ui.at(row, bar_x, bw), cy - crate::widgets::ls(2.0), bw, 4.0], t.percent, id);
 }
 
 /// A dashed line from `a` to `b`: `on` px dashes, `off` px gaps.
@@ -261,12 +351,21 @@ fn plan_pill(ui: &mut Ui, r: [f32; 4], x: f32, cy: f32, plan: &str) {
     ui.label(plan, 11.0, 600, px, pw, cy, Align::Center, text_c);
 }
 
-/// Every tier of `d` from `y` down: label, note, percentage and bar; returns the y after the last one's 10 px gap.
-fn tier_list(ui: &mut Ui, r: [f32; 4], mut y: f32, d: &Value, all: &[Tier], now: i64, base: Rgba) -> f32 {
+/// The pins `tier_list` offers.
+struct Pins<'a> {
+    /// The `limits` option.
+    limits: &'a str,
+    /// Two are set: the others do nothing.
+    full: bool,
+}
+
+/// Every tier of `d` from `y` down: label, pin, note, percentage and bar; returns the y after the last one's 10 px gap.
+#[allow(clippy::too_many_arguments)]
+fn tier_list(ui: &mut Ui, r: [f32; 4], mut y: f32, d: &Value, all: &[Tier], now: i64, id: &str, pins: Option<&Pins>) -> f32 {
     let cx = ui.cx;
-    let (text_c, muted) = (cx.theme.text, cx.theme.muted);
+    let (text_c, muted, faint) = (cx.theme.text, cx.theme.muted, cx.theme.faint);
     let cur = d.get("currency").and_then(Value::as_str).unwrap_or("USD");
-    for t in all {
+    for (i, t) in all.iter().enumerate() {
         let p = projection(t, now);
         let note = if let (true, Some(b)) = (t.key == "credits", num(d, "balance")) {
             cx.tf("ai.left", &[("amount", &format::money(cx.lang, b, cur, false))])
@@ -279,14 +378,27 @@ fn tier_list(ui: &mut Ui, r: [f32; 4], mut y: f32, d: &Value, all: &[Tier], now:
         };
         let rcy = y + 8.0;
         let label = tier_label(cx, t);
-        let lw = ui.measure(label, 12.5, 600) + 2.0;
+        let mut lw = ui.measure(label, 12.5, 600) + 2.0;
         ui.label(label, 12.5, 600, ui.at(r, 0.0, lw), lw, rcy, Align::Start, text_c);
+        if let Some(p) = pins {
+            let on = pinned(p.limits, id, all, i);
+            // Nothing to choose with a single limit, but one pinned before the others went can still be let go.
+            if on || all.len() > 1 {
+                let b = [ui.at(r, lw + 2.0, 20.0), rcy - 10.0, 20.0, 20.0];
+                if p.full && !on {
+                    ui.glyph(glyph::PIN, 11.0, b[0] + 10.0, rcy, with_alpha(faint, 0.4));
+                } else if ui.icon_button(b, glyph::PIN, 11.0, if on { cx.theme.accent } else { faint }, None) {
+                    ui.act(Act::WidgetOption(cx.instance.to_string(), "limits", toggled(p.limits, id, all, i)));
+                }
+                lw += 22.0;
+            }
+        }
         let pct = percentage(cx, t);
         ui.label_ltr(&pct, 12.5, 700, ui.at(r, r[2] - 38.0, 38.0), 38.0, rcy, if cx.rtl { Align::Start } else { Align::End }, text_c);
         let room = r[2] - lw - 38.0 - 16.0;
         let c = if p.as_ref().is_some_and(|p| p.out_at.is_some()) { AMBER } else { muted };
         ui.label(&note, 11.5, 400, ui.at(r, lw + 8.0, room), room, rcy, Align::End, c);
-        ui.progress([r[0], y + 18.0, r[2], 6.0], (t.percent / 100.0) as f32, usage_color(t.percent, base));
+        usage_bar(ui, [r[0], y + 18.0, r[2], 6.0], t.percent, id);
         y += 18.0 + 6.0 + 10.0;
     }
     y
@@ -364,7 +476,7 @@ impl DockWidget for AiUsage {
         }
         for t in shown {
             let b = (t.key == "credits").then_some(balance.as_deref()).flatten();
-            tier_row(ui, r, x, w, ry, t, now, long, b, usage_accent(cx, self.id));
+            tier_row(ui, r, x, w, ry, t, now, long, b, self.id);
             ry += pitch;
         }
     }
@@ -404,7 +516,7 @@ impl DockWidget for AiUsage {
 
         heading(ui, r, y, cx.t("ai.section.usage"));
         y += 12.0 + 8.0;
-        y = tier_list(ui, r, y, d, &all, now, usage_accent(cx, self.id)) + 2.0;
+        y = tier_list(ui, r, y, d, &all, now, self.id, None) + 2.0;
 
         if let Some(t) = chart_tier(&all) {
             if projection(t, now).is_some() {
@@ -439,31 +551,67 @@ impl DockWidget for AiUsage {
     }
 }
 
-/// Claude and ChatGPT in one tile: a row each, on the limit closest to running out.
+/// Claude and ChatGPT in one tile: a row each, on the limit closest to running out, or the two limits pinned.
 struct AiUsageAll {
     /// (id, name), top row first.
     services: [(&'static str, &'static str); 2],
 }
 
-/// One service's row of the combined tile, centred on `cy`.
-fn service_row(ui: &mut Ui, r: [f32; 4], span: Span, cy: f32, (id, name): (&'static str, &'static str), now: i64) {
+impl AiUsageAll {
+    fn ids(&self) -> [&'static str; 2] {
+        self.services.map(|(id, _)| id)
+    }
+}
+
+/// Whether the combined tile writes its limits' names: the widget's own choice, else on the wide sizes. A side bar has
+/// no room for them.
+fn names_shown(cx: &Cx, span: Span) -> bool {
+    !cx.settings.side()
+        && match cx.opt("names") {
+            Some("on") => true,
+            Some("off") => false,
+            _ => span != Span::One,
+        }
+}
+
+/// Room for the widest name a limit can have at the small size, at most the wide sizes' 44 px: every usual limit counts,
+/// shown or not, so the tile keeps its width when another one takes the line.
+fn name_room(cx: &Cx, m: &mut dyn Measure, ids: [&str; 2]) -> f32 {
+    let mut widest = 0.0_f32;
+    for key in ["tier.five_hour", "tier.seven_day", "tier.seven_day_opus", "tier.primary_window", "tier.secondary_window"] {
+        widest = widest.max(text_w(m, cx.t(key), cx.size.small, 400));
+    }
+    for t in ids.iter().filter_map(|id| provider::view(cx, id).data).flat_map(tiers) {
+        widest = widest.max(text_w(m, tier_label(cx, &t), cx.size.small, 400));
+    }
+    // Measured at scale 1: another scale may round a name up.
+    (widest + 1.0).min(44.0)
+}
+
+/// The columns both lines of the combined tile share, so their bars line up.
+struct Columns {
+    /// Start and width of the content after the logos.
+    x: f32,
+    w: f32,
+    /// Room for the names, when they show.
+    name: Option<f32>,
+    pct: f32,
+}
+
+/// One line of the combined tile, centred on `cy`: limit `t` of a service, or what its missing data says.
+#[allow(clippy::too_many_arguments)]
+fn limit_row(ui: &mut Ui, r: [f32; 4], span: Span, col: &Columns, cy: f32, (id, name): (&'static str, &'static str), t: Option<&Tier>, pct: &str, now: i64) {
     let cx = ui.cx;
     let small = cx.size.small;
     let (muted, faint, text_c) = (cx.theme.muted, cx.theme.faint, cx.theme.text);
     let one = span == Span::One;
-    // A side bar's tile has just the room for the mark and « 100% ».
-    let (pad, gap) = if one && r[2] < 70.0 { (4.0, 4.0) } else { (10.0, 8.0) };
-    let s = crate::widgets::ls(14.0);
-    brand::ai_logo(ui, id, ui.at(r, pad, s), cy - s / 2.0, s);
-    let x = pad + s + gap;
-    let w = r[2] - x - pad;
-    let pw = w.min(34.0);
+    let &Columns { x, w, pct: pw, .. } = col;
     let (px, pct_align) = (ui.at(r, x + w - pw, pw), if cx.rtl { Align::Start } else { Align::End });
 
     let v = provider::view(cx, id);
-    let Some(d) = v.data else {
+    if v.data.is_none() {
         if one {
-            ui.label_ltr("–", small, 700, px, pw, cy, pct_align, muted);
+            ui.label_ltr(pct, small, 700, px, pw, cy, pct_align, muted);
             return;
         }
         let failed = v.status == "error";
@@ -478,26 +626,24 @@ fn service_row(ui: &mut Ui, r: [f32; 4], span: Span, cy: f32, (id, name): (&'sta
             ui.glyph(glyph::WARNING, 9.0, ui.at(r, x + w - 10.0, 10.0) + 5.0, cy, AMBER);
         }
         return;
-    };
+    }
 
-    let all = tiers(d);
-    let top = most_used(&all);
-    let used = top.map_or(0.0, |t| t.percent);
-    let shown = top.or(all.first());
-    let pct = shown.map_or_else(|| "--".into(), |t| percentage(cx, t));
-    // « 100% » is wider than its column on a large side bar (and « 100 % » in French): smaller beats cut off.
-    let tw = ui.measure(&pct, small, 700);
+    let used = t.filter(|t| !t.missing).map_or(0.0, |t| t.percent);
+    // On a side bar « 100% » can be wider than the room left (« 100 % » in French): smaller beats cut off.
+    let tw = ui.measure(pct, small, 700);
     let size = if tw > pw { small * pw / tw * 0.97 } else { small };
-    ui.label_ltr(&pct, size, 700, px, pw, cy, pct_align, text_c);
+    ui.label_ltr(pct, size, 700, px, pw, cy, pct_align, text_c);
 
     let mut end = x + w - pw - 6.0;
     let mut start = x;
+    if let Some(nw) = col.name {
+        ui.label(t.map_or(name, |t| tier_label(cx, t)), small, 400, ui.at(r, x, nw), nw, cy, Align::Start, muted);
+        start += nw + 6.0;
+    }
     if !one {
-        ui.label(shown.map_or(name, |t| tier_label(cx, t)), small, 400, ui.at(r, x, 44.0), 44.0, cy, Align::Start, muted);
-        start += 50.0;
         let alert = used >= 90.0;
         if span == Span::Three {
-            let reset = shown.map(|t| reset_label(cx, t, now, true)).unwrap_or_default();
+            let reset = t.map(|t| reset_label(cx, t, now, true)).unwrap_or_default();
             let rw = if reset.is_empty() { 0.0 } else { ui.measure(&reset, small, 400) + 2.0 };
             if rw > 0.0 && end - rw - 6.0 - if alert { 14.0 } else { 0.0 } - start >= 14.0 {
                 end -= rw;
@@ -514,20 +660,74 @@ fn service_row(ui: &mut Ui, r: [f32; 4], span: Span, cy: f32, (id, name): (&'sta
     // Beside a label a stub of a bar still reads (an extra small bar's alert row leaves 10 px).
     let bw = end - start;
     if bw >= if one { 14.0 } else { 4.0 } {
-        ui.progress([ui.at(r, start, bw), cy - 2.0, bw, 4.0], (used / 100.0) as f32, usage_color(used, usage_accent(cx, id)));
+        usage_bar(ui, [ui.at(r, start, bw), cy - 2.0, bw, 4.0], used, id);
     }
 }
 
 impl DockWidget for AiUsageAll {
+    fn width(&mut self, cx: &Cx, m: &mut dyn Measure, span: Span, size: &Size) -> f32 {
+        if span != Span::One || !names_shown(cx, span) {
+            return span_width(size, span);
+        }
+        // The line offsets of `ls` are only set while the tiles paint.
+        let mark = 14.0 * (size.font / 13.0).max(1.0);
+        let pct = text_w(m, &format::percent(cx.lang, 88.0), size.small, 700);
+        10.0 + mark + 7.0 + name_room(cx, m, self.ids()) + 6.0 + 29.0 + 6.0 + pct + 10.0
+    }
+
     fn tile(&mut self, ui: &mut Ui, r: [f32; 4], span: Span) {
+        let cx = ui.cx;
         if ui.card(r, true) {
             ui.toggle_flyout = true;
         }
-        let now = ui.cx.now.timestamp_millis();
+        let now = cx.now.timestamp_millis();
+        let ids = self.ids();
+        let all = ids.map(|id| provider::view(cx, id).data.map(tiers));
+        let lines = tile_lines(cx.opt("limits").unwrap_or_default(), ids, &all);
+        let pcts = lines.map(|(s, t)| match t {
+            Some(t) => percentage(cx, t),
+            None if all[s].is_some() => "--".into(),
+            None => "–".into(),
+        });
+        let one = span == Span::One;
+        // A side bar's tile has just the room for the mark and « 100% ».
+        let narrow = one && r[2] < 70.0;
+        // Two limits of one service: its logo once, for both.
+        let single = !narrow && lines[0].0 == lines[1].0;
+        let s = crate::widgets::ls(if single { 18.0 } else { 14.0 });
+        let (pad, gap) = match () {
+            _ if narrow => (4.0, 4.0),
+            _ if single => (10.0, 6.0),
+            _ if one => (10.0, 7.0),
+            _ => (10.0, 8.0),
+        };
+        let x = pad + s + gap;
+        let w = r[2] - x - pad;
+        let pct = if narrow {
+            w.min(34.0)
+        } else {
+            // No narrower than two digits: the bars keep their length from 0 to 99 %.
+            let least = ui.measure(&format::percent(cx.lang, 88.0), cx.size.small, 700);
+            pcts.iter().fold(least, |pw, p| pw.max(ui.measure(p, cx.size.small, 700)))
+        };
+        let name = names_shown(cx, span).then(|| if one { name_room(cx, ui.m, ids) } else { 44.0 });
+        let col = Columns { x, w, name, pct };
         let (cy, half) = (r[1] + r[3] / 2.0, crate::widgets::ls(8.5));
-        for (service, cy) in self.services.into_iter().zip([cy - half, cy + half]) {
-            service_row(ui, r, span, cy, service, now);
+        if single {
+            brand::ai_logo(ui, ids[lines[0].0], ui.at(r, pad, s), cy - s / 2.0, s);
         }
+        for (((service, t), pct), cy) in lines.into_iter().zip(&pcts).zip([cy - half, cy + half]) {
+            if !single {
+                brand::ai_logo(ui, ids[service], ui.at(r, pad, s), cy - s / 2.0, s);
+            }
+            limit_row(ui, r, span, &col, cy, self.services[service], t, pct, now);
+        }
+    }
+
+    fn options(&mut self, ui: &mut Ui, r: [f32; 4]) -> f32 {
+        let cx = ui.cx;
+        let choices = [("auto", cx.t("settings.timeAuto")), ("off", cx.t("switch.off")), ("on", cx.t("switch.on"))];
+        option_choice(ui, r, r[1], "names", cx.t("wopt.names"), &choices, cx.opt("names").unwrap_or("auto"))
     }
 
     fn tick(&self, cx: &Cx, _open: bool) -> Option<f32> {
@@ -555,7 +755,11 @@ impl DockWidget for AiUsageAll {
         }
         y += 28.0;
         let mut gap = 12.0;
-        for (id, name) in self.services {
+        let ids = self.ids();
+        let all = ids.map(|id| provider::view(cx, id).data.map(tiers));
+        let limits = cx.opt("limits").unwrap_or_default();
+        let pins = Pins { limits, full: pins_full(limits, ids, &all) };
+        for ((id, name), tiers) in self.services.into_iter().zip(&all) {
             y += gap;
             gap = 16.0;
             let v = provider::view(cx, id);
@@ -571,10 +775,10 @@ impl DockWidget for AiUsageAll {
                 ui.act(Act::Refresh(id.to_string()));
             }
             y += 28.0 + 8.0;
-            if let Some(d) = v.data {
+            if let (Some(d), Some(tiers)) = (v.data, tiers) {
                 plan_pill(ui, r, 28.0 + nw + 8.0, hcy, text(d, "plan"));
                 // The section ends at its last bar, without the gap to a next tier.
-                y = (tier_list(ui, r, y, d, &tiers(d), now, usage_accent(cx, id)) - 10.0).max(y);
+                y = (tier_list(ui, r, y, d, tiers, now, id, Some(&pins)) - 10.0).max(y);
                 continue;
             }
             if v.status == "unconfigured" {
@@ -592,6 +796,11 @@ impl DockWidget for AiUsageAll {
                 ui.label(line, 12.0, 400, r[0], r[2], y + 9.0, Align::Start, muted);
             }
             y += 18.0;
+        }
+        // Only where there are pins to explain.
+        if all.iter().flatten().any(|t| t.len() > 1) || pinned_limits(limits, ids, &all).next().is_some() {
+            y += 14.0;
+            y += ui.wrapped(cx.t("ai.pinHelp"), 11.0, 400, r[0], r[2], y, 15.0, muted);
         }
         y - r[1]
     }
@@ -635,6 +844,122 @@ mod tests {
         assert_eq!(top(&[missing("Weekly"), named("Fable", 0.0)]), Some("Fable"));
         assert_eq!(top(&[missing("Weekly"), missing("Fable")]), None);
         assert_eq!(top(&[]), None);
+    }
+
+    const IDS: [&str; 2] = ["claude", "chatgpt"];
+
+    fn limits(keys: &[(&'static str, f64)]) -> Option<Vec<Tier<'static>>> {
+        Some(keys.iter().map(|&(key, percent)| Tier { key, ..tier(percent, 5 * H, 5.0) }).collect())
+    }
+
+    /// The tile's lines as `service/key`, « - » for a line without a limit.
+    fn lines(pins: &str, all: &Limits) -> [String; 2] {
+        tile_lines(pins, IDS, all).map(|(s, t)| format!("{}/{}", IDS[s], t.map_or("-", |t| t.key)))
+    }
+
+    #[test]
+    fn pins_choose_the_two_lines() {
+        let all = [limits(&[("seven_day", 78.0), ("weekly_scoped:fable", 55.0)]), limits(&[("primary_window", 20.0), ("secondary_window", 72.0)])];
+        assert_eq!(lines("", &all), ["claude/seven_day", "chatgpt/secondary_window"], "none: the most used of each");
+        assert_eq!(lines("claude/weekly_scoped:fable", &all), ["claude/weekly_scoped:fable", "chatgpt/secondary_window"]);
+        assert_eq!(lines("chatgpt/primary_window", &all), ["claude/seven_day", "chatgpt/primary_window"], "Claude stays first");
+        assert_eq!(lines("chatgpt/primary_window\nclaude/weekly_scoped:fable", &all), ["claude/weekly_scoped:fable", "chatgpt/primary_window"]);
+        assert_eq!(lines("claude/weekly_scoped:fable\nclaude/seven_day", &all), ["claude/seven_day", "claude/weekly_scoped:fable"], "both of one service, in the flyout's order");
+        assert_eq!(lines("claude/seven_day_opus", &all), lines("", &all), "a missing limit is skipped");
+        assert_eq!(lines("chatgpt/primary_window\nclaude/seven_day\nclaude/weekly_scoped:fable", &all), ["claude/seven_day", "claude/weekly_scoped:fable"], "three: the first two");
+        // A service without data is one line, whatever is pinned there.
+        let half = [None, limits(&[("primary_window", 20.0), ("secondary_window", 72.0)])];
+        assert_eq!(lines("claude/seven_day\nclaude/weekly_scoped:fable", &half), ["claude/-", "chatgpt/secondary_window"]);
+        assert_eq!(lines("claude/seven_day\nchatgpt/primary_window", &half), ["claude/-", "chatgpt/primary_window"]);
+    }
+
+    #[test]
+    fn a_pin_follows_a_renamed_model() {
+        let all = [limits(&[("seven_day", 78.0), ("weekly_scoped:saga", 12.0)]), None];
+        let claude = all[0].as_deref().unwrap();
+        let old = "claude/weekly_scoped:fable";
+        assert_eq!(lines(old, &all)[0], "claude/weekly_scoped:saga");
+        assert_eq!(toggled(old, "claude", claude, 1), "", "unpinning it forgets the old name");
+        assert_eq!(toggled(old, "claude", claude, 0), "claude/seven_day\nclaude/weekly_scoped:saga", "the next change writes the new name");
+        // The new model is pinned itself: the old one only waits, until the new one is let go.
+        let both = "claude/weekly_scoped:fable\nclaude/weekly_scoped:saga";
+        assert_eq!(pinned_limits(both, IDS, &all).count(), 1);
+        assert_eq!(toggled(both, "claude", claude, 1), "");
+        // Without any model limit there is nothing to stand in: remembered.
+        let none = limits(&[("seven_day", 78.0), ("five_hour", 5.0)]).unwrap();
+        assert_eq!(toggled(old, "claude", &none, 0), "claude/weekly_scoped:fable\nclaude/seven_day");
+    }
+
+    #[test]
+    fn at_most_two_limits_are_pinned() {
+        let all = [limits(&[("seven_day", 78.0), ("five_hour", 5.0)]), limits(&[("primary_window", 20.0), ("secondary_window", 72.0)])];
+        let one = toggled("", "claude", all[0].as_deref().unwrap(), 1);
+        assert_eq!(one, "claude/five_hour");
+        assert!(!pins_full(&one, IDS, &all));
+        let two = toggled(&one, "chatgpt", all[1].as_deref().unwrap(), 0);
+        assert_eq!(two, "claude/five_hour\nchatgpt/primary_window");
+        assert!(pins_full(&two, IDS, &all));
+        assert_eq!(toggled(&two, "claude", all[0].as_deref().unwrap(), 1), "chatgpt/primary_window", "a set pin can still go");
+        assert!(!pins_full("claude/five_hour\nclaude/seven_day_opus", IDS, &all), "one that is missing takes no line");
+    }
+
+    struct Fixed;
+    impl Measure for Fixed {
+        fn measure(&mut self, text: &str, style: lucent_render::TextStyle) -> [f32; 2] {
+            [text.chars().count() as f32 * style.size * 0.5, style.size * 1.3]
+        }
+        fn has_icons(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn the_small_tile_widens_for_names_only() {
+        let width = |names: &str, claude: &str, percent: f64, side: bool| {
+            let mut settings = lucent_core::storage::settings::Settings::default();
+            settings.widget_options.entry("u".into()).or_default().insert("names".into(), names.into());
+            if side {
+                settings.position = "left".into();
+            }
+            let size = crate::ui::theme::size("medium");
+            let parts = crate::widgets::CxParts { settings: &settings, theme: &crate::ui::theme::theme("black", ""), size: &size, lang: lucent_core::i18n::Lang::En, now: Local::now(), card_radius: 14.0, icons: &Default::default(), pictures: &Default::default() };
+            let mut data = crate::widgets::Data::default();
+            data.apply("provider:update", serde_json::json!({ "id": "claude", "status": "ok", "data": { "tiers": [{ "key": "k", "label": claude, "percent": percent }] } }));
+            let cx = parts.cx(&data, "u");
+            let mut w = AiUsageAll { services: IDS.map(|id| provider(id).unwrap()) };
+            [Span::One, Span::Two].map(|s| w.width(&cx, &mut Fixed, s, &size))
+        };
+        assert_eq!(width("auto", "Fable", 50.0, false), [100.0, 206.0]);
+        assert_eq!(width("off", "Fable", 50.0, false), [100.0, 206.0]);
+        // « Session » is the widest of the usual names: 7 letters of 5.5 px, and the 1 px of rounding.
+        let session = 10.0 + 14.0 + 7.0 + 39.5 + 6.0 + 29.0 + 6.0 + 16.5 + 10.0;
+        assert_eq!(width("on", "Fable", 5.0, false), [session, 206.0]);
+        assert_eq!(width("on", "Fable", 100.0, false)[0], session, "never from the live figure");
+        assert_eq!(width("on", "A very long model", 5.0, false)[0], session + 4.5, "names stop at 44 px");
+        assert_eq!(width("on", "Fable", 5.0, true)[0], 100.0, "no names on a side bar");
+    }
+
+    #[test]
+    fn the_heat_belongs_to_the_track() {
+        use super::super::ui::on_fill;
+        let colors = [[0.0, 0.0, 0.0, 1.0], [0.5, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]];
+        // The shader's `ramp`: 0 = the service's colour, 0.5 = amber, 1 = red.
+        let shade = |at: f32, (s, c): ([f32; 3], [Rgba; 3])| {
+            assert!(s[0] < s[1] && s[1] < s[2], "{s:?}");
+            let part = |a: f32, b: f32| ((at - a) / (b - a)).clamp(0.0, 1.0);
+            if at < s[1] { c[0][0] + (c[1][0] - c[0][0]) * part(s[0], s[1]) } else { c[1][0] + (c[2][0] - c[1][0]) * part(s[1], s[2]) }
+        };
+        assert_eq!(heat_stops(20.0), [0.55, 0.70, 1.0]);
+        for (p, tip) in [(20.0, 0.0), (55.0, 0.0), (70.0, 0.5), (78.0, 0.7025), (95.0, 1.0), (100.0, 1.0)] {
+            let share = (p / 100.0) as f32;
+            let (ltr, rtl) = (on_fill(heat_stops(p), colors, share, false), on_fill(heat_stops(p), colors, share, true));
+            assert!((shade(1.0, ltr) - tip).abs() < 0.005, "{p} %: {}", shade(1.0, ltr));
+            assert!((shade(0.0, rtl) - tip).abs() < 0.005, "{p} % mirrored: {}", shade(0.0, rtl));
+            // The start of the bar keeps the service's colour at every level.
+            assert_eq!((shade(0.0, ltr), shade(1.0, rtl)), (0.0, 0.0), "{p} %");
+        }
+        let hot = heat_stops(95.0);
+        assert!(hot.iter().zip([0.15, 0.55, 0.90]).all(|(a, b)| (a - b).abs() < 1e-5) && hot == heat_stops(100.0), "{hot:?}");
     }
 
     #[test]

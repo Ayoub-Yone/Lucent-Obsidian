@@ -10,7 +10,8 @@ use std::process::Command;
 
 use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{
-    CREATE_NO_WINDOW, DETACHED_PROCESS, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    CREATE_NO_WINDOW, DETACHED_PROCESS, GetExitCodeProcess, INFINITE, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
 
 use super::taskbar;
@@ -30,22 +31,32 @@ pub fn spawn() {
     }
 }
 
+/// Waiting needs the first right, reading the exit code the second: without it every crash was logged as code 0.
+const WATCH: PROCESS_ACCESS_RIGHTS = PROCESS_ACCESS_RIGHTS(PROCESS_SYNCHRONIZE.0 | PROCESS_QUERY_LIMITED_INFORMATION.0);
+
+/// How a finished process ended, for exit.log: 0 after a logged quit is normal, anything else is a crash or a hard kill.
+fn exit_code(handle: HANDLE) -> String {
+    let mut code = 0u32;
+    match unsafe { GetExitCodeProcess(handle, &mut code) } {
+        Ok(()) => format!("{code:#x}"),
+        Err(err) => format!("unknown ({err})"),
+    }
+}
+
 /// Guardian entry point: block until `pid` exits, then repair if needed.
 pub fn run(pid: u32) {
     unsafe {
-        let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else {
+        let Ok(handle) = OpenProcess(WATCH, false, pid) else {
             // The watched process is already gone.
             taskbar::repair_from_persisted();
             super::appbar::repair_from_persisted();
             return;
         };
         let waited = WaitForSingleObject(handle, INFINITE);
-        let mut code = 0u32;
-        let _ = windows::Win32::System::Threading::GetExitCodeProcess(handle, &mut code);
+        let code = exit_code(handle);
         let _ = CloseHandle(handle);
         if waited == WAIT_OBJECT_0 {
-            // Exit code 0 after a logged quit is normal; anything else is a crash or a hard kill.
-            super::exit_log(&format!("guardian: lucent pid {pid} ended with exit code {code:#x}"));
+            super::exit_log(&format!("guardian: lucent pid {pid} ended with exit code {code}"));
             taskbar::repair_from_persisted();
             // A killed Lucent never removed its appbars: Explorer would keep their bands off the work area.
             super::appbar::repair_from_persisted();
@@ -143,4 +154,24 @@ pub fn arm_exit_watchdog() {
             let _ = windows::Win32::System::Threading::TerminateProcess(windows::Win32::System::Threading::GetCurrentProcess(), 0);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_guardian_reads_how_lucent_really_ended() {
+        // 0xC0000005, an access violation: what a crash in a graphics driver ends with.
+        let mut child = Command::new("cmd").args(["/c", "exit -1073741819"]).creation_flags(CREATE_NO_WINDOW.0).spawn().unwrap();
+        let open = |rights| unsafe { OpenProcess(rights, false, child.id()) }.unwrap();
+        let (watch, wait_only) = (open(WATCH), open(PROCESS_SYNCHRONIZE));
+        child.wait().unwrap();
+        assert_eq!(exit_code(watch), "0xc0000005");
+        assert!(exit_code(wait_only).starts_with("unknown"), "the rights used before: the code cannot be read");
+        unsafe {
+            let _ = CloseHandle(watch);
+            let _ = CloseHandle(wait_only);
+        }
+    }
 }

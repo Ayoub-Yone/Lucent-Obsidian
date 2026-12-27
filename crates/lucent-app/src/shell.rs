@@ -35,6 +35,8 @@ pub enum Event {
     Resumed,
     /// Opt-in Alt+Space hotkey (`searchHotkey`): toggle Lucent search on the cursor's screen.
     SearchHotkey,
+    /// The dictation shortcut.
+    DictationHotkey,
     /// A volume arrived or left (`WM_DEVICECHANGE`): refresh the USB widget immediately when active.
     DevicesChanged,
     /// Laptop panel brightness changed outside Lucent (`PBT_POWERSETTINGCHANGE`): refresh brightness when active.
@@ -176,6 +178,7 @@ pub fn start_sentinel<E: From<Event> + 'static + Send + std::fmt::Debug>(proxy: 
                 Event::Resumed
             }
             SentinelEvent::SearchHotkey => Event::SearchHotkey,
+            SentinelEvent::DictationHotkey => Event::DictationHotkey,
             SentinelEvent::DevicesChanged => Event::DevicesChanged,
             SentinelEvent::BrightnessChanged(_) => Event::BrightnessChanged,
             _ => return,

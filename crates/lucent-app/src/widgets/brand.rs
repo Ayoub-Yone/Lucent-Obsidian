@@ -3,9 +3,9 @@
 
 use lucent_render::{Quad, Rgba};
 
-use super::ui::{Ui, glyph};
+use super::ui::{AMBER, RED, Ui, glyph};
 use crate::ui::paint::Align;
-use crate::ui::theme::{self, Theme, contrast, rgba};
+use crate::ui::theme::{self, Theme, contrast, lighten, rgba};
 
 /// A round-capped line from `a` to `b`, `w` px wide.
 pub fn stroke(ui: &mut Ui, a: (f32, f32), b: (f32, f32), w: f32, color: Rgba) {
@@ -219,11 +219,43 @@ fn symbol(ui: &mut Ui, id: &str, x: f32, y: f32, s: f32) {
     ui.loaded_mask(&symbol_key(id), [x, y, s, s], ink);
 }
 
-/// Claude's coral where it stands out from the bar (3:1), else the text colour, as for every other symbol.
+const CORAL: Rgba = rgba(0xD9, 0x77, 0x57, 1.0);
+
+/// 3:1 against the bar. What is behind a see-through bar is unknown: those themes are dark.
+fn stands_out(t: &Theme, c: Rgba) -> bool {
+    t.surface[3] < 1.0 || contrast(c, t.surface) >= 3.0
+}
+
+/// Claude's coral where it stands out from the bar, else the text colour, as for every other symbol.
 fn symbol_ink(t: &Theme, id: &str) -> Rgba {
-    const CORAL: Rgba = rgba(0xD9, 0x77, 0x57, 1.0);
-    // What is behind a see-through bar is unknown: those themes are dark.
-    if id == "claude" && (t.surface[3] < 1.0 || contrast(CORAL, t.surface) >= 3.0) { CORAL } else { t.text }
+    if id == "claude" && stands_out(t, CORAL) { CORAL } else { t.text }
+}
+
+/// `c`, darker or lighter by as little as makes it stand out from the bar.
+fn readable(t: &Theme, c: Rgba) -> Rgba {
+    (0..100).flat_map(|i| [-0.01, 0.01].map(|d| lighten(c, d * i as f32))).find(|&c| stands_out(t, c)).unwrap_or(t.text)
+}
+
+/// The colour of an AI service's usage bar with « Service colors » on.
+pub fn usage_base(t: &Theme, id: &str) -> Rgba {
+    let c = match id {
+        "claude" => CORAL,
+        "chatgpt" => rgba(0x10, 0xA3, 0x7F, 1.0),
+        "gemini" => rgba(0x4F, 0x8D, 0xF7, 1.0),
+        "antigravity" => rgba(0x42, 0x85, 0xF4, 1.0),
+        "deepseek" => rgba(0x4D, 0x6B, 0xFE, 1.0),
+        "glm" => rgba(0x8A, 0xB4, 0xFF, 1.0),
+        // The pink end of its gradient: the orange one looks like a limit running out.
+        "minimax" => rgba(0xE2, 0x16, 0x80, 1.0),
+        // Grok is black.
+        _ => return t.text,
+    };
+    if stands_out(t, c) { c } else { readable(t, c) }
+}
+
+/// What that bar warms up to: the app's amber and red, darker ones on a light bar.
+pub fn usage_heat(t: &Theme) -> [Rgba; 2] {
+    [(AMBER, rgba(0xB0, 0x4A, 0x00, 1.0)), (RED, rgba(0xA0, 0x00, 0x10, 1.0))].map(|(c, dark)| [c, dark].into_iter().find(|&c| stands_out(t, c)).unwrap_or_else(|| readable(t, c)))
 }
 
 // ------------------------------------------------------------------ SVG artwork (ui.tsx `BrandGlyph`)
@@ -396,10 +428,30 @@ mod tests {
         assert!(!SVG_IDS.contains(&"antigravity") && icon_mips(&symbol_key("antigravity")).is_none(), "no artwork: it keeps its tile");
     }
 
+    /// Every theme with an opaque bar.
+    const SOLID: [&str; 19] = ["black", "obsidian", "beige", "cobalt", "purple", "teal", "frost", "rose", "orange", "cerulean", "old-beige", "old-obsidian", "old-cobalt", "old-purple", "old-teal", "old-frost", "old-rose", "old-orange", "old-cerulean"];
+
+    #[test]
+    fn usage_colours_stand_out_on_every_theme() {
+        use crate::ui::theme::{hex, theme};
+        for id in SOLID {
+            let t = theme(id, "#0A84FF");
+            for c in AI.iter().chain(&["antigravity"]).map(|b| usage_base(&t, b)).chain(usage_heat(&t)) {
+                assert!(contrast(c, t.surface) >= 3.0, "{c:?} on {id}");
+            }
+        }
+        let black = theme("black", "#0A84FF");
+        assert_eq!((usage_base(&black, "claude"), usage_heat(&black)), (CORAL, [AMBER, RED]), "untouched where they already do");
+        for id in ["frost", "old-frost", "old-beige"] {
+            assert_eq!(usage_heat(&theme(id, "#0A84FF")), ["#B04A00", "#A00010"].map(|c| hex(c).unwrap()), "{id}");
+        }
+        assert_eq!(usage_base(&theme("liquid-glass", "#0A84FF"), "chatgpt"), usage_base(&black, "chatgpt"));
+    }
+
     #[test]
     fn a_symbol_stands_out_on_every_theme() {
         use crate::ui::theme::theme;
-        for id in ["black", "obsidian", "beige", "cobalt", "purple", "teal", "frost", "rose", "orange", "cerulean", "old-beige", "old-obsidian", "old-cobalt", "old-purple", "old-teal", "old-frost", "old-rose", "old-orange", "old-cerulean"] {
+        for id in SOLID {
             let t = theme(id, "#0A84FF");
             for brand in AI {
                 let c = contrast(symbol_ink(&t, brand), t.surface);

@@ -6,8 +6,8 @@
 //! MiniMax M Plan) and stored with DPAPI like every other secret. MiniMax uses its China or international endpoint
 //! according to Settings › Accounts › MiniMax region.
 //!
-//! Each run is read-only: no file, shell or web tools (`claude --tools ""`, `codex --sandbox read-only`, `agy --mode plan`), in an empty folder of
-//! its own, no saved session.
+//! Each run is read-only, in an empty folder of its own: `claude --tools ""`, `codex --sandbox read-only`, `agy` with every
+//! file, command and page rule denied (`AGY_SETTINGS`; its web search has no rule).
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -59,6 +59,31 @@ pub fn chat_name(who: &str) -> &str {
     }
 }
 
+/// The effort levels a user can pick, lightest first (« auto » = nothing is sent).
+pub const EFFORTS: &[&str] = &["low", "medium", "high", "max"];
+
+/// The levels an AI takes, lightest first; empty when it has none, or none we could check (Gemma, DeepSeek).
+/// Read on 2026-12-23: `claude --help`, the Codex and Antigravity CLI docs, Gemini's ThinkingConfig, OpenRouter's model list.
+pub fn efforts(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "claude" | "chatgpt" => EFFORTS,
+        "antigravity" | "gemini" => &["low", "medium", "high"],
+        "glm" => &["low", "high", "max"],
+        "nemotron" => &["medium", "high"],
+        // Of the local models, only gpt-oss has levels.
+        p if p.strip_prefix(super::local_ai::PREFIX).is_some_and(|m| m.starts_with("gpt-oss")) => &["low", "medium", "high"],
+        _ => &[],
+    }
+}
+
+/// The level an AI gets for the picked one: the same, else its nearest (the higher of two). None on « auto » or when it
+/// has no levels. Pure.
+pub fn effort(provider: &str, picked: &str) -> Option<&'static str> {
+    let at = |l: &str| EFFORTS.iter().position(|e| *e == l);
+    let want = at(picked)?;
+    efforts(provider).iter().rev().min_by_key(|l| at(l).map_or(usize::MAX, |i| i.abs_diff(want))).copied()
+}
+
 /// MiniMax's default chat model (API model id).
 pub const MINIMAX_MODEL: &str = "MiniMax-M4";
 
@@ -68,6 +93,10 @@ const TIMEOUT: Duration = Duration::from_secs(240);
 /// `agy` takes the conversation as an argument: Windows caps a command line at 32 767 chars, so the oldest turns go
 /// first past this.
 const ARG_BUDGET: usize = 24_000;
+
+/// Denied up front: a tool `agy -p` has to ask about cancels the whole turn (SUCCESS, no text), a denied one lets it answer.
+const AGY_SETTINGS: &str =
+    r#"{"permissions":{"deny":["command(*)","read_file(*)","write_file(*)","read_url(*)","execute_url(*)","mcp(*)"]}}"#;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Turn {
@@ -83,7 +112,8 @@ fn name(who: &str) -> &str {
 /// The conversation as one prompt, newest turns kept when it is longer than `budget` chars. Pure.
 pub fn transcript(turns: &[Turn], budget: usize) -> String {
     const HEAD: &str = "This is a chat in a desktop app. Earlier replies may come from other AI assistants; each line says who \
-wrote it. Answer the last User message, in plain text (short Markdown lists are fine), and do not start with your name.\n\n";
+wrote it. Answer the last User message, in plain text (short Markdown lists are fine), and do not start with your name. \
+You have no tools here (no files, commands or web): answer from this conversation and what you know.\n\n";
     let mut kept: Vec<String> = Vec::new();
     let mut len = HEAD.len();
     for t in turns.iter().rev() {
@@ -151,7 +181,7 @@ pub fn parse_reply(provider: &str, stdout: &[u8]) -> Result<String, String> {
         _ => (s("response"), !matches!(s("status").as_str(), "" | "SUCCESS")),
     };
     if failed || reply.is_empty() {
-        let why = [s("error"), reply, s("status")].into_iter().find(|e| !e.is_empty()).unwrap_or_else(|| "empty answer".into());
+        let why = [s("error"), reply, s("status")].into_iter().find(|e| !e.is_empty() && e != "SUCCESS").unwrap_or_else(|| "empty answer".into());
         return Err(first_lines(&plain(&why)));
     }
     Ok(reply)
@@ -205,13 +235,13 @@ pub fn keys(provider: &str) -> &'static [&'static str] {
     }
 }
 
-/// Can this AI answer (its CLI installed, or one of its keys saved)? `secret` reads a stored secret.
+/// Can this AI answer (its CLI installed and signed in, or one of its keys saved)? `secret` reads a stored secret. Blocking.
 pub fn available(provider: &str, secret: impl Fn(&str) -> Option<String>) -> bool {
     if !CHAT_AIS.contains(&provider) {
         return false;
     }
     match keys(provider) {
-        [] => accounts::find_cli(provider).is_some(),
+        [] => accounts::cli_ready(provider),
         names => names.iter().any(|n| secret(n).is_some()),
     }
 }
@@ -226,6 +256,30 @@ fn openrouter_free(provider: &str) -> &'static [&'static str] {
     }
 }
 
+/// The request sent with a stored key. Pure.
+fn key_body(key_name: &str, provider: &str, prompt: String, effort: Option<&str>) -> Value {
+    use serde_json::json;
+    let messages = json!([{ "role": "user", "content": prompt }]);
+    match key_name {
+        "gemini_api_key" => {
+            let mut b = json!({ "contents": [{ "role": "user", "parts": [{ "text": prompt }] }] });
+            if let Some(e) = effort {
+                b["generationConfig"] = json!({ "thinkingConfig": { "thinkingLevel": e.to_uppercase() } });
+            }
+            b
+        }
+        "openrouter_api_key" => {
+            let mut b = json!({ "models": openrouter_free(provider), "messages": messages });
+            if let Some(e) = effort {
+                b["reasoning"] = json!({ "effort": e });
+            }
+            b
+        }
+        "minimax_api_key" => json!({ "model": MINIMAX_MODEL, "messages": messages }),
+        _ => json!({ "model": "deepseek-chat", "messages": messages }),
+    }
+}
+
 /// The endpoint a stored key posts to; MiniMax follows the Settings › Accounts region.
 fn key_url(key_name: &str, minimax_region: &str) -> String {
     match key_name {
@@ -237,7 +291,7 @@ fn key_url(key_name: &str, minimax_region: &str) -> String {
 }
 
 /// One reply through a stored key (`keys`): Gemini, OpenRouter, DeepSeek or MiniMax (OpenAI-style chat endpoint).
-pub async fn reply_with_key(provider: &str, turns: &[Turn], minimax_region: &str, secret: impl Fn(&str) -> Option<String>) -> Result<String, String> {
+pub async fn reply_with_key(provider: &str, turns: &[Turn], effort: Option<&str>, minimax_region: &str, secret: impl Fn(&str) -> Option<String>) -> Result<String, String> {
     let name = name(provider).to_string();
     let (key_name, key) = keys(provider)
         .iter()
@@ -245,24 +299,21 @@ pub async fn reply_with_key(provider: &str, turns: &[Turn], minimax_region: &str
         .ok_or_else(|| format!("{name}: add its key in Settings › Accounts"))?;
     let prompt = transcript(turns, 400_000);
     let client = reqwest::Client::builder().timeout(TIMEOUT).build().map_err(|e| e.to_string())?;
+    let body = key_body(key_name, provider, prompt, effort);
     let url = key_url(key_name, minimax_region);
     let req = match key_name {
         "gemini_api_key" => client
             .post(url.as_str())
             .header("x-goog-api-key", key)
-            .json(&serde_json::json!({ "contents": [{ "role": "user", "parts": [{ "text": prompt }] }] })),
+            .json(&body),
         "openrouter_api_key" => client
             .post(url.as_str())
             .bearer_auth(key)
-            .json(&serde_json::json!({ "models": openrouter_free(provider), "messages": [{ "role": "user", "content": prompt }] })),
-        "minimax_api_key" => client
-            .post(url.as_str())
-            .bearer_auth(key)
-            .json(&serde_json::json!({ "model": MINIMAX_MODEL, "messages": [{ "role": "user", "content": prompt }] })),
+            .json(&body),
         _ => client
             .post(url.as_str())
             .bearer_auth(key)
-            .json(&serde_json::json!({ "model": "deepseek-chat", "messages": [{ "role": "user", "content": prompt }] })),
+            .json(&body),
     };
     let resp = req.send().await.map_err(|e| format!("{name}: {}", if e.is_timeout() { "no answer in 4 minutes".to_string() } else { e.to_string() }))?;
     let status = resp.status().as_u16();
@@ -298,33 +349,51 @@ pub fn parse_api(key_name: &str, status: u16, body: &[u8]) -> Result<String, Str
     Err(if ok { why } else { format!("{why} (HTTP {status})") })
 }
 
+/// A CLI's arguments for an effort level. Pure.
+fn effort_args(provider: &str, effort: Option<&str>) -> Vec<String> {
+    let Some(e) = effort else { return Vec::new() };
+    match provider {
+        // Codex calls its top level common to every model « xhigh ». No quotes: a `.cmd` shim would mangle them, and
+        // Codex takes a value that is not TOML as plain text.
+        "chatgpt" => vec!["-c".into(), format!("model_reasoning_effort={}", if e == "max" { "xhigh" } else { e })],
+        _ => vec!["--effort".into(), e.into()],
+    }
+}
+
 /// One reply from `provider` to the conversation. Blocking (up to 4 min): run it off the UI thread.
-pub fn reply(provider: &str, turns: &[Turn]) -> Result<String, String> {
+/// `effort`: a level of this AI (`effort`), None for its own default.
+pub fn reply(provider: &str, turns: &[Turn], effort: Option<&str>) -> Result<String, String> {
     if !CHAT_AIS.contains(&provider) {
         return Err(format!("{provider} cannot chat here"));
     }
     let name = name(provider).to_string();
     let exe = accounts::find_cli(provider).ok_or_else(|| format!("{name}'s command-line tool is not installed"))?;
     let dir = sandbox_dir()?;
+    let level = effort_args(provider, effort);
+    let level = level.iter().map(String::as_str);
     let (ok, out, err) = match provider {
         "claude" => {
             let prompt = transcript(turns, 400_000);
             // The prompt goes through stdin, never the command line.
-            let args = [
+            let mut args = vec![
                 "-p", "--output-format", "json", "--tools", "", "--no-session-persistence", "--strict-mcp-config",
                 "--setting-sources", "", "--disable-slash-commands",
             ];
+            args.extend(level);
             accounts::run_cli_io(&exe, &args, Some(&prompt), Some(&dir), TIMEOUT)?
         }
         "chatgpt" => {
             let prompt = transcript(turns, 400_000);
             // `-`: the prompt comes from stdin. No git folder, no saved session, nothing written.
-            let args = ["exec", "--json", "--skip-git-repo-check", "--ephemeral", "--sandbox", "read-only", "-"];
+            let mut args = vec!["exec", "--json", "--skip-git-repo-check", "--ephemeral", "--sandbox", "read-only"];
+            args.extend(level);
+            args.push("-");
             accounts::run_cli_io(&exe, &args, Some(&prompt), Some(&dir), TIMEOUT)?
         }
         _ => {
             let prompt = transcript(turns, ARG_BUDGET);
-            let args = ["-p", &prompt, "--output-format", "json", "--mode", "plan", "--disable-slash-commands", "--print-timeout", "4m"];
+            let mut args = vec!["-p", &prompt, "--output-format", "json", "--settings", AGY_SETTINGS, "--disable-slash-commands", "--print-timeout", "4m"];
+            args.extend(level);
             accounts::run_cli_io(&exe, &args, None, Some(&dir), TIMEOUT)?
         }
     };
@@ -354,6 +423,28 @@ mod tests {
     }
 
     #[test]
+    fn effort_goes_out_the_way_each_ai_takes_it() {
+        for p in CHAT_AIS {
+            assert_eq!((effort(p, "auto"), effort(p, "bogus")), (None, None), "{p}");
+            assert!(efforts(p).iter().all(|l| effort(p, l) == Some(*l)), "{p}");
+        }
+        // A level the AI does not have: its nearest, the higher of two.
+        assert_eq!((effort("gemini", "max"), effort("glm", "medium"), effort("nemotron", "low")), (Some("high"), Some("high"), Some("medium")));
+        assert_eq!((effort("gemma", "high"), effort("local:gemma3:4b", "high"), effort("local:gpt-oss:20b", "max")), (None, None, Some("high")));
+
+        assert_eq!(effort_args("claude", Some("max")), ["--effort", "max"]);
+        assert_eq!(effort_args("antigravity", Some("low")), ["--effort", "low"]);
+        assert_eq!(effort_args("chatgpt", Some("max")), ["-c", "model_reasoning_effort=xhigh"]);
+        assert!(effort_args("claude", None).is_empty());
+
+        let body = |k, p, e| key_body(k, p, "hi".into(), e);
+        assert_eq!(body("gemini_api_key", "gemini", Some("low")).pointer("/generationConfig/thinkingConfig/thinkingLevel"), Some(&"LOW".into()));
+        assert_eq!(body("openrouter_api_key", "glm", Some("max")).pointer("/reasoning/effort"), Some(&"max".into()));
+        assert!(body("gemini_api_key", "gemini", None).get("generationConfig").is_none() && body("openrouter_api_key", "glm", None).get("reasoning").is_none());
+        assert_eq!(body("gemini_api_key", "gemini", None).pointer("/contents/0/parts/0/text"), Some(&"hi".into()));
+    }
+
+    #[test]
     fn transcript_names_each_speaker_and_drops_the_oldest_past_the_budget() {
         let turns = [turn("user", "hi"), turn("antigravity", "Hello!"), turn("user", "who are you?")];
         let t = transcript(&turns, 100_000);
@@ -373,6 +464,7 @@ mod tests {
         assert_eq!(parse_reply("antigravity", br#"note
 {"status":"SUCCESS","response":"hi"}"#), Ok("hi".into()));
         assert_eq!(parse_reply("antigravity", br#"{"status":"ERROR","error":"authentication required"}"#), Err("authentication required".into()));
+        assert_eq!(parse_reply("antigravity", br#"{"status":"SUCCESS","response":""}"#), Err("empty answer".into()));
         assert_eq!(parse_reply("antigravity", b"\x1b[31mFailed to authenticate\x1b[0m\n"), Err("Failed to authenticate".into()));
         assert_eq!(parse_reply("claude", b""), Err("no answer".into()));
         let codex = br#"{"type":"thread.started","thread_id":"t"}

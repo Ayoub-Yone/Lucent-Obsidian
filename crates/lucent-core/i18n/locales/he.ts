@@ -834,6 +834,7 @@ export const he: Dictionary = {
   "ai.sourceCaption": "נקרא מההתחברות או ממפתח ה-API שלך ב-{name}.",
   "ai.refresh": "רענון",
   "ai.cantUpdate": "הרענון נכשל",
+  "ai.pinHelp": "מגבלות מוצמדות נשארות באריח, שתיים לכל היותר. ללא הצמדה: המלאה ביותר בכל שירות.",
   "prayer.name": "זמני תפילה",
   "prayer.setup": "בחירת מסגד או עיר",
   "prayer.fajr": "פג'ר",
@@ -1058,4 +1059,5 @@ export const he: Dictionary = {
   "wopt.free": "שטח פנוי",
   "wopt.used": "שטח בשימוש",
   "wopt.seconds": "שניות",
+  "wopt.names": "שמות המגבלות",
 };

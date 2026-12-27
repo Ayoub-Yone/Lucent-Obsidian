@@ -66,6 +66,15 @@ pub(crate) fn open_source(ui: &mut Ui, b: [f32; 4], m: &Value, color: lucent_ren
     }
 }
 
+/// The full-screen player's button in `b` (bar tile, flyout, floating player).
+pub(crate) fn open_stage(ui: &mut Ui, b: [f32; 4], size: f32, color: lucent_render::Rgba) -> bool {
+    let hit = ui.icon_button(b, '\u{E740}', size, color, None);
+    if hit {
+        ui.act(Act::Stage);
+    }
+    hit
+}
+
 pub(crate) fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
@@ -87,8 +96,8 @@ pub(crate) struct Media {
     /// The source app's volume after the last wheel notch, and the badge's deadline.
     app_volume: Option<(u32, Pending)>,
     badge_until: Option<Instant>,
-    /// The track lyrics were last asked for (`lyrics_key`).
-    asked: String,
+    /// The track lyrics were last asked for (`lyrics_key`), and its length then.
+    asked: (String, i64),
     /// The large player shows every app's own volume instead (its speaker button), and the levels asked there.
     mixer: bool,
     levels: HashMap<u32, Pending>,
@@ -351,6 +360,7 @@ impl DockWidget for Media {
             ui.act(Act::Media(MediaCommand::Next));
             hit = true;
         }
+        hit |= open_stage(ui, [ui.at(r, pad, 30.0), ty - 15.0, 30.0, 30.0], 14.0, muted);
         // The speaker at the reading end: every app's own volume, in this card.
         if ui.icon_button([ui.at(r, r[2] - pad - 30.0, 30.0), ty - 15.0, 30.0, 30.0], glyph::VOLUME[3], 14.0, muted, None) {
             self.mixer = true;
@@ -463,13 +473,23 @@ impl DockWidget for Media {
         let open_b = (small_b * 2.0 / 3.0).max(12.0);
         let open_w = if text(m, "sourceApp").is_empty() { 0.0 } else { open_b + gap };
         let corner = [ui.at(r, r[2] - end - open_b, open_b), cy - open_b / 2.0, open_b, open_b];
-        let hit = self.transport(ui, r, m, full, on_cover, open_w) | ui.hovered(corner);
+        let controls_w = (if full { small_b * 2.0 + play_b + gap * 2.0 } else { play_b }) + open_w;
+        // A click opens Lucent Stage; the card's button comes up before the transport, over the title's end: nothing else
+        // moves, and the title has all its room without the pointer. A square tile has it in the open-app button's place.
+        let more = [ui.at(r, r[2] - end - controls_w - gap - open_b, open_b), cy - open_b / 2.0, open_b, open_b];
+        let staged = full && ui.hovered(r);
+        let more = if full || open_w == 0.0 { more } else { corner };
+        let hit = self.transport(ui, r, m, full, on_cover, open_w) | ui.hovered(corner) | (staged && ui.hovered(more));
         if ui.hovered(r) {
-            open_source(ui, corner, m, ui.media_ink(ink));
+            if full {
+                open_source(ui, corner, m, ui.media_ink(ink));
+            }
+            if (full || open_w > 0.0) && ui.icon_button(more, '\u{E712}', 11.0, ui.media_ink(ink), None) {
+                ui.toggle_flyout = true;
+            }
         }
         let x = if on_cover { 12.0 } else { art_side + 12.0 };
-        let controls_w = (if full { small_b * 2.0 + play_b + gap * 2.0 } else { play_b }) + open_w;
-        let tw = end + controls_w + 4.0;
+        let tw = end + controls_w + 4.0 + if staged { gap + open_b } else { 0.0 };
         let w = (r[2] - x - tw).max(10.0);
         let second = match text(m, "artist") {
             "" => source_name(text(m, "sourceApp")),
@@ -482,36 +502,34 @@ impl DockWidget for Media {
         let mut line = None;
         if (full || ui.dock_lyric.is_some()) && cx.settings.show_lyrics {
             let key = lyrics_key(text(m, "artist"), text(m, "title"));
-            if key != self.asked {
-                self.asked = key.clone();
-                let dur_ms = num(m, "durationMs").unwrap_or(0.0).round() as i64;
+            let dur_ms = num(m, "durationMs").unwrap_or(0.0).round() as i64;
+            // Players may give a new song with the old one's length first: without words, asked again once it is right.
+            if key != self.asked.0 || (dur_ms / 1000 != self.asked.1 / 1000 && cx.data.lyrics(&key).is_some_and(<[_]>::is_empty)) {
+                self.asked = (key.clone(), dur_ms);
                 ui.act(Act::Lyrics(text(m, "artist").into(), text(m, "title").into(), text(m, "album").into(), dur_ms, text(m, "sourceApp").into()));
             }
-            let ly = cx.data.get("lyrics");
-            if ly.get("key").and_then(Value::as_str) == Some(key.as_str()) {
-                let lines: Vec<(i64, String)> = ly.get("lines").and_then(|l| serde_json::from_value(l.clone()).ok()).unwrap_or_default();
+            if let Some(lines) = cx.data.lyrics(&key) {
                 if !lines.is_empty() {
                     let pos = self.position(m);
-                    let i = lucent_core::providers::lyrics::current(&lines, pos);
+                    let i = lucent_core::providers::lyrics::current(lines, pos);
                     let next = lines.get(i.map_or(0, |i| i + 1)).map(|n| n.0);
                     if let (Some(n), true) = (next, text(m, "status") == "Playing") {
                         ui.wake_in(((n - pos).max(30) as f32) / 1000.0);
                     }
-                    // The line lit whole once it starts; a line wider than the tile scrolls over its time (`progress`).
-                    let t = i.map_or(0.0, |i| lucent_core::providers::lyrics::sung(&lines, i, pos));
-                    let p = i.map_or(0.0, |i| lucent_core::providers::lyrics::progress(&lines, i, pos));
-                    let sung_line = i.map(|i| lines[i].1.clone()).filter(|t| !t.is_empty());
+                    // Lit word by word, or whole once it starts (`sung`); a line wider than the tile scrolls over its time (`progress`).
+                    let p = i.map_or(0.0, |i| lucent_core::providers::lyrics::progress(lines, i, pos));
+                    let sung_line = i.map(|i| &lines[i]).filter(|l| !l.1.is_empty());
+                    if sung_line.is_some_and(|l| l.filling(pos)) && text(m, "status") == "Playing" {
+                        ui.wake_in(1.0 / 60.0);
+                    }
                     if let Some(slot) = &mut ui.dock_lyric {
-                        if let Some(l) = sung_line.filter(|s| !s.trim().is_empty()) {
-                            slot.get_or_insert((r[0] + r[2] / 2.0, l));
+                        if let Some(l) = sung_line.filter(|l| !l.1.trim().is_empty()) {
+                            slot.get_or_insert((r[0] + r[2] / 2.0, l.clone(), pos));
                         }
                     } else {
-                        if sung_line.is_some() && t < 1.0 && text(m, "status") == "Playing" {
-                            ui.wake_in(1.0 / 60.0);
-                        }
                         // The ♪ of an instrumental gap is not sung: drawn whole.
                         line = Some(match sung_line {
-                            Some(l) => (l, t, p),
+                            Some(l) => (l.1.clone(), lucent_core::providers::lyrics::sung(l, pos, |s| ui.measure(s, small, 700)), p),
                             None => ("♪".into(), 1.0, 1.0),
                         });
                     }
@@ -525,7 +543,7 @@ impl DockWidget for Media {
                 if full_w > w {
                     // Too long: it slides right to left as it is sung, held still at both ends (the floating player's way).
                     let off = (full_w - w) * ((p - 0.15) / 0.7).clamp(0.0, 1.0);
-                    let lx = if cx.rtl { x0 + w - full_w + off } else { x0 - off };
+                    let lx = if super::caret::is_rtl(&l) { x0 + w - full_w + off } else { x0 - off };
                     ui.clipped([x0, r[1], w, r[3]], |ui| ui.karaoke(&l, small, 700, lx, second_cy, ink, t));
                     if text(m, "status") == "Playing" {
                         ui.wake_in(1.0 / 60.0);
@@ -559,7 +577,7 @@ impl DockWidget for Media {
         self.wheel(ui, r, m);
         self.badge(ui, r, m);
         if card_click && !hit {
-            ui.toggle_flyout = true;
+            ui.act(Act::Stage);
         }
     }
 
@@ -620,6 +638,7 @@ impl DockWidget for Media {
         if ui.icon_button([mid + 22.0 + 16.0, cyt - 18.0, 36.0, 36.0], glyph::NEXT, 16.0, if cn { ink } else { faint }, None) && cn {
             ui.act(Act::Media(MediaCommand::Next));
         }
+        open_stage(ui, [ui.at(r, 0.0, 30.0), cyt - 15.0, 30.0, 30.0], 14.0, muted_c);
         // The speaker at the reading end: every app's own volume, under the player.
         let lit = self.mixer;
         if ui.icon_button([ui.at(r, r[2] - 30.0, 30.0), cyt - 15.0, 30.0, 30.0], glyph::VOLUME[3], 14.0, if lit { text_c } else { muted_c }, lit.then_some(hover)) {
@@ -938,6 +957,35 @@ mod tests {
         assert!(!p.texts.iter().any(|t| t.text.contains("Song") || t.text.contains("Band")), "no cut-off title");
         let art = p.quads.iter().find(|q| q.rect[2] == 32.0).expect("the cover's place");
         assert_eq!(art.rect[0] + 16.0, r[0] + r[2] / 2.0, "centred");
+    }
+
+    #[test]
+    fn the_tile_redraws_fast_only_while_words_light_up() {
+        struct Fixed;
+        impl crate::dock::Measure for Fixed {
+            fn measure(&mut self, t: &str, _: lucent_render::TextStyle) -> [f32; 2] {
+                [t.chars().count() as f32 * 6.0, 16.0]
+            }
+            fn has_icons(&self) -> bool {
+                true
+            }
+        }
+        let settings = lucent_core::storage::settings::Settings { show_lyrics: true, ..Default::default() };
+        let (theme, size) = (crate::ui::theme::theme("dark", ""), crate::ui::theme::size("medium"));
+        let parts = crate::widgets::CxParts { settings: &settings, theme: &theme, size: &size, lang: lucent_core::i18n::Lang::En, now: chrono::Local::now(), card_radius: 14.0, icons: &Default::default(), pictures: &Default::default() };
+        let mut data = crate::widgets::Data::default();
+        data.apply("lyrics", json!({ "key": lyrics_key("Band", "Song"), "lines": [[1000, "one two", [[1000, 0], [1500, 3], [2000, 7]]], [60_000, "next"]] }));
+        let mut wake = |ms: i64| {
+            data.apply("media:state", json!({ "available": true, "title": "Song", "artist": "Band", "status": "Playing", "durationMs": 90_000, "positionMs": ms }));
+            let cx = parts.cx(&data, "media");
+            let (mut p, mut input) = (crate::ui::paint::Painter::new(1.0, (400.0, 200.0)), super::super::ui::Input::default());
+            let (mut acts, mut fixed) = (Vec::new(), Fixed);
+            let mut ui = Ui::new(&mut p, &mut fixed, &mut input, &mut acts, &cx, 1.0);
+            make("media").unwrap().tile(&mut ui, [0.0, 0.0, 260.0, 40.0], Span::Two);
+            ui.wake.unwrap()
+        };
+        assert_eq!(wake(1200), 1.0 / 60.0);
+        assert_eq!(wake(2000), 58.0, "sung: nothing until the next line");
     }
 
     #[test]

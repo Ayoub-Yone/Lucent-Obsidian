@@ -15,6 +15,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use lucent_core::i18n::Lang;
+use lucent_core::providers::lyrics::{Line, current, progress, sung};
 use lucent_render::Gpu;
 use serde_json::{Value, json};
 use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -171,6 +172,10 @@ fn slot_at(slots: &[[f32; 4]], x: f32) -> Option<usize> {
     slots.iter().enumerate().min_by(|a, b| (a.1[0] + a.1[2] / 2.0 - x).abs().total_cmp(&(b.1[0] + b.1[2] / 2.0 - x).abs())).map(|(i, _)| i)
 }
 
+/// What is left of a hidden notch under the top edge, for the cursor to bring it back, CSS px (the window's region is that
+/// much larger than its shape, `Panel::sync_region`).
+const PEEK: f32 = 6.0;
+
 /// Side of the locked notch's padlock button, CSS px.
 const PADLOCK: f32 = 24.0;
 
@@ -313,6 +318,10 @@ pub struct Pinned {
     /// The notch's lock (`Settings::notch_locked`): it stays closed and the mouse goes through it, but for the padlock and the music buttons.
     pub locked: bool,
     padlock: Option<Arc<Padlock>>,
+    /// The notch's eye (`Settings::notch_auto_hide`): it slides off the screen while the cursor is not on it. `away`: how far
+    /// it is (0 shown, 1 gone).
+    pub auto_hide: bool,
+    away: f32,
     /// The open notch's tab: 0 the pages, 1 the file shelf, 2 every app's own volume.
     tab: usize,
     /// App volumes asked and not reported yet (the mixer tab).
@@ -349,6 +358,8 @@ pub struct Pinned {
     /// An app took the microphone (a call): since when, and the closed pill's chip that mutes it (window CSS px).
     call: Option<Instant>,
     call_key: [f32; 4],
+    /// Room the time (beside a track) and the dictation take in the closed pill, as the last frame measured them.
+    extra_w: f32,
 }
 
 /// The closed notch's call chip (mic glyph + elapsed time), CSS px wide.
@@ -438,7 +449,7 @@ impl Pinned {
         }
         let pages = saved.pages.iter().filter_map(|it| Some((it.clone(), widgets::make(&it.widget)?))).collect();
         let pc_battery = lucent_core::win32::power::has_battery();
-        let mut p = Pinned { panel, item: saved.item.clone(), widget, press: None, save_at: None, wake: None, cover: None, big: false, notch: false, desk: saved.desk, hover: false, clicked: false, grow: 0.0, step_at: Instant::now(), rest: (0.0, 0.0), pages, pc_battery, locked: saved.locked, padlock: None, tab: 0, shelf: widgets::make("shelf").expect("the shelf widget exists"), slots: Vec::new(), tile: (0.0, 0.0), slot_ws: Vec::new(), slot_h: SLOT_H, drag_page: None, carry: None, keys_page: None, typing: false, keys: [0.0; 4], lyrics_asked: String::new(), sings: false, lyric_on: String::new(), lyric_prev: String::new(), lyric_at: None, vol: Default::default(), quiet: false, levels: Default::default(), call: None, call_key: [0.0; 4] };
+        let mut p = Pinned { panel, item: saved.item.clone(), widget, press: None, save_at: None, wake: None, cover: None, big: false, notch: false, desk: saved.desk, hover: false, clicked: false, grow: 0.0, step_at: Instant::now(), rest: (0.0, 0.0), pages, pc_battery, locked: saved.locked, padlock: None, auto_hide: false, away: 0.0, tab: 0, shelf: widgets::make("shelf").expect("the shelf widget exists"), slots: Vec::new(), tile: (0.0, 0.0), slot_ws: Vec::new(), slot_h: SLOT_H, drag_page: None, carry: None, keys_page: None, typing: false, keys: [0.0; 4], lyrics_asked: String::new(), sings: false, lyric_on: String::new(), lyric_prev: String::new(), lyric_at: None, vol: Default::default(), quiet: false, levels: Default::default(), call: None, call_key: [0.0; 4], extra_w: 0.0 };
         if saved.desk {
             p.save_at = Some(Instant::now() + Duration::from_millis(80));
         }
@@ -566,6 +577,8 @@ impl Pinned {
     /// Back to a normal card `c` CSS px, under where the notch showed.
     fn release_notch(&mut self, c: (f32, f32)) {
         self.padlock = None;
+        self.away = 0.0;
+        self.panel.opacity = 1.0;
         crate::overlay::set_click_through(self.panel.hwnd, false);
         let s = self.panel.scale;
         let x = self.panel.card_rect()[0] - crate::dock::PAD;
@@ -582,7 +595,7 @@ impl Pinned {
         self.tile = card(&self.item, size);
         let rest = if self.sings { (LYRIC_PILL_W, PILL.1) } else { PILL };
         // A call widens the pill by its chip.
-        let rest = (rest.0 + if self.call.is_some() { CALL_W } else { 0.0 }, rest.1);
+        let rest = (rest.0 + if self.call.is_some() { CALL_W } else { 0.0 } + self.extra_w, rest.1);
         self.rest = rest;
         let open = self.open_size();
         let win = (open.0, open.1 + TUCK);
@@ -598,7 +611,8 @@ impl Pinned {
             self.panel.place(pos);
         }
         let g = self.grow;
-        let (w, h) = ((rest.0 + (open.0 - rest.0) * g).round(), (rest.1 + (open.1 - rest.1) * g).round() + TUCK);
+        // Hidden, only the part above the screen is left.
+        let (w, h) = ((rest.0 + (open.0 - rest.0) * g).round(), (rest.1 + (open.1 - rest.1) * g - rest.1 * self.away).round() + TUCK);
         self.panel.set_view(Some([((win.0 - w) / 2.0).round(), 0.0, w, h]));
     }
 
@@ -636,7 +650,7 @@ impl Pinned {
         let mut n: Vec<Need> = std::iter::once(&self.widget).chain(self.pages.iter().map(|p| &p.1)).flat_map(|w| w.needs(self.desk || self.notch)).collect();
         if self.notch {
             n.push(if self.pc_battery { Need::Telemetry } else { Need::Batteries });
-            n.push(Need::Mic);
+            n.push(if self.call.is_some() { Need::Mic } else { Need::MicCall });
             if self.tab == 2 {
                 n.push(Need::Mixer);
             }
@@ -864,7 +878,8 @@ impl Pinned {
         let dt = now.duration_since(self.step_at).as_secs_f32().min(0.05);
         self.step_at = now;
         let on_keys = self.grow < 0.2 && [self.keys, self.call_key].iter().any(|k| crate::widgets::ui::inside(*k, self.panel.input.cursor));
-        let target = if self.drag_page.is_some() || self.typing || (notch_opens(self.hover, self.clicked, self.over_game()) && !self.locked && !on_keys && !self.quiet) { 1.0 } else { 0.0 };
+        // Hidden, it comes back as a pill first: its track buttons can be reached.
+        let target = if self.drag_page.is_some() || self.typing || (notch_opens(self.hover, self.clicked, self.over_game()) && !self.locked && !on_keys && !self.quiet && self.away < 0.2) { 1.0 } else { 0.0 };
         let opening = self.grow == 0.0 && target == 1.0;
         if self.notch && !self.over_game() && (opening || self.grow == 1.0 && target == 0.0) {
             sfx::play(if opening { Sfx::Open } else { Sfx::Close });
@@ -873,11 +888,21 @@ impl Pinned {
         if (self.grow - target).abs() < 0.01 {
             self.grow = target;
         }
-        let easing = self.grow != target;
+        let dictating = crate::dictation::on(data);
+        let off = if self.auto_hide && notch_hides(self.hover || over != AWAY, dictating, target == 1.0 || self.grow > 0.2) { 1.0 } else { 0.0 };
+        let was = self.away;
+        self.away = if crate::motion::reduced() { off } else { self.away + (off - self.away) * (1.0 - (-dt * 18.0).exp()) };
+        if (self.away - off).abs() < 0.01 {
+            self.away = off;
+        }
+        // Its edge and shadow would still show under the top of the screen.
+        self.panel.opacity = if self.away == 1.0 { 0.0 } else { 1.0 };
+        // Also just back: the cursor on it opens it on the next frame.
+        let easing = self.grow != target || self.away != off || self.away != was;
         // Lyrics (same LRCLIB lines as the floating player and the wide media tile): the sung line in the closed pill.
         let m = data.get("media:state");
         let mut ask = None;
-        let mut line: Option<(String, f32, f32, Option<i64>)> = None;
+        let mut line: Option<(Line, i64, f32, Option<i64>)> = None;
         if style.settings.show_lyrics && !text(m, "title").is_empty() {
             let key = crate::widgets::act::lyrics_key(text(m, "artist"), text(m, "title"));
             if key != self.lyrics_asked {
@@ -885,23 +910,20 @@ impl Pinned {
                 let dur_ms = crate::widgets::data::num(m, "durationMs").unwrap_or(0.0).round() as i64;
                 ask = Some(Act::Lyrics(text(m, "artist").into(), text(m, "title").into(), text(m, "album").into(), dur_ms, text(m, "sourceApp").into()));
             }
-            let ly = data.get("lyrics");
-            if ly.get("key").and_then(Value::as_str) == Some(key.as_str()) {
-                let lines: Vec<(i64, String)> = ly.get("lines").and_then(|l| serde_json::from_value(l.clone()).ok()).unwrap_or_default();
+            if let Some(lines) = data.lyrics(&key) {
                 if !lines.is_empty() {
-                    use lucent_core::providers::lyrics::{current, progress, sung};
                     let pos = crate::widgets::media::live_position(m, crate::widgets::media::now_ms());
-                    let i = current(&lines, pos);
+                    let i = current(lines, pos);
                     let next = lines.get(i.map_or(0, |i| i + 1)).map(|n| n.0 - pos);
-                    line = Some(match i.map(|i| (lines[i].1.clone(), sung(&lines, i, pos), progress(&lines, i, pos))) {
-                        Some((l, t, p)) if !l.is_empty() => (l, t, p, next),
-                        _ => ("♪".into(), 1.0, 1.0, next),
+                    line = Some(match i.map(|i| (lines[i].clone(), progress(lines, i, pos))) {
+                        Some((l, p)) if !l.1.is_empty() => (l, pos, p, next),
+                        _ => (Line(0, "♪".into(), Vec::new()), pos, 1.0, next),
                     });
                 }
             }
         }
         self.sings = line.is_some();
-        let cur = line.as_ref().map(|l| l.0.clone()).unwrap_or_default();
+        let cur = line.as_ref().map(|l| l.0.1.clone()).unwrap_or_default();
         if cur != self.lyric_on {
             self.lyric_prev = std::mem::replace(&mut self.lyric_on, cur);
             self.lyric_at = Some(now);
@@ -922,11 +944,13 @@ impl Pinned {
         self.layout_notch(style.size);
         let charge = self.charge(data);
         let (g, locked, tab) = (self.grow, self.locked, self.tab);
+        let (auto_hide, lift) = (self.auto_hide, self.rest.1 * self.away);
         let playing = text(m, "status") == "Playing";
         let thumb = text(m, "thumbnail").to_string();
         let unread = list(data.get("notifications"), "notes").len();
         let call = self.call.map(|t| (t.elapsed().as_secs_f64(), flag(mic, "muted")));
         let mut call_key = [0.0; 4];
+        let (mut extra_w, mut lock_at) = (0.0, [0.0; 4]);
         let names: Vec<String> = self.items().into_iter().map(|it| it.widget).collect();
         let (drag, slot_h) = (self.drag_page, self.slot_h);
         let keys_page = self.keys_page;
@@ -943,10 +967,10 @@ impl Pinned {
         // Once shown the track buttons stay: between two tracks the player is empty for a moment, and the notch opened under the click.
         let has_media = !text(m, "title").is_empty() || !thumb.is_empty() || self.keys[2] > 0.0;
         WHEEL_ON.store(has_media, Ordering::Relaxed);
-        let (mut lock_hit, mut tab_hit, mut settings) = (false, None, false);
+        let (mut lock_hit, mut eye_hit, mut tab_hit, mut settings) = (false, false, None, false);
         let mut frame = self.panel.draw(style, data, |ui, r| {
             // The top TUCK px are above the screen.
-            let r = [r[0], r[1] + TUCK, r[2], r[3] - TUCK];
+            let r = [r[0], r[1] + TUCK - lift, r[2], r[3] - TUCK + lift];
             let cx = ui.cx;
             // The wheel on the pill, or on the open notch's header, turns the music (its pages go first, below).
             let band = if g < 0.85 { r } else { [r[0], r[1], r[2], HEAD_H] };
@@ -964,6 +988,12 @@ impl Pinned {
                     ui.label_ltr(&format!("{}%", pct.clamp(0.0, 100.0).round()), 11.0, 600, x + 18.0, BATT_W - 18.0, cy, Align::Start, white);
                 }
             };
+            // The time and its chip's width: measured on zeros, so the pill keeps its size from one minute to the next.
+            let time = cx.settings.notch_clock.then(|| crate::widgets::format::time(cx.lang, &cx.settings.time_format, &cx.now));
+            let time_w = time.as_ref().map_or(0.0, |t| ui.measure(&t.replace(|c: char| c.is_ascii_digit(), "0"), 11.0, 600).ceil() + 12.0);
+            if time.is_some() {
+                ui.wake_in(crate::widgets::to_next_minute(cx));
+            }
             // Just turned: the music's level, its speaker, a bar and the percent.
             let level = |ui: &mut Ui, v: f64, x0: f32, w: f32, cy: f32| {
                 let pw = 34.0;
@@ -1009,7 +1039,9 @@ impl Pinned {
                     }
                 }
                 let mut end = r[2] - 8.0;
-                let lyric_end = end - if charge.is_some() { BATT_W } else { 0.0 } - if call.is_some() { CALL_W } else { 0.0 } - if unread > 0 { 34.0 } else { 0.0 } - 8.0;
+                let lyric_end = end - if charge.is_some() { BATT_W } else { 0.0 } - if call.is_some() { CALL_W } else { 0.0 } - if unread > 0 { 34.0 } else { 0.0 } - if has_media { time_w } else { 0.0 } - if dictating { crate::dictation::CHIP_W } else { 0.0 } - 8.0;
+                // In the middle, or before the chips when they reach it.
+                lock_at = [ui.at(r, ((r[2] - PADLOCK) / 2.0).min(lyric_end - PADLOCK), PADLOCK), cy - PADLOCK / 2.0, PADLOCK, PADLOCK];
                 // The padlock takes the sung line's place under the cursor.
                 let padlock = locked && vol.level().is_none() && (over != AWAY || line.is_none());
                 if let Some(v) = vol.level() {
@@ -1017,16 +1049,17 @@ impl Pinned {
                     let x = if playing { 100.0 } else { 84.0 };
                     let w = (lyric_end - x).max(60.0);
                     level(ui, v, ui.at(r, x, w), w, cy);
-                } else if let Some((l, t, p, next)) = line.as_ref().filter(|_| !padlock) {
+                } else if let Some((l, pos, p, next)) = line.as_ref().filter(|_| !padlock) {
                     // The sung line, lit as it is sung; too long, it slides across its time (the media tile's way).
                     let x = if playing { 100.0 } else { 84.0 };
                     let w = (lyric_end - x).max(20.0);
                     let x0 = ui.at(r, x, w);
                     let size = 12.0;
-                    let full_w = ui.measure(l, size, 700);
+                    let full_w = ui.measure(&l.1, size, 700);
+                    let t = sung(l, *pos, |s| ui.measure(s, size, 700));
                     let lx = if full_w > w {
                         let off = (full_w - w) * ((p - 0.15) / 0.7).clamp(0.0, 1.0);
-                        if cx.rtl { x0 + w - full_w + off } else { x0 - off }
+                        if widgets::caret::is_rtl(&l.1) { x0 + w - full_w + off } else { x0 - off }
                     } else if cx.rtl {
                         x0 + w - full_w
                     } else {
@@ -1039,25 +1072,38 @@ impl Pinned {
                             let ox = if cx.rtl { x0 + w - ui.measure(old, size, 700).min(w) } else { x0 };
                             ui.label_ltr(old, size, 700, ox, w, cy + drop * slide, Align::Start, tint(1.0 - slide));
                         }
-                        ui.karaoke(l, size, 700, lx, cy - drop * (1.0 - slide), tint(slide), *t);
+                        ui.karaoke(&l.1, size, 700, lx, cy - drop * (1.0 - slide), tint(slide), t);
                     });
                     if slide < 1.0 {
                         ui.wake_in(1.0 / 60.0);
                     }
                     if playing {
-                        if *t < 1.0 || full_w > w {
+                        if t < 1.0 || full_w > w {
                             ui.wake_in(1.0 / 30.0);
                         } else if let Some(n) = next {
                             ui.wake_in(((*n).max(30) as f32) / 1000.0);
                         }
                     }
                 }
-                if padlock && ui.icon_button([r[0] + (r[2] - PADLOCK) / 2.0, cy - PADLOCK / 2.0, PADLOCK, PADLOCK], glyph::LOCK, 11.0, if over == AWAY { muted } else { white }, None) {
+                if padlock && ui.icon_button(lock_at, glyph::LOCK, 11.0, if over == AWAY { muted } else { white }, None) {
                     lock_hit = true;
                 }
                 if charge.is_some() {
                     end -= BATT_W;
                     battery(ui, ui.at(r, end, BATT_W), cy);
+                }
+                if let Some(t) = &time {
+                    // Beside a track the pill grows by the time; with none it takes the empty start.
+                    let off = if has_media { end - time_w } else { 14.0 };
+                    ui.label(t, 11.0, 600, ui.at(r, off, time_w), time_w, cy, Align::Start, white);
+                    if has_media {
+                        (end, extra_w) = (off, time_w);
+                    }
+                }
+                if dictating {
+                    end -= crate::dictation::CHIP_W;
+                    extra_w += crate::dictation::CHIP_W;
+                    crate::dictation::chip(ui, ui.at(r, end, crate::dictation::CHIP_W), cy);
                 }
                 if let Some((secs, muted)) = call {
                     end -= CALL_W;
@@ -1108,6 +1154,12 @@ impl Pinned {
                 if ui.icon_button([ui.at(r, end, 24.0), hy - 12.0, 24.0, 24.0], glyph::UNLOCK, 12.0, muted, None) {
                     lock_hit = true;
                 }
+                // The eye: crossed out, the notch hides while the cursor is not on it.
+                end -= 26.0;
+                let (eye, color, lit) = if auto_hide { (glyph::EYE_OFF, white, Some(tint(0.12))) } else { (glyph::EYE, muted, None) };
+                if ui.icon_button([ui.at(r, end, 24.0), hy - 12.0, 24.0, 24.0], eye, 13.0, color, lit) {
+                    eye_hit = true;
+                }
                 // The speaker: every app's own volume in place of the pages, lit while shown.
                 end -= 26.0;
                 let on = tab == 2;
@@ -1117,6 +1169,14 @@ impl Pinned {
                 if charge.is_some() {
                     end -= BATT_W + 4.0;
                     battery(ui, ui.at(r, end, BATT_W), hy);
+                }
+                if let Some(t) = &time {
+                    end -= time_w + 4.0;
+                    ui.label(t, 11.0, 600, ui.at(r, end, time_w), time_w, hy, Align::Start, white);
+                }
+                if dictating {
+                    end -= crate::dictation::CHIP_W + 4.0;
+                    crate::dictation::chip(ui, ui.at(r, end, crate::dictation::CHIP_W), hy);
                 }
                 if let Some(v) = vol.level() {
                     let w = (end - x - 16.0).min(160.0);
@@ -1183,14 +1243,17 @@ impl Pinned {
         self.slots = slots;
         self.keys = keys;
         self.call_key = call_key;
+        if g < 0.2 && extra_w != self.extra_w {
+            self.extra_w = extra_w;
+            self.panel.redraw();
+        }
         self.quiet |= scrolled;
         if let Some(l) = &self.padlock {
             let (r, s, sx) = (self.panel.card_rect(), self.panel.scale as f32, self.panel.sx() as f32);
             let (top, h) = (r[1] + TUCK, r[3] - TUCK);
-            let lock = [r[0] + (r[2] - PADLOCK) / 2.0, top + (h - PADLOCK) / 2.0, PADLOCK, PADLOCK];
-            // Still closing: nothing to click yet.
-            let [lock, back, toggle, fwd, call] = if g == 0.0 { [lock, skips[0], skips[1], skips[2], call_key] } else { [[0.0; 4]; 5] };
-            *l.rects.lock() = [[r[0], top, r[2], h], lock, back, toggle, fwd, call].map(|[x, y, w, h]| [x * sx, y * s, w * sx, h * s]);
+            // Still closing, or hidden: nothing to click.
+            let [lock, back, toggle, fwd, call] = if g == 0.0 && self.away == 0.0 { [lock_at, skips[0], skips[1], skips[2], call_key] } else { [[0.0; 4]; 5] };
+            *l.rects.lock() = [[r[0], top, r[2], h.max(PEEK)], lock, back, toggle, fwd, call].map(|[x, y, w, h]| [x * sx, y * s, w * sx, h * s]);
         }
         // The open notch takes the size its pages asked for (next frame).
         let used_h = if g > 0.85 && tab != 1 { used_h.clamp(if tab == 2 { 0.0 } else { SLOT_H }, SLOT_MAX_H).round() } else { self.slot_h };
@@ -1218,11 +1281,18 @@ impl Pinned {
         }
         if lock_hit {
             self.set_locked(!self.locked);
+            // Just unlocked, the cursor is on it: it does not hide under the click.
+            self.hover = self.auto_hide && !self.locked;
         }
+        self.auto_hide ^= eye_hit;
         if settings {
             frame.acts.push(crate::widgets::Act::LucentSettings);
         }
         frame.moving |= easing;
+        if self.away == 1.0 {
+            // Out of sight: no frame for the sung line or the clock.
+            frame.wake = None;
+        }
         self.sync_keyboard();
         frame
     }
@@ -1271,9 +1341,27 @@ fn notch_opens(hover: bool, clicked: bool, over_game: bool) -> bool {
     hover && (clicked || !over_game)
 }
 
+/// The notch with its eye crossed out goes, but not under the cursor, while open, or during a dictation: its chip there is
+/// the only sign that the microphone is on.
+fn notch_hides(on_it: bool, dictating: bool, open: bool) -> bool {
+    !on_it && !dictating && !open
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_notch_hides_only_when_nothing_needs_it() {
+        assert!(notch_hides(false, false, false));
+        assert!(!notch_hides(true, false, false), "the cursor is on it");
+        assert!(!notch_hides(false, true, false), "the microphone is on");
+        assert!(!notch_hides(false, false, true), "a page is being typed in or dragged");
+        // Locked and hidden, the strip left at the top edge still answers the cursor.
+        let mut rects = [[0.0; 4]; 6];
+        rects[0] = [100.0, 0.0, 230.0, PEEK];
+        assert_eq!((zone(&rects, (215.0, 0.0)), zone(&rects, (215.0, 16.0))), (ON_NOTCH, AWAY));
+    }
 
     #[test]
     fn a_locked_notch_takes_the_mouse_on_its_buttons_only() {
@@ -1338,6 +1426,110 @@ mod tests {
         let cx = parts.cx(&data, "desk-calendar");
         let mut p = crate::ui::paint::Painter::new(1.0, (366.0, 246.0));
         f(&mut widgets::ui::Ui::new(&mut p, &mut Fixed, &mut Default::default(), &mut Vec::new(), &cx, 1.0));
+    }
+
+    /// The notch with the time and a dictation, drawn by the real renderer in windows that are never shown:
+    /// `LUCENT_SHOTS=<folder> cargo test -p lucent-app shots_of_the_notch -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs a GPU and LUCENT_SHOTS"]
+    fn shots_of_the_notch() {
+        use winit::platform::windows::EventLoopBuilderExtWindows;
+        struct App;
+        impl winit::application::ApplicationHandler for App {
+            fn window_event(&mut self, _: &ActiveEventLoop, _: winit::window::WindowId, _: WindowEvent) {}
+            fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+                let dir = std::path::PathBuf::from(std::env::var("LUCENT_SHOTS").expect("LUCENT_SHOTS"));
+                let mut gpus = Vec::new();
+                let size = crate::ui::theme::size("medium");
+                let now = chrono::Utc::now().timestamp_millis();
+                let song = json!({ "available": true, "title": "Blue", "artist": "Yone", "status": "Playing", "positionMs": 0, "durationMs": 200_000 });
+                let talk = |phase: &str| json!({ "phase": phase, "since": now - 7_000 });
+                // Name, theme, language, clock, locked, open, topics.
+                let cases = [
+                    ("idle", "black", Lang::Fr, "auto", false, false, vec![]),
+                    ("idle-12h", "beige", Lang::En, "12h", false, false, vec![]),
+                    ("idle-ar", "black", Lang::Ar, "12h", true, false, vec![]),
+                    ("song", "black", Lang::Fr, "auto", false, false, vec![("media:state", song.clone())]),
+                    ("song-ar", "black", Lang::Ar, "12h", false, false, vec![("media:state", song.clone())]),
+                    ("talk", "black", Lang::Fr, "auto", false, false, vec![("dictation", talk("recording"))]),
+                    ("talk-light", "frost", Lang::En, "12h", false, false, vec![("dictation", talk("recording"))]),
+                    ("talk-song-locked", "black", Lang::En, "12h", true, false, vec![("media:state", song.clone()), ("dictation", talk("recording"))]),
+                    ("talk-song-ar", "black", Lang::Ar, "12h", true, false, vec![("media:state", song.clone()), ("dictation", talk("recording"))]),
+                    ("text", "black", Lang::Fr, "auto", false, false, vec![("dictation", talk("transcribing"))]),
+                    ("open", "black", Lang::Fr, "auto", false, true, vec![("media:state", song.clone())]),
+                    ("eye-open", "black", Lang::Fr, "auto", false, true, vec![("media:state", song.clone())]),
+                    ("eye-sliding", "black", Lang::Fr, "auto", false, false, vec![("media:state", song.clone())]),
+                    ("eye-hidden", "black", Lang::Fr, "auto", false, false, vec![("media:state", song.clone())]),
+                    ("eye-talk", "black", Lang::Fr, "auto", false, false, vec![("dictation", talk("recording"))]),
+                    ("open-talk", "black", Lang::De, "12h", false, true, vec![("media:state", song), ("dictation", talk("recording"))]),
+                ];
+                for (name, theme, lang, clock, locked, open, topics) in cases {
+                    let settings = lucent_core::storage::settings::Settings { theme: theme.into(), time_format: clock.into(), ..Default::default() };
+                    let theme = crate::ui::theme::theme(theme, "");
+                    let style = Style { settings: &settings, theme: &theme, size: &size, lang };
+                    let mut data = Data::default();
+                    data.apply("batteries", json!([{ "name": "Mouse", "battery": 80 }]));
+                    for (t, v) in topics {
+                        data.apply(t, v);
+                    }
+                    let item = Item { instance: NOTCH_MEDIA.into(), widget: "media".into(), span: Span::Two };
+                    let mut p = Pinned::new(event_loop, &mut gpus, &Saved { item, pos: (0, 0), notch: true, desk: false, pages: vec![hub()], locked: false }, &size, lang, false).unwrap();
+                    p.pc_battery = false;
+                    p.locked = locked;
+                    p.padlock = locked.then(|| Arc::new(Padlock { over: AtomicU8::new(AWAY), rects: Default::default() }));
+                    p.auto_hide = name.starts_with("eye");
+                    p.away = match name { "eye-sliding" => 0.5, "eye-hidden" => 1.0, _ => 0.0 };
+                    for _ in 0..4 {
+                        (p.hover, p.grow) = (open, if open { 1.0 } else { 0.0 });
+                        p.draw(&style, &data);
+                    }
+                    p.panel.shot = Some(dir.join(format!("notch-{name}.png")));
+                    p.draw(&style, &data);
+                    // The chip stays out of the track's buttons and bars.
+                    println!("{name}: pill {} px, extra {}", p.rest.0, p.extra_w);
+                }
+                // The eye crossed out: hidden, the cursor at the top edge brings it back and opens it, and it goes when that leaves.
+                let settings = lucent_core::storage::settings::Settings::default();
+                let theme = crate::ui::theme::theme("black", "");
+                let (style, data) = (Style { settings: &settings, theme: &theme, size: &size, lang: Lang::Fr }, Data::default());
+                let item = Item { instance: NOTCH_MEDIA.into(), widget: "media".into(), span: Span::Two };
+                let mut p = Pinned::new(event_loop, &mut gpus, &Saved { item, pos: (0, 0), notch: true, desk: false, pages: vec![hub()], locked: false }, &size, Lang::Fr, false).unwrap();
+                p.auto_hide = true;
+                // As the app does: another frame only while one is asked for.
+                let rest = |p: &mut Pinned| {
+                    for n in 0.. {
+                        assert!(n < 200, "never at rest");
+                        std::thread::sleep(Duration::from_millis(16));
+                        if !p.draw(&style, &data).moving {
+                            return (p.away, p.grow, p.panel.card_rect()[3] - TUCK);
+                        }
+                    }
+                    unreachable!()
+                };
+                assert_eq!(rest(&mut p), (1.0, 0.0, 0.0), "nobody on it");
+                let r = p.panel.card_rect();
+                let at = |y: f32| winit::dpi::PhysicalPosition::new((r[0] + r[2] / 2.0) as f64 * p.panel.sx(), (r[1] + TUCK + y) as f64 * p.panel.scale);
+                let position = at(1.0);
+                p.event(&WindowEvent::CursorMoved { device_id: winit::event::DeviceId::dummy(), position });
+                let (away, grow, h) = rest(&mut p);
+                assert!(away == 0.0 && grow == 1.0 && h > 100.0, "open under the cursor: {away} {grow} {h}");
+                p.event(&WindowEvent::CursorLeft { device_id: winit::event::DeviceId::dummy() });
+                assert_eq!(rest(&mut p), (1.0, 0.0, 0.0), "the cursor left");
+                p.auto_hide = false;
+                assert_eq!(rest(&mut p), (0.0, 0.0, PILL.1), "the eye open: always there");
+                println!("eye: cursor in, open, out, hidden: ok");
+                for phase in ["recording", "transcribing"] {
+                    let mut data = Data::default();
+                    data.apply("dictation", talk(phase));
+                    let work = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+                    let mut pill = crate::dictation::Pill::new(event_loop, &mut gpus, work, false, Lang::En, false).unwrap();
+                    pill.panel.shot = Some(dir.join(format!("pill-{phase}.png")));
+                    pill.draw(&Default::default(), &size, Lang::En, &data);
+                }
+                event_loop.exit();
+            }
+        }
+        winit::event_loop::EventLoop::builder().with_any_thread(true).build().unwrap().run_app(&mut App).unwrap();
     }
 
     #[test]

@@ -33,6 +33,9 @@ const INSET: f32 = 12.0;
 const GAP: f32 = 8.0;
 /// Between the dock's capsule and the nearest card.
 const ABOVE_DOCK: f32 = 12.0;
+/// One line of the subtitle, and the most it takes (the last one is cut).
+const SUB_LINE: f32 = 17.0;
+const SUB_LINES: usize = 4;
 /// A new card starts this far toward the dock.
 const RISE: f32 = 16.0;
 
@@ -75,8 +78,9 @@ impl Toast {
         matches!(self.kind.as_deref(), None | Some("system" | "success" | "warning"))
     }
 
-    fn height(&self) -> f32 {
-        let sub = if self.subtitle.is_some() { 17.0 } else { 0.0 };
+    /// With its subtitle on `lines` lines.
+    fn height(&self, lines: usize) -> f32 {
+        let sub = if self.subtitle.is_some() { SUB_LINE * lines as f32 } else { 0.0 };
         let row = if self.secondary_label.is_some() { 34.0 } else { 0.0 };
         (2.0 * INSET + 20.0 + sub + row).max(60.0)
     }
@@ -151,6 +155,8 @@ fn stack(anchor: Anchor, heights: &[f32]) -> Vec<i32> {
 
 struct Live {
     spec: Toast,
+    /// Lines its subtitle took when last drawn.
+    lines: usize,
     panel: Panel,
     /// Time left on the auto-dismiss timer, and since when it runs (None while hovered or leaving).
     remaining: Duration,
@@ -209,16 +215,16 @@ impl Toasts {
         self.anchor = Some(anchor);
         let remaining = Duration::from_millis(spec.duration_ms.unwrap_or(DEFAULT_MS));
         if let Some(l) = self.live.iter_mut().find(|l| l.spec.id == spec.id && !l.leaving) {
-            l.panel.resize((W, spec.height()));
+            l.panel.resize((W, spec.height(l.lines)));
             l.spec = spec;
             (l.remaining, l.since) = (remaining, Some(Instant::now()));
             self.relayout();
             return Ok(());
         }
         let x = anchor.left();
-        let panel = Panel::new(event_loop, gpus, (x, anchor.edge_y), (W, spec.height()), RADIUS, lang, "LucentObsidianToast", exclude)?;
+        let panel = Panel::new(event_loop, gpus, (x, anchor.edge_y), (W, spec.height(1)), RADIUS, lang, "LucentObsidianToast", exclude)?;
         let dir = if anchor.up { 1.0 } else { -1.0 };
-        self.live.push(Live { spec, panel, remaining, since: Some(Instant::now()), leaving: false, y: RISE * dir, vy: 0.0, show: 0.0, slot: (x, anchor.edge_y), last: Instant::now() });
+        self.live.push(Live { spec, lines: 1, panel, remaining, since: Some(Instant::now()), leaving: false, y: RISE * dir, vy: 0.0, show: 0.0, slot: (x, anchor.edge_y), last: Instant::now() });
         // The oldest beyond three leave.
         let shown: Vec<usize> = (0..self.live.len()).filter(|i| !self.live[*i].leaving).collect();
         for i in shown.iter().take(shown.len().saturating_sub(MAX_VISIBLE)) {
@@ -322,6 +328,7 @@ impl Toasts {
         l.panel.alpha = eased;
         let spec = l.spec.clone();
         let mut dismiss = false;
+        let mut lines = l.lines;
         let mut frame = l.panel.draw(style, &self.data, |ui, r| {
             let (text_c, muted, accent) = (ui.t().text, ui.t().muted, ui.t().accent);
             let rtl = ui.rtl();
@@ -359,7 +366,15 @@ impl Toasts {
             };
             ui.label(&spec.title, 13.5, 600, x0, tw, title_y, Align::Start, text_c);
             if let (Some(sub), Some(y)) = (&spec.subtitle, sub_y) {
-                ui.label(sub, 12.0, 400, x0, tw, y, Align::Start, muted);
+                let mut wrapped = crate::settings::wrap_lines(ui, sub, 12.0, tw);
+                if wrapped.len() > SUB_LINES {
+                    let rest = wrapped.split_off(SUB_LINES - 1).join(" ");
+                    wrapped.push(rest);
+                }
+                lines = wrapped.len().max(1);
+                for (i, line) in wrapped.iter().enumerate() {
+                    ui.label(line, 12.0, 400, x0, tw, y + SUB_LINE * i as f32, Align::Start, muted);
+                }
             }
             if let Some(second) = &spec.secondary_label {
                 let cy = r[1] + body_h + 4.0;
@@ -396,6 +411,13 @@ impl Toasts {
             l.panel.hide();
             frame.wake = Some(0.0);
         }
+        // The text took more or fewer lines than the card has room for: the card follows on the next frame.
+        if lines != l.lines {
+            l.lines = lines;
+            l.panel.resize((W, l.spec.height(lines)));
+            l.panel.redraw();
+            self.relayout();
+        }
         frame
     }
 
@@ -416,7 +438,9 @@ mod tests {
         assert_eq!(t.secondary_action, Some(ToastAction::Open { target: "https://x".into() }));
         assert_eq!(t.duration_ms, Some(20000));
         assert!(!t.is_system());
-        assert!(t.height() > Toast::new("a", "system", "x", None).height());
+        assert!(t.height(1) > Toast::new("a", "system", "x", None).height(1));
+        let long = Toast::new("a", "system", "x", Some("y".into()));
+        assert_eq!(long.height(3) - long.height(2), SUB_LINE);
     }
 
     #[test]

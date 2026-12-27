@@ -16,7 +16,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey, VK_SPACE,
+    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, EVENT_OBJECT_LOCATIONCHANGE,
@@ -31,7 +31,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification};
-use windows::Win32::System::Power::{POWERBROADCAST_SETTING, RegisterPowerSettingNotification, UnregisterPowerSettingNotification};
+use windows::Win32::System::Power::{
+    POWERBROADCAST_SETTING, RegisterPowerSettingNotification, RegisterSuspendResumeNotification, UnregisterPowerSettingNotification,
+    UnregisterSuspendResumeNotification,
+};
 
 use super::brightness;
 
@@ -45,10 +48,12 @@ use super::taskbar;
 pub const HOTKEY_RESTORE_ID: i32 = 0x4C42; // "LB"
 pub const HOTKEY_SEARCH_ID: i32 = 0x4C53; // "LS"
 pub const HOTKEY_REPORT_ID: i32 = 0x4C52; // "LR"
+pub const HOTKEY_DICTATION_ID: i32 = 0x4C44; // "LD"
 /// Apply the wanted appbars (`appbar::sync`) on this thread.
 const WM_APP_APPBARS: u32 = WM_APP + 0x30;
 /// Register (wParam 1) or release (0) Alt+Space on this thread: a hotkey belongs to the thread of its window.
 const WM_APP_SEARCH_HOTKEY: u32 = WM_APP + 0x32;
+const WM_APP_DICTATION_HOTKEY: u32 = WM_APP + 0x3A;
 
 #[derive(Debug, Clone, Copy)]
 pub enum SentinelEvent {
@@ -68,6 +73,8 @@ pub enum SentinelEvent {
     WindowStateChanged,
     /// Alt+Space (`searchHotkey`): open Lucent search.
     SearchHotkey,
+    /// The dictation shortcut (`dictation.hotkey`).
+    DictationHotkey,
     /// Ctrl+Alt+Shift+B: snapshot Lucent's state, then open the bug report.
     BugReportHotkey,
     /// The PC woke from sleep or hibernation.
@@ -86,6 +93,10 @@ static HWND_SENTINEL: AtomicIsize = AtomicIsize::new(0);
 static SEARCH_WANTED: AtomicBool = AtomicBool::new(false);
 /// 0 off, 1 registered, 2 another program holds Alt+Space (PowerToys Run, a launcher).
 static SEARCH_STATE: AtomicU8 = AtomicU8::new(0);
+/// The dictation shortcut as last set: modifiers << 16 | key, 0 = off.
+static DICTATION_WANTED: AtomicU32 = AtomicU32::new(0);
+/// Another program holds it.
+static DICTATION_TAKEN: AtomicBool = AtomicBool::new(false);
 
 /// Let the sentinel thread apply the wanted appbars (no-op until it runs; it syncs once at start).
 pub fn post_appbar_sync() {
@@ -130,6 +141,35 @@ fn apply_search_hotkey(hwnd: HWND, on: bool) {
     SEARCH_STATE.store(state, Ordering::SeqCst);
 }
 
+/// Register the dictation shortcut (`dictation::HOTKEYS`), or release it.
+pub fn set_dictation_hotkey(id: Option<&str>) {
+    let wanted = id.map_or(0, |id| {
+        let (mods, vk) = crate::dictation::hotkey(id);
+        mods.0 << 16 | u32::from(vk)
+    });
+    DICTATION_WANTED.store(wanted, Ordering::SeqCst);
+    let hwnd = HWND_SENTINEL.load(Ordering::SeqCst);
+    if hwnd != 0 {
+        unsafe {
+            let _ = SendMessageTimeoutW(HWND(hwnd as *mut core::ffi::c_void), WM_APP_DICTATION_HOTKEY, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 1000, None);
+        }
+    }
+}
+
+/// Another program registered the dictation shortcut first.
+pub fn dictation_hotkey_taken() -> bool {
+    DICTATION_TAKEN.load(Ordering::SeqCst)
+}
+
+fn apply_dictation_hotkey(hwnd: HWND) {
+    let wanted = DICTATION_WANTED.load(Ordering::SeqCst);
+    unsafe {
+        let _ = UnregisterHotKey(Some(hwnd), HOTKEY_DICTATION_ID);
+        let taken = wanted != 0 && RegisterHotKey(Some(hwnd), HOTKEY_DICTATION_ID, HOT_KEY_MODIFIERS(wanted >> 16) | MOD_NOREPEAT, wanted & 0xFFFF).is_err();
+        DICTATION_TAKEN.store(taken, Ordering::SeqCst);
+    }
+}
+
 /// Last foreground window that does not belong to lucent.
 pub fn last_external_foreground() -> isize {
     super::last_external_foreground()
@@ -154,6 +194,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_HOTKEY if wparam.0 as i32 == HOTKEY_SEARCH_ID => {
             dispatch(SentinelEvent::SearchHotkey);
+            LRESULT(0)
+        }
+        WM_HOTKEY if wparam.0 as i32 == HOTKEY_DICTATION_ID => {
+            dispatch(SentinelEvent::DictationHotkey);
+            LRESULT(0)
+        }
+        WM_APP_DICTATION_HOTKEY => {
+            apply_dictation_hotkey(hwnd);
             LRESULT(0)
         }
         WM_APP_APPBARS => {
@@ -379,9 +427,14 @@ pub fn start(callback: Callback) {
             HWND_SENTINEL.store(hwnd.0 as isize, Ordering::SeqCst);
             // Whatever was asked before this thread ran: Alt+Space and the reserved bands.
             apply_search_hotkey(hwnd, SEARCH_WANTED.load(Ordering::SeqCst));
+            apply_dictation_hotkey(hwnd);
             super::appbar::sync();
             // Laptop panel brightness pushed by Windows (Fn keys): no polling. Desktops never send it.
             let brightness_note = RegisterPowerSettingNotification(HANDLE(hwnd.0), &brightness::VIDEO_CURRENT_BRIGHTNESS, DEVICE_NOTIFY_WINDOW_HANDLE).ok();
+            // Laptops with Modern Standby tell only the windows that ask about sleep and wake; the others tell every window.
+            let wake_note = RegisterSuspendResumeNotification(HANDLE(hwnd.0), DEVICE_NOTIFY_WINDOW_HANDLE)
+                .map_err(|err| super::exit_log(&format!("[lucent] wake messages not registered: {err}")))
+                .ok();
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -391,6 +444,9 @@ pub fn start(callback: Callback) {
             // `stop` (app exit): the hook, the hotkey and the window are released on this thread.
             if let Some(note) = brightness_note {
                 let _ = UnregisterPowerSettingNotification(note);
+            }
+            if let Some(note) = wake_note {
+                let _ = UnregisterSuspendResumeNotification(note);
             }
             for hook in hooks {
                 if !hook.is_invalid() {
@@ -402,6 +458,7 @@ pub fn start(callback: Callback) {
             let _ = UnregisterHotKey(Some(hwnd), HOTKEY_RESTORE_ID);
             let _ = UnregisterHotKey(Some(hwnd), HOTKEY_SEARCH_ID);
             let _ = UnregisterHotKey(Some(hwnd), HOTKEY_REPORT_ID);
+            let _ = UnregisterHotKey(Some(hwnd), HOTKEY_DICTATION_ID);
             let _ = DestroyWindow(hwnd);
         })
     {

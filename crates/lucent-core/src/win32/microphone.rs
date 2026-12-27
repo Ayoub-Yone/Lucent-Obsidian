@@ -1,9 +1,9 @@
 //! « Micro » widget: the default communications microphone, its mute switch, its live level, and
 //! which apps are using it right now.
 //!
-//! * Level: `IAudioMeterInformation` peak, non-zero only while some app is capturing (Lucent never
-//!   opens a capture stream itself, so it never lights Windows' "microphone in use" indicator).
-//! * In use: the apps with a live capture session (`capture_sessions`), plus the registry Windows' privacy indicator reads,
+//! * Level: `IAudioMeterInformation` peak, non-zero only while some app is capturing (Lucent opens a capture stream of
+//!   its own only for a dictation, `crate::dictation`: it is left out of the apps in use, it is not a call).
+//! * In use: the apps with a live capture session (`capturing_apps`), plus the registry Windows' privacy indicator reads,
 //!   `HKCU\…\CapabilityAccessManager\ConsentStore\microphone` (packaged apps by family name, desktop apps
 //!   under `NonPackaged` with `#` for `\`): an app is capturing while `LastUsedTimeStop` is 0.
 //! * Mute: the Windows switch of the default microphones, plus the capture session of every app listening. Some USB
@@ -136,20 +136,12 @@ fn package_running(family: &str, processes: &[(u32, String)]) -> bool {
 }
 
 /// Apps with a live capture session on any microphone (the sessions Windows' volume mixer lists), by exe name.
-fn capture_sessions() -> Vec<String> {
+fn capturing_apps(sessions: &[Session]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else { return out };
-        let Ok(devices) = enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) else { return out };
-        for i in 0..devices.GetCount().unwrap_or(0) {
-            let Ok(device) = devices.Item(i) else { continue };
-            for (s, _) in super::audio::device_sessions(&device).unwrap_or_default() {
-                let app = std::path::Path::new(&s.exe).file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                if s.active && !s.is_system && !app.is_empty() && !out.contains(&app) {
-                    out.push(app);
-                }
-            }
+    for s in sessions.iter().filter(|s| s.active) {
+        let app = std::path::Path::new(&s.exe).file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if !app.is_empty() && !out.contains(&app) {
+            out.push(app);
         }
     }
     out
@@ -157,10 +149,12 @@ fn capture_sessions() -> Vec<String> {
 
 /// Live capture sessions first; the registry adds exclusive-mode captures where Windows still writes it (Windows 11 build
 /// 26300 stopped updating it in October 2026).
-fn apps_in_use() -> Vec<String> {
-    let mut out = capture_sessions();
+fn apps_in_use(sessions: &[Session]) -> Vec<String> {
+    let mut out = capturing_apps(sessions);
     scan(CONSENT_KEY, true, &mut out);
     scan(&format!("{CONSENT_KEY}\\NonPackaged"), false, &mut out);
+    let me = std::env::current_exe().ok().and_then(|p| Some(p.file_stem()?.to_string_lossy().into_owned())).unwrap_or_default();
+    out.retain(|app| !app.eq_ignore_ascii_case(&me));
     out
 }
 
@@ -175,7 +169,7 @@ fn enumerator() -> Option<IMMDeviceEnumerator> {
     }
 }
 
-fn default_mic() -> Option<IMMDevice> {
+pub(crate) fn default_mic() -> Option<IMMDevice> {
     unsafe { enumerator()?.GetDefaultAudioEndpoint(eCapture, eCommunications).ok() }
 }
 
@@ -195,8 +189,18 @@ fn is_recorder(exe: &str) -> bool {
     ["obs64.exe", "obs32.exe", "streamlabs obs.exe", "streamlabs desktop.exe"].iter().any(|r| exe.ends_with(r))
 }
 
-/// Capture sessions of the apps on any microphone: (exe, listening now, muted, its switch).
-fn app_sessions() -> Vec<(String, bool, bool, ISimpleAudioVolume)> {
+/// An app's capture session on any microphone.
+struct Session {
+    exe: String,
+    /// Listening now.
+    active: bool,
+    muted: bool,
+    /// The user's voice (see `is_recorder`): what the mute switch acts on.
+    voice: bool,
+    switch: ISimpleAudioVolume,
+}
+
+fn app_sessions() -> Vec<Session> {
     let mut out = Vec::new();
     let Some(enumerator) = enumerator() else { return out };
     unsafe {
@@ -211,8 +215,9 @@ fn app_sessions() -> Vec<(String, bool, bool, ISimpleAudioVolume)> {
             let Ok(device) = devices.Item(i) else { continue };
             let is_main = main.is_some() && id(&device) == main;
             for (s, volume) in super::audio::device_sessions(&device).unwrap_or_default() {
-                if !s.is_system && !s.expired && !s.exe.is_empty() && (is_main || !is_recorder(&s.exe)) {
-                    out.push((s.exe, s.active, s.muted, volume));
+                if !s.is_system && !s.expired && !s.exe.is_empty() {
+                    let voice = is_main || !is_recorder(&s.exe);
+                    out.push(Session { exe: s.exe, active: s.active, muted: s.muted, voice, switch: volume });
                 }
             }
         }
@@ -225,29 +230,29 @@ fn mute_session(volume: &ISimpleAudioVolume, muted: bool) {
 }
 
 /// Keeps the apps in step with the switch, and says whether the user is muted. `endpoint` = the Windows switch.
-fn sync_apps(held: &mut Held, endpoint: bool) -> bool {
+fn sync_apps(held: &mut Held, endpoint: bool, sessions: &[Session]) -> bool {
     // Unmuted from Windows or the microphone's own button: the apps are given back too.
     if held.on == Some(true) && !endpoint {
         held.on = None;
     }
-    let sessions = app_sessions();
+    let voices = || sessions.iter().filter(|s| s.voice);
     if held.on.is_some() {
-        for (exe, _, _, volume) in sessions.iter().filter(|(_, active, muted, _)| *active && !muted) {
-            mute_session(volume, true);
-            if !held.apps.contains(exe) {
-                held.apps.push(exe.clone());
+        for s in voices().filter(|s| s.active && !s.muted) {
+            mute_session(&s.switch, true);
+            if !held.apps.contains(&s.exe) {
+                held.apps.push(s.exe.clone());
             }
         }
         return true;
     }
     let mut freed = Vec::new();
-    for (exe, _, _, volume) in sessions.iter().filter(|(exe, _, muted, _)| *muted && held.apps.contains(exe)) {
-        mute_session(volume, false);
-        freed.push(exe);
+    for s in voices().filter(|s| s.muted && held.apps.contains(&s.exe)) {
+        mute_session(&s.switch, false);
+        freed.push(&s.exe);
     }
     held.apps.retain(|a| !freed.contains(&a));
     // Muted by a Lucent that crashed: shown as muted, so a click gives the voice back.
-    endpoint || all_silent(sessions.iter().filter(|(exe, active, ..)| *active && !freed.contains(&exe)).map(|(_, _, muted, _)| *muted))
+    endpoint || all_silent(voices().filter(|s| s.active && !freed.contains(&&s.exe)).map(|s| s.muted))
 }
 
 /// Someone listens, and nobody hears.
@@ -260,7 +265,7 @@ pub fn release_apps() {
     let mut held = HELD.lock();
     held.on = None;
     if !held.apps.is_empty() {
-        sync_apps(&mut held, false);
+        sync_apps(&mut held, false, &app_sessions());
     }
 }
 
@@ -269,13 +274,15 @@ fn read(device: &IMMDevice, held: &mut Held) -> MicState {
         let endpoint: Option<IAudioEndpointVolume> = device.Activate(CLSCTX_ALL, None).ok();
         let meter: Option<IAudioMeterInformation> = device.Activate(CLSCTX_ALL, None).ok();
         let switch = endpoint.as_ref().and_then(|e| e.GetMute().ok()).is_some_and(|m| m.as_bool());
+        // Listed once for both answers: it is most of what a check costs.
+        let sessions = app_sessions();
         MicState {
             available: true,
             name: super::audio::device_name(device),
-            muted: sync_apps(held, switch),
+            muted: sync_apps(held, switch, &sessions),
             volume: endpoint.as_ref().and_then(|e| e.GetMasterVolumeLevelScalar().ok()).map_or(0, |v| (v.clamp(0.0, 1.0) * 100.0).round() as u32),
             level: meter.and_then(|m| m.GetPeakValue().ok()).unwrap_or(0.0).clamp(0.0, 1.0),
-            in_use: apps_in_use(),
+            in_use: apps_in_use(&sessions),
         }
     }
 }
@@ -284,7 +291,7 @@ fn read(device: &IMMDevice, held: &mut Held) -> MicState {
 pub fn state() -> MicState {
     match default_mic() {
         Some(device) => read(&device, &mut HELD.lock()),
-        None => MicState { in_use: apps_in_use(), ..Default::default() },
+        None => MicState { in_use: apps_in_use(&app_sessions()), ..Default::default() },
     }
 }
 
@@ -306,8 +313,8 @@ pub fn set_mute(muted: bool) -> Result<MicState, String> {
     held.on = muted.then_some(switch);
     if !muted {
         // Whoever muted them (a Lucent that crashed): the user asked to be heard.
-        for (_, _, _, volume) in app_sessions().iter().filter(|(_, _, m, _)| *m) {
-            mute_session(volume, false);
+        for s in app_sessions().iter().filter(|s| s.voice && s.muted) {
+            mute_session(&s.switch, false);
         }
     }
     Ok(read(&device, &mut held))
@@ -354,8 +361,23 @@ mod tests {
     #[test]
     #[ignore]
     fn live_capture_sessions() {
-        println!("sessions: {:?}", capture_sessions());
-        println!("registry: {:?}", apps_in_use());
+        println!("sessions: {:?}", capturing_apps(&app_sessions()));
+        println!("with the registry: {:?}", apps_in_use(&app_sessions()));
+    }
+
+    /// What one check costs, part by part (read-only): `cargo test --release -p lucent-core cost_of_a_check -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing"]
+    fn cost_of_a_check() {
+        let time = |name: &str, f: &dyn Fn()| {
+            let at = std::time::Instant::now();
+            (0..50).for_each(|_| f());
+            println!("{name:28} {:.2} ms", at.elapsed().as_secs_f64() * 1e3 / 50.0);
+        };
+        time("whole check", &|| drop(state()));
+        time("default microphone", &|| drop(default_mic()));
+        time("capture sessions", &|| drop(app_sessions()));
+        time("registry", &|| drop(apps_in_use(&[])));
     }
 
     /// Does muting an app's capture session silence what that app reads? On this process's own session only (levels, no

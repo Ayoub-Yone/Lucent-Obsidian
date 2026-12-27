@@ -90,6 +90,9 @@ pub struct Panel {
     lum: f32,
     /// Deep matte frost over the live desktop (Settings, System Settings style): heavy blur, no lens refraction.
     pub matte: bool,
+    /// The next frame goes to this picture (`shots_of_the_notch`).
+    #[cfg(test)]
+    pub shot: Option<std::path::PathBuf>,
 }
 
 impl Panel {
@@ -132,6 +135,8 @@ impl Panel {
         let renderer = GlassRenderer::new(&gpu, surface, 64, 64, lang.code())?;
         let mut panel = Panel {
             matte: false,
+            #[cfg(test)]
+            shot: None,
             scale: window.scale_factor(),
             squeeze: 1.0,
             window,
@@ -353,7 +358,8 @@ impl Panel {
     }
 
     pub fn show(&mut self) {
-        if !self.shown {
+        // The tests' panels stay hidden: nothing shows on the screen of whoever runs them.
+        if !self.shown && !cfg!(test) {
             self.shown = true;
             if self.topmost {
                 overlay::show_float(self.hwnd);
@@ -472,6 +478,7 @@ impl Panel {
         let win = (self.card.0 + 2.0 * PAD, self.card.1 + 2.0 * PAD);
         let mut p = Painter::new(s, win);
         let card = self.card_rect();
+        self.icons.set_pack(crate::ui::iconpack::prefix(&style.settings.icon_pack, style.theme));
         // Controls inside the card are concentric with it (`concentric(radius, padding)`).
         let parts = CxParts {
             settings: style.settings,
@@ -502,7 +509,7 @@ impl Panel {
             out.pictures = std::mem::take(&mut ui.pictures);
         }
         self.input.end_frame();
-        out.icons.retain(|k| self.icons.peek(k).is_none() && self.icons.should_load(k));
+        out.icons = out.icons.iter().filter_map(|k| self.icons.ask(k)).collect();
         out.pictures.retain(|(k, src)| !src.is_empty() && self.pictures.layers.peek(k).is_none() && self.pictures.layers.should_load(k));
         let mut look = self.look(style);
         look.radius *= self.zoom;
@@ -511,6 +518,12 @@ impl Panel {
         let (vw, vh) = (fw * self.zoom, fh * self.zoom);
         let viewport = [v[0] * s + (fw - vw) / 2.0, v[1] * s + (fh - vh) / 2.0, vw, vh];
         let glass = GlassDraw { look, hover: Hover::default(), viewport, inner: self.inner };
+        #[cfg(test)]
+        if let Some(to) = self.shot.take() {
+            let (w, h, px) = self.renderer.snapshot(&glass, &[], &p.quads, &p.texts, (p.quads.len(), p.texts.len())).unwrap();
+            let rgb: Vec<u8> = px.chunks_exact(4).flat_map(|p| [0, 1, 2].map(|i| (f32::from(p[i]) + 96.0 * (1.0 - f32::from(p[3]) / 255.0)).min(255.0) as u8)).collect();
+            image::RgbImage::from_raw(w, h, rgb).unwrap().save(to).unwrap();
+        }
         if self.shown {
             let scene = (glass, crate::content_hash(&p.quads, &p.texts));
             if self.dirty || self.last_scene.as_ref() != Some(&scene) {
@@ -551,6 +564,8 @@ impl Panel {
             dpr: self.scale as f32,
             lum: if live { self.lum } else { 0.0 },
             body: self.body.unwrap_or([t.surface[0], t.surface[1], t.surface[2]]),
+            body_end: t.surface_end.filter(|_| self.body.is_none()).map(|c| [c[0], c[1], c[2]]),
+            body_shift: 0.0,
             bulge: 0.0,
             edge_dir: 1.0,
             ambient: self.ambient.unwrap_or([[1.0; 3]; 3]),
@@ -563,6 +578,7 @@ impl Panel {
             blob: [0.0; 4],
             blob_ext: 0.0,
             reach: 0.0,
+            join: None,
         }
     }
 }

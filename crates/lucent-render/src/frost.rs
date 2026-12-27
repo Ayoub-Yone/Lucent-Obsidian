@@ -21,6 +21,8 @@ pub struct Frost {
     pub vibrancy: f32,
     /// 1 = flat body in the solid surface colour.
     pub pure: f32,
+    /// A card's smoke (`pure` between 0 and 1) thickens up to this over the light parts of what is behind; 0 = even.
+    pub pure_light: f32,
 }
 
 struct Optics {
@@ -57,6 +59,7 @@ pub fn frost_preset(theme: &str, level: f32) -> Frost {
         rim: (1.15 - 0.5 * t) * o.rim,
         vibrancy: o.vibrancy,
         pure: 0.0,
+        pure_light: 0.0,
     }
 }
 

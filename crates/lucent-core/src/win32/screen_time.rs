@@ -8,8 +8,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use chrono::{Local, Timelike};
-use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
+use windows::Win32::Foundation::{HWND, LPARAM};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
@@ -17,7 +17,8 @@ use windows::Win32::UI::Accessibility::{
     UIA_ValueValuePropertyId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
-use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetForegroundWindow, IsWindowVisible};
+use windows::core::BOOL;
 
 use super::apps_enum::{process_image_path, window_pid, window_title};
 use crate::host::HostRef;
@@ -59,6 +60,33 @@ fn browser_url(automation: &IUIAutomation, hwnd: HWND) -> Option<String> {
         let value = edit.GetCurrentPropertyValue(UIA_ValueValuePropertyId).ok()?;
         let text = windows::core::BSTR::try_from(&value).ok()?.to_string();
         if text.is_empty() { None } else { Some(text) }
+    }
+}
+
+/// The address of the YouTube Music tab in front in one of the browser windows.
+pub(crate) fn youtube_music_url() -> Option<String> {
+    unsafe extern "system" fn each(hwnd: HWND, found: LPARAM) -> BOOL {
+        unsafe {
+            if IsWindowVisible(hwnd).as_bool() && window_title(hwnd).contains("YouTube Music") {
+                (*(found.0 as *mut Vec<HWND>)).push(hwnd);
+            }
+        }
+        BOOL(1)
+    }
+    let mut found: Vec<HWND> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut found as *mut _ as isize));
+        if found.is_empty() {
+            return None;
+        }
+        let com = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let url = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+            .ok()
+            .and_then(|a| found.into_iter().filter_map(|w| browser_url(&a, w)).find(|u| u.contains("music.youtube.com/")));
+        if com.is_ok() {
+            CoUninitialize();
+        }
+        url
     }
 }
 

@@ -86,6 +86,15 @@ pub struct RawWindow {
     pub aumid: Option<String>,
     /// The window's own AUMID when it is a web app inside a browser process (`own_app_id`): its own dock entry.
     pub app_id: Option<String>,
+    /// The `.pyw` a Python process runs (`script_of`): its own dock entry, `exe` is only the interpreter.
+    pub script: Option<String>,
+}
+
+impl RawWindow {
+    /// What the window's app is started from.
+    fn program(&self) -> &str {
+        self.script.as_deref().unwrap_or(&self.exe)
+    }
 }
 
 /// One Lucent pin, in dock order. Persisted as JSON in `kv.pinned_apps`.
@@ -167,6 +176,10 @@ pub fn load_pins(db: &crate::storage::db::Db) {
                     pin.icon_key = stable.clone();
                 }
                 pin.target = stable;
+            }
+            // Saved before a shortcut to `pythonw.exe "x.pyw"` stood for its script.
+            if is_shortcut(&pin.target) && pin.exe.as_deref().is_some_and(is_python) {
+                pin.exe = target_exe(&pin.target).or(pin.exe.take());
             }
         }
         set_pins(pins);
@@ -285,7 +298,7 @@ pub fn target_exe(target: &str) -> Option<String> {
             known_folder_exe(aumid)
         } else if is_shortcut(&target) {
             resolve_shortcut(Path::new(&target))
-        } else if target.to_ascii_lowercase().ends_with(".exe") {
+        } else if is_program(&target) {
             Some(target)
         } else {
             None
@@ -354,6 +367,70 @@ pub fn process_image_path(pid: u32) -> Option<String> {
         ok.ok()?;
         Some(String::from_utf16_lossy(&buf[..len as usize]))
     }
+}
+
+/// The full command line of a process. Windows 8.1+.
+fn process_command_line(pid: u32) -> Option<String> {
+    use windows::Win32::Foundation::{HANDLE, UNICODE_STRING};
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryInformationProcess(process: HANDLE, class: i32, info: *mut core::ffi::c_void, len: u32, needed: *mut u32) -> i32;
+    }
+    const PROCESS_COMMAND_LINE_INFORMATION: i32 = 60;
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut needed = 0u32;
+        let _ = NtQueryInformationProcess(process, PROCESS_COMMAND_LINE_INFORMATION, std::ptr::null_mut(), 0, &mut needed);
+        // A UNICODE_STRING, then the text it points at: u64 keeps the pointer aligned.
+        let mut buf = vec![0u64; (needed as usize).max(std::mem::size_of::<UNICODE_STRING>()).div_ceil(8)];
+        let status = NtQueryInformationProcess(process, PROCESS_COMMAND_LINE_INFORMATION, buf.as_mut_ptr() as *mut _, (buf.len() * 8) as u32, &mut needed);
+        let _ = CloseHandle(process);
+        if status < 0 {
+            return None;
+        }
+        let text = &*(buf.as_ptr() as *const UNICODE_STRING);
+        (!text.Buffer.is_null()).then(|| String::from_utf16_lossy(std::slice::from_raw_parts(text.Buffer.0, text.Length as usize / 2)))
+    }
+}
+
+/// `python.exe`, `pythonw.exe`, the Store's `pythonw3.13.exe`.
+fn is_python(exe: &str) -> bool {
+    let name = exe.rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase();
+    name.starts_with("python") && name.ends_with(".exe")
+}
+
+fn is_script(path: &str) -> bool {
+    Path::new(path).extension().is_some_and(|x| x.eq_ignore_ascii_case("pyw"))
+}
+
+/// A file that is its own app: what its windows are matched against, and what starts in its own folder.
+fn is_program(path: &str) -> bool {
+    Path::new(path).extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")) || is_script(path)
+}
+
+/// The `.pyw` that `command_line` makes the interpreter `exe` run. The interpreter alone starts, finds nothing to do
+/// and quits without a word: pinned instead of the script, the click did nothing.
+// shortcut: `.pyw` only, double-clicking one runs it; a `.py` often opens an editor, so it needs its interpreter kept
+// in the pin.
+fn script_of(exe: &str, command_line: &str) -> Option<String> {
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::UI::Shell::CommandLineToArgvW;
+    if !is_python(exe) {
+        return None;
+    }
+    let line = wide(command_line);
+    let args: Vec<String> = unsafe {
+        let mut count = 0i32;
+        let argv = CommandLineToArgvW(PCWSTR(line.as_ptr()), &mut count);
+        if argv.is_null() {
+            return None;
+        }
+        let args = std::slice::from_raw_parts(argv, count as usize).iter().filter_map(|a| a.to_string().ok()).collect();
+        let _ = LocalFree(Some(HLOCAL(argv as *mut _)));
+        args
+    };
+    // Python's own switches come first, then the script; a later `.pyw` is only an argument (a file open in IDLE).
+    args.into_iter().skip(1).find(|a| !a.starts_with('-')).filter(|a| is_script(a) && Path::new(a).is_absolute())
 }
 
 /// When the process started (100 ns steps).
@@ -526,7 +603,8 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
     }
     let aumid = process_aumid(pid);
     let app_id = own_app_id(window_aumid(hwnd), aumid.as_deref());
-    out.push(RawWindow { hwnd, title: window_title(hwnd), exe, aumid, app_id });
+    let script = is_python(&exe).then(|| script_of(&exe, &process_command_line(pid)?)).flatten();
+    out.push(RawWindow { hwnd, title: window_title(hwnd), exe, aumid, app_id, script });
     BOOL(1)
 }
 
@@ -575,8 +653,9 @@ fn pinned_dir() -> Option<PathBuf> {
     })
 }
 
+/// The program a `.lnk` starts: its target, or the script it hands to Python.
 pub fn resolve_shortcut(path: &Path) -> Option<String> {
-    shortcut_target_and_args(path).map(|(target, _)| target)
+    shortcut_target_and_args(path).map(|(target, args)| script_of(&target, &format!("python {args}")).unwrap_or(target))
 }
 
 /// Target and arguments of a `.lnk` (a browser shortcut may carry `--profile-directory="Profile 1"`).
@@ -791,9 +870,14 @@ pub fn list_apps() -> Vec<AppEntry> {
         }
         let pin_aumid = pin.target.strip_prefix(APPS_FOLDER_PREFIX);
         let mut windows = Vec::new();
+        // The mixer and the media controls know a script by its interpreter.
+        let mut interpreter = None;
         for (i, w) in raw.iter().enumerate() {
             if !used[i] && (pin_claims(pin_exe(&pin).as_deref(), pin_aumid, w) || pin_named_like(&pin, w)) {
                 used[i] = true;
+                if w.script.is_some() {
+                    interpreter = Some(w.exe.clone());
+                }
                 windows.push(to_window(w));
             }
         }
@@ -801,7 +885,7 @@ pub fn list_apps() -> Vec<AppEntry> {
         out.push(AppEntry {
             id: pin.target.clone(),
             name: pin.name,
-            exe_path: pin.exe,
+            exe_path: interpreter.or(pin.exe),
             icon_key: pin.icon_key,
             launch_path: Some(pin.target.clone()),
             pinned_path: Some(pin.target),
@@ -815,10 +899,12 @@ pub fn list_apps() -> Vec<AppEntry> {
         if used[i] {
             continue;
         }
-        let key = match (&w.app_id, w.exe.is_empty()) {
-            (Some(id), _) => format!("{}{id}", APPS_FOLDER_PREFIX).to_ascii_lowercase(),
-            (None, true) => format!("hwnd:{}", w.hwnd.0 as i64),
-            (None, false) => w.exe.to_ascii_lowercase(),
+        let key = match (&w.app_id, &w.script, w.exe.is_empty()) {
+            (Some(id), ..) => format!("{}{id}", APPS_FOLDER_PREFIX).to_ascii_lowercase(),
+            // As written: the id its pin will have, so its place and its custom icon stay when it is pinned.
+            (None, Some(script), _) => script.clone(),
+            (None, None, true) => format!("hwnd:{}", w.hwnd.0 as i64),
+            (None, None, false) => w.exe.to_ascii_lowercase(),
         };
         match groups.iter_mut().find(|(k, _)| *k == key) {
             Some((_, idx)) => idx.push(i),
@@ -837,8 +923,9 @@ pub fn list_apps() -> Vec<AppEntry> {
         let windows: Vec<AppWindow> = indices.iter().map(|&i| to_window(&raw[i])).collect();
         let is_active = windows.iter().any(|w| w.is_active);
         let exe_path = if first.exe.is_empty() { None } else { Some(first.exe.clone()) };
-        let (name, icon_key, launch_path) = match &first.app_id {
-            Some(id) => {
+        let (name, icon_key, launch_path) = match (&first.app_id, &first.script) {
+            (None, Some(script)) => (display_name(script, &first.title), script.clone(), Some(script.clone())),
+            (Some(id), _) => {
                 let entry = format!("{}{id}", APPS_FOLDER_PREFIX);
                 match start_name(id) {
                     Some(name) => (name, entry.clone(), Some(entry)),
@@ -846,7 +933,7 @@ pub fn list_apps() -> Vec<AppEntry> {
                     None => (first.title.clone(), format!("hwnd:{}", first.hwnd.0 as i64), None),
                 }
             }
-            None => (
+            (None, None) => (
                 display_name(&first.exe, &first.title),
                 match (&first.aumid, first.exe.is_empty()) {
                     (Some(aumid), _) => format!("{}{aumid}", APPS_FOLDER_PREFIX),
@@ -878,14 +965,18 @@ fn pin_claims(pin_exe: Option<&str>, pin_aumid: Option<&str>, w: &RawWindow) -> 
     let aumid_is = |id: Option<&str>| matches!((pin_aumid, id), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b));
     match w.app_id.as_deref() {
         Some(id) => aumid_is(Some(id)),
-        None => pin_exe.is_some_and(|e| exe_matches(e, &w.exe)) || aumid_is(w.aumid.as_deref()),
+        None => match &w.script {
+            // Two scripts share the interpreter (and a Store Python's AUMID), never the window.
+            Some(script) => pin_exe.is_some_and(|e| e.eq_ignore_ascii_case(script)),
+            None => pin_exe.is_some_and(|e| exe_matches(e, &w.exe)) || aumid_is(w.aumid.as_deref()),
+        },
     }
 }
 
 /// A shortcut whose program could not be read (the taskbar's `Claude.lnk` points at a package, not at a file) takes the
 /// windows of the program that has its name: else the open app got a second icon next to its pin.
 fn pin_named_like(pin: &Pin, w: &RawWindow) -> bool {
-    if w.app_id.is_some() || !pin.target.to_ascii_lowercase().ends_with(".lnk") || pin_exe(pin).is_some() {
+    if w.app_id.is_some() || w.script.is_some() || !pin.target.to_ascii_lowercase().ends_with(".lnk") || pin_exe(pin).is_some() {
         return false;
     }
     let file = w.exe.rsplit(['\\', '/']).next().unwrap_or("");
@@ -1594,6 +1685,7 @@ pub fn new_window_flag(exe: &str) -> Option<&'static str> {
 pub fn launch_new_window(target: &str) -> Result<(), String> {
     let target = target.to_string();
     on_launch_thread(move || {
+        launch_sound(&target);
         unsafe {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
         }
@@ -1633,6 +1725,7 @@ fn with_flag(args: &str, flag: &str) -> String {
 pub fn launch_elevated(target: &str) -> Result<(), String> {
     let target = target.to_string();
     on_launch_thread(move || {
+        launch_sound(&target);
         unsafe {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
         }
@@ -1748,6 +1841,7 @@ pub fn browser_profiles(target: &str) -> Vec<BrowserProfile> {
 pub fn launch_browser_profile(target: &str, profile: Option<String>) -> Result<(), String> {
     let target = target.to_string();
     on_launch_thread(move || {
+        launch_sound(&target);
         unsafe {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
         }
@@ -1770,6 +1864,7 @@ pub fn launch_browser_profile(target: &str, profile: Option<String>) -> Result<(
 pub fn open_files_with(target: &str, files: Vec<String>) -> Result<(), String> {
     let target = target.to_string();
     on_launch_thread(move || {
+        launch_sound(&target);
         unsafe {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
         }
@@ -1788,6 +1883,7 @@ pub fn open_files_with(target: &str, files: Vec<String>) -> Result<(), String> {
 pub fn launch_with(target: &str, file: &str, args: &str) -> Result<(), String> {
     let (target, file, args) = (target.to_string(), file.to_string(), args.to_string());
     on_launch_thread(move || {
+        launch_sound(&target);
         unsafe {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
         }
@@ -1849,7 +1945,38 @@ fn on_launch_thread(job: impl FnOnce() -> Result<(), String> + Send + 'static) -
 
 const LAUNCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// The click of an app that starts: heard only when it was not running at all. Before the launch, or its own process
+/// would count. Needs COM on this thread for a shortcut or a Start entry.
+pub fn launch_sound(target: &str) {
+    if Path::new(target).is_dir() {
+        return;
+    }
+    let exe = if is_script(target) { Some(target.to_string()) } else { desktop_exe(target) };
+    let exe = pin_exe(&Pin { target: target.into(), name: String::new(), icon_key: String::new(), exe });
+    let processes: Vec<String> = super::tray_icons::processes().into_iter().map(|(_, path)| path).collect();
+    if !is_open(exe.as_deref(), target.strip_prefix(APPS_FOLDER_PREFIX), &enumerate_windows(), &processes) {
+        super::sfx::play(super::sfx::Sfx::Launch);
+    }
+}
+
+/// Is this app running, in the tray included? By its windows as the dock groups them, then by its processes.
+// shortcut: a `steam://` game, or a web app started from its `.lnk`, names no program and counts as closed; match them by
+// their window if a click on an open one is ever reported.
+fn is_open(exe: Option<&str>, aumid: Option<&str>, windows: &[RawWindow], processes: &[String]) -> bool {
+    if windows.iter().any(|w| pin_claims(exe, aumid, w)) {
+        return true;
+    }
+    // Explorer always runs, as the desktop: only its folder windows count.
+    let exe = exe.filter(|e| !e.to_ascii_lowercase().ends_with("explorer.exe"));
+    let family = aumid.and_then(|a| a.split_once('!')).map(|(family, _)| family);
+    processes.iter().any(|p| {
+        exe.is_some_and(|e| exe_matches(e, p) || super::tray_icons::is_exe(p, &e.to_ascii_lowercase()))
+            || family.is_some_and(|f| package_family(p).is_some_and(|of| of.eq_ignore_ascii_case(f)))
+    })
+}
+
 fn launch_on_sta(target: &str, focus_existing: bool) -> Result<(), String> {
+    launch_sound(target);
     // The click on the dock was the last input, so this process may set the foreground: pass that
     // right on. The dock is never activated, and a consent prompt or window requested from the
     // background only flashes a button on the (hidden) taskbar: the "nothing happens" launch bug.
@@ -1869,7 +1996,7 @@ fn launch_on_sta(target: &str, focus_existing: bool) -> Result<(), String> {
     if focus_existing {
         let exe = if is_shortcut(target) {
             resolve_shortcut(Path::new(target))
-        } else if target.to_ascii_lowercase().ends_with(".exe") {
+        } else if is_program(target) {
             Some(target.to_string())
         } else {
             None
@@ -1908,7 +2035,7 @@ fn activate_packaged(aumid: &str, args: &str) -> windows::core::Result<u32> {
     }
 }
 
-/// Restore + focus a visible top-level window whose process is `exe`. False when there is none, or
+/// Restore + focus a visible top-level window whose process is `exe` (or runs that script). False when there is none, or
 /// when Windows refused to restore it (an elevated window): the caller then relaunches, and the
 /// app's own single-instance logic surfaces it.
 /// The media tile's « open the player ». SMTC names a desktop player by its bare exe (`Spotify.exe`), never a path, so
@@ -1930,7 +2057,7 @@ pub fn show_player(source: &str) -> Result<(), String> {
             return Ok(());
         }
         if let Some(w) = enumerate_windows().into_iter().find(|w| w.app_id.is_none() && same_app(&key, &exe_key(&w.exe))) {
-            if surface_existing(&w.exe) {
+            if surface_existing(w.program()) {
                 return Ok(());
             }
         }
@@ -1947,7 +2074,7 @@ fn surface_existing(exe: &str) -> bool {
         return false;
     }
     // A web app's window is not its browser's: opening the browser must not just focus the PWA.
-    let Some(window) = enumerate_windows().into_iter().find(|w| w.app_id.is_none() && w.exe.eq_ignore_ascii_case(exe)) else {
+    let Some(window) = enumerate_windows().into_iter().find(|w| w.app_id.is_none() && w.program().eq_ignore_ascii_case(exe)) else {
         return false;
     };
     unsafe {
@@ -2027,11 +2154,10 @@ pub fn toggle_desktop() -> Result<(), String> {
         .map_err(|_| "desktop thread panicked".to_string())?
 }
 
-/// Folder of an absolute `.exe` path (None for bare names such as `explorer.exe`, URLs, shortcuts).
+/// Folder of an absolute `.exe` or `.pyw` path (None for bare names such as `explorer.exe`, URLs, shortcuts).
 pub fn working_dir(target: &str) -> Option<String> {
     let path = Path::new(target);
-    let exe = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"));
-    if !exe || !path.is_absolute() {
+    if !is_program(target) || !path.is_absolute() {
         return None;
     }
     path.parent().filter(|p| !p.as_os_str().is_empty()).map(|p| p.to_string_lossy().into_owned())
@@ -2171,6 +2297,7 @@ mod tests {
     fn programs_start_in_their_own_folder() {
         assert_eq!(working_dir(r"C:\Tools\GHelper\GHelper.exe").as_deref(), Some(r"C:\Tools\GHelper"));
         assert_eq!(working_dir(r"C:\Tools\App.EXE").as_deref(), Some(r"C:\Tools"));
+        assert_eq!(working_dir(r"C:\Tools\My Tube.pyw").as_deref(), Some(r"C:\Tools"));
         assert_eq!(working_dir("explorer.exe"), None);
         assert_eq!(working_dir(r"C:\Users\me\Desktop\Steam.lnk"), None);
         assert_eq!(working_dir("ms-settings:network-wifi"), None);
@@ -2219,7 +2346,7 @@ mod tests {
 
 #[cfg(test)]
 mod aumid_tests {
-    use super::{RawWindow, own_app_id, Pin, pin_claims, pin_named_like};
+    use super::{RawWindow, is_open, own_app_id, Pin, pin_claims, pin_named_like};
     use windows::Win32::Foundation::HWND;
 
     #[test]
@@ -2243,6 +2370,7 @@ mod aumid_tests {
             exe: exe.into(),
             aumid: aumid.map(Into::into),
             app_id: app_id.map(Into::into),
+            script: None,
         };
         let tiktok = window(edge, None, Some(tiktok_id));
         assert!(!pin_claims(Some(edge), None, &tiktok), "the Edge pin must not take the web app");
@@ -2260,6 +2388,60 @@ mod aumid_tests {
         assert!(!pin_named_like(&pin(r"C:\Pins\Notes.lnk", "Notes", None), &claude));
         assert!(!pin_named_like(&pin(r"C:\Projects\Claude", "Claude", None), &claude), "a folder");
         assert!(!pin_named_like(&pin(r"C:\Pins\msedge.lnk", "msedge", None), &tiktok), "a web app keeps its own icon");
+    }
+
+    #[test]
+    fn only_a_closed_app_clicks_as_it_opens() {
+        let window = |exe: &str, app_id: Option<&str>| RawWindow { hwnd: HWND::default(), title: String::new(), exe: exe.into(), aumid: None, app_id: app_id.map(Into::into), script: None };
+        // As `processes` gives them: lower case, a bare name when the path is hidden.
+        let running = |paths: &[&str]| paths.iter().map(|p| p.to_ascii_lowercase()).collect::<Vec<_>>();
+        let (discord, update) = (r"C:\Users\me\AppData\Local\Discord\app-1.0.9\Discord.exe", r"C:\Users\me\AppData\Local\Discord\Update.exe");
+        assert!(!is_open(Some(discord), None, &[], &[]), "closed: it clicks");
+        assert!(is_open(Some(discord), None, &[window(discord, None)], &[]), "a window, minimized or not");
+        assert!(is_open(Some(update), None, &[], &running(&[discord])), "in the tray, no window");
+        assert!(is_open(Some(discord), None, &[], &running(&["Discord.exe"])), "its path is hidden");
+        assert!(!is_open(Some(discord), None, &[window(r"C:\Apps\Notes.exe", None)], &running(&[r"C:\Apps\Notes.exe"])), "another app");
+
+        // Explorer always runs as the desktop: closed until a folder is open.
+        let explorer = r"C:\Windows\explorer.exe";
+        assert!(!is_open(Some(explorer), None, &[], &running(&[explorer])));
+        assert!(is_open(Some(explorer), None, &[window(explorer, None)], &running(&[explorer])));
+
+        // A Store app by its package, a web app by its own window and not by its browser's.
+        let (notes, web) = ("Vendor.Notes_8wekyb3d8bbwe!App", "Chrome._crx_abcdef");
+        let chrome = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
+        assert!(is_open(None, Some(notes), &[], &running(&[r"C:\Program Files\WindowsApps\Vendor.Notes_2.1.0.0_x64__8wekyb3d8bbwe\Notes.exe"])));
+        assert!(!is_open(None, Some(notes), &[], &running(&[r"C:\Program Files\WindowsApps\Vendor.Other_1.0.0.0_x64__8wekyb3d8bbwe\Other.exe"])));
+        assert!(!is_open(None, Some(web), &[window(chrome, None)], &running(&[chrome])));
+        assert!(is_open(None, Some(web), &[window(chrome, Some(web))], &running(&[chrome])));
+    }
+
+    #[test]
+    fn a_python_script_is_an_app_of_its_own() {
+        use super::script_of;
+        let python = r"C:\Py\pythonw.exe";
+        let tube = r"C:\My Apps\Tube.pyw";
+        let run = |exe: &str, line: &str| script_of(exe, line);
+        assert_eq!(run(python, r#"C:\Py\pythonw.exe "C:\My Apps\Tube.pyw" "#).as_deref(), Some(tube));
+        assert_eq!(run(r"C:\Py\pythonw3.13.exe", r#""C:\Py\pythonw3.13.exe" -E "C:\My Apps\Tube.pyw" --dark"#).as_deref(), Some(tube));
+        assert_eq!(run(python, r"C:\Py\pythonw.exe"), None, "no script");
+        assert_eq!(run(python, r"pythonw.exe -m http.server C:\a.pyw"), None, "a module");
+        assert_eq!(run(python, r"pythonw.exe C:\idle.py C:\a.pyw"), None, "a file open in another script");
+        assert_eq!(run(python, "pythonw.exe Tube.pyw"), None, "relative to a folder we do not know");
+        assert_eq!(run(r"C:\Code\Code.exe", r"Code.exe C:\a.pyw"), None, "an editor");
+
+        let window = |script: Option<&str>| RawWindow { hwnd: HWND::default(), title: String::new(), exe: python.into(), aumid: None, app_id: None, script: script.map(Into::into) };
+        assert!(pin_claims(Some(&tube.to_ascii_uppercase()), None, &window(Some(tube))));
+        assert!(!pin_claims(Some(r"C:\My Apps\Other.pyw"), None, &window(Some(tube))), "another script");
+        assert!(!pin_claims(Some(python), None, &window(Some(tube))), "the interpreter alone");
+        assert!(pin_claims(Some(python), None, &window(None)));
+    }
+
+    #[test]
+    fn a_live_process_gives_its_command_line() {
+        let line = super::process_command_line(std::process::id()).expect("own command line");
+        assert!(line.contains(&std::env::args().next().unwrap()), "{line}");
+        assert_eq!(super::process_command_line(0), None);
     }
 
     /// Hand check: open a browser and an installed web app first. `cargo test --lib live_window_aumids -- --ignored --nocapture`

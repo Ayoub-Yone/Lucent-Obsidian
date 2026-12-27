@@ -97,18 +97,20 @@ pub enum Act {
     Setup(String),
     /// Replace the administrator key helper set up by an older Lucent (answered as `admin:update`).
     UpdateAdminKeys,
-    /// Open an AI provider's official CLI sign-in and watch for its credentials (`accounts::start_login`).
+    /// Open an AI provider's official CLI sign-in and watch for its credentials (`accounts::sign_in`).
     SignIn(&'static str),
     /// AI chat: which AIs can answer, the models downloaded through Ollama included as `local:<name>` (answered as
     /// `chat:ais`, a list of ids).
     ChatAis,
     /// AI chat: one reply (request id, AI id, the conversation as `(who, text)`), answered as `chat:reply`
-    /// `{ id, who, text }` or `{ id, who, error }`.
-    Chat(u64, String, Vec<(String, String)>),
+    /// `{ id, who, text }` or `{ id, who, error }`. Last: the effort level (`chat::effort`).
+    Chat(u64, String, Vec<(String, String)>, Option<&'static str>),
+    /// The AI chat's effort level (`Settings::chat_effort`).
+    ChatEffort(&'static str),
     /// The same to a local model, which may change Lucent's settings: answered as `chat:set` `{ id, who, changes: [{ row,
     /// value }] }` if it asks for some (main.rs makes them), else like `Chat`. The changes the last message may ask for, and
-    /// whether it surely does (small models); every setting (`ask::catalog`, big models).
-    ChatLocal(u64, String, Vec<(String, String)>, Vec<crate::settings::ask::Change>, bool, String),
+    /// whether it surely does (small models); every setting (`ask::catalog`, big models); the effort level.
+    ChatLocal(u64, String, Vec<(String, String)>, Vec<crate::settings::ask::Change>, bool, String, Option<&'static str>),
     /// Take back the last change (answered as `settings:undo`).
     UndoSettings,
     /// Settings › AI Chat, local models (`providers::local_ai`): every one answers `local-ai` with the whole status.
@@ -193,6 +195,8 @@ pub enum Act {
     PrayerPlace(PrayerPlace),
     /// Bring Liner forward, or start it.
     OpenLiner,
+    /// The full-screen player, opened or closed (`stage`).
+    Stage,
     /// Read a note; answered as the topic `note:<id>` (a string).
     LoadNote(String),
     /// Every indexed app, A to Z (`apps:all`, the Start menu list).
@@ -239,6 +243,14 @@ pub enum Act {
     WidgetOption(String, &'static str, String),
     /// Image files dropped on the dock (outside the shelf): each one floats.
     FloatFiles(Vec<String>),
+    /// The Trending widget's list (answered as `trends`).
+    Trends,
+    /// Settings › Wallpaper: show this picture (`wallpaper::drawn_id` or a file) on one screen, or on every one.
+    WallpaperSet(String, Option<usize>),
+    /// Pick a picture (owner HWND, title), copied to the user's folder and shown on that screen.
+    WallpaperAdd(isize, String, Option<usize>),
+    /// Open the user's wallpaper folder.
+    WallpaperFolder,
     /// Refetch every configured provider (accounts, places or handles changed).
     RefreshAll,
     /// Settings › About: read the update manifest (answered as `update`).
@@ -266,6 +278,8 @@ fn poll_of(need: Need) -> Option<(&'static str, Option<Duration>)> {
         // The worker pushes only on change: the first state is read once.
         Need::Audio => ("audio:state", None),
         Need::Mic => ("mic", Some(s(1))),
+        // One check asks every microphone for its sessions (~10 ms): a call shows within 3 s, then `Need::Mic` follows it.
+        Need::MicCall => ("mic", Some(s(3))),
         Need::TopProcesses => ("top", Some(s(3))),
         Need::Details => ("details", Some(s(2))),
         Need::Desktops => ("desktops", Some(s(1))),
@@ -276,6 +290,9 @@ fn poll_of(need: Need) -> Option<(&'static str, Option<Duration>)> {
         Need::Notifications => ("notifications", Some(s(4))),
         Need::Recent => ("recent", Some(s(30))),
         Need::Games => ("games", Some(s(120))),
+        Need::Wallpapers => ("wallpapers", None),
+        // A few registry values, or one COM call and a cached picture.
+        Need::BarColor => ("bar:color", Some(s(2))),
         Need::KeyboardLayouts => ("keyboards", None),
         Need::Wifi => ("wifi", Some(s(8))),
         Need::Bluetooth => ("bluetooth", Some(s(8))),
@@ -294,7 +311,7 @@ fn fetch(need: Need, host: &HostRef) -> Value {
         Need::Usb => value(&usb::list()),
         Need::Audio => value(&audio::latest()),
         Need::Brightness => value(&brightness::list()),
-        Need::Mic => value(&microphone::state()),
+        Need::Mic | Need::MicCall => value(&microphone::state()),
         Need::TopProcesses => value(&telemetry::top_processes(6)),
         Need::Details => value(&telemetry::details()),
         Need::Desktops => value(&desktops::list()),
@@ -306,6 +323,8 @@ fn fetch(need: Need, host: &HostRef) -> Value {
         Need::Notifications => value(&notifications::list()),
         Need::Recent => value(&recent::list(12)),
         Need::Games => value(&games::launcher(host.db())),
+        Need::Wallpapers => wallpapers(),
+        Need::BarColor => value(&crate::follow::read(&host.settings().bar_follow)),
         Need::KeyboardLayouts => value(&telemetry::keyboard_layouts()),
         // The list is read while someone looks at it: a fresh scan at most every 20 s (results land a few seconds later).
         Need::Wifi => wifi::list(wifi::scan_due()).map(|l| value(&l)).unwrap_or_else(|e| serde_json::json!({ "error": e })),
@@ -456,12 +475,63 @@ pub fn uninstall(target: String, name: String) {
     slow("uninstall", move || report("uninstall", lucent_core::win32::uninstall::uninstall(&target, &name).map(|_| ())));
 }
 
+/// What Settings › Wallpaper lists: the picture each screen shows, the user's folder, Windows' own.
+pub fn wallpapers() -> Value {
+    use lucent_core::win32::wallpaper;
+    let own = wallpaper::folder().map(|d| wallpaper::pictures(&d)).unwrap_or_default();
+    let screens = wallpaper::screens().unwrap_or_default();
+    let mut windows = wallpaper::pictures(&wallpaper::windows_folder());
+    // Windows keeps a 280 px preview of Spotlight among its wallpapers.
+    windows.retain(|p| image::image_dimensions(p).is_ok_and(|(w, _)| w >= 1280));
+    serde_json::json!({ "shown": screens.iter().map(|s| &s.picture).collect::<Vec<_>>(), "own": own, "windows": windows })
+}
+
+/// `src` on screen number `screen` (the bars' numbers, from 1), or on every screen, each at its own size.
+fn show_wallpaper(src: &str, screen: Option<usize>) -> Result<(), String> {
+    use lucent_core::win32::wallpaper;
+    let screens = wallpaper::screens()?;
+    for s in screens.iter().enumerate().filter(|(i, _)| screen.is_none_or(|n| n == i + 1)).map(|(_, s)| s) {
+        wallpaper::set(Some(&s.id), &crate::ui::wallpaper::file_for(src, s.size)?)?;
+    }
+    Ok(())
+}
+
 fn slow(name: &str, f: impl FnOnce() + Send + 'static) {
     let _ = std::thread::Builder::new().name(format!("lucent-act-{name}")).spawn(f);
 }
 
-/// Lyrics already fetched this session, by `lyrics_key` (an empty list = LRCLIB has none).
-static LYRICS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Value>>> = std::sync::LazyLock::new(Default::default);
+/// Lyrics already fetched this session, by `lyrics_key` and length. Never an empty list: a new song can come with the old
+/// one's length for a moment, or the services be slow, and it would stay without words until Lucent restarts.
+static LYRICS: std::sync::LazyLock<std::sync::Mutex<HashMap<(String, i64), Value>>> = std::sync::LazyLock::new(Default::default);
+
+/// A track's timed lines as JSON, fetched once per session.
+pub(crate) async fn track_lyrics(source: &str, artist: &str, title: &str, album: &str, dur_ms: i64, early: lucent_core::providers::lyrics::Early<'_>) -> Result<Value, String> {
+    let key = (lyrics_key(artist, title), dur_ms / 1000);
+    if let Some(lines) = LYRICS.lock().ok().and_then(|c| c.get(&key).cloned()) {
+        return Ok(lines);
+    }
+    let ask = || lucent_core::providers::lyrics::fetch_for(source, artist, title, album, dur_ms, early);
+    let lines = match ask().await {
+        Ok(lines) => lines,
+        // The services are now and then too busy to answer: a song is worth asking twice.
+        Err(_) => {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            ask().await?
+        }
+    };
+    let cacheable = !lines.is_empty();
+    let lines = value(&lines);
+    if cacheable {
+        if let Ok(mut c) = LYRICS.lock() {
+            // A small cache: the same tracks come back, the rest is cheap to ask again.
+            if c.len() >= 64 {
+                c.clear();
+            }
+            c.insert(key, lines.clone());
+        }
+    }
+    Ok(lines)
+}
 
 /// The track a `lyrics` answer belongs to.
 pub fn lyrics_key(artist: &str, title: &str) -> String {
@@ -607,13 +677,11 @@ fn shelf_answer(host: &HostRef, r: Result<Value, String>, done: Option<&str>) {
 }
 
 fn open_game(target: &str, args: &str) -> Result<(), String> {
-    if !args.is_empty() {
-        apps_enum::shell_open(target, Some(args))
-    } else if target.contains("://") {
-        apps_enum::shell_open(target, None)
-    } else {
-        apps_enum::launch(target)
+    if args.is_empty() && !target.contains("://") {
+        return apps_enum::launch(target);
     }
+    apps_enum::launch_sound(target);
+    apps_enum::shell_open(target, Some(args).filter(|a| !a.is_empty()))
 }
 
 fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
@@ -656,33 +724,13 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
         Act::ClipClear => emit("clipboard:changed", value(&clipboard::clear())),
         Act::Lyrics(artist, title, album, dur_ms, source) => {
             let key = lyrics_key(&artist, &title);
-            if let Some(lines) = LYRICS.lock().ok().and_then(|c| c.get(&key).cloned()) {
-                emit("lyrics", serde_json::json!({ "key": key, "lines": lines }));
-                return;
-            }
             let host = host.clone();
             rt.spawn(async move {
-                let lines = match lucent_core::providers::lyrics::fetch_for(&source, &artist, &title, &album, dur_ms).await {
-                    Ok(l) => l,
-                    Err(e) => {
-                        // Offline or LRCLIB down: no line, retried on the next track.
-                        eprintln!("lucent-obsidian: lyrics: {e}");
-                        return;
-                    }
-                };
-                let is_spotifast = lucent_core::providers::spotifast::is_spotifast_aumid(&source);
-                let cacheable = !lines.is_empty() || !is_spotifast;
-                let lines = value(&lines);
-                if cacheable {
-                    if let Ok(mut c) = LYRICS.lock() {
-                        // A small cache: the same tracks come back, the rest is cheap to ask again.
-                        if c.len() >= 64 {
-                            c.clear();
-                        }
-                        c.insert(key.clone(), lines.clone());
-                    }
+                match track_lyrics(&source, &artist, &title, &album, dur_ms, &|_| ()).await {
+                    Ok(lines) => host.emit("lyrics", serde_json::json!({ "key": key, "lines": lines })),
+                    // Offline or the services down: no line, retried on the next track.
+                    Err(e) => eprintln!("lucent-obsidian: lyrics: {e}"),
                 }
-                host.emit("lyrics", serde_json::json!({ "key": key, "lines": lines }));
             });
         }
         Act::CopyText(t) => report("copy", clipboard::copy_text(&t)),
@@ -717,6 +765,20 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
                     Ok(r) => host.emit("rates", value(&r)),
                     Err(e) => eprintln!("lucent-obsidian: rates: {e}"),
                 }
+            });
+        }
+        Act::Trends => {
+            // One request for the bars of every screen.
+            static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            if last.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+                return;
+            }
+            *last = Some(Instant::now());
+            let host = host.clone();
+            rt.spawn(async move {
+                let r = lucent_core::providers::trends::fetch(&lucent_core::providers::trends::country()).await;
+                host.emit("trends", r.map_or_else(|e| serde_json::json!({ "error": e }), |l| value(&l)));
             });
         }
         Act::Search(q) => {
@@ -802,15 +864,13 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
             emit(&format!("note:{id}"), Value::String(text));
         }
         Act::LoadNote(id) => emit(&format!("note:{id}"), Value::String(host.db().get_note(&id))),
+        Act::Stage => crate::stage::toggle(host, rt),
         Act::OpenLiner => slow("liner", || report("liner", lucent_core::win32::liner::focus_or_launch().map(drop))),
         Act::Poke(n) => poller.now(n),
         Act::Refresh(id) => refresh(host, rt, &id),
         Act::Setup(id) => emit("open:setup", Value::String(id)),
         Act::UpdateAdminKeys => emit("admin:update", Value::Null),
-        Act::SignIn(id) => match lucent_core::providers::accounts::start_login(host, id) {
-            Ok(watch) => drop(rt.spawn(watch)),
-            Err(e) => report("sign in", Err(e)),
-        },
+        Act::SignIn(id) => drop(rt.spawn(lucent_core::providers::accounts::sign_in(host.clone(), id))),
         Act::ChatAis => {
             let (host, rt) = (host.clone(), rt.clone());
             slow("chat-ais", move || {
@@ -821,15 +881,28 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
                 host.emit("chat:ais", serde_json::json!(ids));
             });
         }
+        Act::ChatEffort(level) => edit_settings(host, |s| s.chat_effort = level.into()),
         Act::UndoSettings => emit("settings:undo", Value::Null),
-        Act::ChatLocal(id, who, turns, changes, sure, catalog) => {
+        Act::ChatLocal(id, who, turns, changes, sure, catalog, effort) => {
             let (host, model) = (host.clone(), who[lucent_core::providers::local_ai::PREFIX.len()..].to_string());
             rt.spawn(async move {
+                use crate::settings::ask;
                 use lucent_core::providers::{chat, local_ai};
                 let turns: Vec<chat::Turn> = turns.into_iter().map(|(who, text)| chat::Turn { who, text }).collect();
                 let set = |list: Vec<Value>| host.emit("chat:set", serde_json::json!({ "id": id, "who": who, "changes": list }));
-                let text = match local_ai::act(&model, &turns, &catalog).await {
-                    Some(local_ai::Answer::Changes(list)) => return set(list.into_iter().map(|(row, value)| serde_json::json!({ "row": row, "value": value })).collect()),
+                // The bar as it is now: the shared layout, plus what only one screen's own bar shows.
+                let mut items = super::layout(host.db().kv_get("layout").as_deref(), &[]);
+                let set_up = host.settings();
+                if set_up.bars_per_screen {
+                    for (_, own) in host.db().kv_prefix("layout:") {
+                        let more: Vec<_> = super::layout(Some(&own), &[]).into_iter().filter(|o| !items.iter().any(|it| it.widget == o.widget)).collect();
+                        items.extend(more);
+                    }
+                }
+                let pins = lucent_core::win32::apps_enum::pins();
+                let catalog = catalog + &ask::bar_catalog(&items, &set_up.disabled_modules, &pins);
+                let text = match local_ai::act(&model, &turns, &catalog, effort).await {
+                    Some(local_ai::Answer::Changes(list)) => return set(list.into_iter().map(|(row, value)| serde_json::json!({ "row": row, "value": value, "app": ask::pin_of(row, &pins) })).collect()),
                     Some(local_ai::Answer::Text(text)) => Ok(text),
                     None => {
                         let texts: Vec<String> = changes.iter().map(|c| c.text.clone()).collect();
@@ -837,7 +910,7 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
                         if let Some(c) = local_ai::pick(&model, asked, &texts, sure).await.map(|i| &changes[i]) {
                             return set(vec![serde_json::json!({ "row": c.row, "value": c.value })]);
                         }
-                        local_ai::reply(&model, &turns).await
+                        local_ai::reply(&model, &turns, effort).await
                     }
                 };
                 let mut answer = match text {
@@ -890,26 +963,26 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
                 host.emit("local-ai", local_ai::status().await);
             });
         }
-        Act::Chat(id, who, turns) if !lucent_core::providers::chat::keys(&who).is_empty() => {
+        Act::Chat(id, who, turns, effort) if !lucent_core::providers::chat::keys(&who).is_empty() => {
             let host = host.clone();
             let region = host.settings().providers.minimax_region;
             rt.spawn(async move {
                 use lucent_core::{providers::chat, storage::secrets};
                 let turns: Vec<chat::Turn> = turns.into_iter().map(|(who, text)| chat::Turn { who, text }).collect();
-                let answer = match chat::reply_with_key(&who, &turns, &region, |n| secrets::get(host.db(), n)).await {
+                let answer = match chat::reply_with_key(&who, &turns, effort, &region, |n| secrets::get(host.db(), n)).await {
                     Ok(text) => serde_json::json!({ "id": id, "who": who, "text": text }),
                     Err(error) => serde_json::json!({ "id": id, "who": who, "error": error }),
                 };
                 host.emit("chat:reply", answer);
             });
         }
-        Act::Chat(id, who, turns) => {
+        Act::Chat(id, who, turns, effort) => {
             let host = host.clone();
             // Up to 4 minutes: its own thread, never the act queue.
             slow("chat", move || {
                 use lucent_core::providers::chat;
                 let turns: Vec<chat::Turn> = turns.into_iter().map(|(who, text)| chat::Turn { who, text }).collect();
-                let answer = match chat::reply(&who, &turns) {
+                let answer = match chat::reply(&who, &turns, effort) {
                     Ok(text) => serde_json::json!({ "id": id, "who": who, "text": text }),
                     Err(error) => serde_json::json!({ "id": id, "who": who, "error": error }),
                 };
@@ -1056,6 +1129,28 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
                 poller.now(Need::Games);
             })
         }
+        Act::WallpaperSet(src, screen) => {
+            let poller = poller.clone();
+            slow("wallpaper", move || {
+                report("wallpaper", show_wallpaper(&src, screen));
+                poller.now(Need::Wallpapers);
+            })
+        }
+        Act::WallpaperAdd(owner, title, screen) => {
+            let poller = poller.clone();
+            slow("wallpaper-pick", move || {
+                let r = crate::overlay::pick_image(owner, &title).and_then(|p| p.map_or(Ok(()), |p| show_wallpaper(&crate::ui::wallpaper::add(&p)?.to_string_lossy(), screen)));
+                report("wallpaper", r);
+                poller.now(Need::Wallpapers);
+            })
+        }
+        Act::WallpaperFolder => slow("wallpaper-folder", move || {
+            let r = lucent_core::win32::wallpaper::folder().ok_or("no Pictures folder".to_string()).and_then(|d| {
+                std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+                app_search::open_path(&d.to_string_lossy())
+            });
+            report("wallpaper", r);
+        }),
         Act::GameRemove(launch, args) => {
             report("launcher", games::remove(host.db(), &launch, &args));
             emit("games:hidden", value(&games::hidden_count(host.db())));

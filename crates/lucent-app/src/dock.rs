@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use lucent_core::i18n::{self, Dock as Str, Lang};
+use lucent_core::providers::lyrics::{Line, sung};
 use lucent_core::storage::settings::{DockAnchor, Settings};
 use lucent_core::win32::apps_enum::AppEntry;
 use lucent_core::win32::jump_list;
@@ -103,8 +104,10 @@ pub const SIDE_ACROSS: f32 = 760.0;
 /// The strip's window height behind a side bar (CSS px): room for any flyout above / below the strip, whatever the
 /// real window's width (popups land beside the column, ui/fold.rs).
 const SIDE_STRIP_ROOM: f32 = 2400.0;
-/// Auto-hide slide rate, 1/s (settles in about `SLIDE_OUT`, 300 ms).
-const SLIDE_RATE: f32 = 16.0;
+/// Auto-hide: how fast the bar settles when it comes back (rad/s of a critically damped spring, about 300 ms), and how
+/// long it takes to leave, faster and faster (s; the window goes after `SLIDE_OUT`, 300 ms).
+const SLIDE_IN: f32 = 20.0;
+const SLIDE_AWAY: f32 = 0.22;
 const PREVIEW_RATE: f32 = 25.0;
 /// Layout glide rate, 1/s (positions, capsule width, fades).
 const LAYOUT_RATE: f32 = 20.0;
@@ -116,12 +119,20 @@ const VOL_SHOWN: f32 = 1.4;
 
 /// The app-name label's gap above the capsule (clears the magnified icon and the glass bulge).
 const LABEL_GAP: f32 = 12.0;
+/// Between the lyrics caption and an app's name or preview.
+const LYRIC_GAP: f32 = 6.0;
 const ATTENTION_HALF_PERIOD: Duration = Duration::from_millis(500);
 /// « Bounce »: a jump, a small hop and a pause (s), this many times, then the icon rests until the app asks again.
 const BOUNCE_JUMP: f32 = 0.42;
 const BOUNCE_HOP: f32 = 0.22;
 const BOUNCE_CYCLE: f32 = 1.2;
 const BOUNCES: f32 = 3.0;
+/// An app being opened: its icon jumps (s each, this share of its size) until its window is there, at most this long (s).
+const LAUNCH_JUMP: f32 = 0.6;
+const LAUNCH_HEIGHT: f32 = 0.6;
+const LAUNCH_MAX: f32 = 10.0;
+/// Air the wave leaves between the bar and the screen's edges.
+const WAVE_MARGIN: f32 = 8.0;
 
 /// Text shaping for layout; `lucent_render::Text` in the app, a stub in tests.
 pub trait Measure {
@@ -427,8 +438,8 @@ pub struct Frame {
     pub texts: Vec<TextDraw>,
     /// The first quad and text of the menu / preview layer, drawn over everything before it.
     pub over: (usize, usize),
-    /// The open flyout and menu (window CSS px, opacity): live glass goes behind them.
-    pub cards: Vec<([f32; 4], f32)>,
+    /// The open flyout and menu (window CSS px): live glass goes behind them.
+    pub cards: Vec<widgets::ui::Card>,
     /// Something is still animating: draw again next refresh.
     pub moving: bool,
     /// Nothing moves, but draw again after this long (s): the preview card's hover delay, a widget's clock.
@@ -517,6 +528,9 @@ pub struct Dock {
     /// Auto-hide: 0 = in place, 1 = slid below the window's bottom edge.
     slide: f32,
     slide_target: f32,
+    slide_speed: f32,
+    /// The context menu's shape on its way out of the bar or back into it: where it was opened, its panel, how far (0..1).
+    menu_drop: Option<((f32, f32), [f32; 4], f32)>,
     /// The window preview card, its fade-in, the app hovered toward it (and for how long, s), a press on one of its
     /// items (index, on its close button), and an app list that changed under it.
     pub preview: Option<Preview>,
@@ -576,6 +590,14 @@ pub struct Dock {
     attention_phase: Option<(bool, Instant)>,
     /// « Bounce »: when each app asking for attention started to jump.
     attention_starts: HashMap<String, Instant>,
+    /// The icons jumping while their app opens: since when, and the jump after which each rests (its window is there).
+    launching: HashMap<String, (Instant, Option<f32>)>,
+    /// An app without an icon here was just opened: the next one to get its first window jumps.
+    launch_due: Option<Instant>,
+    /// The wave under the cursor pushes what is left and right of the apps this far, and the bar widens with it.
+    push: [f32; 2],
+    /// The app strip's middle, from the bar's centre: which side of it an item is on.
+    strip_mid: f32,
     /// A second command an action asked for (Â« Ã‰pingler au dock et au menu DÃ©marrer Â»).
     pub pending_cmd: Option<Command>,
     /// Widget side effects chosen in the dock's own menu (hidden icons, Start power): sent with the next frame.
@@ -725,6 +747,8 @@ impl Dock {
             swallow: false,
             slide: 0.0,
             slide_target: 0.0,
+            slide_speed: 0.0,
+            menu_drop: None,
             preview: None,
             preview_alpha: 0.0,
             hover_app: None,
@@ -756,6 +780,10 @@ impl Dock {
             attention_apps: HashSet::new(),
             attention_phase: None,
             attention_starts: HashMap::new(),
+            launching: HashMap::new(),
+            launch_due: None,
+            push: [0.0; 2],
+            strip_mid: 0.0,
             pending_cmd: None,
             pending_acts: Vec::new(),
             fold: None,
@@ -767,6 +795,7 @@ impl Dock {
             glass_ink: 0.0,
         };
         dock.widgets.side = side;
+        dock.icons.set_pack(crate::ui::iconpack::prefix(&dock.settings.icon_pack, &dock.theme));
         dock
     }
 
@@ -891,6 +920,7 @@ impl Dock {
         }
         self.widgets.side = settings.side();
         self.settings = settings;
+        self.icons.set_pack(crate::ui::iconpack::prefix(&self.settings.icon_pack, &self.theme));
         if !self.side() {
             self.fold = None;
         }
@@ -1156,6 +1186,10 @@ impl Dock {
             if let Some(menu) = self.menu.take() {
                 self.menu = Some(menu.resized(dy, (w, h), self.rtl(), self.top()));
             }
+            if let Some((at, rect, _)) = &mut self.menu_drop {
+                at.1 += dy;
+                rect[1] += dy;
+            }
         }
         // A side bar lays out the strip in its window turned a quarter (the screen's height is the strip's width).
         self.screen = (w.max(1.0), h.max(1.0));
@@ -1220,7 +1254,27 @@ impl Dock {
     }
 
     pub fn pill(&self) -> [f32; 4] {
-        self.pill_of(self.pill_w)
+        let mut r = self.pill_of(self.pill_w);
+        // Stretched over its whole edge the bar has the room already.
+        let [l, r_] = self.push.map(|p| p * (1.0 - self.full));
+        r[0] -= l;
+        r[2] += l + r_;
+        r
+    }
+
+    /// The x every item's place counts from: the capsule's centre, before the wave widens it.
+    fn mid(&self) -> f32 {
+        let r = self.pill_of(self.pill_w);
+        r[0] + r[2] / 2.0
+    }
+
+    /// How far the wave moves an item that is not an app.
+    fn pushed(&self, key: &Key) -> f32 {
+        match key {
+            Key::App(_) | Key::Empty => 0.0,
+            _ if self.pos.get(key).copied().unwrap_or(0.0) < self.strip_mid => -self.push[0],
+            _ => self.push[1],
+        }
     }
 
     /// Where the capsule is heading, at rest (what the capture should cover: a slide never moves the capture).
@@ -1271,7 +1325,7 @@ impl Dock {
         let pill = self.rest_pill(self.pill_w);
         let cx = pill[0] + pill[2] / 2.0 + self.pos.get(&Key::App(app_id.to_string())).copied()?;
         let cy = pill[1] + pill[3] / 2.0;
-        let s = self.size.icon;
+        let s = layout::app_icon(&self.size);
         self.to_window([cx - s / 2.0, cy - s / 2.0, s, s])
     }
 
@@ -1327,7 +1381,7 @@ impl Dock {
     fn pin_marker(&self) -> Option<[f32; 4]> {
         let slot = self.pin_slot?;
         let [x, y, w, h] = self.screen_pill();
-        let len = self.size.icon * 0.85;
+        let len = layout::app_icon(&self.size) * 0.85;
         let after = slot >= self.apps.len();
         let mut at = if self.apps.is_empty() {
             if self.side() { y + h / 2.0 } else { self.pin_center(&self.layout.get(Node::Empty)?)? }
@@ -1439,7 +1493,7 @@ impl Dock {
     /// An item's rect now (slot, before magnification), CSS px in the window.
     fn rect_of(&self, key: &Key, w: f32) -> [f32; 4] {
         let pill = self.pill();
-        let cx = pill[0] + pill[2] / 2.0 + self.pos.get(key).copied().unwrap_or(0.0);
+        let cx = self.mid() + self.pos.get(key).copied().unwrap_or(0.0) + self.pushed(key);
         let grow = if *key == Key::Start { self.start_room(w) } else { 0.0 };
         [cx - w / 2.0, pill[1] + 1.0 + self.size.padding - grow / 2.0, w, self.tile() + grow]
     }
@@ -1548,11 +1602,14 @@ impl Dock {
         }).map(|(k, _)| k).filter(|k| *k != Key::Separator && *k != Key::Empty)
     }
 
-    /// Outside the app strip, the droplet takes the width of what is under `p` (a widget, Start), as it does over an app
-    /// icon: a wide widget gets a wide bulge. None over the bar's background: the default size.
+    /// The droplet takes the width of what is under `p` (a widget, Start, an app whose icon does not grow now): a wide
+    /// widget gets a wide bulge. None over the bar's background: the default size.
     fn bulge_radius(&self, p: (f32, f32)) -> Option<f32> {
         let key = self.key_at(p)?;
-        self.layout.items.iter().find(|it| self.key(it.node) == key).map(|it| it.w * 0.6)
+        self.layout.items.iter().find(|it| self.key(it.node) == key).map(|it| match it.node {
+            Node::App(_) => layout::app_icon(&self.size) * magnify::BULGE_PER_ICON,
+            _ => it.w * 0.6,
+        })
     }
 
     /// Returns whether an attention change needs a redraw. The app list and drag order stay intact.
@@ -1572,7 +1629,7 @@ impl Dock {
         if !self.settings.app_attention_flash || self.attention_apps.is_empty() || self.slide_target != 0.0 {
             return (lifts, None);
         }
-        let height = self.size.icon * 0.42;
+        let height = layout::app_icon(&self.size) * 0.42;
         let arc = |u: f32| 4.0 * u * (1.0 - u);
         for app in slots.iter().filter_map(|&(i, _, _)| self.apps.get(i)).filter(|a| self.attention_apps.contains(&a.id)) {
             let start = *self.attention_starts.entry(app.id.clone()).or_insert(now);
@@ -1592,6 +1649,41 @@ impl Dock {
             wake = Some(wake.map_or(next, |w| w.min(next)));
         }
         (lifts, wake)
+    }
+
+    /// `target` was just opened from Lucent: its icon jumps until its window is there.
+    pub fn launched(&mut self, target: &str) {
+        let now = Instant::now();
+        let is = |p: &Option<String>| p.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(target));
+        match self.apps.iter().find(|a| is(&a.launch_path) || is(&a.pinned_path)) {
+            Some(a) => {
+                self.launching.entry(a.id.clone()).or_insert((now, None));
+            }
+            None => self.launch_due = Some(now),
+        }
+    }
+
+    /// How high (CSS px) each icon whose app is opening is now. A jump always ends on the bar.
+    fn launch_lifts(&mut self, now: Instant) -> HashMap<String, f32> {
+        // On a side bar it jumps toward the screen, within its own cell.
+        let height = layout::app_icon(&self.size) * if self.side() { 0.42 } else { LAUNCH_HEIGHT };
+        let apps = &self.apps;
+        let mut lifts = HashMap::new();
+        self.launching.retain(|id, (start, last)| {
+            let Some(app) = apps.iter().find(|a| &a.id == id) else { return false };
+            let secs = now.saturating_duration_since(*start).as_secs_f32();
+            let jumps = secs / LAUNCH_JUMP;
+            if last.is_none() && (!app.windows.is_empty() || secs >= LAUNCH_MAX) {
+                *last = Some(jumps.floor() + 1.0);
+            }
+            if last.is_some_and(|l| jumps >= l) {
+                return false;
+            }
+            let u = jumps.fract();
+            lifts.insert(id.clone(), height * 4.0 * u * (1.0 - u));
+            true
+        });
+        lifts
     }
 
     fn attention_frame(&mut self, now: Instant, slots: &[(usize, f32, f32)]) -> (f32, Option<f32>) {
@@ -1615,7 +1707,15 @@ impl Dock {
             self.pending = Some(list);
             return Vec::new();
         }
+        let idle: HashSet<String> = self.apps.iter().filter(|a| a.windows.is_empty()).map(|a| a.id.clone()).collect();
+        let known: HashSet<String> = self.apps.iter().map(|a| a.id.clone()).collect();
         self.apps = drag::order_apps(list, &self.settings.app_order, self.settings.apps_max as usize);
+        if self.launch_due.is_some_and(|t| t.elapsed().as_secs_f32() < LAUNCH_MAX) {
+            if let Some(a) = self.apps.iter().find(|a| !a.windows.is_empty() && (idle.contains(&a.id) || !known.contains(&a.id))) {
+                self.launching.insert(a.id.clone(), (Instant::now(), None));
+                self.launch_due = None;
+            }
+        }
         // The user's own pictures replace the app icons (`media:` keys, loaded like the others).
         for a in &mut self.apps {
             if let Some(name) = self.settings.app_icons.get(&a.id) {
@@ -1636,7 +1736,7 @@ impl Dock {
         }
         self.publish_start_pins();
         let keys: Vec<String> = self.apps.iter().map(|a| a.icon_key.clone()).collect();
-        keys.into_iter().filter(|k| self.icons.should_load(k)).collect()
+        keys.iter().filter_map(|k| self.icons.ask(k)).collect()
     }
 
     /// The Start menu's Â« Pinned Â» grid: Lucent's own Start pins once the user chose any (`kv.start_pins`), else the
@@ -1851,6 +1951,11 @@ impl Dock {
         Some(t)
     }
 
+    /// How far a gradient bar's colours are slid: they drift with the music wave, whose frames are drawn anyway.
+    pub fn colour_shift(&self) -> f32 {
+        0.18 * (self.beat_phase * 0.1).sin()
+    }
+
     /// Â« Onde sonore Â»: the level of the app playing the current media (never the rest of the PC's sound) swells the
     /// glass bulge in the middle of the capsule, no bars. Returns the next redraw (~60 Hz while it moves).
     fn step_beat(&mut self, dt: f32, caption: bool) -> Option<f32> {
@@ -1918,7 +2023,7 @@ impl Dock {
         let apps: Vec<[f32; 4]> = self.layout.items.iter().filter_map(|it| if let Node::App(i) = it.node { self.apps.get(i).map(|a| self.rect_of(&Key::App(a.id.clone()), it.w)) } else { None }).collect();
         if let Some(first) = apps.first() {
             let b = apps.iter().fold(*first, |u, r| [u[0].min(r[0]), u[1].min(r[1]), (u[0] + u[2]).max(r[0] + r[2]) - u[0].min(r[0]), (u[1] + u[3]).max(r[1] + r[3]) - u[1].min(r[1])]);
-            caps.push([b[0] - 6.0, b[1], b[2] + 12.0, b[3]]);
+            caps.push([b[0] - 6.0 - self.push[0], b[1], b[2] + 12.0 + self.push[0] + self.push[1], b[3]]);
         }
         for it in &self.layout.items {
             if let Node::Widget(k) = it.node {
@@ -2003,7 +2108,7 @@ impl Dock {
             self.pill_w = self.layout.width;
         }
         moving |= approach(&mut self.pill_w, self.layout.width, k, 0.05);
-        moving |= approach(&mut self.slide, self.slide_target, 1.0 - (-dt * SLIDE_RATE).exp(), 0.002);
+        moving |= self.step_slide(dt);
         let full = self.full_target();
         if first {
             self.full = full;
@@ -2025,7 +2130,7 @@ impl Dock {
         let wslots = self.widget_slots();
         let wdrag_to = self.widget_target();
         let wstep = wdrag_to.and_then(|(f, _)| wslots.get(f)).map_or(0.0, |s| s.2 + self.size.gap);
-        let step = self.size.icon + 12.0 + layout::SLOT_GAP;
+        let step = layout::slot_width(&self.size) + layout::SLOT_GAP;
         let items = self.layout.items.clone();
         // The open-apps group (centre from the pill centre, width with its gaps) while it is dragged.
         let apps_block = self.adrag.as_ref().and_then(|_| {
@@ -2091,27 +2196,41 @@ impl Dock {
 
         // Magnification over the app strip, then the droplet that follows the cursor.
         let pill = self.pill();
-        let (cx, cy) = (self.cursor.0 - pill[0], self.cursor.1 - pill[1]);
+        let cy = self.cursor.1 - pill[1];
         let over = in_capsule(pill, self.radius(), self.cursor);
         let slots: Vec<(usize, f32, f32)> = self.layout.slots();
         // With Windows' animation effects off, « bounce » flashes instead of moving.
         let bounce = self.settings.app_attention_style == "bounce" && !crate::motion::reduced();
-        let (attention_lifts, attention_opacity, attention_wake) = if bounce {
+        let (mut attention_lifts, attention_opacity, attention_wake) = if bounce {
             let (lifts, wake) = self.attention_lifts(Instant::now(), &slots);
             (lifts, 1.0, wake)
         } else {
             let (opacity, wake) = self.attention_frame(Instant::now(), &slots);
             (HashMap::new(), opacity, wake)
         };
-        let strip: Vec<(f32, f32)> = slots.iter().map(|&(i, _, w)| (pill[2] / 2.0 + self.pos.get(&self.key(Node::App(i))).copied().unwrap_or(0.0) - w / 2.0, w)).collect();
+        if crate::motion::reduced() {
+            self.launching.clear();
+        }
+        attention_lifts.extend(self.launch_lifts(Instant::now()));
+        moving |= !self.launching.is_empty();
+        // The strip at rest, from the window's left edge.
+        let mid = self.mid();
+        let strip: Vec<(f32, f32)> = slots.iter().map(|&(i, _, w)| (mid + self.pos.get(&self.key(Node::App(i))).copied().unwrap_or(0.0) - w / 2.0, w)).collect();
         let bulge = if self.settings.glass_bulge { magnify::GLASS_BULGE } else { 0.0 };
-        let cap = magnify::max_icon_scale(self.size.height / 2.0, self.size.icon / 2.0, 0.0, self.size.height, bulge, magnify::MAG_LIFT);
+        let cap = magnify::max_icon_scale(self.size.height / 2.0, layout::app_icon(&self.size) / 2.0, 0.0, self.size.height, bulge, magnify::MAG_LIFT);
         let km = 1.0 - (-dt * magnify::SPRING).exp();
-        let calm = self.drag.is_none() && self.pin_slot.is_none() && self.wdrag.is_none() && self.menu.is_none();
+        let calm = self.drag.is_none() && self.pin_slot.is_none() && self.wdrag.is_none() && self.menu.is_none() && self.menu_drop.is_none();
         let app_view = self.strip_window(0);
         let over_apps = over && app_view.is_none_or(|(x, w)| self.cursor.0 >= x && self.cursor.0 <= x + w);
-        let mut st = self.mag.step(km, &strip, cx, over_apps && calm && !crate::motion::reduced() && !self.side(), cap, self.settings.icon_magnify_in_place);
+        // What the bar may gain on each side; the strip's own gap to its neighbours is there anyway. A strip that scrolls is
+        // clipped: its ends slide under the fade and nothing else moves.
+        let half = self.layout.width / 2.0;
+        let free = if self.views == [None, None] { [mid - half, self.window.0 - mid - half].map(|r| (r - WAVE_MARGIN).max(0.0)) } else { [0.0; 2] };
+        let air = if self.views[0].is_some() { f32::MAX } else { self.size.gap * 0.8 };
+        let room = (!self.settings.icon_magnify_in_place).then(|| free.map(|r| r + air));
+        let mut st = self.mag.step(km, &strip, self.cursor.0, over_apps && calm && !crate::motion::reduced() && !self.side(), cap, layout::app_icon(&self.size), room);
         if !self.settings.icon_magnify {
+            st.reach = [0.0; 2];
             // « Icons grow on hover » off: the icons stay put, the name label and the droplet still follow the cursor.
             st.slots.fill(SlotMotion { shift: 0.0, scale: 1.0, lift: 0.0 });
         }
@@ -2119,6 +2238,11 @@ impl Dock {
         self.motion = st.slots;
         self.best = st.best;
         self.over_strip = st.radius.is_some();
+        self.push = [st.reach[0].min(free[0]), st.reach[1].min(free[1])];
+        self.strip_mid = strip.first().zip(strip.last()).map_or(0.0, |(a, b)| (a.0 + b.0 + b.1) / 2.0 - mid);
+        // The droplet and all that is painted from here on sit on the bar as the wave leaves it.
+        let pill = self.pill();
+        let cx = self.cursor.0 - pill[0];
         // The droplet swells toward the screen centre: a top dock's cursor is mirrored.
         let cy = if self.top() { pill[3] - cy } else { cy };
         let radius = st.radius.or_else(|| self.bulge_radius(self.cursor));
@@ -2192,7 +2316,7 @@ impl Dock {
             }
         }
         // App-name label over the largest icon (not under an open preview card).
-        let label_on = !self.side() && self.over_strip && calm && self.press.is_none() && self.preview.is_none() && self.widgets.flyout.is_none();
+        let label_on = !self.side() && self.over_strip && self.launching.is_empty() && calm && self.press.is_none() && self.preview.is_none() && self.widgets.flyout.is_none();
         if label_on {
             self.label_app = self
                 .best
@@ -2211,7 +2335,9 @@ impl Dock {
 
         // Running dots; the icons on show stay the most recently used layers.
         for a in &self.apps {
-            self.icons.get(&a.icon_key);
+            if self.icons.get(&a.icon_key).is_none() {
+                self.widgets.want_icons.push(a.icon_key.clone());
+            }
             let target = if a.is_active { 14.0 } else if a.windows.is_empty() { 0.0 } else { 4.0 };
             let w = self.dots.entry(a.id.clone()).or_insert(target);
             moving |= approach(w, target, k, 0.05);
@@ -2334,15 +2460,17 @@ impl Dock {
         // The drop is the bar's own glass: the volume on it takes the bar's ink.
         self.paint_volume(&mut p, m);
         let bar_theme = std::mem::replace(&mut self.theme, base_theme.clone());
-        let lyric = lyric.filter(|_| calm && !self.tray_dragging() && self.menu.is_none() && self.preview.is_none()
-            && self.widgets.flyout.is_none() && self.label < 0.003 && self.volume.is_none());
+        let lyric = lyric.filter(|_| calm && !self.tray_dragging() && self.menu.is_none()
+            && self.widgets.flyout.is_none() && self.volume.is_none());
         let wave_wake = self.step_beat(dt, lyric.is_some());
-        if let Some((center, line)) = lyric {
-            self.paint_lyric(&mut p, m, center, &line);
+        let label_reach = if self.tray_dragging() { 0.0 } else { self.paint_label(&mut p, m, &slots) };
+        if let Some((center, line, ms)) = lyric {
+            self.paint_lyric(&mut p, m, center, &line, ms, label_reach);
         }
-        if !self.tray_dragging() { self.paint_label(&mut p, m, &slots); }
         self.paint_preview(&mut p, m);
-        self.paint_menu(&mut p, m);
+        moving |= self.step_menu(dt);
+        let menu_card = self.menu_card();
+        self.paint_menu(&mut p, m, menu_card);
         self.theme = bar_theme;
         self.paint_pull(&mut p, &tiles);
         self.fold = self.make_fold(&tiles);
@@ -2368,8 +2496,8 @@ impl Dock {
         let mut load_icons = Vec::new();
         for k in std::mem::take(&mut self.widgets.want_icons) {
             // `get` keeps the icons on show the most recently used layers.
-            if self.icons.get(&k).is_none() && self.icons.should_load(&k) {
-                load_icons.push(k);
+            if self.icons.get(&k).is_none() {
+                load_icons.extend(self.icons.ask(&k));
             }
         }
         let mut load_pictures = Vec::new();
@@ -2391,8 +2519,8 @@ impl Dock {
         }
         let wake = [wake, wave_wake, attention_wake].into_iter().flatten().reduce(f32::min);
         // A menu over a flyout is opaque (`paint_menu`): no glass of its own.
-        let menu = self.menu.as_ref().filter(|_| self.widgets.flyout.is_none()).map(|m| (m.rect, 1.0));
-        let cards = self.widgets.card.into_iter().chain(menu).filter_map(|(r, a)| Some((self.to_window(r)?, a * fade))).collect();
+        let menu = menu_card.filter(|_| self.widgets.flyout.is_none());
+        let cards = self.widgets.card.into_iter().chain(menu).filter_map(|c| Some(widgets::ui::Card { rect: self.to_window(c.rect)?, full: self.to_window(c.full)?, alpha: c.alpha * fade, ..c })).collect();
         Frame { cards, pill: self.screen_pill(), hover: if self.side() { Hover::default() } else { self.hover() }, quads, texts, over, moving, wake: if moving { None } else { wake }, acts, focus, load_icons, load_pictures }
     }
 
@@ -2498,17 +2626,26 @@ impl Dock {
             r[0] += mo.shift;
             let press = if self.pressed(&key) { 0.92 } else { 1.0 };
             let mut quads = Vec::new();
-            if hovered == Some(&key) || dragged == Some(i) {
+            // A grown icon needs no tile behind it.
+            if (hovered == Some(&key) && mo.scale < 1.02) || dragged == Some(i) {
                 quads.push(Quad::new(r[0], r[1], r[2], r[3], t.card_hover).radius(12.0).scaled(press).opacity(a));
             }
-            let size = self.size.icon * mo.scale * press;
-            // `lift` is negative away from the screen edge; a jump adds to it.
-            let lift = mo.lift - attention_lifts.get(&app.id).copied().unwrap_or(0.0);
-            let (icx, icy) = (r[0] + r[2] / 2.0, if self.top() { pill_cy - lift } else { pill_cy + lift });
+            let size = layout::app_icon(&self.size) * mo.scale * press;
+            // `lift` is negative away from the screen edge; a jump adds to it. A side bar's icons jump sideways.
+            let jump = attention_lifts.get(&app.id).copied().unwrap_or(0.0);
+            let (lift, aside) = if self.side() { (mo.lift, if self.top() { jump } else { -jump }) } else { (mo.lift - jump, 0.0) };
+            let slot_cx = r[0] + r[2] / 2.0;
+            let (icx, icy) = (slot_cx + aside, if self.top() { pill_cy - lift } else { pill_cy + lift });
             let all_min = !app.windows.is_empty() && app.windows.iter().all(|w| w.is_minimized);
             let glyph_alpha = if self.attention_apps.contains(&app.id) { a * attention_opacity } else { a };
             let icon = Quad::new(icx - size / 2.0, icy - size / 2.0, size, size, [0.0; 4]).opacity(glyph_alpha * if all_min && self.settings.dim_minimized { self.settings.minimized_opacity as f32 } else { 1.0 });
             let layers = self.icons.peek(&app.icon_key);
+            if let Some(layer) = layers {
+                let drop = (size * 0.045).max(1.0);
+                let mut shade = Quad::new(icx - size / 2.0, icy - size / 2.0 + drop, size, size, [0.0, 0.0, 0.0, 0.34]).icon_shadow(layer);
+                shade.shape[3] = icon.shape[3];
+                quads.push(shade);
+            }
             quads.push(match layers {
                 Some(layer) => icon.icon(layer),
                 None => Quad::new(icx - size / 2.0, icy - size / 2.0, size, size, t.track).radius(size * 0.22).opacity(glyph_alpha),
@@ -2517,7 +2654,9 @@ impl Dock {
             let dw = self.dots.get(&app.id).copied().unwrap_or(0.0);
             if dw > 0.3 {
                 let color = if app.is_active { t.accent } else { t.muted };
-                let (dx, dy) = (icx - dw / 2.0, r[1] + r[3] - 5.0);
+                // Just under the icon, which reaches past the tile's own bottom line on a big bar, and further once grown.
+                let below = (layout::app_icon(&self.size) / 2.0).max(icy - pill_cy + size / 2.0);
+                let (dx, dy) = (slot_cx - dw / 2.0, (r[1] + r[3] - 5.0).max((pill_cy + below + 1.0).min(pill[1] + pill[3] - 4.0)));
                 if app.is_active {
                     quads.push(Quad::new(dx, dy, dw, 3.0, with_alpha(t.accent, 0.45)).radius(1.5).soft(3.0).opacity(a));
                 }
@@ -2573,7 +2712,7 @@ impl Dock {
         let r = self.rect_of(&Key::App(id.clone()), w);
         let shift = self.motion.get(si).map_or(0.0, |mo| mo.shift);
         let a = (left / 0.25).min(1.0);
-        let side = self.size.icon.min(r[3]);
+        let side = layout::app_icon(&self.size).min(r[3]);
         let (cx, cy) = (r[0] + shift + w / 2.0, r[1] + r[3] / 2.0);
         p.quad(Quad::new(cx - side / 2.0, cy - side / 2.0, side, side, [0.0, 0.0, 0.0, 0.62]).radius(side * 0.28).opacity(a));
         let label = format!("{}", v.round());
@@ -2583,14 +2722,17 @@ impl Dock {
     }
 
     // A non-interactive caption in the existing tooltip space. No extra window or hit area.
-    fn paint_lyric(&mut self, p: &mut Painter, m: &mut dyn Measure, center: f32, line: &str) {
+    // An app's name is nearer the bar (`label_reach`, see `paint_label`): the caption slides beyond it.
+    fn paint_lyric(&mut self, p: &mut Painter, m: &mut dyn Measure, center: f32, line: &Line, ms: i64, label_reach: f32) {
         let font = self.size.font.clamp(12.0, 18.0);
         let style = TextStyle { size: font * p.s, weight: 600, icons: false };
-        let [tw, th] = m.measure(line, style);
+        let [tw, th] = m.measure(&line.1, style);
         let w = (tw / p.s + 24.0).min(540.0).min(self.window.0 - 8.0);
         let h = th / p.s + 10.0;
         if w <= 24.0 { return; }
         let x = (center - w / 2.0).clamp(4.0, (self.window.0 - w - 4.0).max(4.0));
+        // A window preview takes the caption's place only where they would overlap.
+        if self.preview.as_ref().is_some_and(|pv| x < pv.rect[0] + pv.rect[2] + LYRIC_GAP && pv.rect[0] < x + w + LYRIC_GAP) { return; }
         let pill = self.pill();
         let dx = x + w * 0.5 - (pill[0] + pill[2] * 0.5);
         // Keep the drop under the label, away from the rounded ends of the bar.
@@ -2598,6 +2740,7 @@ impl Dock {
             && matches!(self.theme.id.as_str(), "liquid-glass" | "matte-glass")
             && w >= 42.0 && dx.abs() + 24.0 <= pill[2] * 0.5;
         let gap = if bridge { 26.0 } else { LABEL_GAP };
+        let gap = gap + (label_reach + LYRIC_GAP - gap).max(0.0) * self.label;
         let y = if self.top() { pill[1] + pill[3] + gap } else { pill[1] - gap - h };
         if y < 0.0 || y + h > self.window.1 { return; }
         let t = &self.theme;
@@ -2612,18 +2755,29 @@ impl Dock {
                 p.quad(Quad::new(cx - width * 0.4, edge - 1.0, width * 0.8, 2.0, with_alpha(t.text, a)).radius(1.0));
             }
         }
-        p.label(m, line, font, 600, x + 12.0, w - 24.0, y + h / 2.0, crate::ui::paint::Align::Center, t.text);
+        // Dimmed, its sung share over it (`Ui::karaoke`).
+        let lit = sung(line, ms, |s| m.measure(s, style)[0]);
+        let mut text = |p: &mut Painter, color| p.label(m, &line.1, font, 600, x + 12.0, w - 24.0, y + h / 2.0, crate::ui::paint::Align::Center, color);
+        if lit < 1.0 {
+            text(p, with_alpha(t.text, 0.38));
+            let done = tw / p.s * lit;
+            let from = if widgets::caret::is_rtl(&line.1) { x + w - 12.0 - done } else { x + 12.0 };
+            p.clipped([from, y, done, h], |p| text(p, t.text));
+        } else {
+            text(p, t.text);
+        }
     }
 
-    fn paint_label(&self, p: &mut Painter, m: &mut dyn Measure, slots: &[(usize, f32, f32)]) {
+    /// Returns how far from the capsule the label reaches, 0 without one.
+    fn paint_label(&self, p: &mut Painter, m: &mut dyn Measure, slots: &[(usize, f32, f32)]) -> f32 {
         if self.label < 0.003 {
-            return;
+            return 0.0;
         }
-        let Some(id) = &self.label_app else { return };
+        let Some(id) = &self.label_app else { return 0.0 };
         if self.volume_over(id) {
-            return;
+            return 0.0;
         }
-        let Some(si) = slots.iter().position(|&(i, _, _)| self.apps.get(i).is_some_and(|a| &a.id == id)) else { return };
+        let Some(si) = slots.iter().position(|&(i, _, _)| self.apps.get(i).is_some_and(|a| &a.id == id)) else { return 0.0 };
         let (i, _, w) = slots[si];
         let app = &self.apps[i];
         let t = &self.theme;
@@ -2642,6 +2796,7 @@ impl Dock {
         p.quad(Quad::new(x, y + 6.0, lw, lh, [0.0, 0.0, 0.0, 0.28]).radius(lh / 2.0).soft(9.0).opacity(a));
         p.quad(Quad::new(x, y, lw, lh, t.menu).radius(lh / 2.0).border(1.0, t.border).opacity(a));
         p.text(m, &name, self.size.small, 600, false, x + 9.0, y + lh / 2.0, false, with_alpha(t.text, a));
+        LABEL_GAP + lh
     }
 
     fn paint_preview(&self, p: &mut Painter, m: &mut dyn Measure) {
@@ -2740,13 +2895,80 @@ impl Dock {
         }
     }
 
-    fn paint_menu(&self, p: &mut Painter, m: &mut dyn Measure) {
-        let Some(menu) = &self.menu else { return };
+    /// The bar comes back on a spring and leaves by gathering speed. Turned round halfway, it keeps going from where it is.
+    fn step_slide(&mut self, dt: f32) -> bool {
+        if self.slide == self.slide_target {
+            self.slide_speed = 0.0;
+            return false;
+        }
+        if self.slide_target > 0.5 {
+            self.slide_speed += 2.0 / (SLIDE_AWAY * SLIDE_AWAY) * dt;
+            self.slide = (self.slide + self.slide_speed * dt).min(1.0);
+        } else {
+            (self.slide, self.slide_speed) = crate::hover::spring_step(self.slide, self.slide_speed, 0.0, SLIDE_IN, dt);
+            if self.slide.abs() < 0.002 {
+                self.slide = 0.0;
+            }
+        }
+        let moving = self.slide != self.slide_target;
+        if !moving {
+            self.slide_speed = 0.0;
+        }
+        moving
+    }
+
+    /// The menu's shape follows the menu: out of the bar when one opens, back in once it is gone.
+    fn step_menu(&mut self, dt: f32) -> bool {
+        // Side bars and « Animation effects » off: it is simply there. Over an open flyout too (it is opaque there).
+        if self.side() || crate::motion::reduced() || self.widgets.flyout.is_some() {
+            self.menu_drop = self.menu.as_ref().map(|m| (m.anchor(), m.rect, 1.0));
+            return false;
+        }
+        let Some(m) = &self.menu else {
+            let Some((_, _, t)) = &mut self.menu_drop else { return false };
+            if !widgets::ui::card_step(t, false, dt) {
+                self.menu_drop = None;
+            }
+            return true;
+        };
+        let t = self.menu_drop.filter(|d| d.0 == m.anchor()).map_or(0.0, |d| d.2);
+        let drop = self.menu_drop.insert((m.anchor(), m.rect, t));
+        widgets::ui::card_step(&mut drop.2, true, dt)
+    }
+
+    /// Where a menu opened at `p` starts: clear of the bar, so that it never covers the icons.
+    fn off_the_bar(&self, p: (f32, f32)) -> (f32, f32) {
+        // `Menu::placed` leaves 4 px of its own.
+        const GAP: f32 = 4.0;
+        let bar = self.rest_pill(self.pill_w);
+        (p.0, if self.top() { p.1.max(bar[1] + bar[3] + GAP) } else { p.1.min(bar[1] - GAP) })
+    }
+
+    /// The menu's shape now: a drop out of the bar where it was opened.
+    fn menu_card(&self) -> Option<widgets::ui::Card> {
+        let ((x, _), rect, t) = self.menu_drop?;
+        const SEED: f32 = 36.0;
+        let y = self.pill()[1] + self.pill()[3] / 2.0;
+        Some(widgets::ui::Card::grown([x - SEED / 2.0, y - SEED / 2.0, SEED, SEED], rect, t))
+    }
+
+    fn paint_menu(&self, p: &mut Painter, m: &mut dyn Measure, card: Option<widgets::ui::Card>) {
+        let Some(card) = card else { return };
         let t = &self.theme;
-        let rtl = self.rtl();
         // Over an open flyout: opaque, or its white texts show through faintly.
         let (solid, glass) = if self.widgets.flyout.is_some() { (1.0, Default::default()) } else { (t.menu[3].max(0.94), self.widgets.glass) };
-        widgets::ui::flyout_card(p, t, menu.rect, 1.0, solid, glass);
+        widgets::ui::flyout_card(p, t, &card, solid, glass);
+        // On its way back in: the empty shape.
+        let Some(menu) = &self.menu else { return };
+        let from = (p.quads.len(), p.texts.len());
+        self.paint_menu_rows(p, m, menu);
+        if card.rect != card.full {
+            p.reveal(from, card.rect, widgets::ui::Card::content(self.menu_drop.map_or(1.0, |d| d.2)));
+        }
+    }
+
+    fn paint_menu_rows(&self, p: &mut Painter, m: &mut dyn Measure, menu: &Menu) {
+        let (t, rtl) = (&self.theme, self.rtl());
         // The header of an app's menu: its icon and name, as the Windows taskbar's app menu has.
         if let Some(title) = &menu.title {
             let r = menu.title_rect;
@@ -2757,7 +2979,8 @@ impl Dock {
                 Some(layer) => p.quad(Quad::new(ix, cy - size / 2.0, size, size, [0.0; 4]).icon(layer)),
                 None => p.quad(Quad::new(ix, cy - size / 2.0, size, size, t.track).radius(4.0)),
             }
-            let lx = menu::LABEL_X - menu::ROW_INSET;
+            // In line with the rows' labels.
+            let lx = menu::LABEL_X + 2.0;
             let (x, align) = if rtl { (r[0] + 10.0, crate::ui::paint::Align::End) } else { (r[0] + lx, crate::ui::paint::Align::Start) };
             p.label(m, &title.label, MENU_FONT + 1.0, 600, x, r[2] - lx - 10.0, cy, align, t.text);
         }
@@ -2836,8 +3059,8 @@ impl Dock {
         if let Some(pv) = &mut self.preview {
             pv.hover = pv.item_at(p).map(|(i, _)| i);
         }
-        let pill = self.pill();
-        let rel = p.0 - (pill[0] + pill[2] / 2.0);
+        let mid = self.mid();
+        let rel = p.0 - mid;
         if let Some(rz) = &self.resize {
             // Start edge: its trailing side follows the pointer, one tile = the square button.
             if let Some(b) = rz.bar {
@@ -2950,7 +3173,7 @@ impl Dock {
         // The Start button dragged sideways: it moves along the bar.
         if let Some(Press { key: Some(Key::Start), at, button: Button::Left, .. }) = &self.press {
             if drag::starts(p.0 - at.0, p.1 - at.1) && !self.settings.side() {
-                self.sdrag = Some(AppsDrag { start: at.0 - (pill[0] + pill[2] / 2.0), x: rel });
+                self.sdrag = Some(AppsDrag { start: at.0 - mid, x: rel });
                 self.menu = None;
                 self.close_preview();
                 self.widgets.close();
@@ -2960,7 +3183,7 @@ impl Dock {
         // The separator dragged sideways: the whole open-apps group moves along the strip.
         if let Some(Press { key: Some(Key::Separator), at, button: Button::Left, .. }) = &self.press {
             if drag::starts(p.0 - at.0, p.1 - at.1) && !self.settings.side() {
-                self.adrag = Some(AppsDrag { start: at.0 - (pill[0] + pill[2] / 2.0), x: rel });
+                self.adrag = Some(AppsDrag { start: at.0 - mid, x: rel });
                 self.close_preview();
                 self.widgets.close();
                 return;
@@ -2971,7 +3194,7 @@ impl Dock {
             if self.widgets.input.active.is_none() && drag::starts(p.0 - at.0, p.1 - at.1) && !self.settings.side() {
                 let k = *k;
                 let slot = self.pos.get(&Key::Widget(k)).copied().unwrap_or(rel);
-                self.wdrag = Some(WidgetDrag { k, grab: (at.0 - (pill[0] + pill[2] / 2.0)) - slot, x: rel });
+                self.wdrag = Some(WidgetDrag { k, grab: at.0 - mid - slot, x: rel });
                 self.widgets.input.press_at = None;
                 self.widgets.close();
                 return;
@@ -2982,7 +3205,7 @@ impl Dock {
                 if drag::starts(p.0 - at.0, p.1 - at.1) && !self.settings.side() {
                     if let Some(from) = self.apps.iter().position(|a| &a.id == id) {
                         let slot = self.pos.get(&Key::App(id.clone())).copied().unwrap_or(rel);
-                        self.drag = Some(Drag { from, grab: (at.0 - (pill[0] + pill[2] / 2.0)) - slot, x: rel });
+                        self.drag = Some(Drag { from, grab: at.0 - mid - slot, x: rel });
                         self.mag.reset();
                     }
                 }
@@ -3314,7 +3537,7 @@ impl Dock {
                     let style = TextStyle { size: MENU_FONT * s, weight: 400, icons: false };
                     let label_w = entries.iter().map(|e| m.measure(&e.label, style)[0] / s).fold(0.0, f32::max);
                     let at = menu.anchor();
-                    self.menu = Some(Menu::placed(target, entries, label_w, at, self.window, self.rtl(), self.top(), None));
+                    self.menu = Some(Menu::placed(target, entries, label_w, self.off_the_bar(at), self.window, self.rtl(), self.top(), None));
                     return None;
                 }
                 self.menu = None;
@@ -3526,7 +3749,7 @@ impl Dock {
         self.close_preview();
         let style = TextStyle { size: MENU_FONT * s, weight: 400, icons: false };
         let label_w = entries.iter().map(|e| e.label.as_ref()).chain(extra).map(|l| m.measure(l, style)[0] / s).fold(0.0, f32::max);
-        self.menu = Some(Menu::placed(target, entries, label_w, self.cursor, self.window, self.rtl(), self.top(), None));
+        self.menu = Some(Menu::placed(target, entries, label_w, self.off_the_bar(self.cursor), self.window, self.rtl(), self.top(), None));
     }
 
     /// The question a Restart / Shut down row turns into: « Restart now? » (the first sentence of the confirmation).
@@ -3582,7 +3805,7 @@ impl Dock {
         let style = TextStyle { size: MENU_FONT * s, weight: 400, icons: false };
         let label_w = entries.iter().map(|e| m.measure(&e.label, style)[0] / s).fold(0.0, f32::max);
         let title = app.map(|a| menu::Title { label: a.name.clone(), icon_key: a.icon_key.clone() });
-        self.menu = Some(Menu::placed(target, entries, label_w, at, self.window, self.rtl(), self.top(), title));
+        self.menu = Some(Menu::placed(target, entries, label_w, self.off_the_bar(at), self.window, self.rtl(), self.top(), title));
     }
 
     /// Shift pressed or released over the bar: the next right click on an icon opens the app's extended menu.
@@ -3605,7 +3828,7 @@ impl Dock {
         let head_w = m.measure(&title.label, TextStyle { size: MENU_FONT * s + 4.0, weight: 600, icons: false })[0] / s + menu::LABEL_X;
         let label_w = entries.iter().map(|e| m.measure(&e.label, style)[0] / s).fold(head_w, f32::max);
         self.close_preview();
-        self.menu = Some(Menu::placed(target, entries, label_w, at, self.window, self.rtl(), self.top(), Some(title)));
+        self.menu = Some(Menu::placed(target, entries, label_w, self.off_the_bar(at), self.window, self.rtl(), self.top(), Some(title)));
     }
 
     /// The app whose menu just opened, to read its jump list off the UI thread: its id, what its icon launches, its exe
@@ -3643,7 +3866,7 @@ impl Dock {
         let label_w = entries.iter().map(|e| m.measure(&e.label, style)[0] / s).fold(0.0, f32::max);
         let (target, at, title) = (menu.target.clone(), menu.anchor(), menu.title.clone());
         self.jump = items;
-        self.menu = Some(Menu::placed(target, entries, label_w, at, self.window, self.rtl(), self.top(), title));
+        self.menu = Some(Menu::placed(target, entries, label_w, self.off_the_bar(at), self.window, self.rtl(), self.top(), title));
     }
 
     /// What the shell rows of the extended menu work on: the pin, the exe, or a web app's Start entry.
@@ -4169,6 +4392,80 @@ mod tests {
     }
 
     #[test]
+    fn hovering_an_app_shows_its_name_and_keeps_the_lyrics() {
+        for edge in ["top", "bottom"] {
+            for size in ["small", "medium", "large"] {
+                for bridge in [false, true] {
+                    let mut d = dock(Lang::En);
+                    d.apply_settings(Settings {
+                        position: edge.into(), size: size.into(), theme: "liquid-glass".into(), clear_mode: false, show_lyrics: true,
+                        lyrics_placement: "outside".into(), lyrics_glass_bridge: bridge, ..d.settings.clone()
+                    }, Lang::En);
+                    d.set_window(1920.0, d.window_height());
+                    d.set_layout(vec![
+                        Item { instance: "apps".into(), widget: "apps".into(), span: Span::Auto },
+                        Item { instance: "song".into(), widget: "media".into(), span: Span::Two },
+                    ]);
+                    d.widgets.data.apply("media:state", serde_json::json!({
+                        "available":true, "artist":"Artist", "title":"Title", "status":"Paused", "durationMs":10000, "positionMs":1500
+                    }));
+                    let key = widgets::act::lyrics_key("Artist", "Title");
+                    d.widgets.data.apply("lyrics", serde_json::json!({"key":key, "lines":[[1000,"Current"]]}));
+                    for _ in 0..5 { d.frame(1.0, &mut Fixed, 1.0); }
+                    let name = d.apps[0].name.clone();
+                    d.pointer_move(centre(&d, "a"));
+                    for _ in 0..30 { d.frame(1.0 / 60.0, &mut Fixed, 1.0); }
+                    let f = d.frame(1.0 / 60.0, &mut Fixed, 1.0);
+                    let find = |t: &str| f.texts.iter().find(|x| x.text == t).unwrap_or_else(|| panic!("{edge} {size} {bridge}: no {t}"));
+                    let (label, lyric) = (find(&name), find("Current"));
+                    let (lh, ch) = (label.style.size, lyric.style.size);
+                    let apart = if edge == "top" { lyric.y - (label.y + lh) } else { label.y - (lyric.y + ch) };
+                    assert!(apart > 0.0, "{edge} {size} {bridge}: they overlap ({apart})");
+                    assert!(lyric.y >= 0.0 && lyric.y + ch <= d.window.1);
+                    // A preview hides the caption only where it covers it.
+                    let c = centre(&d, "c");
+                    d.pointer_move(c);
+                    d.open_preview("c", &mut Fixed, 1.0);
+                    for (px, shown) in [(lyric.x, false), (lyric.x - 900.0, true)] {
+                        d.preview.as_mut().unwrap().rect[0] = px;
+                        let f = d.frame(0.0, &mut Fixed, 1.0);
+                        assert_eq!(d.preview.as_ref().unwrap().rect[0], px);
+                        assert_eq!(f.texts.iter().any(|t| t.text == "Current"), shown, "{edge} {size} {bridge}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_caption_lights_up_word_by_word_from_where_its_text_starts() {
+        for (text, first, rtl) in [("one two", "one", false), ("مرحبا بك", "مرحبا", true)] {
+            let mut d = dock(Lang::En);
+            d.apply_settings(Settings { show_lyrics: true, lyrics_placement: "outside".into(), ..d.settings.clone() }, Lang::En);
+            d.set_layout(vec![Item { instance: "song".into(), widget: "media".into(), span: Span::Two }]);
+            let key = widgets::act::lyrics_key("Artist", "Title");
+            d.widgets.data.apply("lyrics", serde_json::json!({"key":key, "lines":[[1000, text, [[1000, 0], [2000, first.len()], [3000, text.len()]]]]}));
+            let mut at = |ms: i64| {
+                d.widgets.data.apply("media:state", serde_json::json!({
+                    "available":true, "artist":"Artist", "title":"Title", "status":"Paused", "durationMs":10000, "positionMs":ms
+                }));
+                for _ in 0..5 { d.frame(1.0, &mut Fixed, 1.0); }
+                let texts = d.frame(1.0, &mut Fixed, 1.0).texts;
+                texts.into_iter().filter(|t| t.text == text).collect::<Vec<_>>()
+            };
+            // The first word is sung, the second one starts.
+            let [dim, lit] = &at(2000)[..] else { panic!("dimmed, then its sung part") };
+            assert!(dim.color[3] < lit.color[3] * 0.5 && dim.x == lit.x);
+            let char_w = lit.style.size * 0.5;
+            let (start, end) = (lit.x, lit.x + text.chars().count() as f32 * char_w);
+            let done = first.chars().count() as f32 * char_w;
+            let want = if rtl { [end - done, end] } else { [start, start + done] };
+            assert!((lit.clip[0] - want[0]).abs() <= 1.0 && (lit.clip[2] - want[1]).abs() <= 1.0, "{text}: {:?}, not {want:?}", lit.clip);
+            assert_eq!(at(3000).len(), 1, "sung: drawn once, whole");
+        }
+    }
+
+    #[test]
     fn bass_light_triggers_once_per_peak_and_stays_on_the_caption() {
         let (mut settings, _) = Settings::parse("{}");
         assert!(!settings.lyrics_bass_light);
@@ -4374,6 +4671,71 @@ mod tests {
     }
 
     #[test]
+    fn a_menu_opens_clear_of_the_bar_and_goes_back_into_it() {
+        for position in ["top", "bottom"] {
+            // As the app does it: the window is short when the menu opens, and grows under it.
+            let mut d = dock(Lang::En);
+            d.settings.position = position.into();
+            let p = centre(&d, "c");
+            click(&mut d, Button::Right, p);
+            d.frame(0.016, &mut Fixed, 1.0);
+            let begun = d.menu_drop.unwrap().2;
+            d.set_window(1920.0, d.window_height());
+            let (menu, bar) = (d.menu.as_ref().unwrap().rect, d.rest_pill(d.pill_w));
+            assert!(if d.top() { menu[1] > bar[1] + bar[3] } else { menu[1] + menu[3] < bar[1] }, "{menu:?} over {bar:?}");
+            d.frame(0.016, &mut Fixed, 1.0);
+            assert!(crate::motion::reduced() || d.menu_drop.unwrap().2 > begun, "it goes on where it was");
+        }
+        if crate::motion::reduced() {
+            return;
+        }
+        let mut d = dock(Lang::En);
+        d.set_window(1920.0, 700.0);
+        let p = centre(&d, "c");
+        click(&mut d, Button::Right, p);
+        let menu = d.menu.as_ref().unwrap().rect;
+        let card = |d: &Dock| d.menu_card().unwrap().rect;
+        d.step_menu(1.0 / 60.0);
+        assert!(card(&d)[2] < menu[2] / 2.0 && card(&d)[1] > menu[1]);
+        while d.step_menu(1.0 / 60.0) {}
+        assert_eq!(card(&d), menu);
+        // Closed: its empty shape goes back in, then nothing is left of it.
+        d.menu = None;
+        let mut frames = 0;
+        while d.step_menu(1.0 / 60.0) {
+            frames += 1;
+        }
+        assert!(d.menu_drop.is_none() && (10..=14).contains(&frames), "{frames}");
+    }
+
+    #[test]
+    fn the_bar_leaves_faster_and_faster_and_comes_back_gently() {
+        let mut d = dock(Lang::En);
+        let run = |d: &mut Dock, away: bool, n: usize| {
+            d.set_hidden(away);
+            let mut at = vec![d.slide];
+            for _ in 0..n {
+                d.step_slide(1.0 / 240.0);
+                at.push(d.slide);
+            }
+            at
+        };
+        let steps = |v: &[f32]| v.windows(2).map(|p| (p[1] - p[0]).abs()).collect::<Vec<_>>();
+        let out = run(&mut d, true, 60);
+        assert_eq!(out[60], 1.0, "gone before the window is");
+        assert!(steps(&out[..50]).windows(2).all(|p| p[1] >= p[0]));
+        let back = run(&mut d, false, 80);
+        assert!(back[80] < 0.02 && back.iter().all(|s| (0.0..=1.0).contains(s)));
+        // No jump at the start, nor when it turns round halfway.
+        assert!(steps(&back).into_iter().fold(0.0, f32::max) < 0.04 && steps(&back)[0] < 0.01);
+        run(&mut d, true, 30);
+        let turned = run(&mut d, false, 2);
+        assert!(steps(&turned).iter().all(|s| *s < 0.05), "{turned:?}");
+        while d.step_slide(1.0 / 240.0) {}
+        assert_eq!((d.slide, d.slide_speed), (0.0, 0.0));
+    }
+
+    #[test]
     fn right_click_without_shift_keeps_the_apps_own_menu() {
         let mut d = dock(Lang::En);
         let p = centre(&d, "c");
@@ -4425,6 +4787,68 @@ mod tests {
     }
 
     #[test]
+    fn an_opened_app_jumps_until_its_window_is_there() {
+        let mut d = dock(Lang::En);
+        let id = "a".to_string();
+        d.launched("A.LNK");
+        let start = d.launching[&id].0;
+        let at = |jumps: f32| start + Duration::from_secs_f32(LAUNCH_JUMP * jumps);
+        let top = layout::app_icon(&d.size) * LAUNCH_HEIGHT;
+        assert!((d.launch_lifts(at(0.5))[&id] - top).abs() < 0.1 && d.launch_lifts(at(1.001))[&id] < 0.5 && (d.launch_lifts(at(2.5))[&id] - top).abs() < 0.1);
+        // A second click while it opens does not start over.
+        d.launched("a.lnk");
+        assert_eq!(d.launching[&id].0, start);
+        // Its window is there mid-jump: the icon lands, then rests.
+        d.set_apps(vec![app("a", &[(5, true, false)]), app("b", &[(7, false, false)])]);
+        assert!(d.launch_lifts(at(2.9)).contains_key(&id) && d.launch_lifts(at(3.01)).is_empty() && d.launching.is_empty());
+        // One more window of an app already open: a single jump. An app that never shows a window: it gives up.
+        d.launched("b.lnk");
+        assert!(d.launch_lifts(d.launching["b"].0 + Duration::from_secs_f32(LAUNCH_JUMP * 0.5)).contains_key("b"));
+        assert!(d.launch_lifts(Instant::now() + Duration::from_secs_f32(LAUNCH_JUMP * 1.2)).is_empty());
+        d.set_apps(vec![app("a", &[])]);
+        d.launched("a.lnk");
+        d.launch_lifts(Instant::now() + Duration::from_secs_f32(LAUNCH_MAX));
+        assert!(d.launch_lifts(Instant::now() + Duration::from_secs_f32(LAUNCH_MAX + LAUNCH_JUMP)).is_empty());
+        // Opened from the Start menu without an icon here: it jumps as it joins the bar, and only it.
+        d.launched("new.lnk");
+        d.set_apps(vec![app("a", &[]), app("new", &[(9, true, false)])]);
+        assert!(d.launching.contains_key("new") && d.launching.len() == 1 && d.launch_due.is_none());
+        d.set_apps(vec![app("a", &[(5, true, false)]), app("new", &[(9, false, false)])]);
+        assert_eq!(d.launching.len(), 1, "nothing was opened from Lucent that time");
+    }
+
+    #[test]
+    fn the_wave_widens_the_bar_and_moves_its_neighbours() {
+        let mut d = dock(Lang::En);
+        d.set_layout(vec![Item { instance: "apps".into(), widget: "apps".into(), span: Span::One }, Item { instance: "clock".into(), widget: "clock".into(), span: Span::One }]);
+        let settle = |d: &mut Dock| for _ in 0..240 { d.frame(1.0 / 60.0, &mut Fixed, 1.0); };
+        settle(&mut d);
+        let rects = |d: &Dock| (d.pill(), d.rect_of(&Key::Start, 36.0)[0], d.rect_of(&Key::Widget(0), d.widgets.widths[0])[0], d.rect_of(&Key::App("b".into()), 38.5)[0]);
+        let (pill, start, clock, b) = rects(&d);
+        let p = centre(&d, "b");
+        d.pointer_move(p);
+        settle(&mut d);
+        let (wide, start2, clock2, b2) = rects(&d);
+        let [l, r] = d.push;
+        assert!(l > 4.0 && (l - r).abs() < 0.1, "{l} {r}");
+        assert!((pill[0] - wide[0] - l).abs() < 0.1 && (wide[2] - pill[2] - l - r).abs() < 0.1);
+        assert!((start - start2 - l).abs() < 0.1 && (clock2 - clock - r).abs() < 0.1 && (b - b2).abs() < 0.1);
+        assert!(d.motion[0].scale > 1.03 && d.motion[2].scale > 1.03 && d.motion[1].scale > d.motion[0].scale);
+        assert_eq!(d.key_at(p), Some(Key::App("b".into())), "a click still lands on the icon under the cursor");
+        assert_eq!(d.target_pill(), d.rest_pill(d.layout.width), "the capture does not follow the wave");
+        d.pointer_move((5.0, 5.0));
+        settle(&mut d);
+        assert!((d.pill()[2] - pill[2]).abs() < 0.2);
+        // A bar as wide as the screen has nowhere to go: the wave stays in the gaps.
+        d.set_window(d.layout.width + 16.0, d.window_height());
+        settle(&mut d);
+        let p = centre(&d, "b");
+        d.pointer_move(p);
+        settle(&mut d);
+        assert!(d.push == [0.0; 2] && d.motion[1].scale > 1.02 && d.pill()[0] >= 0.0);
+    }
+
+    #[test]
     fn a_bouncing_icon_jumps_three_times_then_rests() {
         let mut d = dock(Lang::En);
         d.settings.app_attention_flash = true;
@@ -4433,7 +4857,7 @@ mod tests {
         let at = |s: f32| now + Duration::from_secs_f32(s);
         d.set_attention_apps(HashSet::from(["a".to_string()]));
         assert_eq!(d.attention_lifts(now, &slots).0["a"], 0.0);
-        assert!(d.attention_lifts(at(BOUNCE_JUMP / 2.0), &slots).0["a"] > d.size.icon * 0.4);
+        assert!(d.attention_lifts(at(BOUNCE_JUMP / 2.0), &slots).0["a"] > layout::app_icon(&d.size) * 0.4);
         let (lifts, wake) = d.attention_lifts(at(1.0), &slots);
         assert_eq!(lifts["a"], 0.0);
         assert!(wake.is_some_and(|w| w > 0.1), "nothing is drawn during the pause");
@@ -4663,6 +5087,32 @@ mod tests {
         d.settings.position = "right".into();
         assert_eq!(d.window_height(), SIDE_ACROSS);
         assert!(!d.compact_if_idle(now + POPUP_GRACE));
+    }
+
+    /// The chat asks for its saved conversations on the card's first frame, still fading in.
+    #[test]
+    fn the_chat_finds_its_saved_conversations_after_a_restart() {
+        let mut d = dock(Lang::En);
+        d.set_window(1920.0, 1080.0);
+        d.reload_layout(vec![Item { instance: "chat-test".into(), widget: "ai-chat".into(), span: Span::Two }]);
+        d.frame(0.05, &mut Fixed, 1.0);
+        d.widgets.open_widget("ai-chat");
+        let mut last = Vec::new();
+        for _ in 0..40 {
+            let f = d.frame(0.004, &mut Fixed, 1.0);
+            for a in &f.acts {
+                if let Act::LoadNote(id) = a {
+                    let note = match id.as_str() {
+                        "ai-chats" => r#"[{"id":7,"title":"My cat","at":1}]"#,
+                        "ai-chat:7" => r#"[["user","My cat is Milo"],["claude","Nice name"]]"#,
+                        _ => "",
+                    };
+                    d.widgets.data.apply(&format!("note:{id}"), note.into());
+                }
+            }
+            last = f.texts.iter().map(|t| t.text.clone()).collect();
+        }
+        assert!(last.iter().any(|t| t == "My cat is Milo") && last.iter().any(|t| t == i18n::ui(Lang::En, "chat.new")), "{last:?}");
     }
 
     /// The mouse stays still after the click: only the frames the dock asks for are drawn.

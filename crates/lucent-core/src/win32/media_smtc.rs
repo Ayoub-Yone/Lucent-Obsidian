@@ -116,6 +116,9 @@ pub struct MediaState {
     pub position_ms: i64,
     pub position_at: i64,
     pub can_seek: bool,
+    /// Shuffle on / off and repeat (0 off, 1 the track, 2 the list); None = the player has no such switch.
+    pub shuffle: Option<bool>,
+    pub repeat: Option<i32>,
 }
 
 struct Request {
@@ -339,13 +342,15 @@ fn choose_session(manager: &GlobalSystemMediaTransportControlsSessionManager) ->
     let current = manager.GetCurrentSession().ok().map(|s| session_aumid(&s));
     let mut sessions = sessions(manager);
     let several = sessions.len() > 1;
+    let shown = latest();
     let candidates: Vec<Candidate> = sessions
         .iter()
         .map(|s| {
             let aumid = session_aumid(s);
             let is_current = current.as_deref() == Some(aumid.as_str());
-            // Liner's title goes empty during crossfades and has its own fallback; a lone player has no rival.
-            let titled = !several || liner::is_liner_aumid(&aumid) || session_title(s).is_ok_and(|t| !t.trim().is_empty());
+            // Liner's title goes empty during crossfades and has its own fallback; a lone player has no rival; the one shown
+            // may take its title back on pause (`still`).
+            let titled = !several || liner::is_liner_aumid(&aumid) || !shown.title.is_empty() && shown.source_app == aumid || session_title(s).is_ok_and(|t| !t.trim().is_empty());
             Candidate { status: session_status(s), is_current, titled, aumid }
         })
         .collect();
@@ -429,7 +434,13 @@ struct HeldMetadata {
     title: String,
     artist: String,
     album: String,
+    duration_ms: i64,
     at: Instant,
+}
+
+/// Whether a player that says no title any more still has the song `h`: some (Kernl) take it back on pause.
+fn still(h: &HeldMetadata, state: &MediaState) -> bool {
+    h.source == state.source_app && (state.status != "Playing" || h.at.elapsed() < CROSSFADE_HOLD || h.duration_ms > 0 && h.duration_ms == state.duration_ms)
 }
 
 #[derive(Default)]
@@ -467,9 +478,10 @@ impl Poller {
         let same_track = self.cover.as_ref().is_some_and(|c| c.key == key);
         if !same_track {
             let previous = self.cover.take();
-            // Crossfade: keep the outgoing cover on screen until the incoming one is published.
+            // Keep the outgoing cover on screen until the incoming one is published: after a title, many players still
+            // give the old one for a moment.
             let carried = previous
-                .filter(|p| state.is_liner && p.source == state.source_app)
+                .filter(|p| p.source == state.source_app)
                 .and_then(|p| p.data.or(p.carried.filter(|(_, until)| *until > now).map(|(data, _)| data)))
                 .map(|data| (data, now + CROSSFADE_HOLD));
             self.cover = Some(Cover { source: state.source_app.clone(), key, data: None, refresh_until: now + COVER_REFRESH, carried });
@@ -510,6 +522,12 @@ impl Poller {
                 state.can_next = controls.IsNextEnabled().unwrap_or(false);
                 state.can_previous = controls.IsPreviousEnabled().unwrap_or(false);
                 state.can_seek = controls.IsPlaybackPositionEnabled().unwrap_or(false);
+                if controls.IsShuffleEnabled().unwrap_or(false) {
+                    state.shuffle = info.IsShuffleActive().and_then(|v| v.Value()).ok();
+                }
+                if controls.IsRepeatEnabled().unwrap_or(false) {
+                    state.repeat = info.AutoRepeatMode().and_then(|v| v.Value()).ok().map(|m| m.0);
+                }
             }
         }
         if let Ok(timeline) = session.GetTimelineProperties() {
@@ -538,15 +556,19 @@ impl Poller {
                 state.title = title;
                 state.artist = artist;
                 state.album = album;
-            } else {
-                self.held = Some(HeldMetadata {
-                    source: state.source_app.clone(),
-                    title: state.title.clone(),
-                    artist: state.artist.clone(),
-                    album: state.album.clone(),
-                    at: Instant::now(),
-                });
             }
+        }
+        if !state.title.trim().is_empty() {
+            self.held = Some(HeldMetadata {
+                source: state.source_app.clone(),
+                title: state.title.clone(),
+                artist: state.artist.clone(),
+                album: state.album.clone(),
+                duration_ms: state.duration_ms,
+                at: Instant::now(),
+            });
+        } else if let Some(h) = self.held.as_ref().filter(|h| !state.is_liner && still(h, &state)) {
+            (state.title, state.artist, state.album) = (h.title.clone(), h.artist.clone(), h.album.clone());
         }
 
         state.thumbnail = self.cover_for(&session, &state);
@@ -572,6 +594,29 @@ pub fn seek(position_ms: i64) -> Result<(), String> {
         .and_then(|op| op.join())
         .map_err(|e| e.to_string())?;
     if accepted { Ok(()) } else { Err("the media app does not support seeking".into()) }
+}
+
+/// Turn the presented session's shuffle on / off, or step its repeat (off, the list, the track).
+pub fn switch(shuffle: bool) -> Result<(), String> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().and_then(|op| op.join()).map_err(|e| e.to_string())?;
+    let (session, _) = choose_session(&manager).ok_or("nothing is playing")?;
+    let now = latest();
+    let accepted = if shuffle {
+        session.TryChangeShuffleActiveAsync(!now.shuffle.unwrap_or(false))
+    } else {
+        let next = match now.repeat.unwrap_or(0) {
+            0 => 2,
+            2 => 1,
+            _ => 0,
+        };
+        session.TryChangeAutoRepeatModeAsync(windows::Media::MediaPlaybackAutoRepeatMode(next))
+    }
+    .and_then(|op| op.join())
+    .map_err(|e| e.to_string())?;
+    if accepted { Ok(()) } else { Err("the media app rejected the command".into()) }
 }
 
 /// Send a command only to this media session.
@@ -871,6 +916,16 @@ mod tests {
         assert_eq!(image_mime(b"GIF89a"), Some("image/gif"));
         assert_eq!(image_mime(b"<svg"), None);
         assert_eq!(image_mime(&[]), None);
+    }
+
+    #[test]
+    fn a_title_taken_back_on_pause_is_kept() {
+        let held = |secs| HeldMetadata { source: "a".into(), title: "T".into(), artist: String::new(), album: String::new(), duration_ms: 9, at: Instant::now().checked_sub(Duration::from_secs(secs)).unwrap() };
+        let state = |status: &str, duration_ms| MediaState { source_app: "a".into(), status: status.into(), duration_ms, ..Default::default() };
+        assert!(still(&held(60), &state("Paused", 0)));
+        assert!(still(&held(60), &state("Playing", 9)), "started again");
+        assert!(!still(&held(60), &state("Playing", 5)), "another song");
+        assert!(!still(&held(1), &MediaState { source_app: "b".into(), ..state("Paused", 9) }));
     }
 
     #[test]

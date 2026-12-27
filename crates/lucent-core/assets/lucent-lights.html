@@ -1,0 +1,37 @@
+<head>
+  <title>Lucent</title>
+  <meta description="The colors of your Lucent bar, on your devices." />
+  <meta publisher="Lucent" />
+</head>
+<body style="margin: 0; padding: 0; background: #000;">
+  <canvas id="c" width="320" height="200"></canvas>
+</body>
+<script>
+  var ctx = document.getElementById("c").getContext("2d");
+  var now = [[40, 60, 80], [20, 30, 40]], want = [[40, 60, 80], [20, 30, 40]];
+  var beat = 0, hit = 0, last = 0;
+
+  // "1F6F78-0B2B33-40": two colors and the strength of the music.
+  function onCanvasApiEvent(e) {
+    var m = /^([0-9A-F]{6})-([0-9A-F]{6})-(\d{1,3})$/i.exec(e.event);
+    if (e.sender !== "Lucent" || !m) return;
+    want = [m[1], m[2]].map(function (h) { return [0, 2, 4].map(function (i) { return parseInt(h.substr(i, 2), 16); }); });
+    hit = Math.min(100, +m[3]) / 100;
+  }
+
+  function draw(t) {
+    var dt = Math.min(0.1, (t - last) / 1000); last = t;
+    var ease = 1 - Math.exp(-dt * 4);
+    beat += (hit - beat) * (1 - Math.exp(-dt * (hit > beat ? 40 : 7)));
+    for (var i = 0; i < 2; i++) for (var k = 0; k < 3; k++) now[i][k] += (want[i][k] - now[i][k]) * ease;
+    // The two colors drift across the devices; the music lifts them from 70 % to full.
+    var level = 0.7 + 0.3 * beat, css = now.map(function (c) { return "rgb(" + c.map(function (v) { return Math.round(v * level); }) + ")"; });
+    var x = 160 * Math.sin(t / 7000);
+    var g = ctx.createLinearGradient(x - 160, 0, x + 480, 0);
+    [0, 1, 0, 1].forEach(function (c, i) { g.addColorStop(i / 3, css[c]); });
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, 320, 200);
+    requestAnimationFrame(draw);
+  }
+  requestAnimationFrame(draw);
+</script>

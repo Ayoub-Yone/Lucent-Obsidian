@@ -133,6 +133,13 @@ const ECO_MAX_FPS: u64 = 15;
 /// Extra desktop captured around the pill (physical px, clamped to the monitor) so the blur can
 /// pull in colour from outside the pill instead of smearing its own edge pixels.
 const BLUR_MARGIN: i32 = 64;
+/// Nothing moved behind the glass for this long: the rest of the screen (a video, a chat) is looked at half as often.
+const STILL_AFTER: Duration = Duration::from_secs(1);
+
+/// The time one turn of a capture loop takes at least. `still`: since the picture behind the glass last changed.
+fn frame_budget(eco: bool, still: Duration) -> Duration {
+    Duration::from_millis(1000 / if eco || still >= STILL_AFTER { ECO_MAX_FPS } else { MAX_FPS })
+}
 /// Safety net for the parked thread; every state change also notifies it explicitly.
 const PARK_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long AcquireNextFrame blocks (in the kernel) waiting for the desktop to change.
@@ -587,6 +594,7 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
                         snapped = snap.then(|| RECT { left: local.left + d.left, top: local.top + d.top, right: local.right + d.left, bottom: local.bottom + d.top });
                     }
                     if let Some(seq) = seq {
+                        cap.moved_at = Instant::now();
                         notify(&label, "glass:frame", seq);
                     }
                 }
@@ -596,7 +604,7 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
         // Extra docks follow the desktop at 30 fps like the main one (frames identical to the last are still dropped,
         // so a still wallpaper costs nothing); eco mode keeps them at 15 (an animated wallpaper re-reads, sends and
         // re-blurs a frame every tick: ~40 % of one core at 30 fps in a debug build).
-        let budget = Duration::from_millis(1000 / if crate::win32::os::eco() { ECO_MAX_FPS } else { MAX_FPS });
+        let budget = frame_budget(crate::win32::os::eco(), cap.moved_at.elapsed());
         if let Some(rest) = budget.checked_sub(started.elapsed()) {
             std::thread::sleep(rest);
         }
@@ -945,6 +953,8 @@ struct Capture {
     /// When the dock region was last read: `STALE_READ` later a presented frame re-reads it whatever its dirty rects
     /// say (Wallpaper Engine's transitions left the glass on the previous wallpaper).
     read_at: Instant,
+    /// When the picture behind the dock last came out different: see `frame_budget`.
+    moved_at: Instant,
 }
 
 /// See `Capture::read_at`. Frames identical to the published one are still dropped, so a still desktop costs nothing.
@@ -1031,7 +1041,7 @@ impl Capture {
         screen.users.fetch_add(1, Ordering::SeqCst);
         screen.refresh();
         let seen = screen.state.lock().seq;
-        Ok(Capture { screen, seen, desktop, staging: [None, None], scratch: Vec::new(), dock_read: None, read_at: Instant::now() })
+        Ok(Capture { screen, seen, desktop, staging: [None, None], scratch: Vec::new(), dock_read: None, read_at: Instant::now(), moved_at: Instant::now() })
     }
 }
 
@@ -1423,6 +1433,7 @@ pub fn start(sink: Sink) {
                                     FORCE_FULL.store(false, Ordering::SeqCst);
                                 }
                                 if let Some(seq) = seq {
+                                    cap.moved_at = Instant::now();
                                     notify("dock", "glass:frame", seq);
                                 }
                                 // Snapshot taken: the dock shows in captures again, the duplication parks.
@@ -1475,10 +1486,8 @@ pub fn start(sink: Sink) {
                 // Cap the loop at MAX_FPS whether or not a region changed: changes elsewhere on screen
                 // (video, scrolling) would otherwise wake this thread at the refresh rate. DXGI
                 // accumulates dirty rects across the frames skipped meanwhile.
-                let frame_budget = Duration::from_millis(1000 / if crate::win32::os::eco() { ECO_MAX_FPS } else { MAX_FPS });
-                let spent = started.elapsed();
-                if spent < frame_budget {
-                    std::thread::sleep(frame_budget - spent);
+                if let Some(rest) = frame_budget(crate::win32::os::eco(), cap.moved_at.elapsed()).checked_sub(started.elapsed()) {
+                    std::thread::sleep(rest);
                 }
             }
         })
@@ -1488,6 +1497,12 @@ pub fn start(sink: Sink) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_still_picture_is_looked_at_less_often() {
+        let ms = |eco, still| frame_budget(eco, Duration::from_millis(still)).as_millis();
+        assert_eq!([ms(false, 0), ms(false, 999), ms(false, 1000), ms(true, 0)], [33, 33, 66, 66]);
+    }
 
     #[test]
     fn the_dock_is_only_excluded_from_capture_while_its_live_glass_shows() {

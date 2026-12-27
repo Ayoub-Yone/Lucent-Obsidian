@@ -106,6 +106,35 @@ pub struct Automations {
     pub track_toast: bool,
 }
 
+/// Dictation (`crate::dictation`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DictationSettings {
+    pub enabled: bool,
+    /// One of `dictation::HOTKEYS`.
+    pub hotkey: String,
+    /// "local" (a server on this PC) | "api" (the address below).
+    pub source: String,
+    pub local_url: String,
+    pub local_model: String,
+    pub api_url: String,
+    pub api_model: String,
+}
+
+impl Default for DictationSettings {
+    fn default() -> Self {
+        DictationSettings {
+            enabled: false,
+            hotkey: "ctrl-alt-d".into(),
+            source: "local".into(),
+            local_url: "http://127.0.0.1:11434/v1".into(),
+            local_model: "gemma4:e2b".into(),
+            api_url: String::new(),
+            api_model: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct WorldClock {
@@ -330,7 +359,7 @@ pub struct Settings {
     /// Which GPU the docks render on: "auto" (the one scanning out each monitor) | "integrated" (force the iGPU) |
     /// "discrete" (force the discrete card). Anything else loads as "auto".
     pub gpu_preference: String,
-    /// A fullscreen app or a game hides only the bar of its own screen, for as long as it covers it.
+    /// « Mode jeu » hides only the bar of the game's own screen, not every bar.
     pub keep_other_screens: bool,
     /// Widgets on the bar cannot be dragged, resized, pulled off or removed.
     pub lock_widgets: bool,
@@ -356,6 +385,8 @@ pub struct Settings {
     pub window_animation_style: String,
     /// Genie length preset: "fast" (190 ms) | "normal" (260 ms) | "smooth" (340 ms).
     pub window_animation_speed: String,
+    /// How long the AI chat's AIs think: one of `providers::chat::EFFORTS`, or "auto" (each AI's own default).
+    pub chat_effort: String,
     /// Dock glass tint swatch: "clear" | "azure" | "violet" | "mint" | "smoke" | "rose" | "amber" | "ocean".
     pub glass_tint: String,
     /// The first-launch Setup Wizard was finished (false only for a fresh install).
@@ -399,6 +430,14 @@ pub struct Settings {
     pub notch_game_glass: bool,
     /// The notch's lock: it stays closed and clicks go through it.
     pub notch_locked: bool,
+    /// The notch's eye: it slides off the screen while the cursor is not on it.
+    pub notch_auto_hide: bool,
+    /// Lucent Stage behind the desktop's icons while a song plays.
+    pub stage_wallpaper: bool,
+    /// The time in the notch.
+    pub notch_clock: bool,
+    /// Speech to text with a shortcut (off by default).
+    pub dictation: DictationSettings,
     /// « Mode Legacy »: the original Lucent look (Segoe UI, clear liquid glass at its first settings, bulge, medium bar).
     pub legacy_mode: bool,
     /// The look Legacy mode replaced, JSON (font, theme, size, glass), put back when it is turned off.
@@ -414,6 +453,12 @@ pub struct Settings {
     pub game_mode: bool,
     /// « Changer l'icône… »: dock apps drawn with the user's own picture (app id -> `widget_media` file name).
     pub app_icons: std::collections::BTreeMap<String, String>,
+    /// « Pack d'icônes »: every app icon redrawn in one style (`ui::iconpack::PACKS`); « original » leaves them alone.
+    pub icon_pack: String,
+    /// Where a bar's own colour comes from: « off » (picked by hand), « wallpaper », « accent » (Windows), « lights ».
+    pub bar_follow: String,
+    /// The bar's colours on the PC's lights, through SignalRGB (off until asked for).
+    pub lights_out: bool,
     /// Volume change per wheel notch (%), on the media widget, the player and the app icons (fast spins: twice).
     pub volume_step: f64,
     /// The volume of an app or of the music, after a wheel notch, on a drop of the bar's glass (else on a small badge).
@@ -472,6 +517,8 @@ pub struct Settings {
     pub bar_scroll_volume: bool,
     /// Soft sounds when the bar is hovered, clicked, opened and scrolled. Off by default.
     pub bar_sounds: bool,
+    /// A soft click when an app that was closed is opened. On by default, whatever `bar_sounds` says.
+    pub launch_sound: bool,
     /// A lone Windows key press opens Lucent search instead of Start (off by default).
     pub win_key_search: bool,
     /// A lone Windows key press opens Lucent's Start menu instead of Windows' (on by default, Windows Start stays one more press away; wins over search).
@@ -523,6 +570,8 @@ pub struct Settings {
     pub show_seconds: bool,
     /// The AI usage tiles show each service's bare symbol instead of its coloured square (off by default).
     pub ai_symbols: bool,
+    /// The AI usage bars take each service's own colour, warming to amber and red near the limit (off by default).
+    pub ai_colors: bool,
     /// The clock's date order: "auto" (the language's) | "dmy" (31/12/2026) | "mdy" (12/31/2026) | "ymd" (2026-12-31).
     pub date_format: String,
     /// The dock's Start button picture: a `storage::media` file name (GIF / PNG / JPG / WebP in `widget_media`),
@@ -594,6 +643,7 @@ impl Default for Settings {
             macos_window_animation: true,
             window_animation_style: "genie".into(),
             window_animation_speed: "normal".into(),
+            chat_effort: "auto".into(),
             glass_tint: "clear".into(),
             has_completed_setup: false,
             simulation: false,
@@ -618,9 +668,16 @@ impl Default for Settings {
             dynamic_notch: false,
             notch_game_glass: false,
             notch_locked: false,
+            notch_auto_hide: false,
+            stage_wallpaper: false,
+            notch_clock: true,
+            dictation: DictationSettings::default(),
             legacy_mode: false,
             legacy_backup: String::new(),
             app_icons: std::collections::BTreeMap::new(),
+            icon_pack: "original".into(),
+            bar_follow: "off".into(),
+            lights_out: false,
             game_mode: true,
             quick_toggles: ["wifi", "bluetooth", "hotspot", "focus"].map(String::from).to_vec(),
             widget_options: std::collections::BTreeMap::new(),
@@ -653,6 +710,7 @@ impl Default for Settings {
             app_volume_step: 5,
             bar_scroll_volume: true,
             bar_sounds: false,
+            launch_sound: true,
             win_key_search: false,
             alt_tab: true,
             alt_tab_hover: true,
@@ -677,6 +735,7 @@ impl Default for Settings {
             time_format: "auto".into(),
             show_seconds: false,
             ai_symbols: false,
+            ai_colors: false,
             date_format: "auto".into(),
             start_button_image_path: None,
             start_button_windows_logo: false,
@@ -1139,6 +1198,8 @@ mod tests {
         assert!(Settings::parse(r#"{"showSeconds":true}"#).0.show_seconds);
         assert!(!d.ai_symbols && !Settings::parse("{}").0.ai_symbols);
         assert!(Settings::parse(r#"{"aiSymbols":true}"#).0.ai_symbols);
+        assert!(!d.ai_colors && !Settings::parse("{}").0.ai_colors);
+        assert!(Settings::parse(r#"{"aiColors":true}"#).0.ai_colors);
         assert_eq!(Settings::parse(r#"{"appVolumeStep":1}"#).0.app_volume_step, 1);
         assert_eq!(Settings::parse(r#"{"appVolumeStep":2}"#).0.app_volume_step, 2);
         assert_eq!(Settings::parse(r#"{"appVolumeStep":0}"#).0.app_volume_step, 5);

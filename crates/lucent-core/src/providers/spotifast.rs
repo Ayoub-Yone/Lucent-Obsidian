@@ -239,7 +239,7 @@ fn read_cache_file(path: &Path) -> Option<Vec<Line>> {
     let lines: Vec<Line> = found
         .lines
         .into_iter()
-        .filter_map(|line| line.at_ms.map(|ms| (i64::from(ms), line.text)))
+        .filter_map(|line| line.at_ms.map(|ms| Line(ms.into(), line.text, Vec::new())))
         .collect();
     (!lines.is_empty()).then_some(lines)
 }
@@ -432,7 +432,7 @@ mod tests {
         .unwrap();
 
         let lines = cached_lyrics(Some(&root), "The Purge, Adjuzt", "PLANET CIRCUS", "TRIPPIN'", 186_847);
-        assert_eq!(lines, Some(vec![(1200, "First line".into()), (4500, String::new())]));
+        assert_eq!(lines, Some(vec![Line(1200, "First line".into(), vec![]), Line(4500, String::new(), vec![])]));
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -452,7 +452,7 @@ mod tests {
         .unwrap();
 
         let lines = cached_lyrics(Some(&root), "The Purge, Adjuzt", "PLANET CIRCUS", "TRIPPIN'", 186_847);
-        assert_eq!(lines, Some(vec![(14_450, "Mm, yeah".into())]));
+        assert_eq!(lines, Some(vec![Line(14_450, "Mm, yeah".into(), vec![])]));
 
         let _ = std::fs::remove_dir_all(&root);
     }

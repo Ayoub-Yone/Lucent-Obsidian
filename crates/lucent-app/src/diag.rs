@@ -122,7 +122,7 @@ pub fn snapshot(host: &HostRef, trigger: &str) -> Value {
         },
         "system": {
             "windows": windows_line(),
-            "webview2": "none (native wgpu)",
+            "webview2": "full-screen player only (the docks are native wgpu)",
             "logicalProcessors": std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0),
             "memoryGiB": { "used": (used * 10.0).round() / 10.0, "total": (total * 10.0).round() / 10.0, "loadPercent": load },
             "gpus": GPUS.lock().clone(),

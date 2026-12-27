@@ -26,6 +26,7 @@ pub mod brand;
 mod calendar;
 mod clipboard;
 mod clock;
+pub use clock::to_next_minute;
 mod day;
 mod dev;
 pub mod devices;
@@ -45,6 +46,7 @@ pub mod start;
 pub(crate) use start::has_location;
 pub mod system;
 pub(crate) mod tray;
+mod trends;
 mod utility;
 mod weather;
 mod workspace;
@@ -212,7 +214,7 @@ pub const KNOWN: &[(&str, &str)] = &[
     ("mic", "2x1"), ("top-cpu", "2x1"), ("top-ram", "2x1"), ("gpu", "1x1"), ("cpu-temp", "1x1"), ("network", "2x1"),
     ("battery", "1x1"), ("device-battery", "2x1"), ("storage", "1x1"), ("hidden-tray", "auto"), ("usb", "auto"), ("brightness", "1x1"), ("volume", "1x1"),
     ("keyboard", "1x1"), ("clock", "1x1"), ("search", "2x1"), ("world-clocks", "3x1"), ("weather", "2x1"), ("prayer", "2x1"),
-    ("recent", "2x1"), ("sun", "2x1"), ("folders", "2x1"), ("stopwatch", "1x1"), ("desktops", "2x1"), ("shelf", "1x1"), ("folder", "auto"), ("games", "2x1"), ("launcher", "1x1"), ("notifications", "1x1"), ("links", "1x1"), ("wifi", "1x1"), ("desk-widgets", "1x1"),
+    ("recent", "2x1"), ("sun", "2x1"), ("folders", "2x1"), ("stopwatch", "1x1"), ("desktops", "2x1"), ("shelf", "1x1"), ("folder", "auto"), ("games", "2x1"), ("launcher", "1x1"), ("notifications", "1x1"), ("links", "1x1"), ("wifi", "1x1"), ("desk-widgets", "1x1"), ("trends", "2x1"),
 ];
 
 /// The stored layout (`kv.layout`, JSON) as `sanitizeLayout` reads it: unknown widgets and repeated instances
@@ -275,6 +277,8 @@ pub enum Need {
     Tray,
     /// Hidden icons kept on the bar: the same list, read rarely.
     TrayPinned,
+    /// The notch's: only whether an app started listening (see `watch_mic`).
+    MicCall,
     /// Windows' notification center.
     Notifications,
     Recent,
@@ -287,6 +291,10 @@ pub enum Need {
     Sun,
     /// The games installed on this PC (Gaming Hub).
     Games,
+    /// Settings › Wallpaper: the pictures offered and the ones shown.
+    Wallpapers,
+    /// The colours the bar takes from the wallpaper, Windows or the PC's lights (`follow`).
+    BarColor,
 }
 
 /// What a widget sees while it paints.
@@ -328,7 +336,7 @@ pub fn opt<'a>(s: &'a Settings, instance: &str, key: &str) -> Option<&'a str> {
 
 /// Widgets with a « Paramètres du widget » panel (`DockWidget::options`).
 pub fn has_options(widget: &str) -> bool {
-    matches!(widget, "quick-toggles" | "cpu" | "ram" | "gpu" | "cpu-temp" | "storage" | "clock")
+    matches!(widget, "quick-toggles" | "cpu" | "ram" | "gpu" | "cpu-temp" | "storage" | "clock" | "ai-usage")
 }
 
 /// Width of the options panel.
@@ -419,6 +427,7 @@ pub fn make(id: &str) -> Option<Box<dyn DockWidget>> {
         .or_else(|| revenue::make(id))
         .or_else(|| dev::make(id))
         .or_else(|| folder::make(id))
+        .or_else(|| trends::make(id))
 }
 
 /// A flyout handed over from a neighbour glides there in this long (s).
@@ -432,6 +441,8 @@ pub const FLYOUT_GAP: f32 = 10.0;
 pub const EDGE: f32 = 8.0;
 /// Inner padding of a flyout card.
 pub const FLYOUT_PAD: f32 = 12.0;
+/// The Start menu's corners: concentric with the 12 px ones of its tiles.
+const START_RADIUS: f32 = 12.0 + FLYOUT_PAD;
 /// Room kept above a flyout card for a label riding on its top edge (the Hidden Icons hover name), CSS px: half of
 /// the tallest such pill (24 px at the largest icon scale). It also lets the window grow enough that the label is
 /// never cut at the work area's top edge.
@@ -504,9 +515,9 @@ pub struct Widgets {
     pub side: bool,
     /// Acts of a flyout opened outside a frame (the Start menu from the Win key), sent with the next frame.
     pending: Vec<Act>,
-    /// The live glass behind the open card (set by main.rs), and that card as drawn last frame (rect, opacity).
+    /// The live glass behind the open card (set by main.rs), and that card as drawn last frame.
     pub glass: ui::CardGlass,
-    pub card: Option<([f32; 4], f32)>,
+    pub card: Option<ui::Card>,
 }
 
 /// The Start menu: the last instance of every dock, never on the strip; its anchor is the Start button.
@@ -566,6 +577,11 @@ impl Widgets {
 
     fn search_index(&self) -> Option<usize> {
         self.items.iter().position(|it| it.widget == "search")
+    }
+
+    /// The Start menu's card shows, on its way out too.
+    pub fn menu_shown(&self) -> bool {
+        self.flyout.as_ref().is_some_and(|f| f.index == self.menu_index())
     }
 
     pub fn has_search(&self) -> bool {
@@ -644,7 +660,7 @@ impl Widgets {
         } else {
             self.inst[i].opened(acts);
             // From a shown neighbour: no fade, the card slides over from where that one is.
-            let slide = self.flyout.as_ref().filter(|f| !f.closing && f.alpha > 0.5 && f.rect[3] > 0.0).map(|f| (f.rect, 0.0));
+            let slide = self.flyout.as_ref().filter(|f| !f.closing && f.alpha > 0.5 && f.rect[3] > 0.0).map(|f| (self.card.map_or(f.rect, |c| c.rect), 0.0));
             let (alpha, fits) = if slide.is_some() { (1.0, true) } else { (0.0, false) };
             self.flyout = Some(Flyout { index: i, rect: [0.0; 4], alpha, closing: false, fits, need: 0.0, slide, options: false });
             self.input.scroll.clear();
@@ -781,13 +797,19 @@ impl Widgets {
         self.card = None;
         let Some(f) = &mut self.flyout else { return };
         let i = f.index;
-        let rate = if f.closing { FLYOUT_OUT } else { FLYOUT_IN };
-        let target = if f.closing || !f.fits { 0.0 } else { 1.0 };
-        f.alpha += (target - f.alpha) * (1.0 - (-dt * rate).exp());
-        if (target - f.alpha).abs() < 0.01 {
-            f.alpha = target;
+        // shortcut: a side bar's flyout only fades, the drop is laid out for a bar along the top or the bottom (ui/fold.rs).
+        let fades = crate::motion::reduced() || cx.settings.side();
+        if !fades {
+            out.moving |= ui::card_step(&mut f.alpha, !f.closing && f.fits, dt);
         } else {
-            out.moving = true;
+            let rate = if f.closing { FLYOUT_OUT } else { FLYOUT_IN };
+            let target = if f.closing || !f.fits { 0.0 } else { 1.0 };
+            f.alpha += (target - f.alpha) * (1.0 - (-dt * rate).exp());
+            if (target - f.alpha).abs() < 0.01 {
+                f.alpha = target;
+            } else {
+                out.moving = true;
+            }
         }
         if f.closing && f.alpha == 0.0 {
             self.flyout = None;
@@ -821,9 +843,10 @@ impl Widgets {
         };
         let s = out.painter.s;
         let mut sub = crate::ui::paint::Painter::new(s, window);
-        let input_ok = !closing && alpha > 0.5;
+        // About 30 ms after the click either way.
+        let input_ok = !closing && alpha > if fades { 0.5 } else { 0.1 };
+        let mut sink = Vec::new();
         let used = {
-            let mut sink = Vec::new();
             let acts = if input_ok { &mut out.acts } else { &mut sink };
             let content = [origin[0] + FLYOUT_PAD, origin[1] + FLYOUT_PAD, w - 2.0 * FLYOUT_PAD, FLYOUT_MAX_H - 2.0 * FLYOUT_PAD];
             let inst = &mut self.inst[i];
@@ -835,7 +858,7 @@ impl Widgets {
             let (h, moving, close, wake) = sub.clipped([0.0, origin[1] - FLYOUT_OVERHANG, window.0, FLYOUT_MAX_H + FLYOUT_OVERHANG], |p| {
                 // While sliding, the new content fades in over the first 60 %.
                 let fade = slide.map_or(1.0, |(_, t)| (t / 0.6).min(1.0));
-                let mut ui = Ui::new(p, m, input, acts, &c, alpha * fade);
+                let mut ui = Ui::new(p, m, input, acts, &c, fade * if fades { alpha } else { ui::Card::content(alpha) });
                 ui.id_base = i as u64 * 1_000_003 + 500_000;
                 ui.enabled = input_ok;
                 ui.open = true;
@@ -851,23 +874,30 @@ impl Widgets {
             }
             h
         };
+        // Clicks do nothing while the card fades, but a widget asks for its saved note only once, on its first frame.
+        out.acts.extend(sink.into_iter().filter(|a| matches!(a, Act::LoadNote(_))));
         let h = (used + 2.0 * FLYOUT_PAD).min(FLYOUT_MAX_H);
         let placed = place_flyout(anchor, w, h, window.0, below);
         let rise = (1.0 - alpha) * if below { -6.0 } else { 6.0 };
-        // The card: its own place, or on its way there from the neighbour's card (ease-out cubic, size morphs too).
-        let card = match slide {
+        // Its own place, or on its way there from the neighbour's card (ease-out cubic, size morphs too).
+        let place = match slide {
             Some((from, t)) => {
                 let e = 1.0 - (1.0 - t).powi(3);
                 std::array::from_fn(|k| from[k] + ([placed[0], placed[1], w, h][k] - from[k]) * e)
             }
             None => [placed[0], placed[1] + rise, w, h],
         };
+        let mut card = if fades { ui::Card::still(place, alpha) } else { ui::Card::grown(anchor, place, alpha) };
+        if i == self.menu_index() {
+            card.radius *= START_RADIUS / crate::ui::menu::RADIUS;
+        }
         // The content rides centred in the card, cut to it while the card is narrower.
-        let cx0 = card[0] + (card[2] - w) / 2.0;
-        let (dx, dy) = ((cx0 - origin[0]) * s, (card[1] - origin[1]) * s);
-        let cut = [card[0] * s, card[1] * s, (card[0] + card[2]) * s, (card[1] + card[3]) * s];
+        let cx0 = place[0] + (place[2] - w) / 2.0;
+        let (dx, dy) = ((cx0 - origin[0]) * s, (place[1] - origin[1]) * s);
+        let [x, y, cw, ch] = card.rect;
+        let cut = [x * s, y * s, (x + cw) * s, (y + ch) * s];
         let clip = |r: &mut [f32; 4]| {
-            if slide.is_some() {
+            if slide.is_some() || card.rect != card.full {
                 r[0] = r[0].max(cut[0]);
                 r[1] = r[1].max(cut[1]);
                 r[2] = r[2].min(cut[2]);
@@ -894,8 +924,8 @@ impl Widgets {
         }
         // The flyout is drawn over the tiles: it never overlaps them (it opens above the capsule), so the text-after-
         // quads order of the renderer cannot put a tile's label over it.
-        ui::flyout_card(out.painter, cx.theme, card, alpha, cx.theme.menu[3].max(0.94), self.glass);
-        self.card = Some((card, alpha));
+        ui::flyout_card(out.painter, cx.theme, &card, cx.theme.menu[3].max(0.94), self.glass);
+        self.card = Some(card);
         out.painter.quads.append(&mut sub.quads);
         out.painter.texts.append(&mut sub.texts);
         if let Some(f) = &mut self.flyout {
@@ -928,7 +958,8 @@ impl Widgets {
 pub struct Frame<'p> {
     pub painter: &'p mut crate::ui::paint::Painter,
     pub acts: Vec<Act>,
-    pub lyric: Option<(f32, String)>,
+    /// The sung line outside the bar: where its middle goes, the line and the play position (ms).
+    pub lyric: Option<(f32, lucent_core::providers::lyrics::Line, i64)>,
     pub moving: bool,
     pub wake: Option<f32>,
 }
@@ -1039,7 +1070,7 @@ mod tests {
         let missing: Vec<&str> = KNOWN.iter().map(|&(id, _)| id).filter(|&id| id != "apps" && make(id).is_none()).collect();
         let allowed: Vec<&str> = if lucent_core::win32::power::has_battery() { Vec::new() } else { vec!["battery"] };
         assert_eq!(missing, allowed, "no native widget for {missing:?}");
-        assert_eq!(KNOWN.len(), 67, "the WebView registry has 55 widgets, plus the native folder, device batteries, Gaming Hub, Games, Notifications, Lucent links, Wi-Fi, Desktop, Antigravity, AI Chat, AI Usage and MiniMax widgets");
+        assert_eq!(KNOWN.len(), 68, "the WebView registry has 55 widgets, plus the native folder, device batteries, Gaming Hub, Games, Notifications, Lucent links, Wi-Fi, Desktop, Antigravity, AI Chat, Trending, AI Usage and MiniMax widgets");
     }
 
     #[test]

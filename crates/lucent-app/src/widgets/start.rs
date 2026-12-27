@@ -31,7 +31,7 @@ use super::ui::{KeyIn, RED, Ui, glyph, inside};
 use super::{Act, Cx, DockWidget, Need, Span};
 use crate::dock::Button;
 use crate::ui::paint::{Align, ellipsize};
-use crate::ui::theme::{ink_on, with_alpha};
+use crate::ui::theme::{Body, ink_on, with_alpha};
 
 pub fn make() -> Box<dyn DockWidget> {
     Box::new(StartMenu::default())
@@ -1588,7 +1588,7 @@ impl StartMenu {
         if id.is_empty() {
             // An empty slot keeps its place, so the other tiles never jump.
             let fill = if ui.hovered(b) { cx.theme.card_hover } else { [0.0; 4] };
-            ui.quad(lucent_render::Quad::new(b[0], b[1], b[2], b[3], fill).radius(cx.card_radius.min(10.0)).border(1.0, cx.theme.border));
+            pane(ui, b, fill);
             let label = cx.t("sysmenu.addTile");
             let tw = ui.measure(label, 12.0, 500).min(w - 44.0);
             let x = b[0] + (w - tw - 22.0) / 2.0;
@@ -1928,7 +1928,9 @@ impl StartMenu {
         // The footer band: the account at the start, Lucent settings and power at the end. It ends the card.
         let h = 50.0;
         let band = [r[0] - 12.0, y, r[2] + 24.0, h];
-        ui.quad(lucent_render::Quad::new(band[0], band[1], band[2], band[3], cx.theme.card).radius(crate::ui::menu::RADIUS));
+        if cx.theme.body != Body::Live {
+            ui.quad(lucent_render::Quad::new(band[0], band[1], band[2], band[3], cx.theme.card).radius(crate::ui::menu::RADIUS));
+        }
         ui.hairline(band[0] + 14.0, band[1], band[2] - 28.0);
         let cy = y + h / 2.0;
         // The icons at the end, in the saved order (`start_footer`), with the Edit pencil before them. The gear and
@@ -2207,11 +2209,22 @@ fn start_tile_hint(id: &str) -> &'static str {
     }
 }
 
+/// A surface of the menu: over live glass a pane lit from above in a fine light edge, else the theme's flat card.
+fn pane(ui: &mut Ui, b: [f32; 4], fill: lucent_render::Rgba) {
+    let t = ui.cx.theme;
+    let (radius, q) = (ui.cx.card_radius.min(10.0), lucent_render::Quad::new(b[0], b[1], b[2], b[3], fill));
+    ui.quad(q.radius(radius).border(1.0, t.border));
+    if t.body == Body::Live {
+        let light = |a: f32| [1.0, 1.0, 1.0, a];
+        ui.quad(lucent_render::Quad::new(b[0], b[1], b[2], b[3], [1.0; 4]).radius(radius).ramp(0.0, [0.0, 0.5, 1.0], [light(0.12), light(0.05), light(0.03)]));
+    }
+}
+
 /// A quick tile's surface and icon, tinted with the accent while the switch is on.
 fn tile_face(ui: &mut Ui, b: [f32; 4], g: char, on: bool) {
     let cx = ui.cx;
     let fill = if on { with_alpha(cx.theme.accent, 0.28) } else if ui.hovered(b) { cx.theme.card_hover } else { cx.theme.card };
-    ui.quad(lucent_render::Quad::new(b[0], b[1], b[2], b[3], fill).radius(cx.card_radius.min(10.0)).border(1.0, cx.theme.border));
+    pane(ui, b, fill);
     ui.glyph(g, 13.0, ui.at(b, 10.0, 14.0) + 7.0, b[1] + b[3] / 2.0, if on { cx.theme.accent } else { cx.theme.text });
 }
 
@@ -2264,7 +2277,11 @@ impl DockWidget for StartMenu {
         let cx = ui.cx;
         let mut y = r[1];
         // Search: a pill with its magnifier, no focus ring (the menu always has the keyboard).
-        ui.quad(lucent_render::Quad::new(r[0], y, r[2], SEARCH_H, cx.theme.track).radius(SEARCH_H / 2.0));
+        if cx.theme.body == Body::Live {
+            pane(ui, [r[0], y, r[2], SEARCH_H], [0.0; 4]);
+        } else {
+            ui.quad(lucent_render::Quad::new(r[0], y, r[2], SEARCH_H, cx.theme.track).radius(SEARCH_H / 2.0));
+        }
         ui.glyph(glyph::SEARCH, 14.0, ui.at(r, 18.0, 14.0) + 7.0, y + SEARCH_H / 2.0, cx.theme.muted);
         ui.edit_line([ui.at(r, 42.0, r[2] - 60.0), y, r[2] - 60.0, SEARCH_H], &self.query, cx.t("sysmenu.searchPlaceholder"), if self.renaming.is_none() && self.adding != Some(Adding::Site) { Some(&mut self.caret) } else { None }, 14.0);
         y += SEARCH_H + 10.0;
