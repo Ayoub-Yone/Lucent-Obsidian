@@ -28,7 +28,7 @@ pub(super) struct Dark {
     pub levels: Levels,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Store {
     /// Monitors that failed a DDC/CI power-off or power-on.

@@ -90,7 +90,7 @@ static STUCK: AtomicU32 = AtomicU32::new(0);
 /// Persists a proposed store change before making it visible to the worker or touching a display.
 fn update(change: impl FnOnce(&mut Store)) -> Result<(), String> {
     let mut current = STORE.lock();
-    let mut next = current.clone();
+    let mut next = (*current).clone();
     change(&mut next);
     store::save(&next).map_err(|error| {
         let message = format!("could not save screen recovery state: {error}");
@@ -311,6 +311,11 @@ fn worker(ready: mpsc::Sender<Result<(), String>>) {
             }
         };
         let timer = SetTimer(None, 0, 500, None);
+        if timer == 0 {
+            let _ = ready.send(Err("could not start the screen-monitoring timer".into()));
+            drop(hook);
+            return;
+        }
         THREAD_ID.store(thread, SeqCst);
         let _ = ready.send(Ok(()));
 
@@ -464,10 +469,19 @@ impl Worker {
         if leaving.is_empty() {
             return;
         }
-        remember(|s| s.dark.retain(|d| !ids.contains(&d.id)));
-        // Back on the desktop first: the monitor cannot be spoken to while detached.
+        // Keep recovery records until the monitors are restored. Disconnecting monitors must rejoin the
+        // desktop first; marking them as covers makes refresh reattach them without forgetting recovery state.
+        remember(|s| {
+            for d in &mut s.dark {
+                if ids.contains(&d.id) && d.method == Method::Disconnect {
+                    d.method = Method::Cover;
+                }
+            }
+        });
         self.refresh();
         relight_all(&leaving);
+        remember(|s| s.dark.retain(|d| !ids.contains(&d.id)));
+        self.refresh();
         self.homes.restore(ids);
         changed();
     }
