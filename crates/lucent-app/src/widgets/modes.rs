@@ -87,6 +87,11 @@ impl Modes {
         self.page != Page::Closed
     }
 
+    /// Open the Modes list page (used by v2's Modes tab).
+    pub fn open_list(&mut self, ui: &mut Ui) {
+        self.go(ui, Page::List);
+    }
+
     pub fn sync(&mut self, ui: &Ui) {
         if let Some(raw) = ui.cx.data.get(&format!("note:{}", store::NOTE)).as_str() {
             if self.raw.as_deref() != Some(raw) {
