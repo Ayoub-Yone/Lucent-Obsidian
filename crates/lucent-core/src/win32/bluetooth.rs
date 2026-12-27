@@ -25,7 +25,12 @@ const COD_MAJOR: &str = "System.Devices.Aep.Bluetooth.Cod.Major";
 const NODE_BATTERY: &str = "{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2";
 /// Every Bluetooth node, service children included (Classic hands-free, LE GATT): where the battery lives.
 const ALL_BT_AQS: &str = r#"System.Devices.DeviceInstanceId:~<"BTH""#;
+const CONTAINER_ID: &str = "System.Devices.ContainerId";
 const LE_CATEGORY: &str = "System.Devices.Aep.Bluetooth.Le.Appearance.Category";
+/// How long a GATT battery reading stays fresh before polling the device again.
+const GATT_REFRESH: std::time::Duration = std::time::Duration::from_secs(30);
+
+type ContainerKey = (u32, u16, u16, [u8; 8]);
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -84,17 +89,41 @@ fn prop<T: windows::core::RuntimeType + 'static>(map: &IMapView<HSTRING, IInspec
     value.cast::<IReference<T>>().ok()?.Value().ok()
 }
 
+fn container_key(map: &IMapView<HSTRING, IInspectable>) -> Option<ContainerKey> {
+    let g = prop::<windows::core::GUID>(map, CONTAINER_ID)?;
+    let key = (g.data1, g.data2, g.data3, g.data4);
+    (key != (0, 0, 0, [0; 8])).then_some(key)
+}
+
+/// Only 0..=100 are real percentages; values like `0xFF` mean unknown and stay hidden.
+fn valid_battery(raw: u8) -> Option<u8> {
+    (raw <= 100).then_some(raw)
+}
+
 fn keys(keys: &[&str]) -> IIterable<HSTRING> {
     IIterable::<HSTRING>::from(keys.iter().map(|k| HSTRING::from(*k)).collect::<Vec<_>>())
 }
 
 /// Connected first, then by name; the same device is often listed twice (Classic + LE): one row per name, the
-/// connected one, else the one whose kind is known.
+/// connected one, else the one whose kind is known (keeping a known battery level when both are connected).
 fn tidy(mut out: Vec<BtDevice>) -> Vec<BtDevice> {
     out.sort_by(|a, b| {
-        b.connected.cmp(&a.connected).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())).then((a.kind == "other").cmp(&(b.kind == "other")))
+        b.connected
+            .cmp(&a.connected)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then((a.kind == "other").cmp(&(b.kind == "other")))
+            .then(b.battery.is_some().cmp(&a.battery.is_some()))
     });
-    out.dedup_by(|b, a| a.name.eq_ignore_ascii_case(&b.name));
+    out.dedup_by(|b, a| {
+        if a.name.eq_ignore_ascii_case(&b.name) {
+            if a.connected && b.connected && a.battery.is_none() && b.battery.is_some() {
+                a.battery = b.battery;
+            }
+            true
+        } else {
+            false
+        }
+    });
     out
 }
 
@@ -110,8 +139,8 @@ pub(crate) fn with_com<T>(f: impl FnOnce() -> windows::core::Result<T>) -> Resul
 /// Paired devices, from their device nodes (milliseconds, radio on or off).
 pub fn devices() -> Result<Vec<BtDevice>, String> {
     with_com(|| {
-        let found = DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(&HSTRING::from(PAIRED_AQS), &keys(&[NODE_CONNECTED, NODE_COD]), DeviceInformationKind::Device)?.join()?;
-        let mut out = Vec::new();
+        let found = DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(&HSTRING::from(PAIRED_AQS), &keys(&[NODE_CONNECTED, NODE_COD, CONTAINER_ID]), DeviceInformationKind::Device)?.join()?;
+        let mut out: Vec<(BtDevice, Option<ContainerKey>)> = Vec::new();
         for info in found {
             let name = info.Name()?.to_string();
             if name.is_empty() {
@@ -121,22 +150,31 @@ pub fn devices() -> Result<Vec<BtDevice>, String> {
             let connected = prop::<bool>(&map, NODE_CONNECTED).unwrap_or(false);
             // Class of device: major class in bits 8..12 (LE nodes carry none: the name decides).
             let major = prop::<u32>(&map, NODE_COD).map(|cod| ((cod >> 8) & 0x1f) as u16);
-            out.push(BtDevice { id: info.Id()?.to_string(), kind: kind_of(major, None, &name), name, connected, paired: true, battery: None });
+            let container = container_key(&map);
+            out.push((BtDevice { id: info.Id()?.to_string(), kind: kind_of(major, None, &name), name, connected, paired: true, battery: None }, container));
         }
-        // Battery levels by address, from whichever node of the device carries one.
-        if out.iter().any(|d| d.connected) {
-            let nodes = DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(&HSTRING::from(ALL_BT_AQS), &keys(&[NODE_BATTERY]), DeviceInformationKind::Device)?.join()?;
-            let mut levels = std::collections::HashMap::new();
+        // Battery levels by address or container id, from whichever node of the device carries one (e.g. Classic HFP).
+        if out.iter().any(|(d, _)| d.connected) {
+            let nodes = DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(&HSTRING::from(ALL_BT_AQS), &keys(&[NODE_BATTERY, CONTAINER_ID]), DeviceInformationKind::Device)?.join()?;
+            let mut by_addr = std::collections::HashMap::new();
+            let mut by_container = std::collections::HashMap::new();
             for info in nodes {
-                if let (Some(a), Some(b)) = (address(&info.Id()?.to_string()), prop::<u8>(&info.Properties()?, NODE_BATTERY)) {
-                    levels.insert(a, b.min(100));
+                let map = info.Properties()?;
+                let Some(b) = prop::<u8>(&map, NODE_BATTERY).and_then(valid_battery) else { continue };
+                if let Some(a) = address(&info.Id()?.to_string()) {
+                    by_addr.insert(a, b);
+                }
+                if let Some(c) = container_key(&map) {
+                    by_container.insert(c, b);
                 }
             }
-            for d in &mut out {
-                d.battery = address(&d.id).and_then(|a| levels.get(&a).copied());
+            for (d, container) in &mut out {
+                if d.connected {
+                    d.battery = address(&d.id).and_then(|a| by_addr.get(&a).copied()).or_else(|| container.and_then(|c| by_container.get(&c).copied()));
+                }
             }
         }
-        Ok(tidy(out))
+        Ok(tidy(out.into_iter().map(|(d, _)| d).collect()))
     })
 }
 
@@ -157,39 +195,106 @@ fn gatt_level(address: &str) -> windows::core::Result<u8> {
     // Closed at once: a held service keeps the device's radio link up.
     let _ = service.Close();
     let _ = device.Close();
-    level.map(|b| b.min(100))
+    level.and_then(|b| valid_battery(b).ok_or_else(none))
+}
+
+static GATT_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static GATT_CACHE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, (Option<u8>, std::time::Instant)>>> = std::sync::LazyLock::new(Default::default);
+
+fn stale_addresses(
+    ask: Vec<String>,
+    cache: &std::collections::HashMap<String, (Option<u8>, std::time::Instant)>,
+    now: std::time::Instant,
+) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for a in ask {
+        if !seen.insert(a.clone()) {
+            continue;
+        }
+        let stale = cache.get(&a).is_none_or(|&(_, at)| now.saturating_duration_since(at) >= GATT_REFRESH);
+        if stale {
+            out.push(a);
+        }
+    }
+    out
+}
+
+fn apply_cached_levels(out: &mut [BtDevice], cache: &std::collections::HashMap<String, (Option<u8>, std::time::Instant)>) {
+    for d in out.iter_mut().filter(|d| d.connected && d.battery.is_none()) {
+        if let Some(&(level, _)) = address(&d.id).and_then(|a| cache.get(&a)) {
+            d.battery = level;
+        }
+    }
+}
+
+fn refresh_gatt(ask: Vec<String>, wait: Option<std::time::Duration>, on_change: Option<Box<dyn FnOnce() + Send>>) {
+    use std::sync::atomic::Ordering;
+    let stale = {
+        let cache = GATT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        stale_addresses(ask, &cache, std::time::Instant::now())
+    };
+    if stale.is_empty() || GATT_BUSY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let (tx, rx) = wait.map(|_| std::sync::mpsc::channel()).unzip();
+    let spawned = std::thread::Builder::new().name("lucent-bt-battery".into()).spawn(move || {
+        let mut changed = false;
+        let _ = with_com(|| {
+            let now = std::time::Instant::now();
+            let updates: Vec<(String, Option<u8>)> = stale.into_iter().map(|a| {
+                let level = gatt_level(&a).ok();
+                (a, level)
+            }).collect();
+            let mut cache = GATT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            for (a, level) in updates {
+                let prev = cache.insert(a, (level, now)).and_then(|(p, _)| p);
+                if prev != level {
+                    changed = true;
+                }
+            }
+            Ok(())
+        });
+        GATT_BUSY.store(false, Ordering::SeqCst);
+        if let Some(tx) = tx {
+            let _ = tx.send(());
+        }
+        if changed {
+            if let Some(cb) = on_change {
+                cb();
+            }
+        }
+    });
+    if spawned.is_err() {
+        GATT_BUSY.store(false, Ordering::SeqCst);
+        return;
+    }
+    if let (Some(timeout), Some(rx)) = (wait, rx) {
+        let _ = rx.recv_timeout(timeout);
+    }
+}
+
+/// Paired devices with PnP and cached GATT battery levels immediately; refreshes stale GATT readings in the background
+/// and invokes `on_ready` when any level changes.
+pub fn devices_with_battery(on_ready: impl FnOnce() + Send + 'static) -> Result<Vec<BtDevice>, String> {
+    let mut out = devices()?;
+    let ask: Vec<String> = out.iter().filter(|d| d.connected && d.battery.is_none()).filter_map(|d| address(&d.id)).collect();
+    {
+        let cache = GATT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        apply_cached_levels(&mut out, &cache);
+    }
+    refresh_gatt(ask, None, Some(Box::new(on_ready)));
+    Ok(out)
 }
 
 /// The connected devices, with every charge that can be had. A device that answers nothing never holds the caller: the
 /// readings are waited for 5 s, and no second round starts while one is stuck.
 pub fn connected_with_battery() -> Vec<BtDevice> {
-    use std::collections::HashMap;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static BUSY: AtomicBool = AtomicBool::new(false);
-    static LAST: std::sync::Mutex<Option<HashMap<String, u8>>> = std::sync::Mutex::new(None);
     let mut out: Vec<BtDevice> = devices().unwrap_or_default().into_iter().filter(|d| d.connected).collect();
     let ask: Vec<String> = out.iter().filter(|d| d.battery.is_none()).filter_map(|d| address(&d.id)).collect();
-    if !ask.is_empty() && !BUSY.swap(true, Ordering::SeqCst) {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let spawned = std::thread::Builder::new().name("lucent-bt-battery".into()).spawn(move || {
-            let _ = with_com(|| {
-                let read: HashMap<String, u8> = ask.into_iter().filter_map(|a| gatt_level(&a).ok().map(|b| (a, b))).collect();
-                *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(read);
-                Ok(())
-            });
-            BUSY.store(false, Ordering::SeqCst);
-            let _ = tx.send(());
-        });
-        if spawned.is_err() {
-            BUSY.store(false, Ordering::SeqCst);
-        }
-        let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
-    }
-    if let Some(levels) = LAST.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        for d in out.iter_mut().filter(|d| d.battery.is_none()) {
-            d.battery = address(&d.id).and_then(|a| levels.get(&a).copied());
-        }
-    }
+    refresh_gatt(ask, Some(std::time::Duration::from_secs(5)), None);
+    let cache = GATT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    apply_cached_levels(&mut out, &cache);
     out
 }
 
@@ -256,7 +361,74 @@ pub fn pair(id: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{address, kind_of};
+    use super::{BtDevice, GATT_REFRESH, address, apply_cached_levels, kind_of, stale_addresses, tidy, valid_battery};
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn valid_battery_rejects_unknown_sentinel() {
+        assert_eq!(valid_battery(0), Some(0));
+        assert_eq!(valid_battery(19), Some(19));
+        assert_eq!(valid_battery(85), Some(85));
+        assert_eq!(valid_battery(100), Some(100));
+        assert_eq!(valid_battery(101), None);
+        assert_eq!(valid_battery(255), None);
+    }
+
+    #[test]
+    fn tidy_preserves_battery_across_dual_mode_nodes() {
+        let dev = |id: &str, name: &str, kind: &'static str, connected: bool, battery: Option<u8>| BtDevice {
+            id: id.into(),
+            name: name.into(),
+            kind,
+            connected,
+            paired: true,
+            battery,
+        };
+        let out = tidy(vec![
+            dev(r"BTHENUM\DEV_AABBCCDDEEFF", "WH-1000XM4", "audio", true, None),
+            dev(r"BTHLE\DEV_112233445566", "WH-1000XM4", "other", true, Some(75)),
+            dev(r"BTHENUM\DEV_001122334455", "AirPods", "audio", true, None),
+            dev(r"BTHLE\DEV_554433221100", "AirPods", "other", false, Some(40)),
+        ]);
+        assert_eq!(out.len(), 2);
+        let sony = out.iter().find(|d| d.name == "WH-1000XM4").unwrap();
+        assert_eq!(sony.kind, "audio");
+        assert_eq!(sony.battery, Some(75));
+        let airpods = out.iter().find(|d| d.name == "AirPods").unwrap();
+        assert!(airpods.connected);
+        assert_eq!(airpods.battery, None);
+    }
+
+    #[test]
+    fn gatt_cache_refreshes_stale_and_skips_disconnected() {
+        let now = Instant::now();
+        let mut cache = HashMap::new();
+        cache.insert("AABBCCDDEEFF".to_string(), (Some(82), now));
+        cache.insert("112233445566".to_string(), (Some(15), now - GATT_REFRESH - Duration::from_secs(1)));
+
+        let stale = stale_addresses(
+            vec![
+                "AABBCCDDEEFF".into(),
+                "112233445566".into(),
+                "112233445566".into(),
+                "FFEEDDCCBBAA".into(),
+            ],
+            &cache,
+            now,
+        );
+        assert_eq!(stale, vec!["112233445566", "FFEEDDCCBBAA"]);
+
+        let mut list = vec![
+            BtDevice { id: r"BTHLE\DEV_AABBCCDDEEFF".into(), name: "Mouse".into(), kind: "mouse", connected: true, paired: true, battery: None },
+            BtDevice { id: r"BTHLE\DEV_AABBCCDDEEFF".into(), name: "Mouse Off".into(), kind: "mouse", connected: false, paired: true, battery: None },
+            BtDevice { id: r"BTHLE\DEV_112233445566".into(), name: "Keyboard".into(), kind: "keyboard", connected: true, paired: true, battery: Some(60) },
+        ];
+        apply_cached_levels(&mut list, &cache);
+        assert_eq!(list[0].battery, Some(82));
+        assert_eq!(list[1].battery, None);
+        assert_eq!(list[2].battery, Some(60));
+    }
 
     #[test]
     fn the_address_is_read_from_any_node_id() {

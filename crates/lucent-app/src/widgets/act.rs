@@ -306,7 +306,7 @@ fn poll_of(need: Need) -> Option<(&'static str, Option<Duration>)> {
     })
 }
 
-fn fetch(need: Need, host: &HostRef) -> Value {
+fn fetch(need: Need, host: &HostRef, tx: &Sender<Msg>) -> Value {
     match need {
         Need::Usb => value(&usb::list()),
         Need::Audio => value(&audio::latest()),
@@ -328,7 +328,14 @@ fn fetch(need: Need, host: &HostRef) -> Value {
         Need::KeyboardLayouts => value(&telemetry::keyboard_layouts()),
         // The list is read while someone looks at it: a fresh scan at most every 20 s (results land a few seconds later).
         Need::Wifi => wifi::list(wifi::scan_due()).map(|l| value(&l)).unwrap_or_else(|e| serde_json::json!({ "error": e })),
-        Need::Bluetooth => bluetooth::devices().map(|l| value(&l)).unwrap_or_else(|e| serde_json::json!({ "error": e })),
+        Need::Bluetooth => {
+            let tx = tx.clone();
+            bluetooth::devices_with_battery(move || {
+                let _ = tx.send(Msg::RefreshIfWanted(Need::Bluetooth));
+            })
+            .map(|l| value(&l))
+            .unwrap_or_else(|e| serde_json::json!({ "error": e }))
+        }
         Need::Batteries => {
             // A device that tells no charge is listed too (`battery` null): the flyout says so.
             let mut l: Vec<Value> = bluetooth::connected_with_battery().into_iter().map(|d| serde_json::json!({ "name": d.name, "kind": d.kind, "battery": d.battery, "charging": false })).collect();
@@ -366,7 +373,8 @@ pub struct Poller(Sender<Msg>);
 impl Poller {
     pub fn start(host: HostRef) -> Poller {
         let (tx, rx) = mpsc::channel();
-        let _ = std::thread::Builder::new().name("lucent-poll".into()).spawn(move || poll_loop(host, rx));
+        let loop_tx = tx.clone();
+        let _ = std::thread::Builder::new().name("lucent-poll".into()).spawn(move || poll_loop(host, loop_tx, rx));
         Poller(tx)
     }
 
@@ -384,12 +392,12 @@ impl Poller {
     }
 }
 
-fn poll_loop(host: HostRef, rx: Receiver<Msg>) {
+fn poll_loop(host: HostRef, tx: Sender<Msg>, rx: Receiver<Msg>) {
     let mut due: HashMap<Need, Option<Instant>> = HashMap::new();
     let mut last: HashMap<&'static str, Value> = HashMap::new();
     let read = |need: Need, last: &mut HashMap<&'static str, Value>| {
         let Some((topic, _)) = poll_of(need) else { return };
-        let v = fetch(need, &host);
+        let v = fetch(need, &host, &tx);
         if last.get(topic) != Some(&v) {
             last.insert(topic, v.clone());
             host.emit(topic, v);
