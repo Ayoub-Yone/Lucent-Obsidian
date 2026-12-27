@@ -217,12 +217,23 @@ pub fn place(hwnd: HWND, r: RECT) {
 }
 
 /// Cut the window to its rows `top .. top + height` (client px): the rest of it neither shows nor takes the pointer.
-pub fn clip(hwnd: HWND, width: i32, top: i32, height: i32) {
+/// Window-local clip rect `[left, top, right, bottom]` of the strip `0..width x top..top+height` intersected with
+/// `monitor` (where `origin` is the native window's top-left in screen space). Keeps a dock's transparent `PAD`
+/// overhang from sliding across the seam onto an adjacent monitor.
+pub fn clip_rect_to_monitor(origin: (i32, i32), width: i32, top: i32, height: i32, monitor: RECT) -> [i32; 4] {
+    let l = (monitor.left - origin.0).clamp(0, width);
+    let t = (monitor.top - origin.1).clamp(top, top + height);
+    let r = (monitor.right - origin.0).clamp(l, width);
+    let b = (monitor.bottom - origin.1).clamp(t, top + height);
+    [l, t, r, b]
+}
+
+pub fn clip(hwnd: HWND, left: i32, top: i32, right: i32, bottom: i32) {
     use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn};
     unsafe {
-        let rgn = CreateRectRgn(0, top, width, top + height);
+        let rgn = CreateRectRgn(left, top, right, bottom);
         // Windows owns the region from here on, unless it refused it.
-        if SetWindowRgn(hwnd, Some(rgn), false) == 0 {
+        if !rgn.is_invalid() && SetWindowRgn(hwnd, Some(rgn), false) == 0 {
             let _ = DeleteObject(rgn.into());
         }
     }
@@ -619,6 +630,23 @@ mod tests {
         let r = window_rect(work, 1.0, 226.0, 23.0, 4000.0, false);
         assert_eq!(r.top, 0);
         assert!(overlay_ex_style(WS_EX_APPWINDOW.0 as isize) & WS_EX_APPWINDOW.0 as isize == 0);
+    }
+
+    #[test]
+    fn clip_rect_to_monitor_clips_only_overhang_past_monitor_edge() {
+        // Bottom dock on upper stacked monitor inside v3.0.30's tall native window.
+        let top_mon = RECT { left: 117, top: -768, right: 1477, bottom: 0 };
+        assert_eq!(clip_rect_to_monitor((117, -768), 1360, 635, 156, top_mon), [0, 635, 1360, 768]);
+
+        // Top dock on lower stacked monitor overhanging upward by 23 px.
+        let bot_mon = RECT { left: 0, top: 0, right: 1600, bottom: 900 };
+        assert_eq!(clip_rect_to_monitor((0, -23), 1600, 0, 156, bot_mon), [0, 23, 1600, 156]);
+
+        // Strip fully inside its monitor keeps its exact bounds.
+        assert_eq!(clip_rect_to_monitor((0, 0), 1600, 744, 156, bot_mon), [0, 744, 1600, 900]);
+
+        // Side overhang clipped horizontally.
+        assert_eq!(clip_rect_to_monitor((-23, 0), 203, 0, 900, bot_mon), [23, 0, 203, 900]);
     }
 }
 

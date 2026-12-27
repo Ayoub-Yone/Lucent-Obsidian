@@ -962,9 +962,11 @@ impl Bar {
         let client = self.client_rect(self.window.inner_size());
         self.shared.set_window(client);
         let (w, h) = ((client.right - client.left) as u32, (client.bottom - client.top) as u32);
-        // Only the strip takes the pointer: a tap elsewhere right after one on the bar still reaches the app under it.
-        overlay::clip(self.hwnd, w as i32, self.strip_top(), h as i32);
-        self.renderer.resize_in(w, h, self.squeeze, (self.base.bottom - self.base.top) as u32, self.strip_top());
+        let strip_top = self.strip_top();
+        // Only the strip takes the pointer, and never past this dock's monitor (stacked screens' PAD overhang).
+        let [cl, ct, cr, cb] = overlay::clip_rect_to_monitor((client.left, self.native_rect().top), w as i32, strip_top, h as i32, self.monitor_rect);
+        overlay::clip(self.hwnd, cl, ct, cr, cb);
+        self.renderer.resize_in(w, h, self.squeeze, (self.base.bottom - self.base.top) as u32, strip_top);
         self.dock.set_window(w as f32 / self.sx() as f32, h as f32 / self.scale as f32);
     }
 
