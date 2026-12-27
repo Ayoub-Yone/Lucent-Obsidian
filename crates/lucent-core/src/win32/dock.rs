@@ -251,6 +251,13 @@ fn kind_pid(pid: u32) -> (bool, bool) {
     kind
 }
 
+/// Whether `d3d_fullscreen` changes the answer of `should_hide_for` for this window: hardly ever.
+pub fn d3d_decides(fg: &ForegroundInfo) -> bool {
+    should_hide_for(Some(fg), fg.monitor, true) && !should_hide_for(Some(fg), fg.monitor, false)
+}
+
+/// Not for a poll without `d3d_decides`: Windows answers by a message to the taskbar's window. While Lucent replaces
+/// the taskbar that is its own tray host, which hands it on to Explorer, so every question wakes them both.
 pub fn d3d_fullscreen() -> bool {
     match unsafe { SHQueryUserNotificationState() } {
         Ok(state) => state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE || state == QUNS_BUSY,
@@ -646,5 +653,19 @@ mod fullscreen_tests {
         // Per-monitor isolation: fullscreen on monitor 1 never hides monitor 2.
         let m2 = RECT { left: 1920, top: 0, right: 3840, bottom: 1080 };
         assert!(!should_hide_for(Some(&win(m, false, false, false)), m2, true));
+    }
+
+    #[test]
+    fn the_d3d_state_is_only_asked_for_a_captioned_window_past_the_edges() {
+        let m = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let spill = RECT { left: -8, top: -8, right: 1928, bottom: 1088 };
+        let small = RECT { left: 100, top: 100, right: 900, bottom: 700 };
+        assert!(d3d_decides(&win(spill, false, true, true)));
+        // An ordinary window, a maximized one, borderless fullscreen, a captioned window exactly on the monitor.
+        for (rect, zoomed, caption) in [(small, false, true), (spill, true, true), (m, false, false), (m, false, true)] {
+            assert!(!d3d_decides(&win(rect, zoomed, caption, caption)));
+        }
+        // A game past the edges hides the dock without it.
+        assert!(!d3d_decides(&ForegroundInfo { game: true, ..win(spill, false, true, true) }));
     }
 }
