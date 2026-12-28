@@ -27,6 +27,9 @@ const PILL_NAME: f32 = 96.0;
 /// The icons a mode can wear.
 const ICONS: [char; 10] = [glyph::BOLT, glyph::GAME, glyph::CODE, glyph::MUSIC, glyph::MOON, glyph::SUN, glyph::MIC, glyph::PHOTO, glyph::CHAT, glyph::TIMER];
 
+/// What each icon shows, in `ICONS` order (French, English): v2 names them on hover.
+const ICON_NAMES: [(&str, &str); ICONS.len()] = [("Éclair", "Lightning"), ("Jeu", "Game"), ("Code", "Code"), ("Musique", "Music"), ("Nuit", "Night"), ("Jour", "Day"), ("Micro", "Microphone"), ("Photo", "Photo"), ("Discussion", "Chat"), ("Minuteur", "Timer")];
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum Page {
     #[default]
@@ -109,7 +112,9 @@ impl Modes {
         // give them a back arrow in the unified body so pointer users can step back without Esc.
         if self.v2 && !matches!(self.page, Page::Closed | Page::List) {
             let g = if ui.cx.rtl { glyph::CHEVRON_RIGHT } else { glyph::CHEVRON_LEFT };
-            let back = [ui.at(r, 10.0, 26.0), r[1] + 10.0, 26.0, 26.0];
+            let back = [ui.at(r, 0.0, 28.0), r[1], 28.0, 28.0];
+            let fill = if ui.hovered(back) { ui.cx.theme.card_hover } else { ui.cx.theme.track };
+            ui.quad(Quad::new(back[0], back[1], back[2], back[3], fill).radius(9.0).border(1.0, ui.cx.theme.border));
             if ui.icon_button(back, g, 12.0, ui.cx.theme.text, None) {
                 self.back(ui);
             }
@@ -391,7 +396,8 @@ impl Modes {
         let before = m.clone();
         let name_y = r[1] + if self.v2 { 38.0 } else { 0.0 };
         self.text(ui, [ui.at(r, 36.0, nw), name_y, nw, 34.0], Field::Name, &m.name, s(cx.lang, "Nom du mode", "Mode name"));
-        let view = [r[0], name_y + if self.v2 { 0.0 } else { HEAD_H }, r[2], r[3] - (name_y - r[1]) - if self.v2 { 0.0 } else { HEAD_H }];
+        let view_y = name_y + if self.v2 { 42.0 } else { HEAD_H };
+        let view = [r[0], view_y, r[2], r[3] - (view_y - r[1])];
         let h = self.content_h;
         let used = ui.scroll(41, view, h, |ui, off| {
             let enabled = in_view(ui, view);
@@ -425,11 +431,19 @@ impl Modes {
         let cx = ui.cx;
         let lang = cx.lang;
         let mut y = r[1];
-        // Its icon.
+        // Its icon. v2 says what the row is, and names the hovered one.
+        let mut tip = None;
+        if self.v2 {
+            ui.label(s(lang, "Icône du mode", "Mode icon"), 12.5, 600, ui.at(r, 2.0, r[2] / 2.0), r[2] / 2.0, y + 8.0, Align::Start, cx.theme.text);
+            y += 22.0;
+        }
         for (i, g) in ICONS.into_iter().enumerate() {
             let b = [ui.at(r, i as f32 * 38.0, 32.0), y, 32.0, 32.0];
             if ui.icon_button(b, g, 15.0, if m.icon == i { cx.theme.accent } else { cx.theme.muted }, (m.icon == i).then_some(cx.theme.track)) {
                 m.icon = i;
+            }
+            if self.v2 && ui.hovered(b) {
+                tip = Some((i, b));
             }
         }
         y += 44.0;
@@ -513,6 +527,18 @@ impl Modes {
         y += ROW_H + 6.0;
         if m.at_startup && !cx.settings.launch_at_login {
             y += ui.wrapped(s(lang, "Lucent ne démarre pas avec Windows : active-le dans Paramètres › Général.", "Lucent does not start with Windows: turn that on in Settings › General."), 11.5, 400, r[0] + 4.0, r[2] - 8.0, y, 16.0, RED) + 6.0;
+        }
+        if let Some((i, b)) = tip {
+            let label = s(lang, ICON_NAMES[i].0, ICON_NAMES[i].1);
+            let w = ui.measure(label, 11.5, 500) + 18.0;
+            let x = (b[0] + (b[2] - w) / 2.0).clamp(r[0], r[0] + r[2] - w);
+            let chip = [x, b[1] + b[3] + 4.0, w, 22.0];
+            ui.punch(chip);
+            // Opaque: the theme's card colours let what is under them show through.
+            let mut fill = cx.theme.menu;
+            fill[3] = 1.0;
+            ui.quad(Quad::new(chip[0], chip[1], chip[2], chip[3], fill).radius(7.0).border(1.0, cx.theme.border));
+            ui.label(label, 11.5, 500, chip[0], chip[2], chip[1] + 11.0, Align::Center, cx.theme.text);
         }
         y - r[1]
     }

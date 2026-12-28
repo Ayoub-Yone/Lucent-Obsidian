@@ -331,6 +331,8 @@ struct StartMenu {
     v2_hint: Option<String>,
     /// Display-only keyboard-selected grid cell (for showing the `⋯` button on keyboard focus).
     v2_kbd_cell: Option<usize>,
+    /// v2's `Pinned | Modes` thumb: position (0..1), velocity and the last step's time.
+    v2_tab: Option<(f32, f32, Instant)>,
     groups: Vec<Group>,
     /// Grid order (keys) and its note text.
     order: Vec<String>,
@@ -609,6 +611,16 @@ impl StartMenu {
                 g[f].name = name.into();
                 self.save(ui, g);
             }
+        }
+    }
+
+    /// A close button: the plain muted ✕ of the default menu, or v2's larger one on a disc.
+    fn x_button(&self, ui: &mut Ui, r: [f32; 4]) -> bool {
+        if self.v2 {
+            v2::close_button(ui, r)
+        } else {
+            let muted = ui.cx.theme.muted;
+            ui.icon_button(r, glyph::CLOSE, 10.0, muted, None)
         }
     }
 
@@ -1058,7 +1070,7 @@ impl StartMenu {
                 }
                 if !dragging && !dot_hit && ui.clicked_with(b, Button::Right) {
                     if self.v2 {
-                        self.v2_menu = Some(v2::Menu::app(app.clone(), b));
+                        self.v2_menu = Some(v2::Menu::app(app.clone(), b).at(ui.input.cursor));
                     } else {
                         self.folder_bar = None;
                         self.uninstall_armed = false;
@@ -1084,7 +1096,7 @@ impl StartMenu {
                 }
                 if !dragging && !dot_hit && ui.clicked_with(b, Button::Right) {
                     if self.v2 {
-                        self.v2_menu = Some(v2::Menu::folder(self.groups.get(*i).map_or(0, |g| g.id), b));
+                        self.v2_menu = Some(v2::Menu::folder(self.groups.get(*i).map_or(0, |g| g.id), b).at(ui.input.cursor));
                     } else {
                         self.pin_bar = None;
                         self.folder_bar = Some((*i, b));
@@ -1118,8 +1130,8 @@ impl StartMenu {
             }
             if dot_hit {
                 self.v2_menu = Some(match item {
-                    Item::App(app, _) => v2::Menu::app(app.clone(), b),
-                    Item::Folder(i) => v2::Menu::folder(self.groups.get(*i).map_or(0, |g| g.id), b),
+                    Item::App(app, _) => v2::Menu::app(app.clone(), b).at(ui.input.cursor),
+                    Item::Folder(i) => v2::Menu::folder(self.groups.get(*i).map_or(0, |g| g.id), b).at(ui.input.cursor),
                 });
             }
         }
@@ -1359,7 +1371,7 @@ impl StartMenu {
             }
         }
         let close = [ui.at(inner, inner[2] - 24.0, 24.0), cy - crate::widgets::ls(12.0), 24.0, 24.0];
-        let mut closing = ui.icon_button(close, glyph::CLOSE, 10.0, cx.theme.muted, None);
+        let mut closing = self.x_button(ui, close);
         let cw = inner[2] / cols as f32;
         let top = p[1] + 38.0 + rise;
         // More rows than the grid is tall: they scroll inside the card (they ran out of it, #232).
@@ -1405,7 +1417,7 @@ impl StartMenu {
         Some(p)
     }
 
-    fn all_list(&mut self, ui: &mut Ui, r: [f32; 4], y: f32, height: f32, pop: Option<[f32; 4]>) -> f32 {
+    fn all_list(&mut self, ui: &mut Ui, r: [f32; 4], y: f32, height: f32) -> f32 {
         let cx = ui.cx;
         let apps: Vec<App> = cx.data.get("apps:all").as_array().into_iter().flatten().map(hit).collect();
         if apps.is_empty() {
@@ -1600,9 +1612,6 @@ impl StartMenu {
                     continue;
                 }
                 let b = [r[0], ry, r[2] - 6.0, LIST_ROW - 2.0];
-                if pop.is_some_and(|c| c[0] < b[0] + b[2] && b[0] < c[0] + c[2] && c[1] < b[1] + b[3] && b[1] < c[1] + c[3]) {
-                    continue;
-                }
                 let cy = ry + (LIST_ROW - 2.0) / 2.0;
                 match row {
                     Err(c) => {
@@ -1621,7 +1630,7 @@ impl StartMenu {
                         }
                         if !dot_hit && ui.clicked_with(b, Button::Right) {
                             if self.v2 {
-                                self.v2_menu = Some(v2::Menu::app((*app).clone(), b));
+                                self.v2_menu = Some(v2::Menu::app((*app).clone(), b).at(ui.input.cursor));
                             } else {
                                 picked = Some(((*app).clone(), true));
                             }
@@ -1643,7 +1652,7 @@ impl StartMenu {
                                 }
                             }
                             if dot_hit {
-                                self.v2_menu = Some(v2::Menu::app((*app).clone(), b));
+                                self.v2_menu = Some(v2::Menu::app((*app).clone(), b).at(ui.input.cursor));
                             }
                         }
                     }
@@ -1842,7 +1851,7 @@ impl StartMenu {
         }
         let current = cx.settings.start_tile(slot);
         ui.label(cx.t("sysmenu.chooseTile"), 13.0, 600, ui.at(r, 8.0, r[2] / 2.0), r[2] / 2.0, y + 14.0, Align::Start, cx.theme.text);
-        if ui.icon_button([ui.at(r, r[2] - 28.0, 28.0), y, 28.0, 28.0], glyph::CLOSE, 10.0, cx.theme.muted, None) {
+        if self.x_button(ui, [ui.at(r, r[2] - 28.0, 28.0), y, 28.0, 28.0]) {
             self.picking = None;
         }
         if !current.is_empty() {
@@ -1925,7 +1934,7 @@ impl StartMenu {
     fn sub_header(&mut self, ui: &mut Ui, r: [f32; 4], y: f32, key: &'static str) {
         let cx = ui.cx;
         ui.label(cx.t(key), 13.0, 600, ui.at(r, 8.0, r[2] / 2.0), r[2] / 2.0, y + 14.0, Align::Start, cx.theme.text);
-        if ui.icon_button([ui.at(r, r[2] - 28.0, 28.0), y, 28.0, 28.0], glyph::CLOSE, 10.0, cx.theme.muted, None) {
+        if self.x_button(ui, [ui.at(r, r[2] - 28.0, 28.0), y, 28.0, 28.0]) {
             self.adding = None;
             self.query.clear();
         }
@@ -2455,7 +2464,7 @@ impl DockWidget for StartMenu {
         let taller = (head - 28.0).max(0.0);
         y += head + 6.0;
         if self.all_apps && !searching {
-            y += self.all_list(ui, r, y, LIST_H - taller, None);
+            y += self.all_list(ui, r, y, LIST_H - taller);
         } else {
             let pick = self.pick(cx, &cmds, &grid);
             let mut clicked = None;
