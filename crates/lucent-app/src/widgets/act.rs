@@ -919,6 +919,9 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
         }
         Act::NoteSave(id, text) => {
             report("note", host.db().save_note(&id, &text).map_err(|e| e.to_string()));
+            if id == lucent_core::storage::modes::NOTE {
+                crate::modes::changed();
+            }
             // Every dock showing the note follows.
             emit(&format!("note:{id}"), Value::String(text));
         }

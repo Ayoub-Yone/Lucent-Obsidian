@@ -531,6 +531,7 @@ fn start_apps_thread(proxy: EventLoopProxy<UserEvent>, wake: Receiver<()>) {
             let now = (list, attention, badges);
             if last.as_ref() != Some(&now) {
                 last = Some(now.clone());
+                modes::apps(&now.0);
                 if proxy.send_event(UserEvent::Apps(now.0, now.1, now.2)).is_err() {
                     return;
                 }
@@ -6261,6 +6262,7 @@ fn main() {
     let poller = Poller::start(host.clone());
     let runner = Runner::start(host.clone(), rt_handle.clone(), poller.clone());
     runner.send(Act::StartupMode);
+    modes::watch(host.clone());
     let media_due = media.as_ref().filter(|m| m.frames.len() > 1).map(|m| Instant::now() + m.frames[0].1);
     let automations = automations::Automations::load(host.db(), chrono::Utc::now().timestamp_millis());
     let db_pinned = host.db().kv_get(pinned::KV).map(|j| pinned::parse(&j)).unwrap_or_default();

@@ -4743,6 +4743,44 @@ mod tests {
     }
 
     #[test]
+    fn a_mode_can_start_on_a_network_or_with_an_app() {
+        use lucent_core::storage::modes::{NOTE, When, parse};
+        let mut d = start_with_modes(Lang::En, r#"[{"id":4,"name":"Uni"}]"#);
+        let saved = |acts: &[Act]| acts.iter().rev().find_map(|a| match a { Act::NoteSave(id, t) if id == NOTE => parse(t).remove(0).when, _ => None });
+        d.widgets.data.apply("wifi", serde_json::json!([{ "ssid": "eduroam", "saved": true }, { "ssid": "Neighbour", "saved": false }]));
+        click_text(&mut d, "Modes");
+        click_text(&mut d, "\u{E70F}");
+        // The page's end, wherever its rows just moved to.
+        let down = |d: &mut Dock| {
+            d.frame(0.05, &mut Fixed, 1.0);
+            d.wheel(0.0, -30.0);
+            // The list glides by the clock.
+            for _ in 0..14 {
+                d.frame(0.05, &mut Fixed, 1.0);
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        };
+        down(&mut d);
+        click_text(&mut d, "Start by itself");
+        down(&mut d);
+        assert_eq!(saved(&click_text(&mut d, "On a Wi-Fi network")), Some(When::Wifi(String::new())));
+        down(&mut d);
+        let f = d.frame(0.05, &mut Fixed, 1.0);
+        assert!(!f.texts.iter().any(|t| t.text == "Neighbour"), "only networks this PC knows");
+        assert_eq!(saved(&click_text(&mut d, "eduroam")), Some(When::Wifi("eduroam".into())));
+        // An app: its own page, then back with it picked.
+        let mut d = start_with_modes(Lang::En, r#"[{"id":4,"name":"Uni"}]"#);
+        click_text(&mut d, "Modes");
+        click_text(&mut d, "\u{E70F}");
+        d.widgets.data.apply("apps:all", serde_json::json!([{ "name": "Word", "path": "C:\\w.lnk" }]));
+        click_text(&mut d, "Start by itself");
+        down(&mut d);
+        click_text(&mut d, "When an app opens");
+        assert!(matches!(saved(&click_text(&mut d, "Word")), Some(When::App(a)) if a.name == "Word"));
+        assert!(d.frame(0.05, &mut Fixed, 1.0).texts.iter().any(|t| t.text == "Start by itself"));
+    }
+
+    #[test]
     fn a_new_mode_is_named_set_and_saved_as_it_is_typed() {
         use lucent_core::storage::modes::{NOTE, parse};
         let mut d = start_with_modes(Lang::En, "");

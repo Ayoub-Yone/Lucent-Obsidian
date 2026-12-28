@@ -146,6 +146,11 @@ pub fn list(rescan: bool) -> Result<Vec<WifiNetwork>, String> {
     Ok(merge(raw))
 }
 
+/// The network in use, "" = none. Err when Windows does not say.
+pub fn connected() -> Result<String, String> {
+    Ok(list(false)?.into_iter().find(|n| n.connected).map(|n| n.ssid).unwrap_or_default())
+}
+
 /// XML-escape an SSID for the temporary open-network profile.
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
