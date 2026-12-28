@@ -1074,6 +1074,54 @@ pub const RECIPES: [Recipe; 3] = [
     },
 ];
 
+/// A whole bar in one click, offered by the setup guide: a recipe, its shape and how windows treat it.
+pub struct BarStyle {
+    pub id: &'static str,
+    recipe: Recipe,
+    pub full_width: bool,
+    game_mode: bool,
+}
+
+const fn bar_style(id: &'static str, theme: &'static str, size: &'static str, layout: &'static [(&'static str, &'static str)]) -> BarStyle {
+    BarStyle { id, recipe: Recipe { id, theme, size, position: "bottom", tint: "clear", frost: None, bulge: None, auto_hide: false, layout }, full_width: false, game_mode: false }
+}
+
+pub const BAR_STYLES: [BarStyle; 4] = [
+    bar_style("minimal", "liquid-glass", "xs", &[("apps", "auto"), ("hidden-tray", "auto"), ("clock", "1x1")]),
+    BarStyle {
+        full_width: true,
+        ..bar_style("classic", "obsidian", "compact", &[("search", "2x1"), ("apps", "auto"), ("hidden-tray", "auto"), ("wifi", "1x1"), ("volume", "1x1"), ("battery", "1x1"), ("clock", "1x1")])
+    },
+    bar_style("study", "cobalt", "compact", &[("study", "2x1"), ("apps", "auto"), ("calendar", "2x1"), ("notes", "1x1"), ("hidden-tray", "auto"), ("clock", "1x1")]),
+    BarStyle {
+        game_mode: true,
+        ..bar_style("games", "black", "medium", &[("launcher", "1x1"), ("apps", "auto"), ("media", "2x1"), ("cpu", "1x1"), ("gpu", "1x1"), ("volume", "1x1"), ("clock", "1x1")])
+    },
+];
+
+impl BarStyle {
+    pub fn apply(&self, s: &mut Settings) {
+        self.recipe.apply(s);
+        // A day and night theme would put its own back over the style's.
+        s.auto_theme = "off".into();
+        (s.full_width, s.adaptive_bar) = (self.full_width, false);
+        s.window_overlap = if self.full_width { "reserve" } else { "float" }.into();
+        s.game_mode |= self.game_mode;
+    }
+
+    pub fn items(&self) -> Vec<Item> {
+        self.recipe.items()
+    }
+
+    pub fn look(&self) -> (&'static str, &'static str) {
+        (self.recipe.theme, self.recipe.size)
+    }
+
+    pub fn widgets(&self) -> &'static [(&'static str, &'static str)] {
+        self.recipe.layout
+    }
+}
+
 impl Recipe {
     pub fn name(&self, lang: Lang) -> String {
         dk(lang, &format!("recipes.{}.name", self.id), self.id)

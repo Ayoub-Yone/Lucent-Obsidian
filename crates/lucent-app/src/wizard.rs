@@ -1,6 +1,6 @@
 //! SetupWizard: the first-run guide (a fresh profile, `--setup-wizard`, Settings › Avancé › « Relancer le guide »).
-//! One card, seven slides: language, Lucent colour, dock and taskbar, starter widgets, window motion, what is worth
-//! knowing, then how to support the project. Every pick is saved at once, so the real dock behind the card previews it. The language starts on the
+//! One card, eight slides: language, a whole bar in one click, Lucent colour, dock and taskbar, starter widgets, window motion,
+//! what is worth knowing, then how to support the project. Every pick is saved at once, so the real dock behind the card previews it. The language starts on the
 //! app's (Windows' display language on a fresh profile). « Get Started » saves `has_completed_setup`; closing early (Escape, ✕) brings it back next launch.
 
 use std::time::Instant;
@@ -15,7 +15,7 @@ use winit::event_loop::ActiveEventLoop;
 
 use crate::panel::{Frame, Panel, Style};
 use crate::picker;
-use crate::settings::{DISCORD_ICON, DISCORD_URL, GITHUB_URL, RECIPES, SUPPORT_URL, wrap_lines};
+use crate::settings::{BAR_STYLES, BarStyle, DISCORD_ICON, DISCORD_URL, GITHUB_URL, RECIPES, SUPPORT_URL, wrap_lines};
 use crate::ui::paint::Align;
 use crate::ui::theme::{self, Theme, with_alpha};
 use crate::widgets::format;
@@ -28,7 +28,7 @@ const RADIUS: f32 = 32.0;
 const PAD: f32 = 32.0;
 /// Choice tiles: concentric with the card (32 − 16 of padding).
 const TILE_R: f32 = 16.0;
-const STEPS: usize = 7;
+const STEPS: usize = 8;
 /// A slide comes in over this long, seconds.
 const SLIDE: f32 = 0.24;
 /// One minimize and restore of a motion card, and how many it plays by itself (then only under the pointer).
@@ -49,6 +49,7 @@ const SIZES: [&str; 4] = ["xs", "compact", "medium", "large"];
 const MOTIONS: [&str; 4] = ["genie", "pop", "glide", "windows"];
 const HEADS: [(&str, &str); STEPS] = [
     ("setup.lang.title", "setup.lang.subtitle"),
+    ("setup.bar.title", "setup.bar.subtitle"),
     ("setup.style.title", "setup.style.subtitle"),
     ("setup.dock.title", "setup.dock.subtitle"),
     ("setup.widgets.title", "setup.widgets.subtitle"),
@@ -86,6 +87,8 @@ struct State {
     picked: Option<Lang>,
     /// The starter recipe applied from this run of the guide.
     recipe: Option<usize>,
+    /// The whole-bar style applied from this run of the guide.
+    bar: Option<usize>,
     grip: [f32; 4],
     /// The slide last drawn, whether it came in from the reading end, and since when.
     shown: usize,
@@ -103,7 +106,7 @@ impl Wizard {
         let mut panel = Panel::new(event_loop, gpus, pos, (W, H), RADIUS, lang, "LucentObsidianSetup", exclude)?;
         panel.show();
         crate::overlay::set_focusable(panel.hwnd, true);
-        Ok(Wizard { panel, st: State { step: 0, picked: Some(lang), recipe: None, grip: [0.0; 4], shown: 0, forward: true, since: Instant::now(), replay: Instant::now() } })
+        Ok(Wizard { panel, st: State { step: 0, picked: Some(lang), recipe: None, bar: None, grip: [0.0; 4], shown: 0, forward: true, since: Instant::now(), replay: Instant::now() } })
     }
 
     pub fn window_event(&mut self, event: &WindowEvent, key: Option<KeyIn>) {
@@ -139,13 +142,13 @@ impl Wizard {
         let card = if picked.icon_theme { picked } else { theme::theme("obsidian", &s.accent) };
         let look = Style { settings: style.settings, theme: &card, size: style.size, lang };
         let before = serde_json::to_value(&s).ok();
-        let was = (self.st.step, self.st.picked, self.st.recipe);
+        let was = (self.st.step, self.st.picked, self.st.recipe, self.st.bar);
         let st = &mut self.st;
         let mut frame = self.panel.draw(&look, data, |ui, r| st.paint(ui, r, &mut s, &mut out, lang));
         if serde_json::to_value(&s).ok() != before {
             out.changed = Some(s);
             self.panel.redraw();
-        } else if (self.st.step, self.st.picked, self.st.recipe) != was {
+        } else if (self.st.step, self.st.picked, self.st.recipe, self.st.bar) != was {
             // Next / Back change no setting, and this frame painted the old slide (its buttons come last): without
             // a new frame the card showed the old slide until the mouse moved, and the next click hit the new one.
             self.panel.redraw();
@@ -220,11 +223,12 @@ impl State {
         let body = [inner[0], r[1] + 140.0, iw, r[3] - 140.0 - 76.0];
         match self.step {
             0 => self.languages(ui, body, s, lang),
-            1 => themes(ui, body, s, lang),
-            2 => dock(ui, body, s, lang),
-            3 => self.recipes(ui, body, out, lang),
-            4 => self.motion(ui, body, s, lang),
-            5 => tips(ui, body, lang),
+            1 => self.bars(ui, body, s, out, lang),
+            2 => themes(ui, body, s, lang),
+            3 => dock(ui, body, s, lang),
+            4 => self.recipes(ui, body, out, lang),
+            5 => self.motion(ui, body, s, lang),
+            6 => tips(ui, body, lang),
             _ => support(ui, body, lang),
         }
         ui.alpha = whole;
@@ -277,6 +281,30 @@ impl State {
         }
         let rows = LANGS.len().div_ceil(cols) as f32;
         ui.label(tr(lang, "setup.lang.note"), 12.0, 400, ui.at(r, 0.0, r[2]), r[2], r[1] + rows * (h + gap) + 12.0, Align::Start, t.muted);
+    }
+
+    /// Whole bars, each drawn as it will look: one click sets its colour, size, shape and widgets.
+    fn bars(&mut self, ui: &mut Ui, r: [f32; 4], s: &mut Settings, out: &mut Out, lang: Lang) {
+        let t = ui.t().clone();
+        let gap = 12.0;
+        let (w, h) = ((r[2] - gap) / 2.0, 190.0);
+        for (n, bar) in BAR_STYLES.iter().enumerate() {
+            let b = [ui.at(r, (n % 2) as f32 * (w + gap), w), r[1] + (n / 2) as f32 * (h + gap), w, h];
+            if choice(ui, b, self.bar == Some(n)) {
+                (self.bar, self.recipe) = (Some(n), None);
+                bar.apply(s);
+                out.layout = Some(bar.items());
+            }
+            preview(ui, [b[0] + 10.0, b[1] + 10.0, w - 20.0, 104.0], bar, &s.accent);
+            let lw = w - 28.0;
+            let x = ui.at(b, 14.0, lw);
+            let word = |k: &str| lucent_core::i18n::ui_dyn(lang, &format!("barstyle.{}.{k}", bar.id)).unwrap_or(bar.id);
+            ui.label(word("name"), 14.0, 600, x, lw, b[1] + 132.0, Align::Start, t.text);
+            for (k, line) in wrapped(ui, word("desc"), 11.5, lw, 2).iter().enumerate() {
+                ui.label(line, 11.5, 400, x, lw, b[1] + 152.0 + 15.0 * k as f32, Align::Start, t.muted);
+            }
+        }
+        ui.label(tr(lang, "setup.bar.note"), 12.0, 400, ui.at(r, 0.0, r[2]), r[2], r[1] + 2.0 * (h + gap) + 8.0, Align::Start, t.muted);
     }
 
     fn recipes(&mut self, ui: &mut Ui, r: [f32; 4], out: &mut Out, lang: Lang) {
@@ -337,6 +365,50 @@ impl State {
                 ui.label(line, 11.0, 400, x, w - 24.0, y + 144.0 + k as f32 * 15.0, Align::Start, with_alpha(t.muted, alpha));
             }
         }
+    }
+}
+
+/// A small screen with the style's bar at its foot: its colour, height, width and one shape per widget.
+fn preview(ui: &mut Ui, r: [f32; 4], bar: &BarStyle, accent: &str) {
+    const K: f32 = 0.5;
+    let (id, size) = bar.look();
+    let (t, size) = (theme::theme(id, accent), theme::size(size));
+    let sky = [0.36, 0.47, 0.72, 1.0];
+    ui.quad(Quad::new(r[0], r[1], r[2], r[3], sky).ramp(2.0, [0.0, 0.5, 1.0], [[0.22, 0.30, 0.55, 1.0], sky, [0.80, 0.55, 0.62, 1.0]]).radius(10.0));
+    let (h, gap) = (size.height * K, 4.0);
+    let tile = h - 6.0;
+    let dot = size.icon * K;
+    let apps = 4.0 * dot + 3.0 * gap;
+    let wide = |span: &str| match span {
+        "2x1" => 46.0,
+        _ => 22.0,
+    };
+    let widgets = || bar.widgets().iter().filter(|(w, _)| *w != "battery");
+    let used = dot + gap + widgets().map(|(w, span)| gap + if *w == "apps" { apps } else { wide(span) }).sum::<f32>();
+    let bw = if bar.full_width { r[2] } else { used + 16.0 };
+    let b = [r[0] + (r[2] - bw) / 2.0, r[1] + r[3] - h - if bar.full_width { 0.0 } else { 7.0 }, bw, h];
+    // The glass lets the picture through; the solid colours do not.
+    let live = t.body == theme::Body::Live;
+    let fill = [t.surface[0], t.surface[1], t.surface[2], if live { 0.42 } else { 1.0 }];
+    ui.quad(Quad::new(b[0], b[1], b[2], b[3], fill).radius(if bar.full_width { 0.0 } else { h / 2.0 }).border(1.0, with_alpha(t.text, if live { 0.35 } else { 0.12 })));
+    let cy = b[1] + h / 2.0;
+    let mut x = b[0] + (bw - used) / 2.0;
+    ui.quad(Quad::new(x, cy - dot / 2.0, dot, dot, with_alpha(t.text, 0.9)).radius(dot * 0.3));
+    x += dot + gap;
+    const APPS: [[f32; 4]; 4] = [[0.98, 0.76, 0.24, 1.0], [0.20, 0.60, 0.98, 1.0], [0.22, 0.78, 0.45, 1.0], [0.95, 0.38, 0.42, 1.0]];
+    for (w, span) in widgets() {
+        x += gap;
+        if *w == "apps" {
+            for (i, c) in APPS.into_iter().enumerate() {
+                ui.quad(Quad::new(x + i as f32 * (dot + gap), cy - dot / 2.0, dot, dot, c).radius(dot * 0.28));
+            }
+            x += apps;
+            continue;
+        }
+        let tw = wide(span);
+        ui.quad(Quad::new(x, cy - tile / 2.0, tw, tile, with_alpha(t.text, 0.14)).radius(tile * 0.32));
+        ui.quad(Quad::new(x + 5.0, cy - 1.5, tw - 10.0, 3.0, with_alpha(t.text, 0.75)).radius(1.5));
+        x += tw;
     }
 }
 
@@ -637,11 +709,22 @@ mod tests {
         keys.extend(MOTIONS.iter().flat_map(|id| [format!("anim.{id}"), format!("anim.{id}.desc")]));
         keys.extend(TIPS.iter().flat_map(|(_, a, b)| [a.to_string(), b.to_string()]).filter(|k| k.contains('.')));
         keys.extend(["settings.dayNight", "setup.dayNight.hint"].map(String::from));
+        keys.extend(BAR_STYLES.iter().flat_map(|b| [format!("barstyle.{}.name", b.id), format!("barstyle.{}.desc", b.id)]));
+        keys.push("setup.bar.note".into());
         keys.extend(["setup.back", "setup.next", "setup.finish", "setup.lang.note", "setup.fullscreen.label", "setup.fullscreen.hint", "settings.winKeyMenu", "settings.winKeyMenuHint", "settings.taskbar", "settings.dockHeight", "setup.motion.toggle", "setup.motion.hint", "settings.support", "settings.supportHint", "settings.supportLabel", "setup.done.free", "setup.done.star", "setup.done.starHint", "setup.done.discord", "setup.done.discordHint"].map(String::from));
         for k in &keys {
             for l in LANGS {
                 assert!(ui_dyn(l, k).is_some_and(|v| !v.is_empty()), "{k} in {}", l.code());
             }
+        }
+        // Every style names real widgets and a real theme, and leaves nothing of the one picked before it.
+        for b in &BAR_STYLES {
+            let mut s = Settings::default();
+            BAR_STYLES.iter().for_each(|o| o.apply(&mut s));
+            b.apply(&mut s);
+            assert_eq!((s.theme.as_str(), s.size.as_str(), s.full_width, s.adaptive_bar), (b.look().0, b.look().1, b.full_width, false), "{}", b.id);
+            assert_eq!(theme::theme(b.look().0, "#0A84FF").id, b.look().0);
+            assert!(b.widgets().iter().all(|(w, span)| crate::widgets::KNOWN.iter().any(|k| k.0 == *w) && picker::CATALOG.iter().any(|d| d.id == *w && d.sizes.contains(span))), "{}", b.id);
         }
         // Every language once, every Lucent colour a real icon theme.
         let mut codes: Vec<&str> = LANGS.iter().map(|l| l.code()).collect();
