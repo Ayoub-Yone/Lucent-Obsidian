@@ -80,6 +80,18 @@ pub fn minutes_short(lang: Lang, minutes: i64) -> String {
     lucent_core::i18n::ui_fill(lang, "prayer.minutesShort", &[("minutes", &minutes.to_string())])
 }
 
+/// A wait in whole minutes: "30 min", "2h", "1h 30m".
+pub fn wait(lang: Lang, minutes: i64) -> String {
+    if minutes < 60 {
+        minutes_short(lang, minutes)
+    } else if minutes % 60 == 0 {
+        let (h, _, _, spaced) = time_units(lang);
+        format!("{}{}{h}", minutes / 60, if spaced { " " } else { "" })
+    } else {
+        duration(lang, minutes as f64 * 60.0)
+    }
+}
+
 /// Short (hour, minute, second, spaced) units matching each locale's `fmt.*` strings.
 fn time_units(lang: Lang) -> (&'static str, &'static str, &'static str, bool) {
     match lang {

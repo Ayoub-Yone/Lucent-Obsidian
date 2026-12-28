@@ -1525,6 +1525,8 @@ struct App {
     automations: automations::Automations,
     prayer_due: Option<Instant>,
     calendar_due: Option<Instant>,
+    /// The next look at a planned shut down (`power::next_step`).
+    power_due: Option<Instant>,
     /// Settings › About « Install and restart »: the verified installer, started once the loop has ended.
     install: Option<std::path::PathBuf>,
     /// Lucent's own Start menu pins (`kv.start_pins`); None until the user pins or unpins one there.
@@ -4510,13 +4512,35 @@ impl App {
 
     fn toast(&mut self, event_loop: &ActiveEventLoop, t: toast::Toast) {
         let Some(bar) = self.bars.first() else { return };
-        if self.gaming.is_some() || bar.full || (bar.dock.settings.do_not_disturb && !t.is_system()) {
+        // The PC is about to go down: said over a game too.
+        let must = t.id == "power";
+        if !must && (self.gaming.is_some() || bar.full || (bar.dock.settings.do_not_disturb && !t.is_system())) {
             return;
         }
         let Some(anchor) = self.toast_anchor() else { return };
         let exclude = self.panels_excluded();
         if let Err(e) = self.toasts.push(event_loop, &mut self.gpus, t, anchor, self.lang, exclude) {
             eprintln!("lucent-obsidian: toast: {e}");
+        }
+    }
+
+    /// A planned shut down, restart or sleep: a warning a minute before, then the action.
+    fn power_steps(&mut self, event_loop: &ActiveEventLoop, now: Instant) {
+        use lucent_core::win32::power::Step;
+        self.power_due = None;
+        loop {
+            match lucent_core::win32::power::next_step() {
+                Step::None => return,
+                Step::Wait(d) => {
+                    self.power_due = Some(now + d);
+                    return;
+                }
+                Step::Warn(action) => {
+                    let hint = lucent_core::i18n::ui(self.lang, "power.soon").to_string();
+                    self.toast(event_loop, toast::Toast::power(self.lang, action, 1, hint).lasting(60_000));
+                }
+                Step::Run(action) => return self.runner.send(Act::Power(action)),
+            }
         }
     }
 
@@ -4960,6 +4984,16 @@ impl ApplicationHandler<UserEvent> for App {
                 Ok(t) => self.toast(event_loop, t),
                 Err(e) => eprintln!("lucent-obsidian: toast: {e}"),
             },
+            UserEvent::Data(topic, v) if topic == "power:plan" => {
+                let t = match lucent_core::win32::power::planned().filter(|_| v == true) {
+                    Some((action, left)) => {
+                        let at = widgets::format::time(self.lang, &self.settings.time_format, &(chrono::Local::now() + left));
+                        toast::Toast::power(self.lang, action, left.as_secs().div_ceil(60) as i64, lucent_core::i18n::ui_fill(self.lang, "power.at", &[("time", &at)]))
+                    }
+                    None => toast::Toast::new("power", "success", lucent_core::i18n::ui(self.lang, "power.cancelled"), None),
+                };
+                self.toast(event_loop, t);
+            }
             UserEvent::Data(topic, v) if topic == "update:install" => {
                 if let Some(path) = v.as_str() {
                     lucent_core::win32::exit_log(&format!("lucent-obsidian: update, installing {path}"));
@@ -5798,6 +5832,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.calendar_due = None;
             self.calendar_alerts(event_loop, None);
         }
+        self.power_steps(event_loop, now);
         for (key, json) in self.automations.take_saves() {
             if let Err(e) = self.host.db().kv_set(key, &json) {
                 eprintln!("lucent-obsidian: {key}: {e}");
@@ -5829,7 +5864,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.windows_open = windows;
         }
         let save = self.island.as_ref().and_then(|is| is.save_at);
-        let next = self.bars.iter().filter_map(|b| b.wake_at).chain(self.media_due).chain(self.anims.values().map(|a| a.2)).chain(self.floaters.iter().filter_map(|f| f.due)).chain(self.pinned.iter().flat_map(|p| [p.wake, p.save_at]).flatten()).chain(self.island_wake).chain(self.dictation_pill.as_ref().and_then(|p| p.wake)).chain(save).chain(self.toast_due).chain(self.prayer_due).chain(self.calendar_due).chain(self.picker.as_ref().and_then(|p| p.wake)).chain(self.settings_panel.as_ref().and_then(|p| p.wake)).chain(self.settings_save).chain(self.look_due.filter(|_| self.settings.auto_theme != "off" || self.settings.accent_windows)).chain(self.switcher.as_ref().and_then(|s| s.due)).min();
+        let next = self.bars.iter().filter_map(|b| b.wake_at).chain(self.media_due).chain(self.anims.values().map(|a| a.2)).chain(self.floaters.iter().filter_map(|f| f.due)).chain(self.pinned.iter().flat_map(|p| [p.wake, p.save_at]).flatten()).chain(self.island_wake).chain(self.dictation_pill.as_ref().and_then(|p| p.wake)).chain(save).chain(self.toast_due).chain(self.prayer_due).chain(self.calendar_due).chain(self.power_due).chain(self.picker.as_ref().and_then(|p| p.wake)).chain(self.settings_panel.as_ref().and_then(|p| p.wake)).chain(self.settings_save).chain(self.look_due.filter(|_| self.settings.auto_theme != "off" || self.settings.accent_windows)).chain(self.switcher.as_ref().and_then(|s| s.due)).min();
         let next = next.into_iter().chain(self.ambiance.due()).chain(self.ambient_cover_due).min();
         // A card carried by hand is moved here, not by Windows: the loop has to come back for it even when nothing
         // else is due.
@@ -6218,6 +6253,7 @@ fn main() {
         automations,
         prayer_due: None,
         calendar_due: None,
+        power_due: None,
         install: None,
         start_list: db_start_pins.clone(),
         history: Vec::new(),

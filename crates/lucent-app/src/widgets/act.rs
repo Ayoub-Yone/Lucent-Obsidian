@@ -121,6 +121,9 @@ pub enum Act {
     LocalDelete(String),
     ClearRam,
     Power(PowerAction),
+    /// The same in this many minutes (`power::plan`), and dropping that plan.
+    PowerIn(PowerAction, u32),
+    PowerCancel,
     /// Windows' battery saver on / off.
     BatterySaver(bool),
     Search(String),
@@ -1054,6 +1057,14 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
         Act::ClearRam => {
             let host = host.clone();
             slow("ram", move || host.emit("ram:cleared", serde_json::json!(working_set::trim_all_working_sets())))
+        }
+        Act::PowerIn(a, minutes) => {
+            power::plan(a, minutes);
+            emit("power:plan", Value::Bool(true));
+        }
+        Act::PowerCancel => {
+            power::cancel_plan();
+            emit("power:plan", Value::Bool(false));
         }
         Act::Power(a) => slow("power", move || report("power", power::run(a))),
         Act::AllApps => {

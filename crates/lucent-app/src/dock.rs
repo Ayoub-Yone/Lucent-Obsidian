@@ -3536,8 +3536,8 @@ impl Dock {
                     }
                     return None;
                 }
-                if action == Action::Tools {
-                    let entries = menu::tool_entries(self.lang);
+                if matches!(action, Action::Tools | Action::PowerLater) {
+                    let entries = if action == Action::Tools { menu::tool_entries(self.lang) } else { menu::later_entries(self.lang) };
                     let style = TextStyle { size: MENU_FONT * s, weight: 400, icons: false };
                     let label_w = entries.iter().map(|e| m.measure(&e.label, style)[0] / s).fold(0.0, f32::max);
                     let at = menu.anchor();
@@ -3745,6 +3745,10 @@ impl Dock {
                     e(Action::Sleep, ui("sysmenu.sleep"), false),
                     e(Action::Restart, ui("sysmenu.restart"), true),
                     e(Action::Shutdown, ui("sysmenu.shutdown"), false),
+                    match menu::power_cancel(self.lang) {
+                        Some(label) => menu::Entry { label: label.into(), ..e(Action::PowerCancel, "", true) },
+                        None => e(Action::PowerLater, ui("power.later"), true),
+                    },
                 ];
                 (Target::Power, v, vec![Self::confirm_label(self.lang, Action::Restart), Self::confirm_label(self.lang, Action::Shutdown)])
             }
@@ -4003,15 +4007,17 @@ impl Dock {
         }
         if target == Target::Power {
             use lucent_core::win32::power::PowerAction as P;
-            let a = match action {
-                Action::Lock => P::Lock,
-                Action::Sleep => P::Sleep,
-                Action::RestartConfirm => P::Restart,
-                Action::ShutdownConfirm => P::Shutdown,
+            let act = match action {
+                Action::Lock => Act::Power(P::Lock),
+                Action::Sleep => Act::Power(P::Sleep),
+                Action::RestartConfirm => Act::Power(P::Restart),
+                Action::ShutdownConfirm => Act::Power(P::Shutdown),
+                Action::PowerIn(a, minutes) => Act::PowerIn(a, minutes),
+                Action::PowerCancel => Act::PowerCancel,
                 _ => return None,
             };
             self.widgets.close();
-            self.pending_acts.push(Act::Power(a));
+            self.pending_acts.push(act);
             return None;
         }
         if let Target::Widget(k) = &target {
@@ -4260,6 +4266,24 @@ mod tests {
         d.pointer_move(p);
         d.pointer_down(b, p, None);
         d.pointer_up(b, p, &mut Fixed, 1.0)
+    }
+
+    #[test]
+    fn the_power_menu_plans_a_shutdown() {
+        use lucent_core::win32::power::PowerAction as P;
+        let mut d = dock(Lang::En);
+        for _ in 0..5 { d.frame(1.0, &mut Fixed, 1.0); }
+        d.cursor = (400.0, 400.0);
+        d.open_popup(Act::PowerMenu, &mut Fixed, 1.0);
+        let row_of = |d: &Dock, a: Action| { let m = d.menu.as_ref().expect("a menu"); m.rows[m.entries.iter().position(|e| e.action == a).expect("entry")] };
+        let later = row_of(&d, Action::PowerLater);
+        assert_eq!(click(&mut d, Button::Left, (later[0] + 10.0, later[1] + 10.0)), None);
+        // The delays took the menu's place: one click plans it, nothing else to answer.
+        let half = row_of(&d, Action::PowerIn(P::Shutdown, 30));
+        assert!(d.menu.as_ref().unwrap().entries.iter().any(|e| e.label == "Shut down in 30 min"));
+        click(&mut d, Button::Left, (half[0] + 10.0, half[1] + 10.0));
+        assert!(d.menu.is_none());
+        assert_eq!(d.pending_acts, [Act::PowerIn(P::Shutdown, 30)]);
     }
 
     #[test]
