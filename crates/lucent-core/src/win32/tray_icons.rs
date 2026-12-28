@@ -89,6 +89,9 @@ pub struct TrayIcon {
     /// NotifyIconSettings sub-key (stable across restarts), or `is:<exe>` from IconStreams (Windows 10).
     pub id: String,
     pub name: String,
+    /// The app's whole tooltip on one line, when it says more than `name` (sync state, battery, unread mail).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tip: Option<String>,
     pub exe: String,
     /// PNG data URL (drawn at its own size) or an icon key (`apps_enum::icon_png`); None = the dock draws its fallback glyph.
     pub icon_png: Option<String>,
@@ -544,6 +547,12 @@ fn candidates_for(exe: &str, tooltip: &str) -> Vec<String> {
     names
 }
 
+/// A live tooltip as one line (« OneDrive · Up to date »), or None when it says nothing more than `name`.
+fn full_tip(tip: &str, name: &str) -> Option<String> {
+    let line = tip.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" · ");
+    (!line.is_empty() && line != name).then_some(line)
+}
+
 /// Names seen on real tray items (exe -> tray name), so the list shows them.
 static SEEN_NAMES: Lazy<Mutex<Vec<(String, String)>>> = Lazy::new(|| Mutex::new(Vec::new()));
 
@@ -706,9 +715,11 @@ pub fn list() -> Vec<TrayIcon> {
         if !live.clickable && lower != own {
             tray_host::ask_again(&pids(&lower));
         }
+        let name = apps_enum::tidy_name(&clean_name(&name)).to_string();
         out.push(TrayIcon {
             id: live.id,
-            name: apps_enum::tidy_name(&clean_name(&name)).to_string(),
+            tip: tip.and_then(|t| full_tip(t, &name)),
+            name,
             is_self: lower == own,
             exe: live.exe,
             icon_png,
@@ -748,7 +759,8 @@ pub fn list() -> Vec<TrayIcon> {
                 IconSource::Snapshot => e.snapshot.as_ref().map(|png| format!("data:image/png;base64,{}", STANDARD.encode(png))),
             })
         });
-        out.push(TrayIcon { id: e.id, name: apps_enum::tidy_name(&clean_name(&name)).to_string(), is_self: lower == own, exe: e.exe, icon_png, is_hidden_overflow: !e.promoted, has_menu });
+        // No `tip`: the registry only keeps the first tooltip the app ever showed.
+        out.push(TrayIcon { id: e.id, name: apps_enum::tidy_name(&clean_name(&name)).to_string(), tip: None, is_self: lower == own, exe: e.exe, icon_png, is_hidden_overflow: !e.promoted, has_menu });
     }
     // Taskbar-promoted icons first, then alphabetical (stable while apps come and go).
     out.sort_by(|a, b| a.is_hidden_overflow.cmp(&b.is_hidden_overflow).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
@@ -1491,6 +1503,14 @@ mod tests {
     }
     use windows::Win32::Foundation::POINT;
     use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+    #[test]
+    fn a_tooltip_is_kept_whole_when_it_says_more_than_the_name() {
+        use super::full_tip;
+        assert_eq!(full_tip("OneDrive\r\n Up to date \r\n", "OneDrive").as_deref(), Some("OneDrive · Up to date"));
+        assert_eq!(full_tip(" Steam ", "Steam"), None);
+        assert_eq!(full_tip("\n", "Steam"), None);
+    }
 
     #[test]
     fn known_folder_prefixes_are_split() {

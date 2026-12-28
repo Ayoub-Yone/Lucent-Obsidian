@@ -186,6 +186,17 @@ fn view_height(m: &CardMetrics, content_h: f32) -> f32 {
     content_h.min(max_view_h(m))
 }
 
+/// Widest hover pill, CSS px.
+const TIP_MAX_W: f32 = 360.0;
+
+/// What the pointer over a hidden icon shows: the app's whole tooltip, else its name.
+fn hover_text(icon: &Value) -> &str {
+    match text(icon, "tip") {
+        "" => text(icon, "name"),
+        tip => tip,
+    }
+}
+
 /// Height of the hover pill riding the card's top edge: half of it must fit in `FLYOUT_OVERHANG`.
 fn pill_h(m: &CardMetrics) -> f32 {
     ((8.0 * m.u).round() * 2.0).max(14.0)
@@ -475,7 +486,7 @@ impl DockWidget for Tray {
             let in_view = super::ui::inside(view, ui.input.cursor);
             let hovered_name = icons.iter().enumerate().find_map(|(i, icon)| {
                 let b = grid_cell(&cx.size, pref, cx.rtl, r, cols, i, off);
-                (in_view && ui.hovered(b)).then(|| text(icon, "name").to_string())
+                (in_view && ui.hovered(b)).then(|| hover_text(icon).to_string())
             });
             for (i, icon) in icons.iter().enumerate() {
                 let b = grid_cell(&cx.size, pref, cx.rtl, r, cols, i, off);
@@ -523,13 +534,14 @@ impl DockWidget for Tray {
         // never changes height as the pointer moves from one icon to the next. Whole-pixel centre so it never jitters.
         if let Some(name) = hovered_name.filter(|n| !n.is_empty()) {
             let fs = cx.size.small;
-            let pw = (ui.measure(&name, fs, 600) + 24.0).round();
+            // A whole tooltip can be long: at most `TIP_MAX_W` wide (then « … »), and never past the window's sides.
+            let pw = (ui.measure(&name, fs, 600) + 24.0).min(TIP_MAX_W).round();
             let ph = pill_h(&m);
-            let px = (r[0] + (r[2] - pw) / 2.0).round();
+            let px = (r[0] + (r[2] - pw) / 2.0).min(ui.window_w() - pw - 4.0).max(4.0).round();
             let py = (card_top - ph / 2.0).round();
             let fill = [cx.theme.menu[0], cx.theme.menu[1], cx.theme.menu[2], 0.96];
             ui.quad(Quad::new(px, py, pw, ph, fill).radius(ph / 2.0).border(1.0, cx.theme.border));
-            ui.label(&name, fs, 600, px, pw, py + ph / 2.0, Align::Center, text_c);
+            ui.label(&name, fs, 600, px + 10.0, pw - 20.0, py + ph / 2.0, Align::Center, text_c);
         }
         // The framework adds FLYOUT_PAD on both sides; report the visible strip for the card's own inset instead.
         used_h(&m, view[3])
@@ -693,6 +705,12 @@ mod tests {
     /// The hover pill: the only quad the flyout paints at 96 % alpha.
     fn pill(p: &Painter) -> lucent_render::Quad {
         *p.quads.iter().find(|q| (q.fill[0][3] - 0.96).abs() < 1e-4).expect("a hover pill was painted")
+    }
+
+    #[test]
+    fn hovering_an_icon_reads_its_whole_tooltip() {
+        assert_eq!(hover_text(&json!({ "name": "OneDrive", "tip": "OneDrive · Up to date" })), "OneDrive · Up to date");
+        assert_eq!(hover_text(&json!({ "name": "Steam" })), "Steam");
     }
 
     #[test]
