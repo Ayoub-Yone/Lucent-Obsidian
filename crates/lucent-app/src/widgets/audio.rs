@@ -320,7 +320,7 @@ impl DockWidget for Brightness {
             return fixed;
         }
         let name = text_w(m, cx.t("brightness.short"), size.small, 400);
-        fixed.max(name.max(text_w(m, &format::percent(cx.lang, 100.0), size.font + 4.0, 600)) + 48.0)
+        fixed.max(name.max(text_w(m, &format::percent(cx.lang, 100.0), size.font, 600)) + 48.0)
     }
 
     fn tile(&mut self, ui: &mut Ui, r: [f32; 4], span: Span) {
@@ -352,9 +352,9 @@ impl DockWidget for Brightness {
         let x = ui.at(r, pad + 26.0, w);
         let loaded = !cx.data.get("brightness").is_null();
         if span == Span::One {
-            ui.label_ltr(&big, cx.size.font + 4.0, 600, x, w, cy - crate::widgets::ls(5.0), if cx.rtl { Align::End } else { Align::Start }, cx.theme.text);
+            ui.label_ltr(&big, cx.size.font, 600, x, w, cy - crate::widgets::ls(7.0), if cx.rtl { Align::End } else { Align::Start }, cx.theme.text);
             let sub = if main.is_none() && loaded { cx.t("brightness.none") } else { cx.t("brightness.short") };
-            ui.label(sub, cx.size.small, 400, x, w, cy + crate::widgets::ls(10.0), Align::Start, cx.theme.muted);
+            ui.label(sub, cx.size.small, 400, x, w, cy + crate::widgets::ls(8.0), Align::Start, cx.theme.muted);
             return;
         }
         let Some(v) = main else {
