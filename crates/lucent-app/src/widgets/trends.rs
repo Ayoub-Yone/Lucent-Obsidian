@@ -33,7 +33,7 @@ fn turn(ms: i64, count: usize) -> (usize, f32) {
 }
 
 fn still(cx: &Cx) -> bool {
-    crate::motion::reduced() || cx.settings.eco_mode
+    crate::motion::reduced() || cx.settings.eco_mode || lucent_core::win32::os::eco()
 }
 
 /// « 10 k+ searches ».

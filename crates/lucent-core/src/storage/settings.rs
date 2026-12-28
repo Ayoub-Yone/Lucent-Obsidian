@@ -410,6 +410,8 @@ pub struct Settings {
     /// « Mode économie (PC peu puissant) »: live glass at 15 fps, slower hardware sampling. A missing
     /// value (fresh install or an older settings document) starts on when the PC is low-end.
     pub eco_mode: bool,
+    /// « Mode économie » by itself while the PC runs on battery.
+    pub eco_on_battery: bool,
     pub accent: String,
     /// « Thème jour et nuit »: "off" | "windows" (Windows' light / dark mode) | "sun" (sunrise and sunset at the
     /// weather location). It writes `day_theme` or `night_theme` into `theme`.
@@ -673,6 +675,7 @@ impl Default for Settings {
             settings_always_on_top: false,
             support_button: true,
             eco_mode: crate::win32::os::low_end_pc(),
+            eco_on_battery: false,
             accent: "#0A84FF".into(),
             auto_theme: "off".into(),
             day_theme: String::new(),

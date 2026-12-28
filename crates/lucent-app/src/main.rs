@@ -4302,6 +4302,7 @@ impl App {
         if new.eco_mode != old.eco_mode {
             lucent_core::win32::os::set_eco_setting(new.eco_mode || self.software());
         }
+        lucent_core::win32::os::set_eco_on_battery(new.eco_on_battery);
         if new.search_hotkey != old.search_hotkey {
             lucent_core::win32::sentinel::set_search_hotkey(new.search_hotkey);
         }
@@ -6209,6 +6210,7 @@ fn main() {
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
     lucent_core::win32::os::set_eco_setting(settings.eco_mode);
+    lucent_core::win32::os::set_eco_on_battery(settings.eco_on_battery);
     lucent_core::win32::sentinel::set_search_hotkey(settings.search_hotkey);
     lucent_core::win32::sentinel::set_bar_hotkey(&settings.bar_hotkey);
     lucent_core::win32::sentinel::set_dictation_hotkey(settings.dictation.enabled.then_some(&settings.dictation.hotkey));

@@ -1560,6 +1560,7 @@ fn build() -> Table {
     b.sec(K("settings.gamePerformance"), None);
     b.row(K("settings.gameMode"), None, toggle!(game_mode));
     b.row(K("settings.ecoMode"), Some("settings.ecoModeHint"), toggle!(eco_mode));
+    b.row(K("settings.ecoOnBattery"), Some("settings.ecoOnBatteryHint"), toggle!(eco_on_battery)).show = |s| !s.eco_mode && lucent_core::win32::power::has_battery();
 
     b.tab = Tab::Widgets;
     b.sec(K("settings.addWidgets"), Some("settings.addWidgetsDesc"));

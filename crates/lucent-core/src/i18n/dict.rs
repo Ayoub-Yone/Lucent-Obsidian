@@ -496,6 +496,8 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ("settings.nightTheme", "Night theme", "Thème de nuit"),
     ("settings.solidMaximized", "Solid bar over maximized windows", "Barre opaque sur les fenêtres agrandies"),
     ("settings.solidMaximizedHint", "Glass over the desktop, a solid dark bar while a window is maximized, so it stays easy to read.", "Du verre sur le bureau, une barre sombre et opaque quand une fenêtre est agrandie, pour rester lisible."),
+    ("settings.ecoOnBattery", "Eco mode on battery", "Mode économie sur batterie"),
+    ("settings.ecoOnBatteryHint", "Turns eco mode on when you unplug the PC and off when you plug it back in.", "Active le mode économie quand vous débranchez le PC et le coupe quand vous le rebranchez."),
     ("settings.accentWindows", "Windows accent color", "Couleur d'accentuation de Windows"),
     ("settings.accentWindowsHint", "The accent follows the one set in Windows, even when Windows takes it from your wallpaper.", "L'accent suit celui de Windows, même quand Windows le prend dans votre fond d'écran."),
     ("setup.dayNight.hint", "Changes theme with Windows' light and dark mode. Pick the day and night themes in Settings › Liquid Glass.", "Change de thème avec le mode clair ou sombre de Windows. Choisissez les thèmes de jour et de nuit dans Paramètres › Verre liquide."),
