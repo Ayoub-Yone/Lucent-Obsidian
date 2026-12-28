@@ -293,9 +293,6 @@ fn token_score(e: &Entry, q: &str) -> Option<u32> {
         if e.folder_f.starts_with(q) || words(&e.folder_f).any(|w| w.starts_with(q)) {
             return Some(500);
         }
-        if e.folder_f.contains(q) {
-            return Some(420);
-        }
     }
     if q.len() >= 3 {
         if let Some(gaps) = subsequence_gaps(&e.name_f, q) {
@@ -320,12 +317,20 @@ fn entry_score(e: &Entry, tokens: &[String]) -> Option<u32> {
     Some(total)
 }
 
+/// A token score from here up is a real match (the name, its initials or its folder), below it is a guess.
+const STRONG: u32 = 500;
+
 fn rank(entries: &[Entry], query: &str, limit: usize) -> Vec<AppHit> {
     let tokens: Vec<String> = words(&fold(query.trim())).map(String::from).collect();
     if tokens.is_empty() {
         return Vec::new();
     }
     let mut scored: Vec<(u32, &Entry)> = entries.iter().filter_map(|e| entry_score(e, &tokens).map(|s| (s, e))).collect();
+    // Names that really have what was typed hide the loose matches (letters apart, typing mistakes).
+    let strong = STRONG * tokens.len() as u32;
+    if scored.iter().any(|(s, _)| *s >= strong) {
+        scored.retain(|(s, _)| *s >= strong);
+    }
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.hit.name.len().cmp(&b.1.hit.name.len())).then_with(|| a.1.name_f.cmp(&b.1.name_f)));
     scored.into_iter().take(limit).map(|(_, e)| e.hit.clone()).collect()
 }
@@ -342,7 +347,7 @@ fn is_noise(name_f: &str) -> bool {
     ];
     // "HiBit Uninstaller" and "Revo Uninstaller" are programs; "Uninstall Discord" is not.
     let name_f = name_f.replace(" uninstaller", "");
-    NOISE.iter().any(|n| name_f.contains(n))
+    name_f.starts_with("about ") || name_f.starts_with("acerca de ") || NOISE.iter().any(|n| name_f.contains(n))
 }
 
 fn scan_dir(root: &Path, dir: &Path, depth: usize, out: &mut Vec<Entry>, seen: &mut HashSet<String>) {
@@ -975,6 +980,15 @@ mod tests {
         assert!(!is_noise(&fold("VALORANT")));
         assert!(!is_noise(&fold("HiBit Uninstaller")));
         assert!(!is_noise(&fold("Revo Uninstaller Pro")));
+        assert!(is_noise(&fold("About wxMaxima")));
+    }
+
+    #[test]
+    fn a_real_match_hides_the_loose_ones() {
+        let e = |n: &str, f: Option<&str>| Entry::new(n.into(), n.into(), AppKind::Shortcut, f.map(String::from));
+        let l = [e("Brave", None), e("XMaxima", Some("Maxima computer algebra system")), e("Bluetooth radio", None)];
+        assert_eq!(rank(&l, "bra", 8).iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), ["Brave"]);
+        assert_eq!(rank(&l, "maxima", 8).len(), 1);
     }
 
     #[test]
