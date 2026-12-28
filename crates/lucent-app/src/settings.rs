@@ -1215,6 +1215,16 @@ fn build() -> Table {
         }),
     )
     .show = |s| s.auto_hide_dock || s.desktop_only;
+    b.row(
+        K("settings.barHotkey"),
+        Some("settings.barHotkeyHint"),
+        seg(&["off", "ctrl-alt-h", "ctrl-alt-b", "f9"], |s| s.bar_hotkey.clone(), |s, v| s.bar_hotkey = v.into(), |l, v| match v {
+            "ctrl-alt-h" => "Ctrl + Alt + H".into(),
+            "ctrl-alt-b" => "Ctrl + Alt + B".into(),
+            "f9" => "F9".into(),
+            _ => tr(l, "sysmenu.off").into(),
+        }),
+    );
     b.row(K("settings.desktopDoubleClickIcons"), None, toggle!(desktop_double_click_icons));
     b.row(K("settings.dockSnap"), None, toggle!(dock_snap));
     b.row(K("settings.appAttentionFlash"), None, toggle!(app_attention_flash));
@@ -2678,6 +2688,9 @@ impl State {
         }
         if matches!(row.label, Label::Key("settings.searchHotkey")) && lucent_core::win32::sentinel::search_hotkey_status() == "taken" {
             return Some((tr(lang, "settings.searchHotkeyTaken").to_string(), true));
+        }
+        if matches!(row.label, Label::Key("settings.barHotkey")) && lucent_core::win32::sentinel::bar_hotkey_taken() {
+            return Some((tr(lang, "dictation.hotkeyTaken").to_string(), true));
         }
         if matches!(row.label, Label::Key("dictation.hotkey")) && lucent_core::win32::sentinel::dictation_hotkey_taken() {
             return Some((tr(lang, "dictation.hotkeyTaken").to_string(), true));

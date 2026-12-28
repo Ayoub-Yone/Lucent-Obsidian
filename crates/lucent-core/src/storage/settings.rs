@@ -535,6 +535,8 @@ pub struct Settings {
     pub tray_icon_size: String,
     /// Alt+Space opens Lucent search (off by default: it is Windows' window menu and PowerToys Run's shortcut).
     pub search_hotkey: bool,
+    /// The shortcut that hides or shows the bar: "off" (default) or one of `BAR_HOTKEYS`.
+    pub bar_hotkey: String,
     /// "float": windows go under the dock (full-height work area); "reserve": the dock's band is taken off the
     /// work area so maximized windows stop above it (only while the dock does not auto-hide).
     pub window_overlap: String,
@@ -719,6 +721,7 @@ impl Default for Settings {
             tray_icon_size: "medium".into(),
             win_key_menu: true, // on by default (also for WinGlass users, whose settings never had the key)
             search_hotkey: false,
+            bar_hotkey: "off".into(),
             window_overlap: "float".into(),
             dock_offset: DEFAULT_DOCK_OFFSET,
             window_gap: 0.0,
@@ -997,6 +1000,12 @@ impl Settings {
         matches!(self.theme.as_str(), "liquid-glass" | "matte-glass") && !self.clear_mode
     }
 
+    /// The bar's shortcut: a bar that stays starts to auto-hide (the screen's edge still brings it back), any other stays.
+    pub fn toggle_bar(&mut self) {
+        self.auto_hide_dock = !self.auto_hide_dock && !self.desktop_only;
+        self.desktop_only = false;
+    }
+
     /// The dock's band comes off the work area: « Réserver l'espace » with a dock that stays on screen.
     pub fn reserves_space(&self) -> bool {
         self.window_overlap == "reserve" && !self.auto_hide_dock
@@ -1172,6 +1181,19 @@ mod tests {
         assert_eq!(s.reserved_thickness(), 75.0);
         assert_eq!(Settings::parse(r#"{"windowGap":-2}"#).0.window_gap, 0.0);
         assert_eq!(Settings::parse(r#"{"windowGap":90}"#).0.window_gap, MAX_DOCK_OFFSET);
+    }
+
+    #[test]
+    fn the_bar_shortcut_always_leaves_a_way_back() {
+        let mut s = Settings { auto_hide_dock: false, window_overlap: "reserve".into(), ..Settings::default() };
+        assert_eq!(s.bar_hotkey, "off");
+        s.toggle_bar();
+        assert!(s.auto_hide_dock && !s.reserves_space(), "auto-hide: the screen edge still brings it back");
+        s.toggle_bar();
+        assert!(!s.auto_hide_dock && s.reserves_space(), "the band it kept is back too");
+        let mut s = Settings { auto_hide_dock: false, desktop_only: true, ..Settings::default() };
+        s.toggle_bar();
+        assert!(!s.auto_hide_dock && !s.desktop_only);
     }
 
     #[test]

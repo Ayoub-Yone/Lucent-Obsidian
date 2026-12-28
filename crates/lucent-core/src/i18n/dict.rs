@@ -413,6 +413,8 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ("dictation.onHint", "The microphone is open only while the notch, or a small indicator, shows it.", "Le micro n'est ouvert que pendant que l'encoche, ou un petit indicateur, l'affiche."),
     ("dictation.hotkey", "Dictation shortcut", "Raccourci de dictée"),
     ("dictation.hotkeyTaken", "Another app already uses this shortcut. Pick another one.", "Une autre app utilise déjà ce raccourci. Choisissez-en un autre."),
+    ("settings.barHotkey", "Shortcut to hide or show the bar", "Raccourci pour masquer ou afficher la barre"),
+    ("settings.barHotkeyHint", "Switches between always visible and auto-hide: a hidden bar still comes back at the edge of the screen.", "Passe de toujours visible à masquage automatique : une barre masquée revient toujours au bord de l'écran."),
     ("dictation.source", "Transcribed by", "Transcription par"),
     ("dictation.source.local", "This PC", "Ce PC"),
     ("dictation.source.api", "Online API", "API en ligne"),

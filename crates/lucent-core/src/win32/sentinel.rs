@@ -49,11 +49,19 @@ pub const HOTKEY_RESTORE_ID: i32 = 0x4C42; // "LB"
 pub const HOTKEY_SEARCH_ID: i32 = 0x4C53; // "LS"
 pub const HOTKEY_REPORT_ID: i32 = 0x4C52; // "LR"
 pub const HOTKEY_DICTATION_ID: i32 = 0x4C44; // "LD"
+pub const HOTKEY_BAR_ID: i32 = 0x4C48; // "LH"
+/// The shortcuts offered to hide or show the bar (`barHotkey`): id, modifiers, key.
+pub const BAR_HOTKEYS: [(&str, HOT_KEY_MODIFIERS, u32); 3] = [
+    ("ctrl-alt-h", HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0), b'H' as u32),
+    ("ctrl-alt-b", HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0), b'B' as u32),
+    ("f9", HOT_KEY_MODIFIERS(0), 0x78), // VK_F9
+];
 /// Apply the wanted appbars (`appbar::sync`) on this thread.
 const WM_APP_APPBARS: u32 = WM_APP + 0x30;
 /// Register (wParam 1) or release (0) Alt+Space on this thread: a hotkey belongs to the thread of its window.
 const WM_APP_SEARCH_HOTKEY: u32 = WM_APP + 0x32;
 const WM_APP_DICTATION_HOTKEY: u32 = WM_APP + 0x3A;
+const WM_APP_BAR_HOTKEY: u32 = WM_APP + 0x3B;
 
 #[derive(Debug, Clone, Copy)]
 pub enum SentinelEvent {
@@ -75,6 +83,8 @@ pub enum SentinelEvent {
     SearchHotkey,
     /// The dictation shortcut (`dictation.hotkey`).
     DictationHotkey,
+    /// The bar's shortcut (`barHotkey`).
+    BarHotkey,
     /// Ctrl+Alt+Shift+B: snapshot Lucent's state, then open the bug report.
     BugReportHotkey,
     /// The PC woke from sleep or hibernation.
@@ -97,6 +107,9 @@ static SEARCH_STATE: AtomicU8 = AtomicU8::new(0);
 static DICTATION_WANTED: AtomicU32 = AtomicU32::new(0);
 /// Another program holds it.
 static DICTATION_TAKEN: AtomicBool = AtomicBool::new(false);
+/// The bar's shortcut as last set (as `DICTATION_WANTED`), and whether another program holds it.
+static BAR_WANTED: AtomicU32 = AtomicU32::new(0);
+static BAR_TAKEN: AtomicBool = AtomicBool::new(false);
 
 /// Let the sentinel thread apply the wanted appbars (no-op until it runs; it syncs once at start).
 pub fn post_appbar_sync() {
@@ -170,6 +183,31 @@ fn apply_dictation_hotkey(hwnd: HWND) {
     }
 }
 
+/// Register the bar's shortcut (`BAR_HOTKEYS`), or release it (any other id).
+pub fn set_bar_hotkey(id: &str) {
+    BAR_WANTED.store(BAR_HOTKEYS.iter().find(|h| h.0 == id).map_or(0, |h| h.1.0 << 16 | h.2), Ordering::SeqCst);
+    let hwnd = HWND_SENTINEL.load(Ordering::SeqCst);
+    if hwnd != 0 {
+        unsafe {
+            let _ = SendMessageTimeoutW(HWND(hwnd as *mut core::ffi::c_void), WM_APP_BAR_HOTKEY, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 1000, None);
+        }
+    }
+}
+
+/// Another program registered the bar's shortcut first.
+pub fn bar_hotkey_taken() -> bool {
+    BAR_TAKEN.load(Ordering::SeqCst)
+}
+
+fn apply_bar_hotkey(hwnd: HWND) {
+    let wanted = BAR_WANTED.load(Ordering::SeqCst);
+    unsafe {
+        let _ = UnregisterHotKey(Some(hwnd), HOTKEY_BAR_ID);
+        let taken = wanted != 0 && RegisterHotKey(Some(hwnd), HOTKEY_BAR_ID, HOT_KEY_MODIFIERS(wanted >> 16) | MOD_NOREPEAT, wanted & 0xFFFF).is_err();
+        BAR_TAKEN.store(taken, Ordering::SeqCst);
+    }
+}
+
 /// Last foreground window that does not belong to lucent.
 pub fn last_external_foreground() -> isize {
     super::last_external_foreground()
@@ -202,6 +240,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_APP_DICTATION_HOTKEY => {
             apply_dictation_hotkey(hwnd);
+            LRESULT(0)
+        }
+        WM_HOTKEY if wparam.0 as i32 == HOTKEY_BAR_ID => {
+            dispatch(SentinelEvent::BarHotkey);
+            LRESULT(0)
+        }
+        WM_APP_BAR_HOTKEY => {
+            apply_bar_hotkey(hwnd);
             LRESULT(0)
         }
         WM_APP_APPBARS => {
@@ -428,6 +474,7 @@ pub fn start(callback: Callback) {
             // Whatever was asked before this thread ran: Alt+Space and the reserved bands.
             apply_search_hotkey(hwnd, SEARCH_WANTED.load(Ordering::SeqCst));
             apply_dictation_hotkey(hwnd);
+            apply_bar_hotkey(hwnd);
             super::appbar::sync();
             // Laptop panel brightness pushed by Windows (Fn keys): no polling. Desktops never send it.
             let brightness_note = RegisterPowerSettingNotification(HANDLE(hwnd.0), &brightness::VIDEO_CURRENT_BRIGHTNESS, DEVICE_NOTIFY_WINDOW_HANDLE).ok();
@@ -459,6 +506,7 @@ pub fn start(callback: Callback) {
             let _ = UnregisterHotKey(Some(hwnd), HOTKEY_SEARCH_ID);
             let _ = UnregisterHotKey(Some(hwnd), HOTKEY_REPORT_ID);
             let _ = UnregisterHotKey(Some(hwnd), HOTKEY_DICTATION_ID);
+            let _ = UnregisterHotKey(Some(hwnd), HOTKEY_BAR_ID);
             let _ = DestroyWindow(hwnd);
         })
     {
