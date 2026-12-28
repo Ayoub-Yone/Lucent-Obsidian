@@ -40,6 +40,29 @@ pub fn set_quiet(on: bool) {
     }
 }
 
+/// Keep a low-level input hook thread (`WH_MOUSE_LL` / `WH_KEYBOARD_LL`) responsive under 100% CPU,
+/// RAM pressure or Game Mode (`set_quiet`): Windows routes every OS pointer/key event synchronously
+/// through it, so throttling or starving this thread makes the system cursor stutter at a few FPS.
+pub fn prioritize_input_hook_thread() -> bool {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_NORMAL, SetThreadInformation, SetThreadPriority,
+        THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
+        THREAD_PRIORITY_HIGHEST, ThreadMemoryPriority, ThreadPowerThrottling,
+    };
+    unsafe {
+        let me = GetCurrentThread();
+        let throttle = THREAD_POWER_THROTTLING_STATE {
+            Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: 0,
+        };
+        let _ = SetThreadInformation(me, ThreadPowerThrottling, &throttle as *const _ as *const _, std::mem::size_of_val(&throttle) as u32);
+        let mem = MEMORY_PRIORITY_INFORMATION { MemoryPriority: MEMORY_PRIORITY_NORMAL };
+        let _ = SetThreadInformation(me, ThreadMemoryPriority, &mem as *const _ as *const _, std::mem::size_of_val(&mem) as u32);
+        SetThreadPriority(me, THREAD_PRIORITY_HIGHEST).is_ok()
+    }
+}
+
 /// `(pid, parent pid)` of every running process.
 fn process_table() -> Vec<(u32, u32)> {
     let mut out = Vec::new();
@@ -142,5 +165,10 @@ mod tests {
     #[test]
     fn trimming_this_process_succeeds() {
         assert!(trim_own_working_set());
+    }
+
+    #[test]
+    fn prioritizing_an_input_hook_thread_succeeds() {
+        assert!(std::thread::spawn(prioritize_input_hook_thread).join().unwrap());
     }
 }

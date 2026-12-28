@@ -266,6 +266,7 @@ mod double_click {
             let mut msg = MSG::default();
             // Create this queue before advertising its thread ID for WM_QUIT.
             let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+            crate::win32::working_set::prioritize_input_hook_thread();
             let Ok(hook) =
                 SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), Some(instance.into()), 0)
             else {

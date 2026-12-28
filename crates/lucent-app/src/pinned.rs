@@ -216,6 +216,7 @@ impl WheelHook {
     fn new() -> Option<WheelHook> {
         use windows::Win32::UI::WindowsAndMessaging::{SetWindowsHookExW, WH_MOUSE_LL};
         unsafe {
+            lucent_core::win32::working_set::prioritize_input_hook_thread();
             let module = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).ok()?;
             SetWindowsHookExW(WH_MOUSE_LL, Some(wheel_hook), Some(module.into()), 0).ok().map(WheelHook)
         }

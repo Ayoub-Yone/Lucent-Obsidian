@@ -981,6 +981,7 @@ pub fn set_title_bar_hook(enabled: bool) {
         if HOOK_THREAD.compare_exchange(HOOK_STARTING, tid, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             return; // turned off before it started
         }
+        super::working_set::prioritize_input_hook_thread();
         let instance = GetModuleHandleW(None).unwrap_or_default();
         if let Ok(hook) = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), Some(instance.into()), 0) {
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
