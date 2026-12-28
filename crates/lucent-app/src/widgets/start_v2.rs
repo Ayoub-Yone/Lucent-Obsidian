@@ -162,7 +162,7 @@ impl Menu {
             ],
             MenuTarget::App(app) => {
                 if self.pair.is_some() {
-                    return vec![(MenuAction::Pair, glyph::LAYERS, String::new(), false)];
+                    return vec![(MenuAction::Pair, glyph::ADD, String::new(), false)];
                 }
                 let pinned = is_pinned(cx, &app.target);
                 let games = app.target == crate::widgets::act::GAMES_APP;
@@ -184,7 +184,7 @@ impl Menu {
                     rows.push((MenuAction::Location, glyph::OPEN, i18n::ui(cx.lang, "apps.openLocation").to_string(), false));
                 }
                 if pinned && query_empty {
-                    rows.push((MenuAction::Pair, glyph::LAYERS, s(cx.lang, "Créer un dossier avec…", "Make folder with…").to_string(), false));
+                    rows.push((MenuAction::Pair, glyph::ADD, s(cx.lang, "Créer un dossier avec…", "Make folder with…").to_string(), false));
                 }
                 if !games {
                     let label = if self.uninstall_armed {
