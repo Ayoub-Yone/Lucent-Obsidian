@@ -143,6 +143,24 @@ mod tests {
     }
 
     #[test]
+    fn a_focus_round_of_the_study_card_is_counted_once_and_never_over_an_unread_log() {
+        let ended = chrono::Local::now().timestamp_millis() - 1;
+        let mut data = Data::default();
+        data.apply("note:pomodoro:media", Value::String(format!(r#"{{"phase":"focus","round":1,"ends":{ended},"remaining":null}}"#)));
+        let mut w = make("study").unwrap();
+        let (left, acts) = unseen(&mut w, &data);
+        assert!(left.is_some() && saves(&acts) == 0 && toasts(&acts).is_empty(), "the log is not read yet: it waits");
+        data.apply("note:study-log:media", Value::String("[[1000,25]]".into()));
+        let mut twin = make("study").unwrap();
+        for w in [&mut w, &mut twin] {
+            let (_, acts) = unseen(w, &data);
+            assert_eq!(toasts(&acts).len(), 1);
+            let log = acts.iter().find_map(|a| match a { Act::NoteSave(id, raw) if id == "study-log:media" => Some(raw.clone()), _ => None }).expect("saved");
+            assert_eq!(log, format!("[[{ended},25]]"), "the round, and nothing older than sixty days");
+        }
+    }
+
+    #[test]
     fn a_timer_ends_on_time_with_the_bar_hidden() {
         let now = chrono::Local::now().timestamp_millis();
         for (id, raw) in [

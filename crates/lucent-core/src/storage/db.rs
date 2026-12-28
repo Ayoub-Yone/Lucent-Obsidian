@@ -452,6 +452,20 @@ impl Db {
         })
     }
 
+    /// The apps used most from `day` (`%Y-%m-%d`) on, longest first.
+    pub fn screen_time_since(&self, day: &str, limit: u32) -> rusqlite::Result<Vec<ScreenTimeApp>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT app, domain, SUM(seconds) AS s FROM screen_time WHERE day >= ?1
+             GROUP BY app, domain ORDER BY s DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![day, limit], |r| {
+            let domain: String = r.get(1)?;
+            Ok(ScreenTimeApp { app: r.get(0)?, domain: Some(domain).filter(|d| !d.is_empty()), seconds: r.get(2)? })
+        })?;
+        rows.collect()
+    }
+
     pub fn prune_screen_time(&self, keep_days: i64) -> rusqlite::Result<()> {
         let cutoff = (chrono::Local::now() - chrono::Duration::days(keep_days)).format("%Y-%m-%d").to_string();
         let conn = self.conn.lock();
@@ -496,6 +510,16 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::{Db, legacy_source, migrate_dir};
+
+    #[test]
+    fn a_week_of_screen_time_adds_the_days_up() {
+        let db = Db::open_file(std::path::Path::new(":memory:")).unwrap();
+        let e = |day: &str, app: &str, domain: &str, s: i64| (day.to_string(), 9, app.to_string(), domain.to_string(), s);
+        db.add_screen_time(&[e("2026-01-01", "Old", "", 9000), e("2026-01-05", "Word", "", 60), e("2026-01-07", "Word", "", 90), e("2026-01-06", "Edge", "moodle.org", 100)]).unwrap();
+        let week: Vec<_> = db.screen_time_since("2026-01-02", 5).unwrap().into_iter().map(|a| (a.app, a.domain, a.seconds)).collect();
+        assert_eq!(week, [("Word".into(), None, 150), ("Edge".into(), Some("moodle.org".to_string()), 100)]);
+        assert_eq!(db.screen_time_since("2026-01-02", 1).unwrap().len(), 1);
+    }
 
     #[test]
     fn a_failed_pin_order_write_rolls_back_the_pin_list() {

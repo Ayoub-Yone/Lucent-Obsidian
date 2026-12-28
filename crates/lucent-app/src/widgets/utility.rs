@@ -20,6 +20,7 @@ use crate::ui::theme::Size;
 pub fn make(id: &str) -> Option<Box<dyn DockWidget>> {
     Some(match id {
         "pomodoro" => Box::new(Pomodoro::default()),
+        "study" => Box::new(Study::default()),
         "stopwatch" => Box::new(Stopwatch::default()),
         "todos" => Box::new(Todos::default()),
         "notes" => Box::new(Notes::default()),
@@ -137,8 +138,35 @@ impl DockWidget for Pomodoro {
     fn tile(&mut self, ui: &mut Ui, r: [f32; 4], span: Span) {
         let cx = ui.cx;
         self.unseen(cx, ui.acts);
-        let ms = cx.now.timestamp_millis();
         ui.card(r, false);
+        self.face(ui, r, span);
+    }
+
+    fn unseen(&mut self, cx: &Cx, acts: &mut Vec<Act>) -> Option<f32> {
+        if let Some(rounds) = self.kept.sync(cx, acts, "pomodoro") {
+            self.now = rounds;
+        }
+        let left = self.now.ends? - cx.now.timestamp_millis();
+        if left > 0 {
+            return Some(left as f32 / 1000.0);
+        }
+        let mut next = self.now;
+        acts.push(Act::Toast(next.finish(cx)));
+        self.set(cx, acts, next);
+        None
+    }
+
+    fn tick(&self, cx: &Cx, _open: bool) -> Option<f32> {
+        // The seconds while it runs (and its end on time); nothing while stopped.
+        self.now.ends.map(|_| ((self.now.left(cx) % 1000) as f32 / 1000.0).max(0.02) + 0.01)
+    }
+}
+
+impl Pomodoro {
+    /// The round, its time left and its buttons, on a card already drawn.
+    fn face(&mut self, ui: &mut Ui, r: [f32; 4], span: Span) {
+        let cx = ui.cx;
+        let ms = cx.now.timestamp_millis();
         let state = self.now;
         let running = state.ends.is_some();
         let left = state.left(cx);
@@ -178,24 +206,196 @@ impl DockWidget for Pomodoro {
             ui.progress([ui.at(r, 10.0, text_w), top + big * 0.75 + 11.0, text_w, 3.0], frac.clamp(0.0, 1.0), color);
         }
     }
+}
 
-    fn unseen(&mut self, cx: &Cx, acts: &mut Vec<Act>) -> Option<f32> {
-        if let Some(rounds) = self.kept.sync(cx, acts, "pomodoro") {
-            self.now = rounds;
+// ---------------------------------------------------------------- Study
+
+/// Finished focus rounds are kept this long.
+const STUDY_DAYS: i64 = 60;
+
+/// One card for a study session: its own focus timer and tasks, the next calendar event, and the last seven days
+/// (focus per day, apps used most).
+#[derive(Default)]
+struct Study {
+    timer: Pomodoro,
+    todos: Todos,
+    /// Finished focus rounds: when each ended (Unix ms) and its minutes.
+    log: Vec<(i64, u32)>,
+    kept: Kept,
+    /// The log was read: a round that ends before that waits, or saving it would erase the others.
+    ready: bool,
+}
+
+/// Focus minutes of each of the seven days up to `today`, oldest first.
+fn focus_week(log: &[(i64, u32)], today: chrono::NaiveDate) -> [u32; 7] {
+    let mut days = [0; 7];
+    for (end, minutes) in log {
+        let Some(at) = chrono::DateTime::from_timestamp_millis(*end) else { continue };
+        let ago = (today - at.with_timezone(&chrono::Local).date_naive()).num_days();
+        if (0..7).contains(&ago) {
+            days[6 - ago as usize] += minutes;
         }
-        let left = self.now.ends? - cx.now.timestamp_millis();
-        if left > 0 {
-            return Some(left as f32 / 1000.0);
+    }
+    days
+}
+
+impl Study {
+    fn step(&mut self, cx: &Cx, acts: &mut Vec<Act>) -> Option<f32> {
+        if let Some(log) = self.kept.sync(cx, acts, "study-log") {
+            (self.log, self.ready) = (log, true);
         }
-        let mut next = self.now;
-        acts.push(Act::Toast(next.finish(cx)));
-        self.set(cx, acts, next);
-        None
+        if let Some(rounds) = self.timer.kept.sync(cx, acts, "pomodoro") {
+            self.timer.now = rounds;
+        }
+        let was = self.timer.now;
+        let ended = was.ends.filter(|e| *e <= cx.now.timestamp_millis());
+        if ended.is_some() && !self.ready {
+            return Some(0.2);
+        }
+        let wake = self.timer.unseen(cx, acts);
+        // Two bars with this widget both see the end: the round counts once.
+        if let Some(end) = ended.filter(|e| was.phase == Phase::Focus && !self.log.iter().any(|l| l.0 == *e)) {
+            self.log.push((end, (was.total(cx) / 60_000) as u32));
+            self.log.retain(|l| end - l.0 < STUDY_DAYS * 86_400_000);
+            self.kept.save(cx, acts, "study-log", &self.log);
+        }
+        wake
     }
 
-    fn tick(&self, cx: &Cx, _open: bool) -> Option<f32> {
-        // The seconds while it runs (and its end on time); nothing while stopped.
-        self.now.ends.map(|_| ((self.now.left(cx) % 1000) as f32 / 1000.0).max(0.02) + 0.01)
+    /// The timer at the top of the card.
+    fn clock(&mut self, ui: &mut Ui, r: [f32; 4]) {
+        let cx = ui.cx;
+        let ms = cx.now.timestamp_millis();
+        let state = self.timer.now;
+        let (left, running) = (state.left(cx), state.ends.is_some());
+        let color = if state.phase == Phase::Focus { RED } else { GREEN };
+        let label = if state.phase == Phase::Focus { cx.tf("pomodoro.focus", &[("round", &state.round.to_string())]) } else { cx.t("pomodoro.break").to_string() };
+        let w = r[2] - 92.0;
+        ui.label(&label, 12.0, 500, ui.at(r, 0.0, w), w, r[1] + 8.0, Align::Start, cx.theme.muted);
+        ui.label_ltr(&format::clock((left as f64 / 1000.0).ceil()), 30.0, 600, ui.at(r, 0.0, w), w, r[1] + 32.0, if cx.rtl { Align::End } else { Align::Start }, if running { color } else { cx.theme.text });
+        let play = [ui.at(r, r[2] - 40.0, 40.0), r[1] + 6.0, 40.0, 40.0];
+        if ui.icon_button(play, if running { glyph::PAUSE } else { glyph::PLAY }, 15.0, crate::ui::theme::ink_on(color), Some(color)) {
+            let (ends, remaining) = if running { (None, Some(left)) } else { (Some(ms + left), state.remaining) };
+            self.timer.set(cx, ui.acts, Rounds { ends, remaining, ..state });
+        }
+        let reset = [ui.at(r, r[2] - 40.0 - 8.0 - 30.0, 30.0), r[1] + 11.0, 30.0, 30.0];
+        if ui.icon_button(reset, glyph::REFRESH, 13.0, cx.theme.text, None) {
+            self.timer.set(cx, ui.acts, Rounds::default());
+        }
+        let done = 1.0 - left as f32 / state.total(cx) as f32;
+        ui.progress([r[0], r[1] + 56.0, r[2], 4.0], done.clamp(0.0, 1.0), color);
+    }
+
+    /// The last seven days: focus per day, then the apps used most. Returns its height.
+    fn week(&self, ui: &mut Ui, r: [f32; 4]) -> f32 {
+        use chrono::Datelike;
+        let cx = ui.cx;
+        let (text_c, muted, faint, accent) = (cx.theme.text, cx.theme.muted, cx.theme.faint, cx.theme.accent);
+        let today = cx.now.date_naive();
+        let days = focus_week(&self.log, today);
+        let mut y = r[1];
+        let total = match days.iter().sum::<u32>() {
+            0 => String::new(),
+            m => cx.tf("study.focused", &[("time", &format::duration(cx.lang, m as f64 * 60.0))]),
+        };
+        let tw = ui.measure(&total, 12.0, 500) + 1.0;
+        ui.label(cx.t("study.week"), 12.5, 600, ui.at(r, 0.0, r[2] - tw - 8.0), r[2] - tw - 8.0, y + 8.0, Align::Start, text_c);
+        ui.label(&total, 12.0, 500, ui.at(r, r[2] - tw, tw), tw, y + 8.0, Align::Start, muted);
+        y += 24.0;
+        let max = days.iter().copied().max().unwrap_or(0).max(60) as f32;
+        let w = r[2] / 7.0;
+        for (i, m) in days.iter().enumerate() {
+            let x = ui.at(r, i as f32 * w, w);
+            let h = (*m as f32 / max * 36.0).max(3.0);
+            ui.quad(Quad::new(x + w / 2.0 - 9.0, y + 36.0 - h, 18.0, h, if *m == 0 { cx.theme.track } else if i == 6 { accent } else { with(accent, 0.55) }).radius(4.0_f32.min(h / 2.0)));
+            let day = today - chrono::Duration::days(6 - i as i64);
+            ui.label(&format::weekday_short(cx.lang, day.weekday().num_days_from_monday()), 10.5, 400, x, w, y + 46.0, Align::Center, if i == 6 { text_c } else { faint });
+        }
+        y += 60.0;
+        let apps = cx.data.get("screen-week").as_array().map_or(&[][..], Vec::as_slice);
+        let top = apps.first().and_then(|a| num(a, "seconds")).unwrap_or(1.0).max(1.0);
+        for a in apps {
+            let name = a.get("domain").and_then(Value::as_str).unwrap_or_else(|| text(a, "app"));
+            let secs = num(a, "seconds").unwrap_or(0.0);
+            let d = format::duration(cx.lang, secs);
+            let dw = ui.measure(&d, 11.5, 500) + 1.0;
+            ui.label(name, 11.5, 500, ui.at(r, 0.0, r[2] - dw - 8.0), r[2] - dw - 8.0, y + 6.0, Align::Start, text_c);
+            ui.label(&d, 11.5, 500, ui.at(r, r[2] - dw, dw), dw, y + 6.0, Align::Start, muted);
+            ui.progress([r[0], y + 15.0, r[2], 3.0], (secs / top) as f32, accent);
+            y += 25.0;
+        }
+        ui.label(cx.t("screenTime.local"), 11.0, 400, r[0], r[2], y + 7.0, Align::Start, faint);
+        y + 14.0 - r[1]
+    }
+}
+
+impl DockWidget for Study {
+    fn tile(&mut self, ui: &mut Ui, r: [f32; 4], span: Span) {
+        let cx = ui.cx;
+        self.step(cx, ui.acts);
+        if !self.todos.asked {
+            self.todos.asked = true;
+            ui.act(Act::LoadTodos(cx.instance.to_string()));
+        }
+        if ui.card(r, true) {
+            ui.toggle_flyout = true;
+        }
+        let before = ui.acts.len();
+        self.timer.face(ui, r, span);
+        // Its buttons sit on the card: they do not open it too.
+        if ui.acts.len() > before {
+            ui.toggle_flyout = false;
+        }
+    }
+
+    fn unseen(&mut self, cx: &Cx, acts: &mut Vec<Act>) -> Option<f32> {
+        self.step(cx, acts)
+    }
+
+    fn tick(&self, cx: &Cx, open: bool) -> Option<f32> {
+        self.timer.tick(cx, open).or_else(|| open.then(|| super::clock::to_next_minute(cx)))
+    }
+
+    fn needs(&self, open: bool) -> Vec<super::Need> {
+        use super::Need;
+        if open { vec![Need::ScreenTime, Need::Providers, Need::ScreenWeek] } else { vec![Need::ScreenTime] }
+    }
+
+    fn flyout_width(&self, _cx: &Cx) -> Option<f32> {
+        Some(320.0)
+    }
+
+    fn opened(&mut self, acts: &mut Vec<Act>) {
+        self.todos.opened(acts);
+    }
+
+    fn wants_focus(&self) -> bool {
+        true
+    }
+
+    fn flyout(&mut self, ui: &mut Ui, r: [f32; 4]) -> f32 {
+        let cx = ui.cx;
+        self.clock(ui, r);
+        let mut y = r[1] + 74.0;
+        // The next event, when a calendar is set up.
+        let view = super::provider::view(cx, "calendar");
+        if let Some(all) = view.data.filter(|_| !view.sample()).map(super::calendar::events) {
+            let coming = || all.iter().filter(|e| e.end > cx.now);
+            if let Some(e) = coming().find(|e| !e.all_day).or_else(|| coming().next()) {
+                let when = format::start_time(cx.lang, &cx.settings.time_format, e.start.naive_local(), e.all_day, cx.now.date_naive());
+                let ww = ui.measure(&when, 12.0, 500).min(r[2] * 0.5) + 1.0;
+                ui.quad(Quad::new(ui.at(r, 0.0, 3.0), y, 3.0, 18.0, super::calendar::EVENT_BLUE).radius(1.5));
+                let tw = r[2] - 11.0 - ww - 8.0;
+                ui.label(e.title, 12.5, 600, ui.at(r, 11.0, tw), tw, y + 9.0, Align::Start, cx.theme.text);
+                ui.label(&when, 12.0, 500, ui.at(r, r[2] - ww, ww), ww, y + 9.0, Align::Start, cx.theme.muted);
+                y += 32.0;
+            }
+        }
+        y += self.todos.body(ui, [r[0], y, r[2], r[3]], 130.0) + 14.0;
+        ui.quad(Quad::new(r[0], y - 4.0, r[2], 1.0, cx.theme.border));
+        y += 6.0;
+        y += self.week(ui, [r[0], y, r[2], r[3]]);
+        y - r[1]
     }
 }
 
@@ -357,6 +557,13 @@ impl DockWidget for Todos {
     }
 
     fn flyout(&mut self, ui: &mut Ui, r: [f32; 4]) -> f32 {
+        self.body(ui, r, 280.0)
+    }
+}
+
+impl Todos {
+    /// The field and the tasks, their list at most `max_h` tall.
+    fn body(&mut self, ui: &mut Ui, r: [f32; 4], max_h: f32) -> f32 {
         let cx = ui.cx;
         let list_id = cx.instance.to_string();
         for k in ui.keys() {
@@ -392,7 +599,7 @@ impl DockWidget for Todos {
             y += 26.0;
         }
         let row_h = 26.0;
-        let view_h = (items.len() as f32 * row_h).min(280.0);
+        let view_h = (items.len() as f32 * row_h).min(max_h);
         let body = [r[0], y, r[2], view_h];
         ui.scroll(1, body, items.len() as f32 * row_h, |ui, off| {
             for (i, t) in items.iter().enumerate() {
