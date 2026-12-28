@@ -249,6 +249,7 @@ footer .wrap { display: grid; gap: 1.8rem; }
 .notes li:target { color: var(--ink); }
 footer nav { display: flex; flex-wrap: wrap; gap: .2rem 1.15rem; }
 footer nav a { padding-block: .55rem; color: var(--mute); text-underline-offset: .25em; }
+footer nav .core { display: inline-flex; align-items: center; gap: .45rem; }
 
 /* The bar */
 #bar { position: fixed; z-index: 50; display: flex; align-items: center; gap: 6px; width: max-content; height: var(--bar-h); padding: var(--bar-pad) 24px var(--bar-pad) 13px; border-radius: var(--bar-r); color: var(--bar-ink); bottom: max(16px, env(safe-area-inset-bottom)); left: 50%; translate: -50% 0; scale: var(--k); transform-origin: 50% 100%; --out: translateY(160%); transition: transform .95s var(--spring), scale .7s var(--spring), color .5s; animation: arrive 1.15s .75s var(--spring) backwards; }
@@ -355,6 +356,7 @@ footer nav a { padding-block: .55rem; color: var(--mute); text-underline-offset:
 .page .back { display: inline-block; margin-bottom: 2.4rem; padding-block: .6rem; color: var(--ink); text-underline-offset: .25em; }
 .lost { position: relative; display: grid; align-content: center; justify-items: center; gap: 1.6rem; min-height: 100dvh; padding: var(--gap); overflow: clip; text-align: center; }
 .lost > * { position: relative; } .lost .hero-pic { position: absolute; }
+.core-mark { width: 84px; height: 84px; } .core-mark ~ h1 { font-size: clamp(2.9rem, 9vw, 7.5rem); } .core-mark ~ .lead { color: var(--ink); } .core-back { padding-block: .7rem; text-underline-offset: .25em; }
 
 @media (max-aspect-ratio: 3/2) {
   .stage { bottom: 14svh; aspect-ratio: 4 / 5; max-height: 74svh; width: 100%; -webkit-mask: linear-gradient(#0000 14%, #000 34% 84%, #0000); mask: linear-gradient(#0000 14%, #000 34% 84%, #0000); }
