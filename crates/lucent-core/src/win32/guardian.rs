@@ -6,8 +6,10 @@
 //! the taskbar from the persisted original state if lucent did not already restore it.
 
 use std::os::windows::process::CommandExt;
-use std::process::Command;
+use std::process::{Child, Command};
 
+use once_cell::sync::Lazy;
+use parking_lot::Mutex;
 use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, DETACHED_PROCESS, GetExitCodeProcess, INFINITE, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -18,17 +20,32 @@ use super::taskbar;
 
 pub const GUARDIAN_FLAG: &str = "--lucent-guardian";
 
-/// Launch the guardian for the current process. Failure is logged, never fatal.
+/// The guardian this process started. It watches the process, not one taskbar mode: one is enough until it ends.
+static GUARDIAN: Lazy<Mutex<Option<Child>>> = Lazy::new(|| Mutex::new(None));
+
+/// Launch the guardian for the current process, unless the one launched before still runs (the taskbar is armed again
+/// on every change of its mode in Settings). Failure is logged, never fatal.
 pub fn spawn() {
     let Ok(exe) = std::env::current_exe() else { return };
-    let result = Command::new(exe)
-        .arg(GUARDIAN_FLAG)
-        .arg(std::process::id().to_string())
-        .creation_flags(CREATE_NO_WINDOW.0 | DETACHED_PROCESS.0)
-        .spawn();
-    if let Err(err) = result {
+    let start = || {
+        Command::new(exe)
+            .arg(GUARDIAN_FLAG)
+            .arg(std::process::id().to_string())
+            .creation_flags(CREATE_NO_WINDOW.0 | DETACHED_PROCESS.0)
+            .spawn()
+    };
+    if let Err(err) = start_unless_running(&mut GUARDIAN.lock(), start) {
         eprintln!("[lucent] could not start taskbar guardian: {err}");
     }
+}
+
+/// Starts a process into `slot` unless the one it holds still runs. True when one was started.
+fn start_unless_running(slot: &mut Option<Child>, start: impl FnOnce() -> std::io::Result<Child>) -> std::io::Result<bool> {
+    if slot.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(None))) {
+        return Ok(false);
+    }
+    *slot = Some(start()?);
+    Ok(true)
 }
 
 /// Waiting needs the first right, reading the exit code the second: without it every crash was logged as code 0.
@@ -159,6 +176,27 @@ pub fn arm_exit_watchdog() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_guardian_starts_only_once_the_first_has_ended() {
+        // Stays alive until its input closes, like a guardian waiting for Lucent.
+        let waiting = || Command::new("cmd").arg("/k").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).creation_flags(CREATE_NO_WINDOW.0).spawn();
+        let mut slot = None;
+        assert!(start_unless_running(&mut slot, waiting).unwrap());
+        let first = slot.as_ref().unwrap().id();
+        // The taskbar mode changed three times in Settings.
+        for _ in 0..3 {
+            assert!(!start_unless_running(&mut slot, || panic!("one guardian already runs")).unwrap());
+        }
+        assert_eq!(slot.as_ref().unwrap().id(), first);
+        let child = slot.as_mut().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(start_unless_running(&mut slot, waiting).unwrap());
+        let child = slot.as_mut().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
 
     #[test]
     fn the_guardian_reads_how_lucent_really_ended() {
