@@ -13,7 +13,9 @@ use super::kept::Kept;
 use super::caret::Caret;
 use super::ui::{GREEN, KeyIn, RED, Ui, glyph};
 use super::{Act, Cx, DockWidget, Span};
+use crate::dock::Measure;
 use crate::ui::paint::Align;
+use crate::ui::theme::Size;
 
 pub fn make(id: &str) -> Option<Box<dyn DockWidget>> {
     Some(match id {
@@ -23,6 +25,7 @@ pub fn make(id: &str) -> Option<Box<dyn DockWidget>> {
         "notes" => Box::new(Notes::default()),
         "folders" => Box::new(Folders),
         "desk-widgets" => Box::new(DeskMenu),
+        "divider" => Box::new(Divider),
         _ => return None,
     })
 }
@@ -33,6 +36,24 @@ pub(super) fn two_lines(ui: &mut Ui, r: [f32; 4], x: f32, w: f32, title: &str, s
     let cy = r[1] + r[3] / 2.0;
     ui.label(title, cx.size.font, 600, ui.at(r, x, w), w, cy - crate::widgets::ls(7.0), Align::Start, cx.theme.text);
     ui.label(sub, cx.size.small, 400, ui.at(r, x, w), w, cy + crate::widgets::ls(8.0), Align::Start, cx.theme.muted);
+}
+
+// ---------------------------------------------------------------- Divider
+
+/// A thin line between two groups of widgets, as the one after the open apps (across the column on a side bar).
+struct Divider;
+
+impl DockWidget for Divider {
+    fn width(&mut self, cx: &Cx, _m: &mut dyn Measure, _span: Span, _size: &Size) -> f32 {
+        // Wide enough to grab and to right-click.
+        if cx.settings.side() { super::SIDE_TILE } else { 9.0 }
+    }
+
+    fn tile(&mut self, ui: &mut Ui, r: [f32; 4], _span: Span) {
+        let (mx, my, track) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0, ui.cx.theme.track);
+        let line = if ui.cx.settings.side() { [mx - r[2] * 0.275, my - 0.5, r[2] * 0.55, 1.0] } else { [mx - 0.5, my - r[3] * 0.275, 1.0, r[3] * 0.55] };
+        ui.quad(Quad::new(line[0], line[1], line[2], line[3], track));
+    }
 }
 
 // ---------------------------------------------------------------- Pomodoro
@@ -679,6 +700,33 @@ impl DockWidget for Folders {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_divider_is_one_line_across_the_bar_or_across_the_column() {
+        struct No;
+        impl Measure for No {
+            fn measure(&mut self, _: &str, _: lucent_render::TextStyle) -> [f32; 2] {
+                [0.0; 2]
+            }
+            fn has_icons(&self) -> bool {
+                true
+            }
+        }
+        for (position, upright) in [("bottom", true), ("top", true), ("left", false), ("right", false)] {
+            let settings = lucent_core::storage::settings::Settings { position: position.into(), ..Default::default() };
+            let (theme, size) = (crate::ui::theme::theme("dark", ""), crate::ui::theme::size("medium"));
+            let parts = crate::widgets::CxParts { settings: &settings, theme: &theme, size: &size, lang: lucent_core::i18n::Lang::En, now: chrono::Local::now(), card_radius: 14.0, icons: &Default::default(), pictures: &Default::default() };
+            let data = crate::widgets::data::Data::default();
+            let cx = parts.cx(&data, "d");
+            let mut p = crate::ui::paint::Painter::new(1.0, (200.0, 200.0));
+            let (mut input, mut acts, mut m) = (Default::default(), Vec::new(), No);
+            let w = Divider.width(&cx, &mut m, Span::Auto, &size);
+            Divider.tile(&mut Ui::new(&mut p, &mut m, &mut input, &mut acts, &cx, 1.0), [10.0, 10.0, w, 40.0], Span::Auto);
+            assert_eq!(p.quads.len(), 1, "{position}: a line, no card");
+            let r = p.quads[0].rect;
+            assert_eq!(r[3] > r[2], upright, "{position}: {r:?}");
+        }
+    }
 
     #[test]
     fn pomodoro_rounds_cycle_like_the_webview() {

@@ -273,6 +273,8 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ("settings.font", "Font", "Police"),
     ("settings.lockWidgets", "Lock widgets", "Verrouiller les widgets"),
     ("settings.unlockWidgets", "Unlock widgets", "Déverrouiller les widgets"),
+    ("widget.divider.name", "Divider", "Séparateur"),
+    ("widget.divider.desc", "A thin line between two groups of widgets, as many as you like", "Un trait fin entre deux groupes de widgets, autant que vous voulez"),
     ("widget.links.name", "Lucent links", "Liens Lucent"),
     ("widget.desk-widgets.name", "Desktop widgets", "Widgets du bureau"),
     ("widget.desk-widgets.desc", "Large weather, calendar, clock and photo cards on your desktop, under every app", "De grandes cartes météo, calendrier, horloge et photo sur le bureau, sous toutes les apps"),

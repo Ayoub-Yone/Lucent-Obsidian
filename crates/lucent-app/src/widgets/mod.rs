@@ -181,7 +181,7 @@ const DEFAULT_LAYOUT: &[(&str, &str, &str)] = &[
 ];
 
 /// Widgets whose only size is `auto`.
-const AUTO_ONLY: &[&str] = &["apps", "media-frame", "hidden-tray", "usb", "folder"];
+const AUTO_ONLY: &[&str] = &["apps", "media-frame", "hidden-tray", "usb", "folder", "divider"];
 
 /// Widgets whose trailing edge drags their width smoothly (stored as `ratio` in their note `<widget>:<instance>`).
 pub const FREE_WIDTH: &[&str] = &["media-frame", "folder"];
@@ -214,7 +214,7 @@ pub const KNOWN: &[(&str, &str)] = &[
     ("mic", "2x1"), ("top-cpu", "2x1"), ("top-ram", "2x1"), ("gpu", "1x1"), ("cpu-temp", "1x1"), ("network", "2x1"),
     ("battery", "1x1"), ("device-battery", "2x1"), ("storage", "1x1"), ("hidden-tray", "auto"), ("usb", "auto"), ("brightness", "1x1"), ("volume", "1x1"),
     ("keyboard", "1x1"), ("clock", "1x1"), ("search", "2x1"), ("world-clocks", "3x1"), ("weather", "2x1"), ("prayer", "2x1"),
-    ("recent", "2x1"), ("sun", "2x1"), ("folders", "2x1"), ("stopwatch", "1x1"), ("desktops", "2x1"), ("shelf", "1x1"), ("folder", "auto"), ("games", "2x1"), ("launcher", "1x1"), ("notifications", "1x1"), ("links", "1x1"), ("wifi", "1x1"), ("desk-widgets", "1x1"), ("trends", "2x1"),
+    ("recent", "2x1"), ("sun", "2x1"), ("folders", "2x1"), ("stopwatch", "1x1"), ("desktops", "2x1"), ("shelf", "1x1"), ("folder", "auto"), ("divider", "auto"), ("games", "2x1"), ("launcher", "1x1"), ("notifications", "1x1"), ("links", "1x1"), ("wifi", "1x1"), ("desk-widgets", "1x1"), ("trends", "2x1"),
 ];
 
 /// The stored layout (`kv.layout`, JSON) as `sanitizeLayout` reads it: unknown widgets and repeated instances
@@ -1070,7 +1070,7 @@ mod tests {
         let missing: Vec<&str> = KNOWN.iter().map(|&(id, _)| id).filter(|&id| id != "apps" && make(id).is_none()).collect();
         let allowed: Vec<&str> = if lucent_core::win32::power::has_battery() { Vec::new() } else { vec!["battery"] };
         assert_eq!(missing, allowed, "no native widget for {missing:?}");
-        assert_eq!(KNOWN.len(), 68, "the WebView registry has 55 widgets, plus the native folder, device batteries, Gaming Hub, Games, Notifications, Lucent links, Wi-Fi, Desktop, Antigravity, AI Chat, Trending, AI Usage and MiniMax widgets");
+        assert_eq!(KNOWN.len(), 69, "the WebView registry has 55 widgets, plus the native folder, divider, device batteries, Gaming Hub, Games, Notifications, Lucent links, Wi-Fi, Desktop, Antigravity, AI Chat, Trending, AI Usage and MiniMax widgets");
     }
 
     #[test]

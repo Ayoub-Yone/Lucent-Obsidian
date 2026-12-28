@@ -2027,6 +2027,10 @@ impl Dock {
         }
         for it in &self.layout.items {
             if let Node::Widget(k) = it.node {
+                // A divider is only its line.
+                if self.widgets.items.get(k).is_some_and(|w| w.widget == "divider") {
+                    continue;
+                }
                 let w = if self.settings.auto_balance_search && self.search_w > 0.0 && self.widgets.items.get(k).is_some_and(|w| w.widget == "search") {
                     self.search_w
                 } else {
