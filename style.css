@@ -356,7 +356,7 @@ footer nav .core { display: inline-flex; align-items: center; gap: .45rem; }
 .page .back { display: inline-block; margin-bottom: 2.4rem; padding-block: .6rem; color: var(--ink); text-underline-offset: .25em; }
 .lost { position: relative; display: grid; align-content: center; justify-items: center; gap: 1.6rem; min-height: 100dvh; padding: var(--gap); overflow: clip; text-align: center; }
 .lost > * { position: relative; } .lost .hero-pic { position: absolute; }
-.core-mark { width: 84px; height: 84px; } .core-mark ~ h1 { font-size: clamp(2.9rem, 9vw, 7.5rem); } .core-mark ~ .lead { color: var(--ink); } .core-back { padding-block: .7rem; text-underline-offset: .25em; }
+.core-mark { width: clamp(136px, 18vw, 190px); height: auto; } .core-mark ~ h1 { font-size: clamp(2.9rem, 9vw, 7.5rem); } .core-mark ~ .lead { color: var(--ink); } .core-back { padding-block: .7rem; text-underline-offset: .25em; }
 
 @media (max-aspect-ratio: 3/2) {
   .stage { bottom: 14svh; aspect-ratio: 4 / 5; max-height: 74svh; width: 100%; -webkit-mask: linear-gradient(#0000 14%, #000 34% 84%, #0000); mask: linear-gradient(#0000 14%, #000 34% 84%, #0000); }
