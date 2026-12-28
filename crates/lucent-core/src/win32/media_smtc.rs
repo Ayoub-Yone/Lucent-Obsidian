@@ -128,6 +128,7 @@ struct Request {
 
 enum Msg {
     Command(Request),
+    Sessions,
     Wake,
     Timeline,
 }
@@ -696,7 +697,7 @@ impl ManagerHooks {
         let w1 = wake.clone();
         let sessions = manager
             .SessionsChanged(&TypedEventHandler::<GlobalSystemMediaTransportControlsSessionManager, SessionsChangedEventArgs>::new(move |_, _| {
-                let _ = w1.lock().send(Msg::Wake);
+                let _ = w1.lock().send(Msg::Sessions);
                 Ok(())
             }))
             .ok();
@@ -723,6 +724,7 @@ impl Drop for ManagerHooks {
 }
 
 struct SessionHook {
+    aumid: String,
     session: GlobalSystemMediaTransportControlsSession,
     playback: Option<i64>,
     props: Option<i64>,
@@ -730,7 +732,7 @@ struct SessionHook {
 }
 
 impl SessionHook {
-    fn attach(session: GlobalSystemMediaTransportControlsSession, wake: &WakeSink) -> Self {
+    fn attach(aumid: String, session: GlobalSystemMediaTransportControlsSession, wake: &WakeSink) -> Self {
         let w1 = wake.clone();
         let playback = session
             .PlaybackInfoChanged(&TypedEventHandler::<GlobalSystemMediaTransportControlsSession, PlaybackInfoChangedEventArgs>::new(move |_, _| {
@@ -752,7 +754,7 @@ impl SessionHook {
                 Ok(())
             }))
             .ok();
-        Self { session, playback, props, timeline }
+        Self { aumid, session, playback, props, timeline }
     }
 }
 
@@ -770,29 +772,43 @@ impl Drop for SessionHook {
     }
 }
 
+/// Multiset match of live session AUMIDs against existing hooks so live hooks are never torn down
+/// and re-registered just because `GetSessions()` returns fresh COM wrappers on every call.
+fn reconcile_session_keys(existing: &[(&str, bool)], live: &[&str]) -> (Vec<bool>, Vec<bool>) {
+    let mut add = vec![true; live.len()];
+    let mut keep = vec![false; existing.len()];
+    for (i, &(aumid, alive)) in existing.iter().enumerate() {
+        if !alive {
+            continue;
+        }
+        if let Some(j) = live.iter().enumerate().position(|(j, &k)| add[j] && k == aumid) {
+            keep[i] = true;
+            add[j] = false;
+        }
+    }
+    (keep, add)
+}
+
 fn sync_session_hooks(
     manager: &GlobalSystemMediaTransportControlsSessionManager,
     hooks: &mut Vec<SessionHook>,
     wake: &WakeSink,
 ) {
-    let mut live: Vec<GlobalSystemMediaTransportControlsSession> = Vec::new();
-    if let Ok(list) = manager.GetSessions() {
-        let count = list.Size().unwrap_or(0);
-        for i in 0..count {
-            if let Ok(s) = list.GetAt(i) {
-                live.push(s);
-            }
-        }
-    }
-    if live.is_empty() {
-        if let Ok(cur) = manager.GetCurrentSession() {
-            live.push(cur);
-        }
-    }
-    hooks.retain(|h| live.iter().any(|s| s == &h.session));
-    for s in live {
-        if !hooks.iter().any(|h| h.session == s) {
-            hooks.push(SessionHook::attach(s, wake));
+    let live: Vec<(String, GlobalSystemMediaTransportControlsSession)> =
+        sessions(manager).into_iter().map(|s| (session_aumid(&s), s)).collect();
+    let existing: Vec<(&str, bool)> =
+        hooks.iter().map(|h| (h.aumid.as_str(), h.session.GetPlaybackInfo().is_ok())).collect();
+    let live_keys: Vec<&str> = live.iter().map(|(k, _)| k.as_str()).collect();
+    let (keep, add) = reconcile_session_keys(&existing, &live_keys);
+    let mut idx = 0;
+    hooks.retain(|_| {
+        let k = keep[idx];
+        idx += 1;
+        k
+    });
+    for ((aumid, s), should_add) in live.into_iter().zip(add) {
+        if should_add {
+            hooks.push(SessionHook::attach(aumid, s, wake));
         }
     }
 }
@@ -808,6 +824,7 @@ fn run(app: Sink, rx: Receiver<Msg>, wake: WakeSink) {
     let mut poller = Poller::default();
     let mut first = true;
     let mut quick_recheck = false;
+    let mut sessions_dirty = true;
     loop {
         let mut controls_changed = false;
         if !first {
@@ -823,6 +840,10 @@ fn run(app: Sink, rx: Receiver<Msg>, wake: WakeSink) {
                         quick_recheck = true;
                     }
                     let _ = request.reply.send(result);
+                }
+                Msg::Sessions => {
+                    controls_changed = true;
+                    sessions_dirty = true;
                 }
                 Msg::Wake => controls_changed = true,
                 Msg::Timeline => {}
@@ -844,15 +865,20 @@ fn run(app: Sink, rx: Receiver<Msg>, wake: WakeSink) {
             session_hooks.clear();
             _mgr_hooks = None;
             manager = None;
+            sessions_dirty = true;
         }
         if manager.is_none() {
             manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().and_then(|op| op.join()).ok();
             if let Some(m) = &manager {
                 _mgr_hooks = Some(ManagerHooks::attach(m.clone(), &wake));
+                sessions_dirty = true;
             }
         }
-        if let Some(m) = &manager {
-            sync_session_hooks(m, &mut session_hooks, &wake);
+        if sessions_dirty {
+            if let Some(m) = &manager {
+                sync_session_hooks(m, &mut session_hooks, &wake);
+                sessions_dirty = false;
+            }
         }
         // Coalesce the drained batch. Playback position does not change transport buttons.
         if controls_changed {
@@ -1081,5 +1107,39 @@ mod tests {
 
         let nothing = resolve_metadata(("", "", ""), None, None);
         assert_eq!(nothing.0, "");
+    }
+
+    #[test]
+    fn session_hook_reconciliation_keeps_live_sessions_without_churn() {
+        // Unchanged live session: keep existing hook, add nothing.
+        assert_eq!(reconcile_session_keys(&[("Spotify.exe", true)], &["Spotify.exe"]), (vec![true], vec![false]));
+
+        // New session appears: keep Spotify, add Chrome.
+        assert_eq!(
+            reconcile_session_keys(&[("Spotify.exe", true)], &["Spotify.exe", "chrome.exe"]),
+            (vec![true], vec![false, true]),
+        );
+
+        // Session closed: drop Spotify, keep Chrome.
+        assert_eq!(
+            reconcile_session_keys(&[("Spotify.exe", true), ("chrome.exe", true)], &["chrome.exe"]),
+            (vec![false, true], vec![false]),
+        );
+
+        // Duplicate AUMIDs matched 1-to-1.
+        assert_eq!(
+            reconcile_session_keys(&[("chrome.exe", true)], &["chrome.exe", "chrome.exe"]),
+            (vec![true], vec![false, true]),
+        );
+        assert_eq!(
+            reconcile_session_keys(&[("chrome.exe", true), ("chrome.exe", true)], &["chrome.exe"]),
+            (vec![true, false], vec![false]),
+        );
+
+        // Dead session dropped and replaced by new live session of same AUMID.
+        assert_eq!(
+            reconcile_session_keys(&[("Spotify.exe", false)], &["Spotify.exe"]),
+            (vec![false], vec![true]),
+        );
     }
 }
