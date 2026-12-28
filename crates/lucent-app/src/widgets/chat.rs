@@ -4,19 +4,26 @@
 //! The AI is picked per message. An AI not set up yet connects right there: a key AI takes its free key pasted in the
 //! row (saved like Settings', DPAPI), a CLI AI opens its official sign-in. Lucent keeps the conversation and sends all of it with each message, so the next
 //! reply can come from another AI that sees everything said before.
+//!
+//! Every conversation is kept in the notes table, on this PC only: the clock in the header lists them, to go on with one
+//! (the AI sees all of it again), rename it or delete it. Every screen's chat reads the same notes.
 //
-// shortcut: the conversation lives in memory and ends with Lucent; store it in `kv` if chats should survive a restart.
 // shortcut: a reply shows once complete (no word-by-word streaming); read the CLIs' stream-json output to stream.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+use lucent_core::i18n::bi;
 use lucent_core::providers::{chat, local_ai::PREFIX};
-use lucent_render::Quad;
+use lucent_render::{Quad, Rgba};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::caret::Caret;
-use super::data::{num, text};
-use super::ui::{KeyIn, RED, Ui, glyph};
+use super::data::text;
+use super::format;
+use super::kept::Kept;
+use super::ui::{KeyIn, RED, Ui, glyph, inside};
 use crate::ui::theme::Theme;
 use super::{Act, Cx, DockWidget, Span};
 use crate::ui::paint::Align;
@@ -53,24 +60,83 @@ const KEY_STEP: f32 = 88.0;
 const CLI_STEP: f32 = 64.0;
 /// One hint line.
 const HINT_LINE: f32 = 16.0;
+/// The effort line over the message field.
+const EFFORT_ROW: f32 = 28.0;
 /// While a sign-in may be running, the AI list is read again this often (s).
 const POLL: f32 = 3.0;
 const DEEPSEEK_KEY_URL: &str = "https://platform.deepseek.com/api_keys";
+/// The note that lists the conversations.
+const LIST_NOTE: &str = "ai-chats";
+/// Longest name of a conversation (chars).
+const MAX_TITLE: usize = 80;
+/// The check in place of « Copy » once copied (s).
+const COPIED: f32 = 1.5;
+
+/// `(who, text)`: `user` or an AI id.
+type Turns = Vec<(String, String)>;
+
+/// The note a conversation's messages are in.
+fn chat_note(id: u64) -> String {
+    format!("ai-chat:{id}")
+}
+
+/// A line of the list. The messages are apart, so that a long history costs nothing until one is opened.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Saved {
+    /// When it started, Unix ms.
+    id: u64,
+    title: String,
+    /// Its last message, Unix ms.
+    at: i64,
+}
+
+/// What a new conversation is called: the first line of its first message.
+fn title_of(message: &str) -> String {
+    message.trim().lines().next().unwrap_or("").chars().take(MAX_TITLE).collect()
+}
+
+/// A request waiting for its reply.
+#[derive(Clone)]
+struct Pending {
+    id: u64,
+    /// The conversation it belongs to: it gets the reply, even when another one is open by then.
+    chat: u64,
+    ai: String,
+    since: Instant,
+}
+
+/// Request ids, one count for every screen's chat: none takes another's reply.
+static REQUEST: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Default)]
 struct Chat {
-    /// `(who, text)`: `user` or an AI id.
-    turns: Vec<(String, String)>,
+    /// The saved conversations, latest first. None until they are read: nothing is written before.
+    list: Option<Vec<Saved>>,
+    list_note: Kept,
+    /// The conversation shown; None: a new one, saved with its first message.
+    open: Option<u64>,
+    open_note: Kept,
+    /// Its messages are on their way.
+    loading: bool,
+    turns: Turns,
     draft: String,
     caret: Caret,
     ai: Option<String>,
-    /// The request waiting for its reply (id, AI, sent at).
-    pending: Option<(u64, String, Instant)>,
+    pending: Vec<Pending>,
     /// The last turn says a setting was changed: « Undo » shows under it.
     changed: bool,
-    next_id: u64,
-    error: Option<String>,
-    /// Each turn wrapped (lines, widest line) for (turn count, text width): turns are only appended or all cleared.
+    /// The last failed request: its conversation and why.
+    error: Option<(u64, String)>,
+    /// The saved conversations show in place of the open one.
+    listing: bool,
+    /// The conversation being renamed and its new name.
+    renaming: Option<(u64, String)>,
+    name_caret: Caret,
+    /// Its bin was clicked: « Delete » waits for a second click.
+    deleting: Option<u64>,
+    /// The reply just copied.
+    copied: Option<(usize, Instant)>,
+    /// Each turn wrapped (lines, widest line) for (turn count, text width): turns are only appended or all replaced.
     layout: Option<(usize, u32, Vec<(Vec<String>, f32)>)>,
     /// Turn count and pending state last painted: a change scrolls to the newest line.
     seen: (usize, bool),
@@ -85,6 +151,8 @@ struct Chat {
     key_caret: Caret,
     /// Last time the AI list was asked for while connecting.
     polled: Option<Instant>,
+    /// The effort levels show in place of the picked one.
+    effort_open: bool,
     /// Height the open step's hint took when last drawn: a longer hint makes the step taller (next frame).
     hint_h: f32,
 }
@@ -110,7 +178,10 @@ fn connect_hint(cx: &Cx, id: &str) -> String {
         Some("openrouter_api_key") => cx.t("chat.keyOpenRouter").to_string(),
         Some("minimax_api_key") => cx.t("chat.keyMinimax").to_string(),
         Some(_) => cx.t("chat.keyDeepSeek").to_string(),
-        None => cx.tf("chat.cliSignIn", &[("ai", ai_name(id))]),
+        None => {
+            let how = cx.tf("chat.cliSignIn", &[("ai", ai_name(id))]);
+            if id == "claude" { format!("{} {how}", cx.t("chat.claudePlan")) } else { how }
+        }
     }
 }
 
@@ -161,48 +232,164 @@ fn model_line(cx: &Cx, id: &str) -> String {
     }
 }
 
+/// A small picture to click that says its `name` to a screen reader.
+fn tool(ui: &mut Ui, r: [f32; 4], g: char, name: &str, color: Rgba) -> bool {
+    let color = if ui.hovered(r) { ui.t().text } else { color };
+    ui.glyph(g, 12.5, r[0] + r[2] / 2.0, r[1] + r[3] / 2.0, color);
+    ui.clicked_named(r, name)
+}
+
 /// A bubble's height for `n` lines.
 fn bubble_h(n: usize) -> f32 {
     n.max(1) as f32 * LINE + 2.0 * PAD_Y
 }
 
 impl Chat {
-    /// Take the reply to the pending request, if it came.
-    fn take_reply(&mut self, cx: &Cx) {
-        let Some((id, who, _)) = self.pending.clone() else { return };
-        let v: &Value = cx.data.get("chat:reply");
-        if num(v, "id") != Some(id as f64) {
-            return;
-        }
-        self.pending = None;
-        match v.get("text").and_then(Value::as_str) {
-            Some(t) => {
-                self.changed = v.get("changed").is_some();
-                let note = if v.get("unchanged").is_some() { format!("\n\n{}", cx.t("chat.unchanged")) } else { String::new() };
-                self.turns.push((who, format!("{t}{note}")));
+    /// The request the open conversation waits for.
+    fn waiting(&self) -> Option<&Pending> {
+        self.pending.iter().find(|p| Some(p.chat) == self.open)
+    }
+
+    /// Show a saved conversation, or a new one.
+    fn show(&mut self, id: Option<u64>) {
+        self.open = id;
+        self.open_note = Kept::default();
+        self.loading = id.is_some();
+        self.turns.clear();
+        self.layout = None;
+        self.changed = false;
+        self.copied = None;
+        self.picking = false;
+        self.leave_list();
+        // Whatever it holds, it opens on its last message.
+        self.seen = (usize::MAX, false);
+    }
+
+    fn leave_list(&mut self) {
+        (self.listing, self.renaming, self.deleting) = (false, None, None);
+    }
+
+    /// Follow the saved conversations: the first read, then what another screen's chat changed.
+    fn sync(&mut self, ui: &mut Ui) {
+        if let Some(list) = self.list_note.sync_note::<Vec<Saved>>(ui.cx, ui.acts, LIST_NOTE) {
+            if self.list.is_none() && self.open.is_none() {
+                // Lucent just started: the last conversation goes on.
+                if let Some(last) = list.first() {
+                    self.show(Some(last.id));
+                }
+            } else if self.open.is_some_and(|o| !list.iter().any(|c| c.id == o)) {
+                self.show(None);
             }
-            None => self.error = Some(text(v, "error").to_string()),
+            self.list = Some(list);
+        }
+        if let Some(id) = self.open {
+            if let Some(turns) = self.open_note.sync_note::<Turns>(ui.cx, ui.acts, &chat_note(id)) {
+                // The AI that answered there goes on.
+                if let Some((who, _)) = turns.iter().rfind(|t| t.0 != "user").filter(|_| self.loading) {
+                    self.ai = Some(who.clone());
+                }
+                (self.turns, self.loading, self.layout) = (turns, false, None);
+            }
+        }
+    }
+
+    fn save_list(&mut self, acts: &mut Vec<Act>) {
+        if let Some(list) = &self.list {
+            self.list_note.save_note(acts, LIST_NOTE, list);
+        }
+    }
+
+    /// Conversation `id` just got a message: it goes first.
+    fn bump(&mut self, cx: &Cx, acts: &mut Vec<Act>, id: u64) {
+        let Some(list) = self.list.as_mut() else { return };
+        let Some(i) = list.iter().position(|c| c.id == id) else { return };
+        list[i].at = cx.now.timestamp_millis();
+        list[..=i].rotate_right(1);
+        self.save_list(acts);
+    }
+
+    /// Erase a conversation: its line, its messages, and the reply it waits for.
+    fn delete(&mut self, ui: &mut Ui, id: u64) {
+        if let Some(list) = self.list.as_mut() {
+            list.retain(|c| c.id != id);
+        }
+        self.save_list(ui.acts);
+        ui.act(Act::NoteSave(chat_note(id), String::new()));
+        self.pending.retain(|p| p.chat != id);
+        if self.open == Some(id) {
+            self.show(None);
+            self.listing = true;
+        }
+        self.deleting = None;
+    }
+
+    fn rename(&mut self, ui: &mut Ui) {
+        let Some((id, name)) = self.renaming.take() else { return };
+        let name = name.trim();
+        if let Some(c) = self.list.iter_mut().flatten().find(|c| c.id == id).filter(|_| !name.is_empty()) {
+            c.title = name.into();
+            self.save_list(ui.acts);
+        }
+    }
+
+    /// Take the replies that came, each into its own conversation.
+    fn take_replies(&mut self, cx: &Cx, acts: &mut Vec<Act>) {
+        for i in (0..self.pending.len()).rev() {
+            let v = cx.data.get(&format!("chat:reply:{}", self.pending[i].id));
+            if v.is_null() {
+                continue;
+            }
+            let p = self.pending.remove(i);
+            let Some(t) = v.get("text").and_then(Value::as_str) else {
+                let e = text(v, "error");
+                // Claude Code's own « Please run /login » means nothing here.
+                self.error = Some((p.chat, if e.contains("/login") { cx.tf("chat.expired", &[("ai", ai_name(&p.ai))]) } else { e.to_string() }));
+                continue;
+            };
+            let note = if v.get("unchanged").is_some() { format!("\n\n{}", cx.t("chat.unchanged")) } else { String::new() };
+            let turn = (p.ai, format!("{t}{note}"));
+            if self.open == Some(p.chat) && !self.loading {
+                self.changed = v.get("changed").is_some();
+                self.turns.push(turn);
+                self.open_note.save_note(acts, &chat_note(p.chat), &self.turns);
+            } else if let Some(mut turns) = cx.data.get(&format!("note:{}", chat_note(p.chat))).as_str().and_then(|raw| serde_json::from_str::<Turns>(raw).ok()) {
+                // Another conversation is open: the note this one was saved in when the question left gets the answer.
+                turns.push(turn);
+                Kept::default().save_note(acts, &chat_note(p.chat), &turns);
+            }
+            self.bump(cx, acts, p.chat);
         }
     }
 
     fn send(&mut self, ui: &mut Ui) {
         let Some(ai) = self.ai.clone() else { return };
         let msg = self.draft.trim().to_string();
-        if msg.is_empty() || self.pending.is_some() {
+        if msg.is_empty() || self.waiting().is_some() || self.loading {
             return;
         }
+        let Some(list) = self.list.as_mut() else { return };
+        let chat = *self.open.get_or_insert_with(|| {
+            let at = ui.cx.now.timestamp_millis();
+            let id = list.iter().map(|c| c.id + 1).fold(at as u64, u64::max);
+            list.insert(0, Saved { id, title: title_of(&msg), at });
+            id
+        });
         self.turns.push(("user".into(), msg));
-        self.next_id += 1;
+        // The question is kept even if Lucent closes before the answer.
+        self.open_note.save_note(ui.acts, &chat_note(chat), &self.turns);
+        self.bump(ui.cx, ui.acts, chat);
+        let id = REQUEST.fetch_add(1, Ordering::Relaxed);
         self.changed = false;
+        let effort = chat::effort(&ai, &ui.cx.settings.chat_effort);
         // A model on this PC can change Lucent's settings when asked to.
         ui.act(if ai.starts_with(PREFIX) {
             use crate::settings::ask;
             let (changes, sure) = ask::changes(&self.turns[self.turns.len() - 1].1, ui.cx.lang, ui.cx.settings);
-            Act::ChatLocal(self.next_id, ai.clone(), self.turns.clone(), changes, sure, ask::catalog(ui.cx.settings))
+            Act::ChatLocal(id, ai.clone(), self.turns.clone(), changes, sure, ask::catalog(ui.cx.settings), effort)
         } else {
-            Act::Chat(self.next_id, ai.clone(), self.turns.clone())
+            Act::Chat(id, ai.clone(), self.turns.clone(), effort)
         });
-        self.pending = Some((self.next_id, ai, Instant::now()));
+        self.pending.push(Pending { id, chat, ai, since: Instant::now() });
         self.draft.clear();
         self.caret = Caret::default();
         self.error = None;
@@ -281,18 +468,29 @@ impl Chat {
         &self.layout.as_ref().unwrap().2
     }
 
-    /// The header: the AI that answers next (a click lists them all), and « New chat ».
+    /// The header: the AI that answers next (a click lists them all), the saved conversations and « New chat ».
     fn header(&mut self, ui: &mut Ui, r: [f32; 4], t: &Theme, ais: &[String]) {
         let cx = ui.cx;
         let y = r[1];
         let cy = y + HEADER / 2.0;
         let mut right = 0.0;
-        if !self.turns.is_empty() || self.error.is_some() {
+        if self.open.is_some() {
             let (b, hit) = ui.pill_button(if cx.rtl { r[0] } else { r[0] + r[2] }, cy, cx.t("chat.new"), 11.5, !cx.rtl);
             right = b[2] + 8.0;
             if hit {
-                // A reply still on its way is dropped when it comes (its id no longer matches).
-                *self = Chat { ai: self.ai.take(), next_id: self.next_id, asked: self.asked, ..Chat::default() };
+                self.show(None);
+            }
+        }
+        if self.list.as_ref().is_some_and(|l| !l.is_empty()) {
+            let b = [ui.at(r, r[2] - right - 26.0, 26.0), cy - 13.0, 26.0, 26.0];
+            right += 30.0;
+            if self.listing {
+                ui.quad(Quad::new(b[0], b[1], b[2], b[3], t.track).radius(8.0));
+            }
+            if tool(ui, b, glyph::HISTORY, cx.t("chat.history"), if self.listing { t.text } else { t.muted }) {
+                let on = !self.listing;
+                self.leave_list();
+                (self.listing, self.picking) = (on, false);
             }
         }
         // Top start: Settings › AI Chat (add an AI, keys, models).
@@ -333,7 +531,129 @@ impl Chat {
         ui.glyph(if self.picking { glyph::UP } else { glyph::DOWN }, 10.0, ui.at(r, r[2] - right - 18.0, 0.0), cy, t.muted);
         if ui.clicked(area) {
             self.picking = !self.picking;
+            self.leave_list();
         }
+    }
+
+    /// The saved conversations, latest first: a click goes on with one, its pencil renames it, its bin deletes it.
+    fn chats(&mut self, ui: &mut Ui, r: [f32; 4], t: &Theme, y: f32) -> f32 {
+        let cx = ui.cx;
+        let list = self.list.clone().unwrap_or_default();
+        let content = list.len() as f32 * PICK_ROW;
+        let view = content.min(PICK_VIEW);
+        let lang = cx.lang;
+        let (rename, delete, cancel) = (bi(lang, "Renommer", "Rename"), bi(lang, "Supprimer", "Delete"), bi(lang, "Annuler", "Cancel"));
+        ui.scroll(3, [r[0], y, r[2], view], content, |ui, off| {
+            for (i, c) in list.iter().enumerate() {
+                let ry = y - off + i as f32 * PICK_ROW;
+                if ry + PICK_ROW < y || ry > y + view {
+                    continue;
+                }
+                let row = [r[0], ry + 2.0, r[2], PICK_ROW - 4.0];
+                let cy = ry + PICK_ROW / 2.0;
+                let last = [ui.at(r, r[2] - 36.0, 28.0), cy - 14.0, 28.0, 28.0];
+                let before = [ui.at(r, r[2] - 66.0, 28.0), cy - 14.0, 28.0, 28.0];
+                if self.open == Some(c.id) {
+                    ui.quad(Quad::new(row[0], row[1], row[2], row[3], with_alpha(t.accent, 0.16)).radius(12.0));
+                } else if ui.hovered(row) {
+                    ui.quad(Quad::new(row[0], row[1], row[2], row[3], t.card_hover).radius(12.0));
+                }
+                if let Some((_, name)) = self.renaming.as_ref().filter(|(id, _)| *id == c.id) {
+                    let w = r[2] - 8.0 - 72.0;
+                    ui.text_field([ui.at(r, 8.0, w), cy - 15.0, w, 30.0], name, &c.title, Some(&mut self.name_caret), 13.0);
+                    if tool(ui, before, glyph::CHECK, rename, t.accent) {
+                        self.rename(ui);
+                    } else if tool(ui, last, glyph::CLOSE, cancel, t.muted) {
+                        self.renaming = None;
+                    }
+                    continue;
+                }
+                let mut w = r[2] - 12.0 - 72.0;
+                let sure = self.deleting == Some(c.id);
+                if sure {
+                    // « Cancel » is where the bin was: a double click deletes nothing.
+                    let bw = ui.measure(delete, 11.5, 600) + 20.0;
+                    let b = [ui.at(r, r[2] - 42.0 - bw, bw), cy - 12.0, bw, 24.0];
+                    w = r[2] - 12.0 - 50.0 - bw;
+                    ui.quad(Quad::new(b[0], b[1], bw, b[3], with_alpha(RED, if ui.hovered(b) { 1.0 } else { 0.85 })).radius(6.0));
+                    ui.label(delete, 11.5, 600, b[0], bw, cy, Align::Center, [1.0; 4]);
+                    if ui.clicked(b) {
+                        self.delete(ui, c.id);
+                        continue;
+                    }
+                    if tool(ui, last, glyph::CLOSE, cancel, t.muted) {
+                        self.deleting = None;
+                    }
+                } else {
+                    if tool(ui, before, '\u{E70F}', rename, t.muted) {
+                        self.renaming = Some((c.id, c.title.clone()));
+                        self.name_caret = Caret::default();
+                        self.deleting = None;
+                    }
+                    if tool(ui, last, glyph::DELETE, delete, t.muted) {
+                        self.deleting = Some(c.id);
+                        self.renaming = None;
+                    }
+                }
+                let sub = match self.pending.iter().find(|p| p.chat == c.id) {
+                    Some(p) => cx.tf("chat.answering", &[("ai", ai_name(&p.ai))]),
+                    None => chrono::DateTime::from_timestamp_millis(c.at)
+                        .map(|d| format::start_time(lang, &cx.settings.time_format, d.with_timezone(&chrono::Local).naive_local(), false, cx.now.date_naive()))
+                        .unwrap_or_default(),
+                };
+                ui.label(&c.title, 13.0, 600, ui.at(r, 12.0, w), w, cy - 8.0, Align::Start, t.text);
+                ui.label(&sub, 11.0, 400, ui.at(r, 12.0, w), w, cy + 9.0, Align::Start, t.muted);
+                let on_tools = inside(last, ui.input.cursor) || inside(before, ui.input.cursor);
+                if !sure && !on_tools && ui.clicked(row) {
+                    self.show(Some(c.id));
+                }
+            }
+        });
+        y + view
+    }
+
+    /// « Effort: High » over the message field; a click shows the levels this AI takes, a second one picks. Returns the
+    /// height used: nothing for an AI without levels.
+    fn effort_line(&mut self, ui: &mut Ui, r: [f32; 4], t: &Theme, y: f32) -> f32 {
+        let cx = ui.cx;
+        let Some(ai) = self.ai.as_deref().filter(|a| !chat::efforts(a).is_empty()) else { return 0.0 };
+        let now = chat::effort(ai, &cx.settings.chat_effort).unwrap_or("auto");
+        let name = |l: &str| cx.t(match l {
+            "low" => "effort.low",
+            "medium" => "effort.medium",
+            "high" => "effort.high",
+            "max" => "effort.max",
+            _ => "effort.auto",
+        });
+        let cy = y + 10.0;
+        if !self.effort_open {
+            let label = format!("{} : {}", cx.t("effort"), name(now));
+            let label = if cx.lang == lucent_core::i18n::Lang::Fr { label } else { label.replacen(" :", ":", 1) };
+            if ui.pill_button(ui.at(r, 0.0, 0.0), cy, &label, 11.5, cx.rtl).1 {
+                self.effort_open = true;
+            }
+            return EFFORT_ROW;
+        }
+        let levels: Vec<&'static str> = std::iter::once("auto").chain(chat::efforts(ai).iter().copied()).collect();
+        // Long words (Russian) share the width instead of leaving the panel.
+        let natural: Vec<f32> = levels.iter().map(|l| ui.measure(name(l), 11.5, 600) + 16.0).collect();
+        let gaps = 4.0 * (levels.len() - 1) as f32;
+        let fit = ((r[2] - gaps) / natural.iter().sum::<f32>()).min(1.0);
+        let mut x = 0.0;
+        for (l, w) in levels.into_iter().zip(natural) {
+            let w = w * fit;
+            let b = [ui.at(r, x, w), cy - 10.25, w, 20.5];
+            let on = l == now;
+            let fill = if on { t.accent } else if ui.hovered(b) { t.card_hover } else { t.track };
+            ui.quad(Quad::new(b[0], b[1], w, b[3], fill).radius(6.0));
+            ui.label(name(l), 11.5, 600, b[0] + 4.0, w - 8.0, cy, Align::Center, if on { ink_on(t.accent) } else { t.text });
+            if ui.clicked(b) {
+                ui.act(Act::ChatEffort(l));
+                self.effort_open = false;
+            }
+            x += w + 4.0;
+        }
+        EFFORT_ROW
     }
 
     /// Every free AI and downloaded model, best first, with its model and Arena score. A click picks a ready one; one
@@ -348,7 +668,10 @@ impl Chat {
         // A sign-in finishes in its own window: read the list again until the AI shows up.
         if let Some(c) = self.connecting.clone() {
             if ais.contains(&c) {
+                // Just connected: it answers next, no second click.
                 self.connecting = None;
+                self.picking = false;
+                self.ai = Some(c);
             } else if key_of(&c).is_none() && self.polled.is_some_and(|p| p.elapsed().as_secs_f32() >= POLL) {
                 self.polled = Some(Instant::now());
                 ui.act(Act::ChatAis);
@@ -437,7 +760,7 @@ impl Chat {
 impl DockWidget for Chat {
     fn tile(&mut self, ui: &mut Ui, r: [f32; 4], span: Span) {
         let cx = ui.cx;
-        self.take_reply(cx);
+        self.take_replies(cx, ui.acts);
         if ui.card(r, true) {
             ui.toggle_flyout = true;
         }
@@ -451,13 +774,19 @@ impl DockWidget for Chat {
         ui.glyph(glyph::CHAT, 17.0, ui.at(r, 10.0, 17.0) + 8.5, cy, accent);
         let x = 10.0 + 17.0 + 8.0;
         let w = r[2] - x - 10.0;
-        let sub = match (&self.pending, self.turns.last()) {
-            (Some((_, ai, _)), _) => cx.tf("chat.answering", &[("ai", ai_name(ai))]),
+        let sub = match (self.pending.last(), self.turns.last()) {
+            (Some(p), _) => cx.tf("chat.answering", &[("ai", ai_name(&p.ai))]),
             (None, Some((who, t))) if who != "user" => t.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string(),
             _ => cx.t("chat.ask").to_string(),
         };
         ui.label(cx.t("widget.ai-chat.name"), font, 600, ui.at(r, x, w), w, cy - crate::widgets::ls(7.0), Align::Start, text_c);
         ui.label(&sub, cx.size.small, 400, ui.at(r, x, w), w, cy + crate::widgets::ls(8.0), Align::Start, muted);
+    }
+
+    /// A reply that comes while the bar is hidden is saved too.
+    fn unseen(&mut self, cx: &Cx, acts: &mut Vec<Act>) -> Option<f32> {
+        self.take_replies(cx, acts);
+        (!self.pending.is_empty()).then_some(2.0)
     }
 
     fn flyout_width(&self, _cx: &Cx) -> Option<f32> {
@@ -475,18 +804,33 @@ impl DockWidget for Chat {
 
     fn flyout(&mut self, ui: &mut Ui, r: [f32; 4]) -> f32 {
         let cx = ui.cx;
-        self.take_reply(cx);
+        self.sync(ui);
+        self.take_replies(cx, ui.acts);
         if !self.asked {
             self.asked = true;
             ui.act(Act::ChatAis);
         }
         let t = cx.theme.clone();
         let ais = installed(cx);
-        if self.ai.as_ref().is_none_or(|a| !ais.contains(a)) {
+        if cx.data.get("chat:ais").is_array() && self.ai.as_ref().is_none_or(|a| !ais.contains(a)) {
             self.ai = ais.first().cloned();
         }
         let typing_key = self.picking && self.connecting.as_deref().is_some_and(|c| key_of(c).is_some());
         for k in ui.keys() {
+            if self.listing {
+                match (k, &mut self.renaming) {
+                    (KeyIn::Escape, Some(_)) => self.renaming = None,
+                    (KeyIn::Escape, None) if self.deleting.is_some() => self.deleting = None,
+                    (KeyIn::Escape, None) => self.leave_list(),
+                    (KeyIn::Enter, Some(_)) => self.rename(ui),
+                    (KeyIn::Text(s), Some((_, name))) if name.chars().count() + s.chars().count() > MAX_TITLE => {}
+                    (k, Some((_, name))) => {
+                        self.name_caret.key(name, &k);
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             match k {
                 KeyIn::Escape if self.connecting.is_some() => {
                     self.connecting = None;
@@ -518,10 +862,14 @@ impl DockWidget for Chat {
         if self.picking {
             return self.ranking(ui, r, &t, &ais, y) - r[1] + 4.0;
         }
+        if self.listing && self.list.as_ref().is_some_and(|l| !l.is_empty()) {
+            return self.chats(ui, r, &t, y) - r[1] + 4.0;
+        }
+        self.listing = false;
 
         // ------------------------------------------------ conversation
         let tw = (r[2] * BUBBLE - 2.0 * PAD_X).floor();
-        if self.turns.is_empty() && self.pending.is_none() {
+        if self.turns.is_empty() && !self.loading {
             let hint = if ais.is_empty() && cx.data.get("chat:ais").is_array() { cx.t("chat.none") } else if self.ai.as_deref().is_some_and(|a| a.starts_with(PREFIX)) { cx.t("chat.emptyLocal") } else { cx.t("chat.empty") };
             let d = 44.0;
             let mid = r[0] + r[2] / 2.0;
@@ -534,8 +882,10 @@ impl DockWidget for Chat {
             }
             y += 14.0;
         } else {
-            let pending = self.pending.clone();
+            let pending = self.waiting().cloned();
             let turns = self.turns.clone();
+            let copied = self.copied.filter(|(_, at)| at.elapsed().as_secs_f32() < COPIED);
+            let mut copy = None;
             let lines = self.lines(ui, tw).to_vec();
             // Each turn's height: a name over an AI's first bubble in a row, a wider gap where the author changes.
             let mut heights = Vec::with_capacity(turns.len());
@@ -544,8 +894,8 @@ impl DockWidget for Chat {
                 let name = if who != "user" && new_author { NAME_H } else { 0.0 };
                 heights.push(if new_author && i > 0 { 2.0 * GAP } else { 0.0 } + name + bubble_h(l.len()) + GAP);
             }
-            let pending_h = pending.as_ref().map_or(0.0, |(_, ai, _)| {
-                let name = if turns.last().is_none_or(|l| l.0 != *ai) { NAME_H } else { 0.0 };
+            let pending_h = pending.as_ref().map_or(0.0, |p| {
+                let name = if turns.last().is_none_or(|l| l.0 != p.ai) { NAME_H } else { 0.0 };
                 2.0 * GAP + name + bubble_h(1)
             });
             let content = heights.iter().sum::<f32>() + pending_h;
@@ -577,10 +927,18 @@ impl DockWidget for Chat {
                                 ui.label(line, TEXT, 400, bx + PAD_X, widest + 1.0, ly, Align::Start, ink);
                             }
                         }
+                        if !user {
+                            // Next to its last line, where the reading ends.
+                            let done = copied.is_some_and(|(n, _)| n == i);
+                            let (g, color) = if done { (glyph::CHECK, t.accent) } else { (glyph::COPY, t.muted) };
+                            if tool(ui, [ui.at(r, bw + 4.0, 26.0), by + bh - 30.0, 26.0, 26.0], g, bi(cx.lang, "Copier", "Copy"), color) {
+                                copy = Some(i);
+                            }
+                        }
                     }
                     ty += h;
                 }
-                if let Some((_, ai, since)) = &pending {
+                if let Some(Pending { ai, since, .. }) = &pending {
                     let mut by = ty + 2.0 * GAP;
                     if turns.last().is_none_or(|l| l.0 != *ai) {
                         ui.label(ai_name(ai), 11.0, 600, ui.at(r, 6.0, tw), tw, by + NAME_H / 2.0, Align::Start, t.muted);
@@ -599,8 +957,13 @@ impl DockWidget for Chat {
                 }
             });
             y += view + 8.0;
-            if self.changed && self.pending.is_none() {
-                let label = lucent_core::i18n::bi(cx.lang, "Annuler la dernière action", "Undo last change");
+            if let Some(i) = copy {
+                ui.act(Act::CopyText(turns[i].1.clone()));
+                self.copied = Some((i, Instant::now()));
+                ui.wake_in(COPIED);
+            }
+            if self.changed && pending.is_none() {
+                let label = bi(cx.lang, "Annuler la dernière action", "Undo last change");
                 if ui.pill_button(ui.at(r, 0.0, 0.0), y + 10.0, label, 11.5, cx.rtl).1 {
                     ui.act(Act::UndoSettings);
                     self.changed = false;
@@ -608,13 +971,14 @@ impl DockWidget for Chat {
                 y += 28.0;
             }
         }
-        if let Some(e) = &self.error {
+        if let Some((_, e)) = self.error.as_ref().filter(|(chat, _)| Some(*chat) == self.open) {
             y += ui.wrapped(e, 11.5, 400, r[0] + 6.0, r[2] - 12.0, y, 16.0, RED) + 8.0;
         }
 
         // ------------------------------------------------ message field: one capsule, the send button inside
         if !ais.is_empty() {
-            let can_send = !self.draft.trim().is_empty() && self.pending.is_none();
+            y += self.effort_line(ui, r, &t, y);
+            let can_send = !self.draft.trim().is_empty() && self.waiting().is_none();
             let field = [r[0], y, r[2], FIELD];
             ui.quad(Quad::new(field[0], y, r[2], FIELD, t.track).radius(FIELD / 2.0).border(1.0, with_alpha(t.accent, 0.55)));
             let d = FIELD - 10.0;
@@ -635,7 +999,168 @@ impl DockWidget for Chat {
 
 #[cfg(test)]
 mod tests {
+    use lucent_core::i18n::Lang;
+    use serde_json::json;
+
+    use super::super::Data;
+    use super::super::ui::{Input, pointer::with_data};
     use super::*;
+    use crate::dock::Button;
+
+    const MODEL: &str = "local:gemma3:1b";
+
+    fn new_data() -> Data {
+        let mut data = Data::default();
+        data.apply("chat:ais", json!([MODEL]));
+        data
+    }
+
+    /// One frame of the open panel after `keys` and a click at `at`; what the notes table answers then reaches `data`.
+    fn frame(w: &mut Chat, data: &mut Data, keys: Vec<KeyIn>, at: Option<(f32, f32)>) -> Vec<Act> {
+        let mut input = Input { keys, ..Input::default() };
+        if let Some((x, y)) = at {
+            input.cursor = (x, y);
+            input.press_at = Some((x, y, Button::Left));
+            input.release = Some((x, y, Button::Left));
+        }
+        let mut acts = Vec::new();
+        with_data(&mut input, Lang::En, &data.clone(), &mut acts, |ui| w.flyout(ui, [0.0, 0.0, 400.0, 600.0]));
+        store(&acts, data);
+        acts
+    }
+
+    fn store(acts: &[Act], data: &mut Data) {
+        for a in acts {
+            match a {
+                Act::NoteSave(id, text) => drop(data.apply(&format!("note:{id}"), Value::String(text.clone()))),
+                // The table answers a missing note with an empty one.
+                Act::LoadNote(id) if data.get(&format!("note:{id}")).is_null() => drop(data.apply(&format!("note:{id}"), Value::String(String::new()))),
+                _ => {}
+            }
+        }
+    }
+
+    /// The panel opened, its notes read.
+    fn opened(data: &mut Data) -> Chat {
+        let mut w = Chat::default();
+        for _ in 0..3 {
+            frame(&mut w, data, Vec::new(), None);
+        }
+        w
+    }
+
+    /// Types `text` and sends it: the request's id and the messages the AI gets.
+    fn say(w: &mut Chat, data: &mut Data, text: &str) -> Option<(u64, Turns)> {
+        frame(w, data, vec![KeyIn::Text(text.into()), KeyIn::Enter], None).into_iter().find_map(|a| match a {
+            Act::ChatLocal(id, _, turns, ..) => Some((id, turns)),
+            _ => None,
+        })
+    }
+
+    fn answer(data: &mut Data, id: u64, text: &str) {
+        data.apply("chat:reply", json!({ "id": id, "who": MODEL, "text": text }));
+    }
+
+    fn words(turns: &[(String, String)]) -> Vec<&str> {
+        turns.iter().map(|t| t.1.as_str()).collect()
+    }
+
+    #[test]
+    fn a_conversation_goes_on_after_a_restart_with_all_it_said() {
+        let mut data = new_data();
+        let mut w = opened(&mut data);
+        let (id, sent) = say(&mut w, &mut data, "My cat is called Milo").unwrap();
+        assert_eq!(words(&sent), ["My cat is called Milo"]);
+        assert!(say(&mut w, &mut data, "?").is_none(), "one question at a time in a conversation");
+        w.draft.clear();
+        answer(&mut data, id, "Nice name");
+        frame(&mut w, &mut data, Vec::new(), None);
+        // Lucent starts again: the same notes, everything else new, and the AI that answered goes on.
+        data.apply("chat:ais", json!(["claude", MODEL]));
+        let mut again = opened(&mut data);
+        assert_eq!(again.ai.as_deref(), Some(MODEL));
+        assert_eq!(words(&again.turns), ["My cat is called Milo", "Nice name"]);
+        assert_eq!(words(&say(&mut again, &mut data, "What is its name?").unwrap().1), ["My cat is called Milo", "Nice name", "What is its name?"]);
+        assert_eq!(again.list.as_ref().unwrap().len(), 1, "the same conversation");
+        // The other screen's chat, open on it, follows.
+        frame(&mut w, &mut data, Vec::new(), None);
+        assert_eq!(w.turns.len(), 3);
+    }
+
+    #[test]
+    fn a_reply_goes_to_its_own_conversation() {
+        let mut data = new_data();
+        let mut w = opened(&mut data);
+        let (first, _) = say(&mut w, &mut data, "one").unwrap();
+        let a = w.open.unwrap();
+        w.show(None);
+        let (second, sent) = say(&mut w, &mut data, "two").unwrap();
+        assert_eq!(words(&sent), ["two"], "a new chat starts from nothing");
+        let b = w.open.unwrap();
+        assert_ne!((first, a), (second, b));
+        // Both answers come before the next frame, the first one's bar hidden.
+        answer(&mut data, first, "for one");
+        answer(&mut data, second, "for two");
+        let mut acts = Vec::new();
+        let left = with_data(&mut Input::default(), Lang::En, &data.clone(), &mut acts, |ui| w.unseen(ui.cx, ui.acts));
+        store(&acts, &mut data);
+        assert_eq!((left, words(&w.turns)), (None, vec!["two", "for two"]));
+        w.show(Some(a));
+        frame(&mut w, &mut data, Vec::new(), None);
+        assert_eq!(words(&w.turns), ["one", "for one"]);
+        // A failed request says so in its own conversation only.
+        let (id, _) = say(&mut w, &mut data, "three").unwrap();
+        w.show(Some(b));
+        data.apply("chat:reply", json!({ "id": id, "who": MODEL, "error": "no" }));
+        frame(&mut w, &mut data, Vec::new(), None);
+        assert_eq!((w.error.clone(), w.waiting().is_some(), w.pending.len()), (Some((a, "no".into())), false, 0));
+        assert_eq!(w.list.unwrap()[0].id, a, "the last one used is first");
+    }
+
+    #[test]
+    fn nothing_is_written_before_the_saved_chats_are_read() {
+        let mut data = new_data();
+        let mut w = Chat { ai: Some(MODEL.into()), ..Chat::default() };
+        let mut acts = frame(&mut w, &mut data, vec![KeyIn::Text("hi".into()), KeyIn::Enter], None);
+        acts.retain(|a| matches!(a, Act::NoteSave(..) | Act::ChatLocal(..)));
+        assert!(acts.is_empty() && w.draft == "hi", "the message waits in the field");
+    }
+
+    #[test]
+    fn a_chat_is_renamed_copied_and_deleted_on_a_second_click() {
+        let mut data = new_data();
+        let mut w = opened(&mut data);
+        for (q, a) in [("first", "alpha"), ("second", "beta")] {
+            w.show(None);
+            let (id, _) = say(&mut w, &mut data, q).unwrap();
+            answer(&mut data, id, a);
+            frame(&mut w, &mut data, Vec::new(), None);
+        }
+        // Copy sits right of the bubble: 49 px of text (the test's measure) + 24 of padding + 4, 13 more to its middle.
+        let y = 58.0 + bubble_h(1) + GAP + 2.0 * GAP + NAME_H + bubble_h(1) - 17.0;
+        assert!(frame(&mut w, &mut data, Vec::new(), Some((90.0, y))).contains(&Act::CopyText("beta".into())));
+        let titles = |w: &Chat| w.list.iter().flatten().map(|c| c.title.clone()).collect::<Vec<_>>();
+        assert_eq!(titles(&w), ["second", "first"]);
+        let gone = w.list.as_ref().unwrap()[0].id;
+        w.listing = true;
+        let (bin, pencil, sure, row) = ((378.0, 81.0), (348.0, 81.0), (330.0, 81.0), 46.0);
+        frame(&mut w, &mut data, Vec::new(), Some((pencil.0, pencil.1 + row)));
+        frame(&mut w, &mut data, vec![KeyIn::Text(" one".into()), KeyIn::Enter], None);
+        assert_eq!(titles(&w), ["second", "first one"]);
+        // A double click on the bin deletes nothing: « Cancel » took its place.
+        frame(&mut w, &mut data, Vec::new(), Some(bin));
+        assert_eq!(w.deleting, Some(gone));
+        frame(&mut w, &mut data, Vec::new(), Some(bin));
+        assert_eq!((w.deleting, titles(&w).len()), (None, 2));
+        frame(&mut w, &mut data, Vec::new(), Some(bin));
+        frame(&mut w, &mut data, Vec::new(), Some(sure));
+        assert_eq!((titles(&w), w.open), (vec!["first one".to_string()], None));
+        assert_eq!(data.get(&format!("note:{}", chat_note(gone))).as_str(), Some(""), "its messages are erased too");
+        frame(&mut w, &mut data, Vec::new(), Some((100.0, 81.0)));
+        frame(&mut w, &mut data, Vec::new(), None);
+        assert_eq!((words(&w.turns), w.listing), (vec!["first", "alpha"], false), "a click opens the other one");
+        assert_eq!(titles(&opened(&mut data)), ["first one"], "all of it is saved");
+    }
 
     #[test]
     fn each_ai_connects_the_right_way() {

@@ -1,7 +1,9 @@
-//! Synced lyrics for the playing track from LRCLIB (lrclib.net: free, no account, no key). Only asked while the user
+//! Synced lyrics for the playing track, from LRCLIB (lrclib.net) and the services of `lyric_sources`. Only asked while the user
 //! turned « Afficher les paroles » on: the request carries the track's artist, title, album and duration, nothing else.
 
 use std::time::Duration;
+
+pub use super::lyric_sources::Early;
 
 /// One timed line: milliseconds from the start of the track, its text (empty = an instrumental gap) and, when its words
 /// are timed too, how far it is sung and when: (ms, bytes of the text), from each word's start to the end of the line.
@@ -15,77 +17,52 @@ impl Line {
     }
 }
 
-/// The synced lyrics of a track, or an empty list when LRCLIB has none (or only plain, untimed lyrics).
+/// The synced lyrics of a track, or an empty list when nobody has any (or only plain, untimed lyrics).
 pub async fn fetch(artist: &str, title: &str, album: &str, duration_s: i64) -> Result<Vec<Line>, String> {
-    fetch_for("", artist, title, album, duration_s.saturating_mul(1000)).await
+    fetch_for("", artist, title, album, duration_s.saturating_mul(1000), &|_| ()).await
 }
 
-/// Fetches synced lyrics for the active `source` player (`sourceApp` AUMID), checking Spotifast's local lyrics cache
-/// first and retrying LRCLIB with cleaned artist/title strings when raw metadata misses.
-pub async fn fetch_for(source: &str, artist: &str, title: &str, album: &str, duration_ms: i64) -> Result<Vec<Line>, String> {
+/// Fetches synced lyrics for the active `source` player (`sourceApp` AUMID). Spotifast's local cache only times lines: it
+/// is one answer among the services', and the one left offline. `early` hears the first lyrics found, before the best.
+pub async fn fetch_for(source: &str, artist: &str, title: &str, album: &str, duration_ms: i64, early: Early<'_>) -> Result<Vec<Line>, String> {
     let from_spotifast = super::spotifast::is_spotifast_aumid(source);
-    if from_spotifast {
-        if let Some(cached) = super::spotifast::cached_lyrics(None, artist, title, album, duration_ms) {
+    let cached = || super::spotifast::cached_lyrics(None, artist, title, album, duration_ms).filter(|_| from_spotifast);
+    let secs = if duration_ms > 0 { (duration_ms + 500) / 1000 } else { 0 };
+    let track = super::lyric_sources::Track { artist: artist.into(), title: title.into(), album: album.into(), secs };
+    let found = super::lyric_sources::find(&client()?, &track, cached(), early).await;
+    if from_spotifast && found.as_ref().map_or(true, |l| l.is_empty()) {
+        // Spotifast fetches Spotify/LRCLIB asynchronously on track start; check once more after the network round-trip.
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        if let Some(cached) = cached() {
             return Ok(cached);
         }
     }
+    found
+}
 
-    let duration_s = if duration_ms > 0 { (duration_ms + 500) / 1000 } else { 0 };
-    let client = reqwest::Client::builder()
+pub(super) fn client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(12))
         .user_agent(concat!("LucentObsidian/", env!("CARGO_PKG_VERSION"), " (Windows)"))
         .build()
-        .map_err(|e| e.to_string())?;
-
-    let mut lrclib_err = None;
-    match search_lrclib(&client, artist, title, album, duration_s).await {
-        Ok(lines) if !lines.is_empty() => return Ok(lines),
-        Ok(_) => {}
-        Err(e) => lrclib_err = Some(e),
-    }
-
-    let cleaned_artist = super::spotifast::clean_artist(artist);
-    let cleaned_title = super::spotifast::clean_title(title);
-    if cleaned_artist != artist.trim() || cleaned_title != title.trim() {
-        match search_lrclib(&client, &cleaned_artist, &cleaned_title, album, duration_s).await {
-            Ok(lines) if !lines.is_empty() => return Ok(lines),
-            Ok(_) => {}
-            Err(e) if lrclib_err.is_none() => lrclib_err = Some(e),
-            Err(_) => {}
-        }
-    }
-
-    if from_spotifast {
-        // Spotifast fetches Spotify/LRCLIB asynchronously on track start; check once more after the network round-trip.
-        if let Some(cached) = super::spotifast::cached_lyrics(None, artist, title, album, duration_ms) {
-            return Ok(cached);
-        }
-        tokio::time::sleep(Duration::from_millis(750)).await;
-        if let Some(cached) = super::spotifast::cached_lyrics(None, artist, title, album, duration_ms) {
-            return Ok(cached);
-        }
-    }
-
-    match lrclib_err {
-        Some(e) => Err(e),
-        None => Ok(Vec::new()),
-    }
+        .map_err(|e| e.to_string())
 }
 
-async fn search_lrclib(client: &reqwest::Client, artist: &str, title: &str, album: &str, duration_s: i64) -> Result<Vec<Line>, String> {
+/// Every version of a song LRCLIB has, whatever its length.
+pub(super) async fn hits(client: &reqwest::Client, artist: &str, title: &str) -> Result<Vec<serde_json::Value>, String> {
     // Search, not the exact `/api/get`: players report album names and durations LRCLIB rarely matches exactly.
     let q = [("artist_name", artist), ("track_name", title)];
     let res = client.get("https://lrclib.net/api/search").query(&q).send().await.map_err(|e| e.to_string())?;
     let v: serde_json::Value = res.error_for_status().map_err(|e| e.to_string())?.json().await.map_err(|e| e.to_string())?;
-    let hits = v.as_array().map_or(&[][..], Vec::as_slice);
-    Ok(pick(hits, album, duration_s).map(lines).unwrap_or_default())
+    Ok(v.as_array().cloned().unwrap_or_default())
 }
 
-/// The best hit with synced lyrics: the closest duration (within 5 s when the player gave one), then one with timed
+/// The hits with synced lyrics, best first: the closest duration (within 5 s when the player gave one), then one with timed
 /// words, the same album breaking ties. The duration first: another cut of the song starts seconds earlier or later.
-fn pick<'a>(hits: &'a [serde_json::Value], album: &str, duration_s: i64) -> Option<&'a serde_json::Value> {
-    hits.iter()
+pub(super) fn ranked<'a>(hits: &'a [serde_json::Value], album: &str, duration_s: i64) -> Vec<&'a serde_json::Value> {
+    let mut out: Vec<_> = hits
+        .iter()
         .filter_map(|h| {
             h.get("syncedLyrics")?.as_str().filter(|s| !s.trim().is_empty())?;
             let d = h.get("duration").and_then(|d| d.as_f64()).map_or(i64::MAX / 4, |d| (d.round() as i64 - duration_s).abs());
@@ -96,12 +73,13 @@ fn pick<'a>(hits: &'a [serde_json::Value], album: &str, duration_s: i64) -> Opti
             let other_album = !album.is_empty() && h.get("albumName").and_then(|a| a.as_str()).is_none_or(|a| !a.eq_ignore_ascii_case(album));
             Some((if duration_s > 0 { (d, no_words, other_album) } else { (0, false, other_album) }, h))
         })
-        .min_by_key(|(k, _)| *k)
-        .map(|(_, h)| h)
+        .collect();
+    out.sort_by_key(|(k, _)| *k);
+    out.into_iter().map(|(_, h)| h).collect()
 }
 
 /// A hit's lines: with their words when LRCLIB times those, else its LRC.
-fn lines(hit: &serde_json::Value) -> Vec<Line> {
+pub(super) fn lines(hit: &serde_json::Value) -> Vec<Line> {
     let get = |key: &str| hit.get(key).and_then(|v| v.as_str()).unwrap_or_default();
     parse_lyricsfile(get("lyricsfile")).unwrap_or_else(|| parse_lrc(get("syncedLyrics")))
 }
@@ -150,16 +128,56 @@ fn parse_lyricsfile(src: &str) -> Option<Vec<Line>> {
         out.is_sorted_by_key(|m| m.0).then_some(out)
     };
     lines.iter().find(|l| !l.1.is_empty())?;
-    let mut out = Vec::with_capacity(lines.len());
-    for (i, (line, words)) in lines.iter().enumerate() {
-        out.push(Line(line.start, line.text.clone(), light(line, words).unwrap_or_default()));
-        // The file does not mark the gaps: nothing sung for 5 s is one, and so is what follows the last line.
-        if lines.get(i + 1).is_none_or(|next| next.0.start - line.end >= 5000) {
-            out.push(Line(line.end + 1000, String::new(), Vec::new()));
+    Some(with_gaps(lines.iter().map(|(line, words)| (Line(line.start, line.text.clone(), light(line, words).unwrap_or_default()), line.end)).collect()))
+}
+
+/// Lines and when each ends, with the gaps nobody marks: nothing sung for 5 s is one, and so is what follows the last line.
+pub(super) fn with_gaps(mut lines: Vec<(Line, i64)>) -> Vec<Line> {
+    lines.retain(|l| !l.0.1.is_empty());
+    lines.sort_by_key(|l| l.0.0);
+    let starts: Vec<i64> = lines.iter().skip(1).map(|l| l.0.0).collect();
+    let mut out = Vec::with_capacity(lines.len() + 1);
+    for (i, (line, end)) in lines.into_iter().enumerate() {
+        // Without its end, a line stays until the next one.
+        let quiet = end > line.0 && starts.get(i).is_none_or(|next| next - end >= 5000);
+        out.push(line);
+        if quiet {
+            out.push(Line(end + 1000, String::new(), Vec::new()));
         }
     }
-    out.sort_by_key(|l| l.0);
-    Some(out)
+    out
+}
+
+/// A line and its end from its words or parts of words, each with the spaces around it; `plain` when none is timed.
+pub(super) fn line(start: i64, end: i64, pieces: Vec<(i64, String)>, plain: &str) -> (Line, i64) {
+    let (mut text, mut words) = (String::new(), Vec::with_capacity(pieces.len() + 1));
+    for (ms, piece) in pieces {
+        let spaced = piece.starts_with(char::is_whitespace);
+        if (spaced || piece.trim().is_empty()) && !text.is_empty() && !text.ends_with(' ') {
+            text.push(' ');
+        }
+        let mut parts = piece.split_whitespace().peekable();
+        if parts.peek().is_some() {
+            words.push((ms, text.len()));
+        }
+        while let Some(p) = parts.next() {
+            text.push_str(p);
+            if parts.peek().is_some() || piece.ends_with(char::is_whitespace) {
+                text.push(' ');
+            }
+        }
+    }
+    text.truncate(text.trim_end().len());
+    let Some(last) = words.last() else {
+        return (Line(start, plain.split_whitespace().collect::<Vec<_>>().join(" "), Vec::new()), end);
+    };
+    // Some files leave the end out, or before the last word.
+    let end = if end > last.0 { end } else { last.0 + 400 };
+    words.push((end, text.len()));
+    if !words.is_sorted_by_key(|w| w.0) {
+        words.clear();
+    }
+    (Line(start, text, words), end)
 }
 
 /// A YAML string on one row: plain, 'single quoted' or "double quoted" (its escapes are JSON's).
@@ -173,7 +191,8 @@ fn yaml_text(s: &str) -> Option<String> {
     }
 }
 
-/// `[mm:ss.xx] text` lines (several stamps on one line allowed), sorted by time; metadata tags (`[ar:…]`) skipped.
+/// `[mm:ss.xx] text` lines (several stamps on one line allowed), sorted by time; metadata tags (`[ar:…]`) skipped. Its
+/// words may be timed too: `<mm:ss.xx> word`.
 pub fn parse_lrc(src: &str) -> Vec<Line> {
     let mut out = Vec::new();
     for raw in src.lines() {
@@ -187,11 +206,22 @@ pub fn parse_lrc(src: &str) -> Vec<Line> {
             }
             rest = &body[end + 1..];
         }
+        if let (Some(&start), Some(words)) = (stamps.first(), tagged(rest)) {
+            let end = words.last().filter(|w| w.1.trim().is_empty()).map_or(0, |w| w.0);
+            out.push(line(start, end, words, "").0);
+            continue;
+        }
         let text = rest.trim().to_string();
         out.extend(stamps.into_iter().map(|ms| Line(ms, text.clone(), Vec::new())));
     }
     out.sort_by_key(|l| l.0);
     out
+}
+
+/// The words of `<00:01.00> a <00:01.50> b`.
+fn tagged(row: &str) -> Option<Vec<(i64, String)>> {
+    let parts = row.trim().strip_prefix('<')?.split('<');
+    parts.map(|p| p.split_once('>').and_then(|(ms, word)| Some((stamp(ms)?, word.to_string())))).collect()
 }
 
 fn stamp(s: &str) -> Option<i64> {
@@ -244,6 +274,10 @@ pub fn progress(lines: &[Line], i: usize, ms: i64) -> f32 {
 mod tests {
     use super::*;
 
+    fn best<'a>(hits: &'a [serde_json::Value], album: &str, secs: i64) -> Option<&'a serde_json::Value> {
+        ranked(hits, album, secs).first().copied()
+    }
+
     fn texts(lines: &[Line]) -> Vec<(i64, &str)> {
         lines.iter().map(|l| (l.0, l.1.as_str())).collect()
     }
@@ -264,14 +298,20 @@ mod tests {
     }
 
     #[test]
+    fn an_lrc_can_time_its_words() {
+        let lines = parse_lrc("[00:01.00] <00:01.00> on <00:01.50> est <00:02.00>\n[00:03.00]a < b");
+        assert_eq!(lines, [Line(1000, "on est".into(), vec![(1000, 0), (1500, 3), (2000, 6)]), Line(3000, "a < b".into(), vec![])]);
+    }
+
+    #[test]
     fn the_closest_duration_with_synced_lyrics_wins() {
         let hits: Vec<serde_json::Value> = serde_json::from_str(
             r#"[{"duration":200,"syncedLyrics":"[00:01.00]far"},{"duration":181,"albumName":"X","syncedLyrics":"[00:01.00]near"},
                 {"duration":180,"syncedLyrics":null},{"duration":179,"albumName":"Y","syncedLyrics":"[00:01.00]same"}]"#,
         )
         .unwrap();
-        assert_eq!(pick(&hits, "Y", 180), Some(&hits[3]));
-        assert_eq!(pick(&hits, "", 150), None, "nothing within 5 s");
+        assert_eq!(best(&hits, "Y", 180), Some(&hits[3]));
+        assert_eq!(best(&hits, "", 150), None, "nothing within 5 s");
     }
 
     #[test]
@@ -281,9 +321,9 @@ mod tests {
                 {"duration":181,"albumName":"Y","hasWordSync":true,"syncedLyrics":"[00:02.00]a"}]"#,
         )
         .unwrap();
-        assert_eq!(pick(&hits, "Y", 180), Some(&hits[1]));
-        assert_eq!(pick(&hits[..1], "Y", 181), Some(&hits[0]));
-        assert_eq!(pick(&hits, "Y", 0), Some(&hits[0]), "length unknown: the album decides");
+        assert_eq!(best(&hits, "Y", 180), Some(&hits[1]));
+        assert_eq!(best(&hits[..1], "Y", 181), Some(&hits[0]));
+        assert_eq!(best(&hits, "Y", 0), Some(&hits[0]), "length unknown: the album decides");
     }
 
     /// The way LRCLIB writes it.

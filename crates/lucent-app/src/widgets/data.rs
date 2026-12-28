@@ -32,11 +32,18 @@ impl Data {
                 true
             }
             "lyrics" => {
+                // The slow answer for a song already skipped must not take the place of the playing one's.
+                let m = self.get("media:state");
+                if !m.is_null() && super::act::lyrics_key(text(m, "artist"), text(m, "title")) != text(&v, "key") {
+                    return false;
+                }
                 let lines = v.get("lines").and_then(|l| Vec::deserialize(l).ok()).unwrap_or_default();
                 let old = self.lyrics.replace((text(&v, "key").to_string(), lines));
                 old != self.lyrics
             }
             _ if topic.starts_with("tray:icon:") && v.is_null() => self.values.remove(topic).is_some(),
+            // Several conversations can wait for their reply at once: none may cover another.
+            "chat:reply" => self.put(format!("chat:reply:{}", v["id"]), v),
             "provider:update" => {
                 let Some(id) = v.get("id").and_then(Value::as_str).map(str::to_string) else { return false };
                 self.put(format!("provider:{id}"), v)
@@ -106,6 +113,15 @@ pub fn list<'a>(v: &'a Value, key: &str) -> &'a [Value] {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_skipped_song_s_late_words_do_not_replace_the_playing_one_s() {
+        let (mut d, a, b) = (Data::default(), super::super::act::lyrics_key("x", "a"), super::super::act::lyrics_key("x", "b"));
+        d.apply("media:state", json!({"artist": "x", "title": "a"}));
+        assert!(d.apply("lyrics", json!({"key": a, "lines": [[1000, "one"]]})));
+        assert!(!d.apply("lyrics", json!({"key": b, "lines": []})));
+        assert_eq!(d.lyrics(&a).map(<[Line]>::len), Some(1));
+    }
 
     #[test]
     fn events_replace_and_media_keeps_its_cover() {

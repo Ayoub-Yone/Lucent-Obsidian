@@ -458,7 +458,7 @@ fn other_sessions() -> HashSet<u32> {
 }
 
 /// Is this process (as `processes` names it) the program at `exe_lower`?
-fn is_exe(process: &str, exe_lower: &str) -> bool {
+pub(crate) fn is_exe(process: &str, exe_lower: &str) -> bool {
     process == exe_lower || (!process.is_empty() && !process.contains('\\') && exe_lower.rsplit('\\').next() == Some(process))
 }
 

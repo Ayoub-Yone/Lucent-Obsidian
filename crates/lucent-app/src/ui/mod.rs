@@ -2,6 +2,8 @@
 
 pub mod drag;
 pub mod fold;
+pub mod iconpack;
+pub mod wallpaper;
 pub mod icons;
 pub mod layout;
 pub mod lucide;

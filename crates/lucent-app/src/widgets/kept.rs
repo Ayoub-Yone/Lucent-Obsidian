@@ -20,10 +20,14 @@ impl Kept {
     /// Once per frame (or `unseen`), before the state is used: asks for the note the first time, then gives the stored state each
     /// time it changed elsewhere. The answer to a `save` comes frames later: until then the older note is not news.
     pub fn sync<T: DeserializeOwned + Default>(&mut self, cx: &Cx, acts: &mut Vec<Act>, kind: &str) -> Option<T> {
-        let id = format!("{kind}:{}", cx.instance);
+        self.sync_note(cx, acts, &format!("{kind}:{}", cx.instance))
+    }
+
+    /// `sync` for a note that every instance of the widget shares.
+    pub fn sync_note<T: DeserializeOwned + Default>(&mut self, cx: &Cx, acts: &mut Vec<Act>, id: &str) -> Option<T> {
         if !self.asked {
             self.asked = true;
-            acts.push(Act::LoadNote(id.clone()));
+            acts.push(Act::LoadNote(id.into()));
         }
         let raw = cx.data.get(&format!("note:{id}")).as_str()?;
         if self.seen.as_deref() == Some(raw) {
@@ -39,8 +43,12 @@ impl Kept {
     }
 
     pub fn save<T: Serialize>(&mut self, cx: &Cx, acts: &mut Vec<Act>, kind: &str, state: &T) {
+        self.save_note(acts, &format!("{kind}:{}", cx.instance), state);
+    }
+
+    pub fn save_note<T: Serialize>(&mut self, acts: &mut Vec<Act>, id: &str, state: &T) {
         let Ok(raw) = serde_json::to_string(state) else { return };
-        acts.push(Act::NoteSave(format!("{kind}:{}", cx.instance), raw.clone()));
+        acts.push(Act::NoteSave(id.into(), raw.clone()));
         self.own = Some(raw);
     }
 }

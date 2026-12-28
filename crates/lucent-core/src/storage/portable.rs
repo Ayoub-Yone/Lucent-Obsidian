@@ -24,9 +24,10 @@ pub const SCHEMA_VERSION: u32 = 2;
 
 /// Settings that are about the person or this PC, not the bar: accounts, places and alerts, then screen, hardware,
 /// language and startup choices. Left out of an export; an import keeps the ones already here.
-const LOCAL_KEYS: [&str; 15] = [
+const LOCAL_KEYS: [&str; 16] = [
     "providers", "prayer", "automations", "monitor", "monitorPinned", "gpuPreference", "ecoMode", "adminKeys",
     "launchAtLogin", "launchMethod", "language", "hasCompletedSetup", "simulation", "doNotDisturb", "startTiles",
+    "dictation",
 ];
 
 /// Widgets whose content is a note `<widget>:<instance>` made of pictures and apps (never the user's writing).
@@ -346,8 +347,9 @@ pub fn import_bundle(db: &Db, bundle: &PortableBundle, backup_dir: Option<&Path>
     let mine = serde_json::to_value(Settings::load(db)).map_err(|e| e.to_string())?;
     each_settings(&mut clean, |s| {
         for k in LOCAL_KEYS {
-            // A file made by hand cannot bring its own Start tiles: they run programs, unchecked like the pins are.
-            if k == "startTiles" || !s.contains_key(k) {
+            // A file made by hand cannot bring its own Start tiles: they run programs, unchecked like the pins are. Nor an
+            // address for the user's voice and API key.
+            if matches!(k, "startTiles" | "dictation") || !s.contains_key(k) {
                 s.insert(k.into(), mine[k].clone());
             }
         }

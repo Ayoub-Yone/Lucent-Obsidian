@@ -24,6 +24,8 @@ pub enum Sfx {
     /// A menu, card or window opened / closed.
     Open,
     Close,
+    /// An app that was not open at all is started. It has its own switch: heard with « Sons de Lucent » off too.
+    Launch,
     /// A notification card.
     Notify,
 }
@@ -37,7 +39,7 @@ impl Sfx {
             Sfx::Level(_) => 2,
             Sfx::On | Sfx::Off => 3,
             Sfx::Open | Sfx::Close => 4,
-            Sfx::Notify => 5,
+            Sfx::Launch | Sfx::Notify => 5,
         }
     }
 
@@ -45,6 +47,8 @@ impl Sfx {
     fn crowds(self, last: Sfx, since: Duration) -> bool {
         let ms = match (last, self) {
             (Sfx::Press, Sfx::Tap) => 400,
+            // A mode opens several apps in a row: one click.
+            (Sfx::Launch, Sfx::Launch) => 400,
             (_, Sfx::Hover | Sfx::Step | Sfx::Level(_)) => 70,
             _ => 0,
         };
@@ -64,6 +68,8 @@ impl Sfx {
             Sfx::Off => vec![(493.88, 0.0, 0.022, 0.04), (369.99, 0.06, 0.028, 0.05)],
             Sfx::Open => vec![(293.66, 0.0, 0.025, 0.07), (440.0, 0.06, 0.028, 0.09)],
             Sfx::Close => vec![(440.0, 0.0, 0.02, 0.05), (293.66, 0.06, 0.025, 0.07)],
+            // The tap, then the body under it.
+            Sfx::Launch => vec![(1174.66, 0.0, 0.035, 0.005), (587.33, 0.002, 0.06, 0.013)],
             Sfx::Notify => vec![(440.0, 0.0, 0.031, 0.12), (587.33, 0.11, 0.034, 0.16)],
         }
     }
@@ -72,11 +78,14 @@ impl Sfx {
 const RATE: u32 = 44_100;
 /// The attack (s): the note swells in instead of striking.
 const ATTACK: f64 = 0.01;
+/// The click's: short enough to be felt as one, still no jump.
+const CLICK_ATTACK: f64 = 0.0025;
 
 fn samples(s: Sfx) -> Vec<i16> {
     let notes = s.notes();
+    let attack = if s == Sfx::Launch { CLICK_ATTACK } else { ATTACK };
     // Six decays: -52 dB, then a short fade to exact silence.
-    let len = notes.iter().map(|n| n.1 + ATTACK + 6.0 * n.3).fold(0.0, f64::max);
+    let len = notes.iter().map(|n| n.1 + attack + 6.0 * n.3).fold(0.0, f64::max);
     (0..(len * RATE as f64) as usize)
         .map(|i| {
             let t = i as f64 / RATE as f64;
@@ -87,7 +96,7 @@ fn samples(s: Sfx) -> Vec<i16> {
                     let t = t - start;
                     // Almost a pure tone: one faint octave that dies first.
                     let ring: f64 = [(1.0, 1.0, 1.0), (2.0, 0.1, 0.4)].iter().map(|(r, a, d)| a * (-t / (tau * d)).exp() * (std::f64::consts::TAU * f * r * t).sin()).sum();
-                    let rise = if t < ATTACK { 0.5 - 0.5 * (std::f64::consts::PI * t / ATTACK).cos() } else { 1.0 };
+                    let rise = if t < attack { 0.5 - 0.5 * (std::f64::consts::PI * t / attack).cos() } else { 1.0 };
                     peak * rise * ring
                 })
                 .sum();
@@ -103,6 +112,7 @@ fn now_ms() -> u64 {
 
 static HUSH_UNTIL: AtomicU64 = AtomicU64::new(0);
 static ON: AtomicBool = AtomicBool::new(false);
+static LAUNCH_ON: AtomicBool = AtomicBool::new(false);
 
 /// Lucent's own sounds stay out of the prayer chime.
 pub fn hush(d: Duration) {
@@ -112,6 +122,15 @@ pub fn hush(d: Duration) {
 /// The « Sons de Lucent » switch.
 pub fn set_on(on: bool) {
     ON.store(on, Ordering::Relaxed);
+}
+
+/// The « Clic à l'ouverture d'une app » switch.
+pub fn set_launch_on(on: bool) {
+    LAUNCH_ON.store(on, Ordering::Relaxed);
+}
+
+fn heard(s: Sfx) -> bool {
+    if s == Sfx::Launch { &LAUNCH_ON } else { &ON }.load(Ordering::Relaxed)
 }
 
 /// One sound on its own output, which Windows mixes with the others: no sound ever cuts another short (a cut is a click).
@@ -157,9 +176,9 @@ impl Drop for Voice {
     }
 }
 
-/// Play, if the sounds are on, without ever holding the caller's thread (opening an audio device can take tens of ms).
+/// Play, if its switch is on, without ever holding the caller's thread (opening an audio device can take tens of ms).
 pub fn play(s: Sfx) {
-    if !ON.load(Ordering::Relaxed) {
+    if !heard(s) {
         return;
     }
     static TX: OnceLock<mpsc::Sender<Sfx>> = OnceLock::new();
@@ -201,7 +220,7 @@ mod tests {
     use super::*;
 
     fn all() -> impl Iterator<Item = Sfx> {
-        [Sfx::Hover, Sfx::Step, Sfx::Press, Sfx::Tap, Sfx::On, Sfx::Off, Sfx::Open, Sfx::Close, Sfx::Notify].into_iter().chain((0..=10).map(|v| Sfx::Level(v * 10)))
+        [Sfx::Hover, Sfx::Step, Sfx::Press, Sfx::Tap, Sfx::On, Sfx::Off, Sfx::Open, Sfx::Close, Sfx::Launch, Sfx::Notify].into_iter().chain((0..=10).map(|v| Sfx::Level(v * 10)))
     }
 
     #[test]
@@ -209,13 +228,15 @@ mod tests {
         for s in all() {
             let x: Vec<i32> = samples(s).into_iter().map(i32::from).collect();
             let peak = x.iter().map(|v| v.abs()).max().unwrap();
-            assert!((200..1500).contains(&peak), "{s:?}: peak {peak}");
+            // The click is over in 80 ms: at the same peak as the notes it would hardly be heard.
+            let loudest = if s == Sfx::Launch { 3000 } else { 1500 };
+            assert!((200..loudest).contains(&peak), "{s:?}: peak {peak}");
             assert!(x.len() < RATE as usize * 6 / 5, "{s:?}: short");
             assert!(x[0] == 0 && x.last().unwrap().abs() < 4, "{s:?}: silent at both ends");
             let step = x.windows(2).map(|p| (p[1] - p[0]).abs()).max().unwrap();
             assert!(step * 6 < peak, "{s:?}: no jump ({step} of {peak})");
             // It swells: a tenth of its strength at most in the first 1.5 ms (the first version, 3 ms attack, reached half).
-            assert!(x[..66].iter().all(|v| v.abs() * 10 <= peak), "{s:?}: no strike");
+            assert!(s == Sfx::Launch || x[..66].iter().all(|v| v.abs() * 10 <= peak), "{s:?}: no strike");
         }
     }
 
@@ -226,6 +247,17 @@ mod tests {
         assert!(!Sfx::Tap.crowds(Sfx::Tap, ms(120)), "two quick clicks are two sounds");
         assert!(Sfx::Hover.crowds(Sfx::Hover, ms(30)) && !Sfx::Hover.crowds(Sfx::Hover, ms(90)));
         assert!(!Sfx::Open.crowds(Sfx::Press, ms(5)));
+        assert!(!Sfx::Launch.crowds(Sfx::Press, ms(5)) && Sfx::Launch.crowds(Sfx::Launch, ms(100)));
+    }
+
+    #[test]
+    fn the_opening_click_has_its_own_switch() {
+        for (sounds, click) in [(false, true), (true, false)] {
+            set_on(sounds);
+            set_launch_on(click);
+            assert_eq!((heard(Sfx::Tap), heard(Sfx::Launch)), (sounds, click));
+        }
+        set_on(false);
     }
 
     /// By ear: `cargo test -p lucent-core --lib live_sfx -- --ignored`; with LUCENT_WAV=<file> it writes them instead.

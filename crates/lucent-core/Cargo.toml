@@ -21,6 +21,9 @@ chrono = { version = "0.4.45", features = ["serde"] }
 chrono-tz = "0.10.4"
 ical = "0.11.0"
 base64 = "0.23.1"
+# Word-timed lyrics (both already in the tree): Kugou's packed files, TTML.
+flate2 = "1.1"
+roxmltree = "0.21"
 # Same build as src-tauri's (HICON -> PNG in apps_enum).
 image = { version = "0.25.10", default-features = false, features = ["png", "bmp", "jpeg", "gif", "webp", "ico"] }
 # `time` for the API poller loop (reqwest already runs on Tokio).

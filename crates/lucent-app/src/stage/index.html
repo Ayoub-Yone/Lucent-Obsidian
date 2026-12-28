@@ -1,0 +1,912 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' https://www.youtube.com; frame-src https://www.youtube.com https://www.youtube-nocookie.com; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src data: blob: https://*.googleusercontent.com https://*.ytimg.com https://*.dzcdn.net">
+<meta name="referrer" content="origin">
+<title>Lucent Obsidian</title>
+<style>
+:root { --a: oklch(88% .1 95); --b: oklch(84% .1 130); --deep: oklch(50% .05 95); --foot: 44px; }
+* { box-sizing: border-box; margin: 0; }
+html, body { height: 100%; overflow: hidden; color: #fff; font-family: "Segoe UI Variable Display", "Segoe UI", sans-serif; user-select: none; }
+body.still { cursor: none; }
+/* The scene comes out of the bar and goes back into it, over the desktop: the window is clear around it. Not quite 0: it is
+   drawn before it shows, the first picture is slow and would eat the way in (`enter`). These are the
+   times of the way out, `.open` has those of the way in. */
+#room { position: fixed; inset: 0; overflow: hidden; background: #000; opacity: .004; transform: translateY(var(--from, 5vh)) scale(.92); transform-origin: 50% var(--edge, 100%); transition: opacity .28s .14s ease-in, transform .42s cubic-bezier(.45, 0, .55, 1); }
+.open #room { opacity: 1; transform: none; transition: opacity .5s ease-out, transform 1.1s cubic-bezier(.16, 1, .3, 1); }
+/* First the cover and its title alone, while the rest gets ready behind; then we go through it (`enter`). Only opacity and
+   transform move: they keep going while the page works. */
+#intro { position: absolute; inset: 0; z-index: 3; display: grid; place-content: center; justify-items: center; gap: 3.4vh; text-align: center; pointer-events: none; opacity: 0; transform: scale(.88); will-change: opacity, transform; }
+.open #intro { opacity: 1; transform: none; transition: opacity .55s .1s ease-out, transform 1.6s .05s cubic-bezier(.16, 1, .3, 1); }
+.open.in #intro { opacity: 0; transform: scale(1.16); transition: opacity .5s ease-in-out, transform .8s cubic-bezier(.4, 0, .4, 1); }
+#intro img, #intro b.none { display: block; width: 32vh; height: 32vh; border-radius: 2.4vh; object-fit: cover; background: rgb(255 255 255 / .1); box-shadow: 0 2vh 7vh rgb(0 0 0 / .45); }
+#intro strong, #intro small { display: block; max-width: 70vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 3.6vh; line-height: 1.3; }
+#intro small { font-size: 2.2vh; opacity: .75; }
+.wall #intro { display: none; }
+body:not(.in) :is(#list, #bar, #lyric, #date, #time) { opacity: 0; pointer-events: none; }
+body:not(.in) #glass i { opacity: .004; }
+/* As the wallpaper: it comes up where it is, and there is nothing to press behind the icons. */
+.wall #room { transform: scale(1.03); }
+.wall.open #room { transform: none; transition: opacity 1.2s ease-out, transform 1.6s cubic-bezier(.16, 1, .3, 1); }
+.wall #bar { display: none; }
+.idle #dust { animation-play-state: paused; }
+/* Then its parts, one after the other. */
+.in :is(#clock, #list, #bar, #lyric) { animation: 1.1s cubic-bezier(.16, 1, .3, 1) backwards; }
+.in #clock { animation-name: drop; animation-delay: .16s; }
+.in #list { animation-name: slide; animation-delay: .26s; }
+.in #lyric { animation-name: glow; animation-delay: .34s; }
+.in #bar { animation-name: rise; animation-delay: .34s; }
+@keyframes glow { from { opacity: 0; } }
+@keyframes drop { from { opacity: 0; transform: translateY(-3vh); } }
+@keyframes slide { from { opacity: 0; transform: translateX(-3vw); } }
+@keyframes rise { from { opacity: 0; transform: translateY(3vh); } }
+.fill { position: absolute; inset: 0; }
+
+/* Behind: the cover, blurred, then the video once it plays. */
+#cover { background: center / cover; filter: blur(22px) brightness(.62); transform: scale(1.08); transition: background-image .8s; }
+/* The video comes into focus out of the blurred cover, and blurs back into it. */
+#clip { overflow: hidden; opacity: 0; transform: scale(1.06); filter: blur(28px); transition: opacity .5s ease-in, transform .5s ease-in, filter .5s ease-in; pointer-events: none; background: #000; }
+/* Drawn before it shows: its first picture froze the screen for .4 s. */
+.near #clip { opacity: .004; }
+.clip #clip { opacity: 1; transform: none; filter: none; transition: opacity .7s ease-out, transform 1.5s cubic-bezier(.16, 1, .3, 1), filter 1s cubic-bezier(.3, .7, .3, 1); }
+/* Taller than the screen: the picture stays whole and centred, YouTube's title and logo fall outside. */
+#clip iframe { position: absolute; left: 50%; top: 50%; width: max(100vw, 177.78vh); height: calc(max(56.25vw, 100vh) + 260px); transform: translate(-50%, -50%); border: 0; }
+#shade { background: linear-gradient(90deg, rgb(0 0 0 / .5), transparent 34%), radial-gradient(60% 60% at 50% 45%, rgb(0 0 0 / .38), rgb(0 0 0 / .2)); }
+
+#dust { width: 2px; height: 2px; border-radius: 50%; position: absolute; opacity: .55; animation: dust 90s linear infinite; }
+@keyframes dust { to { transform: translate3d(3vw, -100vh, 0); } }
+
+/* Picked up and put anywhere (`moved`): over the words and the list, so that it can be picked up again. */
+#clock { position: absolute; top: 5.6vh; left: 50%; width: max-content; translate: calc(var(--x, 0px) - 50%) var(--y, 0px); text-align: center; z-index: 1; border-radius: 24px; cursor: grab; touch-action: none; }
+#clock:active { cursor: grabbing; }
+#clock:focus { outline: none; }
+#clock:focus-visible { outline: 2px solid var(--a); outline-offset: 6px; }
+:is(#fonts, #note, #bar) { z-index: 2; }
+#date, #time { font-family: "Inter", "SF Pro Display", "Plus Jakarta Sans", "Segoe UI Variable Display", "Segoe UI", sans-serif; color: rgb(255 255 255 / .9); text-shadow: 0 4px 24px rgb(0 0 0 / .35); }
+#date { font-size: 2.3vh; font-weight: 500; letter-spacing: .02em; opacity: .75; }
+#time { font-family: var(--clock, "Inter"), "SF Pro Display", "Plus Jakarta Sans", "Segoe UI Variable Display", "Segoe UI", sans-serif; font-size: calc(21vh * var(--wide, 1)); transform: scaleY(var(--tall, 1)); transform-origin: top; margin-bottom: calc((var(--tall, 1) - 1) * 23.1vh * var(--wide, 1)); font-weight: 600; line-height: 1.1; letter-spacing: -.04em; font-variant-numeric: tabular-nums; }
+/* The corner to pull it by, in width and in height (`stretch`). */
+#pull { position: absolute; right: -10px; bottom: -10px; width: 44px; height: 44px; cursor: nwse-resize; opacity: 0; transition: opacity .25s; }
+#pull::after { content: ""; position: absolute; right: 12px; bottom: 12px; width: 20px; height: 20px; border: solid rgb(255 255 255 / .9); border-width: 0 5px 5px 0; border-radius: 0 0 16px; filter: drop-shadow(0 1px 4px rgb(0 0 0 / .4)); }
+.in:not(.still) :is(#clock:hover, #clock:focus-visible, #clock.pulled) #pull { opacity: 1; }
+.wall #pull { display: none; }
+/* The bar is there only over the wallpaper. */
+.wall.top #clock { top: 11vh; }
+/* The digits as clear glass, like the iPhone's lock screen: what is behind bends at their edges (`glass`). Nothing above
+   them may have an opacity or a filter, the backdrop would stop there: they fade by themselves. */
+#glass { display: none; position: relative; margin: -1.4vh auto 0; }
+#glass i { position: absolute; inset: 0; background: center / 100% 100% no-repeat; }
+#glass i:nth-child(2) { background-image: linear-gradient(rgb(255 255 255 / .62), rgb(255 255 255 / .36) 60%, rgb(255 255 255 / .46)); }
+#glass i + i { mask: center / 100% 100% no-repeat; }
+.glass #time { position: absolute; opacity: 0; pointer-events: none; }
+.glass #glass { display: block; }
+.in.glass #clock { animation-name: sink; }
+.in.glass #glass i { animation: glow .8s .16s ease-out backwards; }
+@keyframes sink { from { transform: translateY(-3vh); } }
+
+#lyric { position: absolute; top: 42vh; left: 50%; width: min(56vw, 130vh); transform: translateX(-50%); translate: 0 var(--down, 0px); transition: translate .5s cubic-bezier(.16, 1, .3, 1); text-align: center; text-wrap: balance; font: 900 9vh/1.16 var(--words, "Segoe UI Black"), "Segoe UI", sans-serif; }
+/* A line rises into place as its words come; the one before goes on up and melts (`showLine`). */
+.verse { position: absolute; inset: 0 0 auto; animation: verse .7s cubic-bezier(.16, 1, .3, 1); }
+@keyframes verse { from { transform: translateY(5vh); } }
+#lyric span { display: inline-block; opacity: 0; transform: translateY(calc(var(--y) + .35em)) rotate(var(--r)) scale(.82); filter: blur(4px); text-shadow: 1px 1px 0 var(--deep), 2px 2px 0 var(--deep), 3px 3px 0 var(--deep), 4px 4px 0 var(--deep), 5px 6px 0 var(--deep), 0 0 .3em rgb(255 255 255 / .38), 0 .1em .5em rgb(0 0 0 / .5); transition: opacity .12s, transform .32s cubic-bezier(.2, 1.4, .4, 1), filter .16s; }
+#lyric span.on { opacity: 1; transform: translateY(var(--y)) rotate(var(--r)); filter: none; }
+/* Like the lyrics of iOS, bold and tight, on the same arch and with the same spring as the other fonts; each word comes on the voice, and the next one shows through just before it. */
+.ios #lyric { font: 700 8.2vh/1.14 "SF Pro Display", "Segoe UI Variable Display", "Segoe UI", sans-serif; letter-spacing: -.022em; }
+.ios #lyric span { text-shadow: 0 .02em .5em rgb(0 0 0 / .45); }
+.ios #lyric span.soon:not(.on) { opacity: .2; transform: translateY(calc(var(--y) + .2em)) rotate(var(--r)) scale(.9); filter: blur(2px); }
+/* The next parts of a word held by the singer: they grow out of it, one after the other. */
+#lyric b { display: inline-block; font-weight: inherit; opacity: 0; transform: translate(-.12em, .16em) scale(.88); transform-origin: 0 80%; transition: opacity .2s, transform .45s cubic-bezier(.2, 1.4, .4, 1); }
+#lyric b.soon { opacity: .18; }
+#lyric b.on { opacity: 1; transform: none; }
+#lyric .calm b { transform: none; transition: opacity .6s ease-out; }
+/* A party: each word flies in from anywhere, crooked, some bigger or in the cover's colour (`showLine` draws lots). */
+#lyric .festive { word-spacing: .18em; }
+#lyric .festive span { transform: translate(var(--dx), var(--dy)) rotate(var(--spin)) scale(.55); transition: opacity .12s, transform .5s cubic-bezier(.2, 1.5, .35, 1), filter .16s; }
+#lyric .festive span.soon:not(.on) { opacity: .14; transform: translate(var(--dx), var(--dy)) rotate(var(--spin)) scale(.6); }
+#lyric .festive span.on { transform: translateY(var(--y)) rotate(var(--r)) scale(var(--big)); }
+#lyric .festive span.tint { color: var(--a); }
+/* A slow, sad song: straight lines, each word fades in without a move of its own. */
+#lyric .calm span { transform: translateY(.14em); filter: blur(3px); transition: opacity .75s ease-out, transform 1s cubic-bezier(.16, 1, .3, 1), filter .75s ease-out; }
+#lyric .calm span.soon:not(.on) { opacity: .1; transform: translateY(.14em); filter: blur(3px); }
+#lyric .calm span.on { transform: none; filter: none; }
+.words-off #lyric { display: none; }
+
+/* The playing song in the middle, the next ones above it, the last ones under it, smaller and further back as they go.
+   `place` sets each one's `transform` and `opacity`. */
+#list { position: absolute; left: 3.4vw; top: 18vh; width: 21vw; min-width: 270px; height: 74vh; overflow: hidden; perspective: 900px; perspective-origin: 120% 50%; transition: opacity .3s; mask: linear-gradient(#0000, #000 9% 91%, #0000); }
+.list-off #list { opacity: 0; visibility: hidden; }
+#list > div { position: absolute; inset: 50% 12% auto 2%; transform: rotateY(12deg); transform-origin: left; }
+.song { position: absolute; top: -4.2vh; width: 100%; height: 8.4vh; display: flex; align-items: center; gap: 1.2vh; padding: 1vh; border: 0; border-radius: 1.8vh; background: none; color: #fff; font: inherit; text-align: start; transform-origin: 0 50%; transition: transform .8s cubic-bezier(.35, 0, .1, 1), opacity .5s, background-color .15s; }
+.roll .song { transition: none; }
+button.song { cursor: pointer; }
+button.song:hover { background: rgb(255 255 255 / .13); }
+button.song:focus-visible { outline: 2px solid var(--a); outline-offset: -2px; }
+.wait .song { cursor: progress; }
+.song img, .song b.none { width: 6.2vh; height: 6.2vh; border-radius: .9vh; object-fit: cover; flex: none; background: oklch(from var(--a) 45% .05 h); }
+.song p { min-width: 0; text-shadow: 0 1px 5px rgb(0 0 0 / .7); }
+.song p * { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.song strong { font-size: 2vh; font-weight: 700; }
+.song small { font-size: 1.6vh; opacity: .78; }
+/* Every song has the frame, clear: it fades from one to the next as they slide. */
+.song::before { content: ""; position: absolute; inset: 0; z-index: -1; border-radius: inherit; opacity: 0; transition: opacity .5s; background: linear-gradient(100deg in oklch, oklch(from var(--a) 42% .06 h / .92), oklch(from var(--b) 46% .07 h / .9)); border: 1.5px solid var(--a); box-shadow: -3px 3px 0 oklch(from var(--a) 62% .09 h); }
+#now::before { opacity: 1; }
+.song strong { transition: color .5s; }
+#now strong { color: var(--a); }
+.song p { flex: 1; }
+#bars { display: flex; gap: 2px; align-items: end; height: 1.6vh; margin-inline-end: .4vh; }
+#bars i { width: 3px; height: 100%; background: var(--a); border-radius: 1px; transform-origin: bottom; transform: scaleY(.3); }
+
+/* One frosted capsule: the song, where it is with its buttons, then the sound and the views. */
+#bar { position: absolute; bottom: var(--foot); left: 50%; translate: -50% 0; width: min(1090px, 94vw); display: grid; grid-template-columns: minmax(0, 1fr) minmax(300px, 380px) minmax(0, 1fr); align-items: center; gap: 22px; padding: 10px 16px 10px 10px; border-radius: 18px; background: rgb(255 255 255 / .17); backdrop-filter: blur(26px) saturate(1.35) brightness(.74); border: 1px solid rgb(255 255 255 / .2); box-shadow: 0 10px 34px rgb(0 0 0 / .26); transition: opacity .3s, transform .3s; }
+.still #bar { opacity: 0; transform: translateY(10px); pointer-events: none; }
+#bar button { flex: none; width: 34px; height: 34px; padding: 0; border: 0; border-radius: 10px; background: none; color: #fff; display: grid; place-items: center; cursor: pointer; }
+#bar button:hover { background: rgb(255 255 255 / .14); }
+#bar button:active { transform: scale(.93); }
+#bar :focus-visible { outline: 2px solid var(--a); outline-offset: 2px; }
+#bar :disabled { opacity: .3; pointer-events: none; }
+#bar button[aria-pressed="false"] { opacity: .5; }
+#bar svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+#bar svg .f { fill: currentColor; }
+#bar :is(#shuffle, #repeat) svg { width: 16px; height: 16px; }
+#bar :is(#previous, #next) svg { width: 25px; height: 25px; }
+#bar #toggle svg { width: 28px; height: 28px; }
+#track { display: flex; align-items: center; gap: 12px; min-width: 0; }
+#track img, #track b.none { display: block; width: 52px; height: 52px; border-radius: 8px; object-fit: cover; background: rgb(255 255 255 / .1); }
+#track > div { min-width: 0; }
+#track strong, #track small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; font-weight: 600; line-height: 1.35; }
+#track small { font-size: 13px; font-weight: 400; opacity: .72; }
+#bar #like[hidden] { display: none; }
+#bar #like { opacity: 1; }
+#like[aria-pressed="true"] { color: var(--a); animation: liked .4s cubic-bezier(.2, 1.6, .4, 1); }
+#like[aria-pressed="true"] path { fill: currentColor; }
+@keyframes liked { from { scale: .6; } }
+#keys { display: flex; align-items: center; justify-content: center; gap: 8px; height: 34px; }
+#keys time { flex: 1; align-self: start; font-size: 12px; font-variant-numeric: tabular-nums; opacity: .78; }
+#keys time:last-child { text-align: end; }
+#views { display: flex; align-items: center; justify-content: flex-end; gap: 2px; }
+#views > svg { flex: none; }
+#bar input { appearance: none; display: block; width: 100%; height: 18px; margin: 0; background: none; cursor: pointer; }
+#bar #volume { width: 84px; margin: 0 10px 0 8px; }
+#bar input::-webkit-slider-runnable-track { height: 4px; border-radius: 2px; background: linear-gradient(90deg, #fff var(--at, 0%), rgb(255 255 255 / .3) var(--at, 0%)); }
+#bar input::-webkit-slider-thumb { appearance: none; width: 12px; height: 12px; margin-top: -4px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgb(0 0 0 / .3); }
+@media (max-width: 1140px) { #views > svg, #bar #volume { display: none; } }
+#fonts { position: absolute; bottom: calc(var(--foot) + 90px); left: 50%; translate: -50% 0; width: min(760px, 92vw); padding: 14px 16px; border-radius: 24px; background: rgb(18 18 21 / .86); backdrop-filter: blur(18px); border: 1px solid rgb(255 255 255 / .22); transition: opacity .2s, visibility .2s; }
+#fonts[hidden] { display: block; opacity: 0; visibility: hidden; }
+#fonts fieldset { border: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; }
+#fonts fieldset + fieldset { margin-top: 14px; }
+#fonts legend { font-size: 13px; font-weight: 600; margin-bottom: 8px; opacity: .8; }
+#fonts button { padding: 6px 11px; border: 1px solid rgb(255 255 255 / .16); border-radius: 10px; background: none; color: #fff; font-size: 15px; cursor: pointer; }
+#fonts button:hover { background: rgb(255 255 255 / .12); }
+#fonts button[aria-pressed="true"] { border-color: var(--a); color: var(--a); }
+#fonts button:focus-visible { outline: 2px solid var(--a); outline-offset: 2px; }
+#note { position: absolute; bottom: calc(var(--foot) + 92px); left: 50%; translate: -50% 0; font-size: 14px; font-weight: 600; text-shadow: 0 1px 6px #000; opacity: 0; transition: opacity .2s; }
+#note.on { opacity: 1; }
+
+@media (prefers-reduced-motion: reduce) {
+  #dust, .verse, .in :is(#clock, #list, #bar, #lyric) { animation: none; }
+  #intro, .open.in #intro { transform: none; }
+  .song { transition: opacity .3s; }
+  #room, .open #room { transform: none; transition: opacity .2s; }
+  #clip, .clip #clip { transform: none; filter: none; transition: opacity .4s; }
+  #lyric span { transform: translateY(var(--y)) rotate(var(--r)); filter: none; transition: opacity .12s; }
+  .ios #lyric span.soon:not(.on) { transform: translateY(var(--y)) rotate(var(--r)); filter: none; }
+  #lyric b { transform: none; }
+}
+</style>
+</head>
+<body class="still">
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><g id="lens"></g></svg>
+<div id="room">
+<div id="cover" class="fill"></div>
+<div id="clip" class="fill" aria-hidden="true"></div>
+<div id="shade" class="fill"></div>
+<i id="dust" aria-hidden="true"></i>
+<div id="clock" tabindex="0"><div id="date"></div><div id="time"></div><div id="glass" aria-hidden="true"><i></i><i></i><i></i></div><b id="pull" aria-hidden="true"></b></div>
+<div id="lyric"></div>
+<section id="list"><div id="songs"></div></section>
+<div id="fonts" hidden></div>
+<div id="note" role="status"></div>
+<div id="intro" aria-hidden="true"></div>
+<div id="bar" role="toolbar" dir="ltr">
+  <div id="track"><span id="art"></span><div><strong id="title"></strong><small id="artist"></small></div>
+    <button id="like" type="button" aria-pressed="false" hidden><svg viewBox="0 0 24 24"><path d="M12 20S3.500 15 3.500 8.900A4.600 4.600 0 0 1 12 6.500a4.600 4.600 0 0 1 8.500 2.400C20.500 15 12 20 12 20z"/></svg></button></div>
+  <div>
+    <input id="seek" type="range" min="0" step="1000" value="0">
+    <div id="keys"><time id="at"></time>
+    <button id="shuffle"><svg viewBox="0 0 24 24"><path d="M3 7h3.5c5 0 6 10 11 10H21M3 17h3.5c2 0 3.300-1.600 4.300-3.400M13.500 9.800C14.500 8.200 15.700 7 17.500 7H21M18.500 4.500 21 7l-2.500 2.500M18.500 14.500 21 17l-2.500 2.500"/></svg></button>
+    <button id="previous"><svg viewBox="0 0 24 24"><path class="f" stroke-width="1.4" d="M11.500 6.500v11L3 12zM20.500 6.500v11L12 12z"/></svg></button>
+    <button id="toggle"><svg viewBox="0 0 24 24"><path id="play" class="f" d="M7 5v14l12-7z"/><path id="pause" d="M8.500 5.500v13M15.500 5.500v13" stroke-width="3.600"/></svg></button>
+    <button id="next"><svg viewBox="0 0 24 24"><path class="f" stroke-width="1.4" d="M3.500 6.500v11L12 12zM12.500 6.500v11L21 12z"/></svg></button>
+    <button id="repeat"><svg viewBox="0 0 24 24"><path d="M4 11V9.500A3.500 3.500 0 0 1 7.500 6H20M17 3l3 3-3 3M20 13v1.500a3.500 3.500 0 0 1-3.500 3.500H4M7 21l-3-3 3-3"/><path id="one" d="M11.200 10.800 12.500 10v4.300"/></svg></button>
+    <time id="end"></time></div>
+  </div>
+  <div id="views">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path class="f" d="M4 9.500v5h3.500L12 18.500v-13L7.500 9.500z"/><path d="M15.500 9a4.200 4.200 0 0 1 0 6M18.300 6.300a8 8 0 0 1 0 11.400"/></svg>
+    <input id="volume" type="range" min="0" max="100" value="0" disabled>
+    <button id="tclip"><svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3"/><path class="f" d="M10.500 9.500v5l4-2.500z"/></svg></button>
+    <button id="twords"><svg viewBox="0 0 24 24"><path d="M6 4h12a3 3 0 0 1 3 3v7a3 3 0 0 1-3 3h-4.500L9 21v-4H6a3 3 0 0 1-3-3V7a3 3 0 0 1 3-3z"/><path d="M9 9v3M15 9v3" stroke-width="2.600"/></svg></button>
+    <button id="tlist"><svg viewBox="0 0 24 24"><path d="M9 6h12M9 12h12M9 18h12M4 6h.01M4 12h.01M4 18h.01"/></svg></button>
+    <button id="tfont"><svg viewBox="0 0 24 24"><path d="M3 19 9 5l6 14M5.200 14.500h7.600"/><circle cx="18.500" cy="16" r="2.700"/><path d="M21.200 13v6"/></svg></button>
+    <button id="close"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+  </div>
+</div>
+</div>
+<script>
+"use strict";
+const $ = id => document.getElementById(id), cls = document.body.classList;
+const say = m => window.chrome?.webview?.postMessage(m);
+let T = {}, S = {}, key = "", lines = [], clips = [], songs = [], cover = null, coverOf = "", level = 0;
+
+/* ---- Where the song is ---- */
+const playing = () => S.status === "Playing";
+let held = null; // a seek the player has not reported back yet
+function position() {
+  if (held && (held.of !== S.positionAt || Date.now() - held.at > 2500)) held = null;
+  const [ms, at] = held ? [held.ms, held.at] : [S.positionMs || 0, S.positionAt || 0];
+  const now = ms + (playing() && at > 0 ? Math.max(0, Date.now() - at) : 0);
+  return S.durationMs ? Math.min(now, S.durationMs) : now;
+}
+function seek(ms) {
+  ms = Math.round(Math.max(0, Math.min(ms, S.durationMs || 0)));
+  if (!S.canSeek) return;
+  held = { ms, at: Date.now(), of: S.positionAt };
+  say("seek " + ms);
+}
+
+/* ---- Words, each one when it is sung ---- */
+const bytes = new TextEncoder();
+/* [{word, at}] of line i. Timed words keep their time. Only the line timed: they share its time by their length, so they
+   may lead or trail the voice inside the line, never across lines. */
+function wordsOf(i) {
+  const [start, text, marks] = lines[i], out = [];
+  for (const m of text.matchAll(/\S+/g)) out.push({ word: m[0], from: bytes.encode(text.slice(0, m.index)).length });
+  if (marks.length) {
+    for (const w of out) w.at = (marks.findLast(m => m[1] <= w.from) || marks[0])[0];
+    const size = bytes.encode(text).length, end = marks.at(-1);
+    out.forEach((w, n) => { w.rest = parts(w, marks, out[n + 1]?.at ?? (end[1] >= size ? end[0] : w.at)); });
+  } else {
+    const size = w => w.word.length + 2, total = out.reduce((n, w) => n + size(w), 0);
+    const room = Math.min(((lines[i + 1] || [start + 4000])[0] - start) * .85, total * 85);
+    let n = 0;
+    for (const w of out) { w.at = start + room * n / total; n += size(w); }
+  }
+  return out;
+}
+/* The parts of a word after its first, [{word, at}], for a word sung slowly: at their own time where the lyrics have it,
+   else a held word is cut at its vowels and shared over the hold. */
+const VOWEL = "aeiouyàâäáãåæéèêëíîïìóôöòõœúùûüÿаеёиоуыэюяіїє", SYLLABLE = new RegExp(`[^${VOWEL}]*[${VOWEL}]+(?:[^${VOWEL}]*$|[^${VOWEL}](?=[^${VOWEL}]))?`, "giu");
+function parts(w, marks, until) {
+  if (/\p{Script=Arabic}/u.test(w.word)) return []; // its letters are joined
+  const all = bytes.encode(w.word), inner = marks.filter(m => m[1] > w.from && m[1] < w.from + all.length && m[0] > w.at);
+  let out = [];
+  if (inner.length) {
+    if (inner.at(-1)[0] - w.at < 200) return [];
+    out = inner.map((m, n) => ({ at: m[0], word: new TextDecoder().decode(all.slice(m[1] - w.from, (inner[n + 1]?.[1] ?? w.from + all.length) - w.from)) }));
+  } else if (until - w.at >= 800) {
+    let cut = w.word.match(SYLLABLE) ?? [];
+    // One syllable, held: in two halves, after its vowel.
+    if (cut.length === 1 && w.word.length > 3) cut = w.word.match(new RegExp(`^([^${VOWEL}]*[${VOWEL}]+)((?=\\p{L})[^${VOWEL}].*)$`, "iu"))?.slice(1) ?? [];
+    // The voice may stop before the next word: never too slow.
+    const step = Math.min((until - w.at) * .75 / cut.length, 450);
+    if (cut.join("") === w.word) out = cut.slice(1).map((word, n) => ({ word, at: w.at + step * (n + 1) }));
+  }
+  return out;
+}
+const RISE = 60; // half of a word's fade in: it is seen on the voice, not after
+const SOON = 240; // the next word starts to show this long before its voice (iOS style)
+const GLIDE = 420, READ = 350; // a line may leave this long before the next one is sung, its last word seen that long
+const slow = matchMedia("(prefers-reduced-motion: reduce)");
+/* Slides `e` out of or into its place; it only fades for who wants less motion. */
+function slide(e, frames, duration, easing) {
+  if (slow.matches) frames = frames.map(({ opacity = 1 }) => ({ opacity }));
+  return e.animate(frames, { duration, easing });
+}
+let line = -1, words = [], sung = [], starts = [], verse = null, mood = "";
+function comes(i) {
+  const at = lines[i][0], w = i ? wordsOf(i - 1).at(-1) : null, last = w?.rest?.at(-1)?.at ?? w?.at ?? 0;
+  return Math.min(at - RISE, Math.max(at - GLIDE, last + READ));
+}
+function showLine(i) {
+  const again = line === -2, old = verse;
+  line = i; verse = null;
+  words = i < 0 ? [] : wordsOf(i); sung = [];
+  // The same words, better timed: in place.
+  if (old && again && words.map(w => w.word).join() === old.dataset.words) old.remove();
+  else if (old) slide(old, [{}, { opacity: 0, offset: .75 }, { opacity: 0, transform: "translateY(-10vh)", filter: "blur(5px)" }], old.matches(".calm") ? 1000 : 620, "cubic-bezier(.3, 0, .2, 1)").onfinish = () => old.remove();
+  if (!words.length) return;
+  const n = lines[i][1].length, box = verse = document.createElement("div");
+  box.className = "verse " + (slow.matches ? "" : mood); box.dir = "auto"; box.dataset.words = words.map(w => w.word).join();
+  box.style.fontSize = n < 34 ? "" : n < 60 ? "7.200vh" : "5.600vh";
+  box.append(...words.flatMap(w => { w.el = document.createElement("span"); w.el.textContent = w.word;
+    if (w.rest?.length) {
+      w.el.textContent = w.word.slice(0, w.word.length - w.rest.reduce((n, p) => n + p.word.length, 0));
+      w.el.append(...w.rest.map(p => { p.el = document.createElement("b"); p.el.textContent = p.word; return p.el; }));
+    }
+    return [w.el, " "];
+  }));
+  sung = words.flatMap(w => [w, ...w.rest ?? []]);
+  $("lyric").append(box);
+  // A shallow arch: the further from the middle, the more tilted and the lower.
+  const mid = box.clientWidth / 2;
+  for (const w of words) {
+    const x = (w.el.offsetLeft + w.el.offsetWidth / 2 - mid) / mid;
+    w.el.style.setProperty("--r", (x * 6).toFixed(2) + "deg");
+    w.el.style.setProperty("--y", (x * x * 3).toFixed(2) + "vh");
+    if (mood !== "festive") continue;
+    const any = most => (Math.random() * 2 - 1) * most, side = words.indexOf(w) % 2 ? 1 : -1; // one leans left, the next right
+    const lots = { r: side * (1.5 + Math.random() * 4) + "deg", y: any(1) + "vh", dx: any(1.1) + "em", dy: any(.9) + "em", spin: any(32) + "deg", big: .95 + Math.random() * .14 };
+    for (const k in lots) w.el.style.setProperty("--" + k, lots[k]);
+    w.el.classList.toggle("tint", Math.random() < .18);
+  }
+}
+let idle = false; // the wallpaper while windows hide it: nothing moves
+const mmss = ms => { const s = Math.floor(ms / 1000), h = Math.floor(s / 3600), two = n => String(n).padStart(2, "0"); return h ? `${h}:${two(Math.floor(s / 60) % 60)}:${two(s % 60)}` : `${Math.floor(s / 60)}:${two(s % 60)}`; };
+function frame() {
+  if (idle) return;
+  const ms = position();
+  let i = starts.findLastIndex(at => at <= ms);
+  if (i !== line) showLine(i);
+  sung.forEach((w, n) => {
+    w.el.classList.toggle("on", w.at - (mood === "calm" ? 200 : RISE) <= ms); // a slow fade starts earlier
+    w.el.classList.toggle("soon", w.at - SOON <= ms && (!n || sung[n - 1].at - RISE <= ms)); // one at a time
+  });
+  if (S.durationMs && !$("seek").matches(":active")) {
+    $("seek").max = S.durationMs; // before the value, which it bounds
+    $("seek").value = ms;
+    $("seek").style.setProperty("--at", (100 * ms / S.durationMs).toFixed(1) + "%");
+    put("at", mmss(ms));
+  }
+  glow += ((playing() ? level : 0) - glow) * .22;
+  bars.forEach((b, n) => b.style.transform = `scaleY(${playing() ? (.25 + .75 * Math.abs(Math.sin(performance.now() / (170 + 60 * n) + n)) * (.3 + .7 * glow)).toFixed(2) : .2})`);
+  requestAnimationFrame(frame);
+}
+let glow = 0, bars = [];
+
+/* ---- The video, silent, held on the song ---- */
+let player = null, ready = false, which = 0, running = false, jumped = 0, lead = .25, learn = false, fresh = true, clear = 0, seen = 0, stop;
+const pref = (k, d) => localStorage.getItem(k) ?? d;
+const on = { list: pref("list", "1") === "1", words: pref("words", "1") === "1", clip: pref("clip", "1") === "1" };
+const nudge = id => Number(pref("nudge:" + id, 0));
+function loadApi() {
+  if (player || document.querySelector("script[src]")) return;
+  window.onYouTubeIframeAPIReady = () => {
+    const box = document.createElement("div");
+    $("clip").append(box);
+    player = new YT.Player(box, {
+      host: "https://www.youtube-nocookie.com",
+      playerVars: { autoplay: 1, mute: 1, controls: 0, disablekb: 1, fs: 0, rel: 0, iv_load_policy: 3, cc_load_policy: 0, playsinline: 1, origin: location.origin },
+      events: {
+        onReady() { ready = true; player.mute(); startClip(); },
+        onStateChange(e) {
+          running = e.data === YT.PlayerState.PLAYING;
+          // YouTube leaves its pause sign over a video that starts or jumps for 3 to 4 s (measured): shown once that is gone.
+          if (running && fresh) { fresh = false; clear = Date.now() + SIGN; }
+          else if (!running && e.data !== YT.PlayerState.BUFFERING) fresh = true;
+          // A silent video brings its subtitles up by itself.
+          if (running) player.unloadModule("captions");
+        },
+        onApiChange() { player.unloadModule("captions"); },
+        onError() { which++; startClip(); }, // refuses to play outside YouTube: the next one
+      },
+    });
+  };
+  const s = document.createElement("script");
+  s.src = "https://www.youtube.com/iframe_api";
+  s.onerror = () => s.remove();
+  document.head.append(s);
+}
+let calm = 0; // the songs slide until then: the next video, heavy, waits
+const FADE = 550, SIGN = 3900; // `#clip`, out; YouTube's sign
+function videoTime(c) {
+  const ms = position();
+  let shift = 0;
+  for (const [from, by] of c.sync) if (from <= ms) shift = by;
+  return (ms + shift + nudge(c.id)) / 1000;
+}
+function startClip() {
+  const c = on.clip && clips[which];
+  cls.remove("clip"); clearTimeout(stop);
+  // It fades first.
+  if (!c) { if (ready) stop = setTimeout(() => player.stopVideo(), FADE); return; }
+  running = false;
+  if (!ready) return loadApi();
+  if (calm > performance.now()) { stop = setTimeout(startClip, calm - performance.now()); return; }
+  jumped = Date.now(); learn = false;
+  player.loadVideoById({ videoId: c.id, startSeconds: Math.max(0, videoTime(c) + .5) });
+}
+setInterval(() => {
+  const c = on.clip && clips[which];
+  if (!c || !ready || calm > performance.now()) return cls.remove("clip", "near");
+  const want = videoTime(c), length = player.getDuration?.() || 0;
+  const inside = want >= 0 && (!length || want < length - .8);
+  cls.toggle("clip", !idle && cls.contains("in") && inside && running && playing() && Date.now() > clear);
+  cls.toggle("near", running);
+  if (cls.contains("clip")) seen = Date.now();
+  if (idle || !playing() || !inside) { if (running && Date.now() - seen > FADE) player.pauseVideo(); return; }
+  if (!running) { if (player.getPlayerState?.() === YT.PlayerState.PAUSED) player.playVideo(); return; }
+  const off = want - player.getCurrentTime(), since = Date.now() - jumped;
+  // What a jump costs on this connection, for the next one.
+  if (learn && since > 1500) { lead = Math.max(0, Math.min(2, lead + off)); learn = false; }
+  if (Math.abs(off) > .7) {
+    if (since < 2500) return;
+    clear = Date.now() + SIGN;
+    cls.remove("clip");
+    if (Date.now() - seen > FADE) { jumped = Date.now(); learn = true; player.seekTo(Math.max(0, want + lead), true); }
+  } else {
+    // Close: a touch faster or slower until it falls in.
+    const rate = Math.abs(off) < .06 ? 1 : 1 + Math.sign(off) * (Math.abs(off) > .25 ? .1 : .05);
+    if (player.getPlaybackRate() !== rate) player.setPlaybackRate(rate);
+  }
+}, 400);
+
+/* ---- Text ---- */
+function put(id, v) { if ($(id).textContent !== v) $(id).textContent = v; }
+function art(src) {
+  const e = document.createElement(src ? "img" : "b");
+  if (src) { e.src = src; e.alt = ""; } else e.className = "none";
+  return e;
+}
+function song(s, src) {
+  const p = document.createElement("p"), t = document.createElement("strong"), a = document.createElement("small");
+  t.textContent = s.title; a.textContent = s.artist; p.dir = "auto"; p.append(t, a);
+  return [art(src), p];
+}
+function clock() {
+  const d = new Date(), o = T.hour12 == null ? {} : { hour12: T.hour12 };
+  put("date", d.toLocaleDateString(T.lang, { weekday: "short", day: "numeric", month: "short" }));
+  // The digits alone, even in a 12-hour clock.
+  const parts = new Intl.DateTimeFormat(T.lang, { hour: "2-digit", minute: "2-digit", ...o }).formatToParts(d);
+  const get = k => parts.find(p => p.type === k).value;
+  put("time", get("hour") + ":" + get("minute"));
+  glass(); moved();
+}
+/* Where the clock was put: how far from its own place, in parts of the screen, and never out of it. */
+let grip = null;
+function moved(x, y) {
+  const c = $("clock"), W = innerWidth, H = innerHeight;
+  if (x == null) [x = 0, y = 0] = grip ? grip.at : pref("clock:at", "0,0").split(",").map(n => Number(n) || 0);
+  const side = Math.max(0, (W - c.offsetWidth) / 2), top = c.offsetTop;
+  x = Math.max(-side, Math.min(side, x * W)); y = Math.max(-top, Math.min(Math.max(-top, H - top - c.offsetHeight), y * H));
+  c.style.setProperty("--x", x + "px"); c.style.setProperty("--y", y + "px");
+  // The words make room under a long clock.
+  const down = Math.abs(x) < W * .3 && top + y < H * .3 ? Math.max(0, Math.min(H * .2, top + y + c.offsetHeight - H * .4)) : 0;
+  $("lyric").style.setProperty("--down", down + "px");
+  return [x / W, y / H];
+}
+/* How wide and how tall the clock is: 1, 1 = its own size. */
+let size = pref("clock:size", "1,1").split(",").map(n => Number(n) || 1), pull = null, busy = false;
+function stretch(wide, tall) {
+  size = [Math.max(.6, Math.min(1.6, wide)), Math.max(.75, Math.min(3, tall))].map(n => Math.round(n * 100) / 100);
+  const st = $("clock").style; st.setProperty("--wide", size[0]); st.setProperty("--tall", size[1]);
+  // The last picture stretched at once, then drawn again as fast as it can be.
+  if (cast) { const u = unit(); $("glass").style.width = cast.w * u / cast.u + "px"; $("glass").style.height = u * (size[1] + .4) + "px"; }
+  moved();
+  if (!busy) { busy = true; const now = size.join(); glass().finally(() => { busy = false; if (size.join() !== now) stretch(...size); }); }
+}
+const keep = () => localStorage.setItem("clock:size", size.join());
+$("pull").addEventListener("pointerdown", e => {
+  if (e.button) return;
+  e.stopPropagation(); $("pull").setPointerCapture(e.pointerId); $("clock").classList.add("pulled");
+  const c = $("clock").getBoundingClientRect();
+  pull = { x: e.clientX, y: e.clientY, from: size, w: c.width / size[0], u: unit() / size[0] };
+});
+// It grows on both sides of its middle, and down.
+$("pull").addEventListener("pointermove", e => { if (pull) { const wide = pull.from[0] + 2 * (e.clientX - pull.x) / pull.w; stretch(wide, (pull.from[1] * pull.from[0] * pull.u + e.clientY - pull.y) / (pull.u * Math.max(.6, Math.min(1.6, wide)))); } });
+$("pull").addEventListener("lostpointercapture", () => { pull = null; $("clock").classList.remove("pulled"); keep(); });
+const drop = at => localStorage.setItem("clock:at", at.join());
+$("clock").addEventListener("pointerdown", e => {
+  if (e.button) return;
+  const at = moved();
+  grip = { x: e.clientX, y: e.clientY, from: at, at }; $("clock").setPointerCapture(e.pointerId);
+});
+$("clock").addEventListener("pointermove", e => { if (grip) grip.at = moved(grip.from[0] + (e.clientX - grip.x) / innerWidth, grip.from[1] + (e.clientY - grip.y) / innerHeight); });
+$("clock").addEventListener("lostpointercapture", () => { if (grip && grip.at !== grip.from) drop(grip.at); grip = null; });
+$("clock").addEventListener("dblclick", () => { stretch(1, 1); keep(); drop(moved(0, 0)); });
+$("clock").addEventListener("keydown", e => {
+  const by = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+  if (!by || e.ctrlKey || e.altKey || e.metaKey) return;
+  e.stopPropagation(); e.preventDefault();
+  if (e.shiftKey) { stretch(size[0] + by[0] * .05, size[1] + by[1] * .1); return keep(); }
+  const at = moved(); drop(moved(at[0] + by[0] * .02, at[1] + by[1] * .02));
+});
+/* The digits of the glass clock: tall and narrow like the iPhone's, drawn by the line in the middle of their stroke. Their
+   curves keep their shape at any height `h`, only the straight parts get longer. In heights of an unstretched digit. */
+const PEN = .135, WIDE = .43;
+function digit(p, d, h) {
+  const w = WIDE, x = w / 2, m = h * (d === 5 ? .4 : d === 6 ? .42 : d === 9 ? .58 : .48), end = .05, PI = Math.PI;
+  const ry = (from, to) => Math.min(x, (to - from) / 2), ring = (y0, y1) => { const r = ry(y0, y1); p.moveTo(0, y0 + r); p.ellipse(x, y0 + r, x, r, 0, PI, 2 * PI); p.ellipse(x, y1 - r, x, r, 0, 0, PI); p.closePath(); };
+  const hook = room => Math.min(x, Math.max(.05, room - PEN - .1)); // short, the open end stays clear of the ring
+  const up = ry(0, m), low = ry(m, h);
+  if (d === 0) ring(0, h);
+  else if (d === 1) { p.moveTo(0, .2); p.lineTo(.2, 0); p.lineTo(.2, h); return .2; }
+  else if (d === 2) { p.moveTo(0, x + end); p.ellipse(x, x, x, x, 0, PI, 2 * PI); const y = Math.max(x, h * .36), k = h - y; p.lineTo(w, y); p.bezierCurveTo(w, y + k * .42, 0, y + k * .5, 0, h); p.lineTo(w, h); }
+  else if (d === 3) {
+    p.moveTo(0, up + end); p.ellipse(x, up, x, up, 0, PI, 2 * PI); p.ellipse(x, m - up, x, up, 0, 0, PI / 2); p.lineTo(w * .3, m);
+    p.moveTo(w * .3, m); p.lineTo(x, m); p.ellipse(x, m + low, x, low, 0, -PI / 2, 0); p.ellipse(x, h - low, x, low, 0, 0, PI); p.lineTo(0, h - low - end);
+  }
+  else if (d === 4) { const y = h - Math.max(.24, h * .27); p.moveTo(w * 1.16, y); p.lineTo(0, y); p.lineTo(w * .74, 0); p.lineTo(w * .82, 0); p.lineTo(w * .82, h); return w * 1.16; }
+  else if (d === 5) { p.moveTo(w * .96, 0); p.lineTo(.01, 0); p.lineTo(0, m + low * .45); p.ellipse(x, m + low, x, low, 0, PI + .58, 2 * PI); const near = h - 2 * low - m < .3; p.ellipse(x, h - low, x, low, 0, 0, near ? PI * .86 : PI); if (!near) p.lineTo(0, h - low - end * .4); }
+  else if (d === 6) { const r = hook(m); if (r === x) p.moveTo(w, x + end); p.ellipse(x, r, x, r, 0, 0, PI, true); p.lineTo(0, m + low); ring(m, h); }
+  else if (d === 7) { p.moveTo(0, 0); p.lineTo(w, 0); p.bezierCurveTo(w, h * .3, w * .36, h * .5, w * .3, h); }
+  else if (d === 8) { ring(0, m); ring(m, h); }
+  else { const r = hook(h - m); if (r === x) p.moveTo(0, h - x - end); p.ellipse(x, h - r, x, r, 0, PI, 0, true); p.lineTo(w, m - up); ring(0, m); }
+  return w;
+}
+/* Draws `text` from the left of `x`, its strokes inside a height of `tall`; without a canvas, only its width. */
+function digits(x, text, tall) {
+  let at = PEN / 2;
+  for (const c of text) {
+    const h = tall - PEN, p = new Path2D();
+    let w = .04;
+    // Arabic and Persian digits end like ours.
+    if (c !== ":") w = digit(p, c.codePointAt(0) & 15, h);
+    else for (const y of [.31, .69]) { p.moveTo(w, h * y); p.arc(w / 2, h * y, .088, 0, 2 * Math.PI); }
+    if (x) { x.save(); x.translate(at, PEN / 2); if (c === ":") x.fill(p); else x.stroke(p); x.restore(); }
+    at += w + PEN + .1;
+  }
+  return at - PEN / 2 - .1;
+}
+/* Its pictures, drawn again when they change: the digits, their shadow, how much each point of their edge bends what is
+   behind, and the light caught by the rim. */
+const GLASS = "glass";
+let blown = "", cast = null;
+/* The height of the digits before they are stretched (px). All that makes the glass is measured by it: pulled, the digits
+   get longer and their strokes stay as thick. */
+const unit = () => innerHeight * .195 * size[0];
+async function glass() {
+  const text = $("time").textContent, u = unit(), tall = size[1], sign = [text, u, tall, devicePixelRatio].join();
+  if (!cls.contains("glass") || !u || sign === blown) return;
+  blown = sign;
+  const edge = .2, w = (digits(null, text, tall) + 2 * edge) * u, h = (tall + 2 * edge) * u;
+  const board = (scale, read) => { const c = document.createElement("canvas"); c.width = Math.ceil(w * scale); c.height = Math.ceil(h * scale); return c.getContext("2d", { willReadFrequently: read }); };
+  const draw = (x, color) => {
+    const k = [x.canvas.width / w * u, x.canvas.height / h * u];
+    x.save(); x.scale(...k); x.translate(edge, edge); x.beginPath(); x.rect(-edge, 0, 99, tall); x.clip(); // flat tops
+    x.lineWidth = PEN; x.miterLimit = 20; x.fillStyle = x.strokeStyle = color; digits(x, text, tall); x.restore();
+  };
+  // As sharp as the screen; the bending and the light are soft: fewer points, or pulling would lag.
+  const fine = devicePixelRatio, U = u * fine, shape = board(fine), shade = board(fine);
+  draw(shape, "#fff");
+  shade.filter = `blur(${U * .035}px)`; shade.globalAlpha = .3; shade.save(); shade.translate(0, U * .018); draw(shade, "#000"); shade.restore();
+  // Around the digits only: behind them it would grey the glass.
+  shade.filter = "none"; shade.globalAlpha = 1; shade.globalCompositeOperation = "destination-out"; shade.drawImage(shape.canvas, 0, 0);
+  // Blurred, the shape is a height: its slope is the way the edge faces, and how near it is.
+  const few = Math.min(fine, 300 / u), V = u * few, soft = board(few, true), bend = board(few, true), rim = board(few, true), W = soft.canvas.width, H = soft.canvas.height;
+  soft.fillRect(0, 0, W, H); soft.filter = `blur(${V * .024}px)`; soft.drawImage(shape.canvas, 0, 0, W, H);
+  const a = soft.getImageData(0, 0, W, H).data, bent = bend.createImageData(W, H), lit = rim.createImageData(W, H);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const p = (y * W + x) * 4, at = (i, j) => a[(Math.min(H - 1, Math.max(0, j)) * W + Math.min(W - 1, Math.max(0, i))) * 4];
+    const gx = at(x + 2, y) - at(x - 2, y), gy = at(x, y + 2) - at(x, y - 2), n = Math.hypot(gx, gy), k = n ? Math.min(1, n * V / 17000) / n : 0;
+    bent.data[p] = 127.5 + 127 * gx * k; bent.data[p + 1] = 127.5 + 127 * gy * k; bent.data[p + 2] = 128; bent.data[p + 3] = 255;
+    // A thin light where the edge faces the top left, a weaker one where it comes out, nothing in between; inside, a soft
+    // glow then a little shade give the thickness.
+    const deep = Math.max(0, 1 - Math.max(0, a[p] - 128) / 118), near = deep ** 4, facing = n ? (gx * .5 + gy * .87) / n : 0;
+    const light = near * (.12 + .88 * (facing > 0 ? facing ** 1.5 : .6 * facing ** 2)) + deep * .16 * Math.max(0, facing), shade = deep * (1 - near) * .3 * Math.max(0, -facing);
+    const on = light + shade;
+    lit.data[p] = lit.data[p + 1] = lit.data[p + 2] = on ? 255 * light / on : 0;
+    lit.data[p + 3] = 255 * Math.min(1, on);
+  }
+  bend.putImageData(bent, 0, 0); rim.putImageData(lit, 0, 0);
+  const all = await Promise.all([shape, shade, bend, rim].map(x => new Promise(done => x.canvas.toBlob(b => done(URL.createObjectURL(b)))))), [mask, shadow, map, light] = all;
+  // Ready before they show, or the digits would blink each minute.
+  await Promise.all(all.map(src => { const i = new Image(); i.src = src; return i.decode(); })).catch(() => {});
+  if (sign !== blown) return all.forEach(URL.revokeObjectURL);
+  const id = "lens" + Date.now(), [under, body, top] = $("glass").children;
+  // Each colour bends a little more than the one before, like through a prism.
+  const prism = ["1 0 0 0 0 0 0 0 0 0 0 0 0 0 0", "0 0 0 0 0 0 1 0 0 0 0 0 0 0 0", "0 0 0 0 0 0 0 0 0 0 0 0 1 0 0"].map((only, i) =>
+    `<feDisplacementMap in="b" in2="m" scale="${u * -(.2 + .03 * i)}" xChannelSelector="R" yChannelSelector="G"/><feColorMatrix values="${only} 0 0 0 1 0" result="c${i}"/>`).join("")
+    + `<feBlend in="c0" in2="c1" mode="screen"/><feBlend in2="c2" mode="screen"/>`;
+  // A new name each time: a filter changed in place is not drawn again behind the glass.
+  $("lens").innerHTML = `<filter id="${id}" x="0" y="0" width="${w}" height="${h}" filterUnits="userSpaceOnUse" primitiveUnits="userSpaceOnUse" color-interpolation-filters="sRGB"><feGaussianBlur in="SourceGraphic" stdDeviation="${u * .008}" result="b"/><feImage href="${map}" x="0" y="0" width="${w}" height="${h}" preserveAspectRatio="none" result="m"/>${prism}</filter>`;
+  const old = cast?.all; if (old) setTimeout(() => old.forEach(URL.revokeObjectURL), 1000);
+  cast = { w, u, all };
+  // Pulled further meanwhile: the size asked for stays, the next picture is coming.
+  if (size[1] === tall && unit() === u) { $("glass").style.width = w + "px"; $("glass").style.height = h + "px"; }
+  under.style.backgroundImage = `url("${shadow}")`; top.style.backgroundImage = `url("${light}")`;
+  body.style.maskImage = top.style.maskImage = `url("${mask}")`; body.style.backdropFilter = `url(#${id}) brightness(1.12) saturate(1.5)`;
+  moved();
+}
+addEventListener("resize", () => { glass(); moved(); });
+/* The picture of `box`, changed once it can be drawn. */
+async function picture(box, src) {
+  if (box.src === src) return;
+  box.src = src;
+  const e = art(src);
+  if (src) await e.decode().catch(() => {});
+  if (box.src !== src) return;
+  if (box.firstElementChild?.matches("img, b")) box.firstElementChild.replaceWith(e); else box.prepend(e);
+}
+let shown;
+function track() {
+  const write = () => { put("title", S.title || T.idle || ""); put("artist", S.artist || ""); }, sign = S.title + "\u001f" + S.artist;
+  // The title leaves to the left, the next one follows it.
+  if (sign !== shown && shown && cls.contains("in")) slide($("title").parentNode, [{}, { opacity: 0, transform: "translateX(-28px)" }], 220, "ease-in").onfinish = () => {
+    write(); slide($("title").parentNode, [{ opacity: 0, transform: "translateX(28px)" }, {}], 520, "cubic-bezier(.16, 1, .3, 1)");
+  }; else if (sign !== shown || !S.title) write();
+  shown = S.title && sign; if (!$("art").firstChild) picture($("art"), null);
+  put("end", S.durationMs ? mmss(S.durationMs) : ""); if (!S.durationMs) put("at", "");
+}
+function list() {
+  const same = s => s.title.toLowerCase() === (S.title || "").toLowerCase() && s.artist.toLowerCase() === (S.artist || "").toLowerCase();
+  const next = queue?.next ?? [], past = queue?.past.length ? queue.past : songs.filter(s => !same(s));
+  const sign = JSON.stringify([S.title, S.artist, cover?.length, next, past.map(s => [s.title, s.artist])]);
+  if (sign === drawn) return;
+  drawn = sign; middle = next.length; cls.remove("wait");
+  // A song keeps its element as it moves up the list: it slides to its new place.
+  const old = new Map([...$("songs").children].map(e => [e.dataset.song, e]));
+  const all = [...next.toReversed(), { title: S.title || T.idle || "", artist: S.artist || "" }, ...past];
+  rows = all;
+  const times = {};
+  const box = $("songs"), want = all.map((s, i) => {
+    const by = middle - i, id = s.title + "\u001f" + s.artist, n = times[id] = (times[id] || 0) + 1, name = id + n;
+    const e = old.get(name) ?? document.createElement("button");
+    if (!e.dataset.song) { e.dataset.song = name; e.className = "song"; e.type = "button"; e.append(...song(s, null)); if (old.size) e.animate([{ opacity: 0 }, {}], 500); }
+    if (by) e.removeAttribute("id"); else e.id = "now";
+    // The cover of what plays may come a moment after its title: the small one of the list until then.
+    const src = by ? s.cover : coverOf === key || !e.src ? cover : e.src;
+    if (src || !e.src) picture(e, src ?? null);
+    e.onclick = () => {
+      if (!by || cls.contains("wait")) return turn(-aim);
+      say(`skip ${by + (guess?.far ?? 0)} ${s.title}`); leap(by);
+      cls.add("wait"); clearTimeout(waits); waits = setTimeout(() => cls.remove("wait"), 4000 + 1500 * Math.abs(by));
+    };
+    e.onfocus = () => { if (e.matches(":focus-visible")) turn(i - middle - aim); };
+    return e;
+  });
+  // Only what changed is touched: a song taken out and put back would jump instead of sliding.
+  for (const e of [...box.children]) if (!want.includes(e)) e.remove();
+  let at = box.firstElementChild;
+  for (const e of want) {
+    if (e === at) at = at.nextElementSibling;
+    else if (e.parentNode && box.moveBefore) box.moveBefore(e, at);
+    else box.insertBefore(e, at);
+  }
+  if (!bars.length) { const b = document.createElement("div"); b.id = "bars"; b.append(...[0, 1, 2].map(() => document.createElement("i"))); bars = [...b.children]; }
+  if (!S.title) bars[0].parentNode.remove(); else if (bars[0].parentNode.parentNode !== $("now")) $("now").append(bars[0].parentNode);
+  // Looked through meanwhile: it stays where it is, unless the song changed.
+  if (sung0 !== S.title || !back) view = aim = 0;
+  sung0 = S.title; aim = Math.max(-middle, Math.min(all.length - 1 - middle, aim)); place();
+}
+/* The arc: how far (vh), how big, how far out (vw) and how clear a song is, by its distance from the middle. */
+const ARC = [[0, 1, 1.9, 1], [8.4, .84, 1.3, .95], [15.4, .74, .7, .85], [21.7, .67, .25, .72], [27.4, .61, 0, .58], [32.5, .55, 0, 0]];
+let rows = [], queue = null, drawn = "", middle = 0, view = 0, aim = 0, rolling = 0, sung0, waits, back = 0;
+function place() {
+  [...$("songs").children].forEach((e, i) => {
+    const d = i - middle - view, far = Math.min(Math.abs(d), 5), k = Math.min(Math.floor(far), 4), t = far - k;
+    const [y, size, x, clear] = ARC[k].map((v, n) => v + (ARC[k + 1][n] - v) * t);
+    e.style.transform = `translate(${x}vw, ${Math.sign(d) * y}vh) scale(${size})`;
+    e.style.opacity = clear; e.style.visibility = clear ? "" : "hidden"; e.tabIndex = Math.abs(d) > 4.5 ? -1 : 0;
+  });
+}
+/* The wheel and the arrows go through the list; left alone, it comes back to what plays. The list runs after `aim` picture by
+   picture: a transition started again at each notch would leave the titles behind. */
+function turn(by) {
+  aim = Math.max(-middle, Math.min(rows.length - 1 - middle, aim + by));
+  if (!rolling) { $("songs").classList.add("roll"); rolling = requestAnimationFrame(t => roll(t, t - 16)); }
+  clearTimeout(back); back = setTimeout(() => { back = 0; if (aim) turn($("list").matches(":hover") ? 0 : -aim); }, 6000);
+}
+function roll(now, last) {
+  view += (aim - view) * (slow.matches ? 1 : 1 - Math.exp((last - now) / 75));
+  const there = Math.abs(aim - view) < .004;
+  if (there) view = aim;
+  place();
+  rolling = there ? 0 : requestAnimationFrame(t => roll(t, now));
+  if (there) requestAnimationFrame(() => { if (!rolling) $("songs").classList.remove("roll"); });
+}
+let snap;
+$("list").addEventListener("wheel", e => {
+  turn(e.deltaY / (e.deltaMode ? 3 : 100));
+  clearTimeout(snap); snap = setTimeout(() => turn(Math.round(aim) - aim), 140); // a touchpad stops between two songs
+}, { passive: true });
+
+/* The fonts Windows 10 and 11 both have. Kept by the page, so the wallpaper has them too. */
+const FONTS = ["Bahnschrift", "Segoe UI Black", "Impact", "Arial Black", "Georgia", "Trebuchet MS", "Comic Sans MS", "Ink Free", "Segoe Script", "Gabriola", "Consolas"];
+const IOS = "iOS", INTER = "Inter", OWN = { clock: GLASS, words: IOS };
+// The new glass once for everybody; the others stay in the list.
+if (!pref("clock:lens")) { localStorage.removeItem("font:clock"); localStorage.setItem("clock:lens", "1"); }
+// From JS: a stylesheet in the page would hold its first picture back when offline.
+document.head.append(Object.assign(document.createElement("link"), { rel: "stylesheet", href: "https://fonts.googleapis.com/css2?family=Inter:wght@500;600&display=swap" }));
+function fonts() {
+  $("fonts").replaceChildren(...["clock", "words"].map(k => {
+    const now = pref("font:" + k, OWN[k]), f = document.createElement("fieldset"), l = document.createElement("legend");
+    document.documentElement.style.setProperty("--" + k, `"${FONTS.includes(now) ? now : k === "clock" ? INTER : FONTS[1]}"`);
+    const all = k === "clock" ? [GLASS, INTER, ...FONTS] : [IOS, ...FONTS];
+    if (k === "clock") { cls.toggle("glass", now === GLASS); glass(); } else cls.toggle("ios", now === IOS);
+    l.textContent = k === "clock" ? T.clock : T.lyrics; f.append(l);
+    for (const name of all) {
+      const b = document.createElement("button");
+      b.type = "button"; b.textContent = name === GLASS ? T.glass : name; b.style.fontFamily = `"${name}", "Segoe UI Variable Display", "Segoe UI"`; b.ariaPressed = name === now;
+      b.onclick = () => { localStorage.setItem("font:" + k, name); fonts(); [...$("fonts").querySelectorAll("fieldset")][k === "clock" ? 0 : 1].children[all.indexOf(name) + 1].focus(); };
+      f.append(b);
+    }
+    return f;
+  }));
+}
+addEventListener("storage", e => { if (e.key?.startsWith("font:")) fonts(); if (e.key === "clock:at") moved(); if (e.key === "clock:size") stretch(...e.newValue.split(",").map(Number)); });
+function buttons() {
+  const p = playing(), name = (id, t) => { $(id).title = t || ""; $(id).setAttribute("aria-label", t || ""); };
+  $("play").style.display = p ? "none" : ""; $("pause").style.display = p ? "" : "none";
+  name("toggle", p ? T.pause : T.play); name("previous", T.previous); name("next", T.next); name("shuffle", T.shuffle); name("like", T.like); name("repeat", T.repeat);
+  name("tlist", T.list); name("twords", T.lyrics); name("tclip", T.clip && T.clip + "\n" + T.shift); name("tfont", T.font); name("close", T.close); name("seek", T.seek); name("volume", T.volume);
+  $("previous").disabled = !S.canPrevious; $("next").disabled = !S.canNext; $("seek").disabled = !S.canSeek;
+  $("shuffle").disabled = S.shuffle == null; $("shuffle").ariaPressed = !!S.shuffle;
+  $("repeat").disabled = S.repeat == null; $("repeat").ariaPressed = !!S.repeat; $("one").style.display = S.repeat === 1 ? "" : "none";
+  $("tlist").ariaPressed = on.list; $("twords").ariaPressed = on.words; $("tclip").ariaPressed = on.clip;
+  cls.toggle("list-off", !on.list); cls.toggle("words-off", !on.words);
+}
+function flip(k) {
+  on[k] = !on[k]; localStorage.setItem(k, on[k] ? "1" : "0"); buttons();
+  if (k === "clip") startClip();
+}
+let noteOff;
+function note(t) { put("note", t); $("note").classList.add("on"); clearTimeout(noteOff); noteOff = setTimeout(() => $("note").classList.remove("on"), 1200); }
+function shiftClip(ms) {
+  const c = on.clip && clips[which];
+  if (!c) return;
+  const v = nudge(c.id) + ms;
+  localStorage.setItem("nudge:" + c.id, v);
+  jumped = 0;
+  note(`${T.clip} ${v > 0 ? "+" : ""}${(v / 1000).toFixed(2)} s`);
+}
+/* Two colours of the cover, light enough to read by. */
+function colors(c) {
+  const st = document.documentElement.style;
+  if (!c) { for (const k of ["--a", "--b", "--deep"]) st.removeProperty(k); return; }
+  const rgb = x => `rgb(${x.map(v => Math.round(v * 255)).join(" ")})`;
+  st.setProperty("--a", `oklch(from ${rgb(c[0])} 85% min(max(c, .02), .13) h)`);
+  st.setProperty("--b", `oklch(from ${rgb(c[1])} 88% min(max(c, .02), .14) h)`);
+  st.setProperty("--deep", `oklch(from ${rgb(c[0])} 50% min(c, .06) h)`);
+}
+
+/* ---- Lucent's messages ---- */
+/* Once the cover is there to be shown, and never later than a moment. */
+let come = false;
+async function enter() {
+  if (come) return;
+  come = true;
+  const i = new Image();
+  if (cover) { i.src = cover; await Promise.race([i.decode().catch(() => {}), new Promise(r => setTimeout(r, 250))]); }
+  intro();
+  await steady(900);
+  if (leaving) return;
+  cls.add("open");
+  if (!T.wall) { await Promise.all([new Promise(r => setTimeout(r, 1200)), document.fonts.ready]); await steady(900); }
+  if (!leaving) { cls.add("in"); wake(); }
+}
+/* The pictures are drawn on time, three in a row, or enough waited. */
+async function steady(most) {
+  const from = performance.now(), next = () => new Promise(requestAnimationFrame);
+  for (let good = 0, last = await next(); good < 3 && performance.now() - from < most;) { const now = await next(); good = now - last < 34 ? good + 1 : 0; last = now; }
+}
+function intro() { $("intro").replaceChildren(...song({ title: S.title || "", artist: S.artist || "" }, cover)); }
+/* The player takes about a second to say that the song changed: the one asked for, `by` songs further, shows until then. */
+let guess = null;
+function leap(by) {
+  const s = rows[middle - by];
+  if (!s?.title) return;
+  guess ??= { from: key, far: 0, kept: [], was: { key, S, lines, starts, clips, mood, queue, cover, coverOf } };
+  guess.far += by; guess.title = s.title; guess.artist = s.artist; until(4000);
+  hear({ guess: true, key: "guess " + s.title + "\u001f" + s.artist, state: { ...S, title: s.title, artist: s.artist, status: "Playing", positionMs: 0, positionAt: 0, durationMs: 0, canSeek: false } });
+  $("seek").value = 0; $("seek").style.setProperty("--at", "0%");
+  if (s.cover) { picture($("art"), s.cover); $("cover").style.backgroundImage = `url("${s.cover}")`; }
+}
+function until(ms) { clearTimeout(guess.timer); guess.timer = setTimeout(settle, ms); }
+/* It never came: back to what plays, with all that was said meanwhile. */
+function settle() {
+  const { was, kept } = guess;
+  guess = null; cls.remove("wait");
+  ({ key, S, lines, starts, clips, mood, queue, cover, coverOf } = was);
+  line = -2; which = 0; startClip();
+  picture($("art"), cover); $("cover").style.backgroundImage = cover ? `url("${cover}")` : "";
+  track(); buttons(); list();
+  kept.forEach(hear);
+}
+/* Whether `m` is of the song asked for. One song further, any other one is the right one (shuffle); more, those in between pass by. */
+function came(m) {
+  const s = m.state, same = (a, b) => (a || "").toLowerCase() === (b || "").toLowerCase();
+  if (s?.title && (same(s.title, guess.title) && same(s.artist, guess.artist) || m.key !== guess.from && Math.abs(guess.far) === 1)) {
+    clearTimeout(guess.timer); guess = null; cls.remove("wait");
+    return true;
+  }
+  if (s && m.key !== guess.from) until(2500);
+  guess.kept.push(m);
+  return false;
+}
+function hear(m) {
+  if (m.close) return quit();
+  if (guess && !m.guess && "key" in m && !came(m)) return;
+  if ("covered" in m) {
+    const was = idle;
+    idle = m.covered; cls.toggle("idle", idle);
+    if (was && !idle) requestAnimationFrame(frame);
+    return;
+  }
+  if ("level" in m) { level = m.level; return; }
+  if ("volume" in m) { if (Date.now() - turned > 1500) volume(m.volume); return; }
+  if (m.setup) {
+    T = m.setup; document.documentElement.lang = T.lang; cls.toggle("top", T.edge === "top"); cls.toggle("wall", !!T.wall);
+    const st = document.documentElement.style;
+    if (T.edge === "top") { st.setProperty("--edge", "0%"); st.setProperty("--from", "-5vh"); }
+    else if (T.edge !== "bottom") { st.setProperty("--edge", "50%"); st.setProperty("--from", "0px"); }
+    $("list").setAttribute("aria-label", T.list); $("clock").title = T.grab || ""; stretch(...size); fonts(); clock();
+  }
+  if (m.state) {
+    if (m.key !== key) { if (!key.startsWith("guess ")) calm = performance.now() + 900; key = m.key; queue = ahead(m.state); lines = []; starts = []; mood = ""; clips = []; which = 0; held = null; $("like").ariaPressed = false; showLine(-1); startClip(); }
+    S = m.state;
+  }
+  if (m.cover) {
+    cover = m.cover.src;
+    $("cover").style.backgroundImage = cover ? `url("${cover}")` : "";
+    colors(m.cover.colors); coverOf = key;
+    if (!cls.contains("in")) intro();
+    picture($("art"), cover);
+  }
+  if (m.history) songs = m.history;
+  if ("queue" in m && m.key === key) { queue = m.queue; $("like").hidden = !m.like; }
+  if (m.lyrics && m.key === key) { lines = m.lyrics.map(l => [l[0], l[1], l[2] || []]); starts = lines.map((_, i) => comes(i)); line = -2; }
+  if ("mood" in m && m.key === key) mood = m.mood; // from the next line on
+  if (m.clips && m.key === key) { clips = m.clips; which = 0; startClip(); }
+  if (m.setup || m.state || m.cover) { track(); buttons(); }
+  if (m.setup || m.state || m.cover || m.history || "queue" in m) list();
+  if (m.state) enter();
+}
+/* The next song is known: its list too, before the player writes it down. */
+function ahead(to) {
+  if (!queue) return null;
+  const all = [...queue.next.toReversed(), { title: S.title, artist: S.artist, cover: null }, ...queue.past], at = queue.next.length;
+  const i = all.map((s, i) => [s.title === to.title ? Math.abs(i - at) : 1e9, i]).sort((a, b) => a[0] - b[0])[0];
+  return i[0] < 1e9 ? { next: all.slice(0, i[1]).toReversed(), past: all.slice(i[1] + 1) } : null;
+}
+window.chrome?.webview?.addEventListener("message", e => hear(e.data));
+
+/* ---- Hands ---- */
+for (const id of ["toggle", "previous", "next", "shuffle", "repeat"]) $(id).onclick = () => {
+  say(id);
+  if (id === "next") leap(1);
+  if (id === "previous") held = { ms: 0, at: Date.now(), of: S.positionAt }; // the players first go back to its start
+};
+// The player does not tell whether it is liked already: the heart only shows what was asked here.
+$("like").onclick = () => { say("like"); $("like").ariaPressed = $("like").ariaPressed !== "true"; };
+$("tlist").onclick = () => flip("list"); $("twords").onclick = () => flip("words"); $("tclip").onclick = () => flip("clip");
+let leaving = false;
+const quit = () => { if (leaving) return; leaving = true; cls.remove("open"); setTimeout(() => say("close"), 440); };
+$("close").onclick = quit;
+$("tfont").onclick = () => { $("fonts").hidden = !$("fonts").hidden; $("tfont").ariaExpanded = !$("fonts").hidden; };
+addEventListener("pointerdown", e => { if (!e.target.closest("#fonts, #tfont")) $("fonts").hidden = true; });
+$("seek").oninput = e => { e.target.style.setProperty("--at", (100 * e.target.value / (S.durationMs || 1)).toFixed(1) + "%"); put("at", mmss(e.target.value)); };
+/* The playing app's own volume, none while Windows' mixer does not have it. What the hand asks wins for a moment. */
+let turned = 0, sending;
+function volume(v) {
+  const e = $("volume");
+  e.disabled = v == null; if (v != null) e.value = v; // paused, a player may leave the mixer
+  e.style.setProperty("--at", e.value + "%");
+}
+$("volume").oninput = e => {
+  turned = Date.now(); volume(e.target.value);
+  sending ??= setTimeout(() => { sending = null; say("volume " + $("volume").value); }, 50);
+};
+$("seek").onchange = e => seek(+e.target.value);
+let rest;
+function wake() { cls.remove("still"); clearTimeout(rest); rest = setTimeout(() => { if ($("fonts").hidden && !$("bar").matches(":hover, :focus-within:has(:focus-visible)")) cls.add("still"); else wake(); }, 3000); }
+addEventListener("pointermove", wake);
+addEventListener("keydown", e => {
+  if (e.ctrlKey || e.altKey || e.metaKey) return;
+  const side = e.key === "ArrowLeft" ? -1 : e.key === "ArrowRight" ? 1 : 0;
+  if (e.target.id === "volume" && e.key.startsWith("Arrow")) return wake();
+  if (e.key === "Escape") { if ($("fonts").hidden) quit(); else { $("fonts").hidden = true; $("tfont").focus(); } }
+  else if (e.key === "ArrowUp" || e.key === "ArrowDown") turn(e.key === "ArrowUp" ? -1 : 1);
+  else if (side && e.shiftKey) shiftClip(side * 100);
+  else if (side) seek(position() + side * 5000);
+  else if (e.key === " " && !e.target.closest("button")) say("toggle");
+  else { if (e.key === "Tab") wake(); return; }
+  e.preventDefault();
+});
+document.addEventListener("dragstart", e => e.preventDefault());
+
+$("dust").style.boxShadow = Array.from({ length: 90 }, () => `${(Math.random() * 100).toFixed(1)}vw ${(Math.random() * 200).toFixed(1)}vh 0 ${(Math.random() * .6).toFixed(1)}px rgb(255 255 255 / ${(.2 + Math.random() * .6).toFixed(2)})`).join();
+clock(); setInterval(clock, 1000); buttons(); wake(); requestAnimationFrame(frame);
+say("ready");
+</script>
+</body>
+</html>

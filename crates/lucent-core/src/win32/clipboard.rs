@@ -616,7 +616,7 @@ pub fn copy_text(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn send_ctrl_v() -> Result<(), String> {
+pub(crate) fn send_ctrl_v() -> Result<(), String> {
     let key = |vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } },

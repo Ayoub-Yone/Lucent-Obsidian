@@ -112,6 +112,7 @@ pub const CATALOG: &[Def] = &[
     Def { id: "stopwatch", name: "Stopwatch", desc: "Start, pause and reset", category: "Utilities", sizes: &["1x1", "2x1"], keywords: "timer lap" },
     Def { id: "desktops", name: "Virtual Desktops", desc: "Task View desktops: click a dot to switch, wheel to move, add one", category: "System", sizes: &["1x1", "2x1", "3x1"], keywords: "bureaux virtuels task view workspaces espaces desktop" },
     Def { id: "folder", name: "App Folder", desc: "Group apps in one tile, with your own picture or GIF", category: "Productivity", sizes: &["auto"], keywords: "dossier folder apps group gif image" },
+    Def { id: "trends", name: "Trending", desc: "What people search for right now in your country (Google Trends), one click to read about it", category: "Utilities", sizes: &["1x1", "2x1", "3x1"], keywords: "tendances trends trending google news actu actualité buzz viral" },
     Def { id: "links", name: "Lucent links", desc: "The Lucent Discord server and GitHub page, one click away", category: "Utilities", sizes: &["1x1", "2x1"], keywords: "discord github website site lien links lucent support community communauté" },
     Def { id: "desk-widgets", name: "Desktop widgets", desc: "Large weather, calendar, clock and photo cards on your desktop, under every app", category: "Utilities", sizes: &["1x1", "2x1"], keywords: "desktop bureau widgets cartes cards météo calendrier photo" },
     Def { id: "shelf", name: "File Shelf", desc: "Drop files on it to keep them at hand, copy them out to paste anywhere", category: "Productivity", sizes: &["1x1", "2x1"], keywords: "étagère drop glisser files fichiers yoink dropover" },
@@ -170,6 +171,14 @@ pub fn span_of(s: &str) -> Span {
     }
 }
 
+/// Put a new `d` on the bar: at the end, the app strip in front (`newInstance` + `[item, ...current]`).
+pub fn add(items: &mut Vec<Item>, d: &Def, span: &str) {
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let item = Item { instance: format!("{}-{:x}{seq:x}", d.id, chrono::Utc::now().timestamp_millis()), widget: d.id.into(), span: span_of(span) };
+    if d.id == "apps" { items.insert(0, item) } else { items.push(item) }
+}
+
 pub struct Picker {
     pub panel: Panel,
     query: String,
@@ -179,7 +188,6 @@ pub struct Picker {
     items: Vec<Item>,
     /// Size chosen on a card before Add.
     spans: HashMap<&'static str, &'static str>,
-    seq: u32,
     /// The title: a press there drags the modal.
     grip: [f32; 4],
     /// Everything drawn this frame that answers the pointer: a press outside all of them drags the window, like
@@ -226,7 +234,7 @@ impl Picker {
         panel.show();
         // The search field takes the keyboard: the modal may be activated while it is open.
         crate::overlay::set_focusable(panel.hwnd, true);
-        Ok(Picker { panel, query: String::new(), caret: Caret::default(), cat: None, items, spans: HashMap::new(), seq: 0, grip: [0.0; 4], hot: Vec::new(), previews: HashMap::new(), seen: Vec::new(), wake: None, dock_view: false })
+        Ok(Picker { panel, query: String::new(), caret: Caret::default(), cat: None, items, spans: HashMap::new(), grip: [0.0; 4], hot: Vec::new(), previews: HashMap::new(), seen: Vec::new(), wake: None, dock_view: false })
     }
 
     /// Input for the picker's window; a press on the title, an 8 px rim or an empty spot drags it, like Settings.
@@ -250,13 +258,6 @@ impl Picker {
         if self.panel.window_event(event, key) {
             self.panel.redraw();
         }
-    }
-
-    fn add(&mut self, d: &Def, span: &str) {
-        self.seq += 1;
-        let item = Item { instance: format!("{}-{:x}{:x}", d.id, chrono::Utc::now().timestamp_millis(), self.seq), widget: d.id.into(), span: span_of(span) };
-        // The app strip leads the dock (`newInstance` + `[item, ...current]`).
-        if d.id == "apps" { self.items.insert(0, item) } else { self.items.push(item) }
     }
 
     /// The layout changed outside the picker (on the dock).
@@ -602,7 +603,7 @@ impl Picker {
         // At least a second apart: a clock preview's minute, a countdown's tick.
         self.wake = [wake, frame.wake].into_iter().flatten().reduce(f32::min).map(|s| Instant::now() + std::time::Duration::from_secs_f32(s.max(1.0)));
         for (d, span) in adds {
-            self.add(d, span);
+            add(&mut self.items, d, span);
             changed = true;
         }
         for id in removes {
@@ -692,7 +693,7 @@ mod tests {
 
     #[test]
     fn the_catalog_matches_the_dock() {
-        assert_eq!(CATALOG.len(), 67);
+        assert_eq!(CATALOG.len(), 68);
         for d in CATALOG {
             assert!(CATEGORIES.contains(&d.category));
             assert!(crate::widgets::KNOWN.iter().any(|(id, _)| *id == d.id), "{} unknown to the dock", d.id);
@@ -751,7 +752,7 @@ mod tests {
         assert!(search("MÉTÉO", None, Lang::Fr, &none).iter().any(|d| d.id == "weather"));
         assert!(search("usage opus", None, Lang::En, &none).iter().all(|d| d.id == "claude"));
         assert!(search("", Some("AI"), Lang::En, &none).iter().all(|d| d.category == "AI"));
-        assert_eq!(search("", None, Lang::En, &none).len(), 67);
+        assert_eq!(search("", None, Lang::En, &none).len(), 68);
         assert!(!search("", None, Lang::En, &["weather".to_string()]).iter().any(|d| d.id == "weather"));
         // smartFilter: typos and synonyms, best first.
         assert_eq!(search("wether", None, Lang::En, &none).first().map(|d| d.id), Some("weather"));

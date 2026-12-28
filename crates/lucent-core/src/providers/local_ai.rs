@@ -316,6 +316,20 @@ const ACT_BYTES: u64 = 8_000_000_000;
 /// Room for the settings list and the conversation (Ollama's default 4096 holds little more than the list).
 const ACT_CONTEXT: u32 = 12_288;
 
+/// The context a conversation needs, in tokens: None while it fits Ollama's default (4096 on most PCs), which past that
+/// forgets the oldest messages without a word. In steps, since each new size loads the model again. Pure.
+// shortcut: 16384 at most, some 10 000 words, the oldest messages are forgotten past it (a bigger one takes gigabytes
+// more memory); sum up the oldest messages if longer conversations should be remembered whole.
+fn context_for(messages: &[Value]) -> Option<u32> {
+    // A token is about 3 bytes, and the reply needs its room too.
+    let bytes: usize = messages.iter().filter_map(|m| m["content"].as_str()).map(str::len).sum();
+    match bytes / 3 + 2048 {
+        0..=4096 => None,
+        4097..=8192 => Some(8192),
+        _ => Some(16_384),
+    }
+}
+
 /// Whether `model` is big enough for `act` and can call tools, from Ollama's `/api/tags`. Pure.
 fn can_act(tags: &Value, model: &str) -> bool {
     tags.get("models").and_then(Value::as_array).into_iter().flatten().filter(|m| m["name"] == model).any(|m| {
@@ -348,7 +362,7 @@ fn parse_answer(message: &Value) -> Option<Answer> {
 
 /// One reply from a big model that sees the whole conversation and every setting (`catalog`, one numbered line each) and
 /// may ask for changes. None: this model may not, or gave nothing usable (the caller then goes the small models' way).
-pub async fn act(model: &str, turns: &[Turn], catalog: &str) -> Option<Answer> {
+pub async fn act(model: &str, turns: &[Turn], catalog: &str, effort: Option<&str>) -> Option<Answer> {
     if !valid_model(model) {
         return None;
     }
@@ -357,17 +371,18 @@ pub async fn act(model: &str, turns: &[Turn], catalog: &str) -> Option<Answer> {
         return None;
     }
     let system = format!(
-        "You are a helpful assistant inside Lucent, a dock and taskbar app for Windows. Answer in the user's language, in plain text; short Markdown lists are fine.\n\
-        You can change Lucent's settings with the change_settings tool, and only with it: never say a setting was changed without calling it.\n\
-        Call it when the user asks for a change to Lucent, in an order, a polite question, a complaint about how Lucent behaves, or a yes to a change you proposed. Change only what was asked, nothing extra; several changes go in one call.\n\
+        "You are a helpful assistant inside Lucent, a dock and taskbar app for Windows. Answer in the user's language, in plain text; short lists are fine, never a table or bold.\n\
+        You can change everything in the list below: the look and theme, every switch, which widgets are on the bar, their size and order, and the pinned apps. You do it with the change_settings tool, and only with it: never say a setting was changed without calling it.\n\
+        Call it when the user asks for a change to Lucent, in an order, a polite question, a complaint about how Lucent behaves, or a yes to a change you proposed. Change only what was asked, nothing extra, and never what already has that value; several changes go in one call. When the user leaves the choice to you (surprise me, make it minimalist, take everything off but the music), choose and make all the changes at once, without asking back.\n\
         Do not call it for general talk, questions about what a setting does, texts to write or translate, or requests about other things (a TV, a lamp, a reminder). If you are not sure which setting is meant, ask.\n\
-        What is not in the list (adding widgets, pinning apps, accounts, administrator rights) you cannot do: say so.\n\n\
+        Accounts and keys, administrator rights and Windows' own taskbar are the only things you cannot change: say so.\n\n\
         Settings, as number. name [section]: values (now: current value)\n{catalog}"
     );
     let mut all = messages(turns);
     all[0] = json!({ "role": "system", "content": system });
+    let context = context_for(&all).unwrap_or(0).max(ACT_CONTEXT);
     let mut body = json!({
-        "model": model, "stream": false, "messages": all, "options": { "temperature": 0, "num_ctx": ACT_CONTEXT },
+        "model": model, "stream": false, "messages": all, "options": { "temperature": 0, "num_ctx": context },
         "tools": [{ "type": "function", "function": {
             "name": "change_settings",
             "description": "Change one or more of Lucent's settings.",
@@ -380,7 +395,7 @@ pub async fn act(model: &str, turns: &[Turn], catalog: &str) -> Option<Answer> {
     });
     // Only gpt-oss has levels; at its default one it thinks for 20 s before moving a slider.
     if model.starts_with("gpt-oss") {
-        body["think"] = "low".into();
+        body["think"] = effort.unwrap_or("low").into();
     }
     for again in [false, true] {
         if again {
@@ -395,14 +410,22 @@ pub async fn act(model: &str, turns: &[Turn], catalog: &str) -> Option<Answer> {
     None
 }
 
-/// One reply from a downloaded model (`model` without `PREFIX`).
-pub async fn reply(model: &str, turns: &[Turn]) -> Result<String, String> {
+/// One reply from a downloaded model (`model` without `PREFIX`). `effort`: `chat::effort`.
+pub async fn reply(model: &str, turns: &[Turn], effort: Option<&str>) -> Result<String, String> {
     if !valid_model(model) {
         return Err(format!("« {model} » is not a model name"));
     }
+    let messages = messages(turns);
+    let mut body = json!({ "model": model, "messages": messages, "stream": false });
+    if let Some(n) = context_for(&messages) {
+        body["options"] = json!({ "num_ctx": n });
+    }
+    if let Some(e) = effort {
+        body["think"] = e.into();
+    }
     let resp = client(REPLY_TIMEOUT)?
         .post(format!("{API}/api/chat"))
-        .json(&json!({ "model": model, "messages": messages(turns), "stream": false }))
+        .json(&body)
         .send()
         .await
         .map_err(|e| if e.is_timeout() { "no answer in 5 minutes".to_string() } else { "Ollama is not running: start it in Settings › AI Chat".to_string() })?;
@@ -585,6 +608,38 @@ fn speed_json(pc: &Pc, bytes: f64, active: f64) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_conversation_gets_a_longer_memory() {
+        let context = |chars: usize| context_for(&messages(&[Turn { who: "user".into(), text: "a".repeat(chars) }]));
+        assert_eq!([100, 4_000, 8_000, 18_000, 30_000, 900_000].map(context), [None, None, Some(8192), Some(8192), Some(16_384), Some(16_384)]);
+    }
+
+    /// Something said at the start of a long chat, asked at its end, with a model Ollama has:
+    /// `LUCENT_MODEL=gemma3:1b cargo test -p lucent-core live_memory -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_memory() {
+        let model = std::env::var("LUCENT_MODEL").unwrap_or("gemma3:1b".into());
+        let turn = |who: &str, text: String| Turn { who: who.into(), text };
+        let mut turns = vec![turn("user", "Remember this: my cat is called Milo.".into()), turn("local:x", "I will remember that your cat is called Milo.".into())];
+        for n in 1..=20 {
+            turns.push(turn("user", format!("Tell me about the garden, part {n}.")));
+            turns.push(turn("local:x", format!("Part {n}. {}", "The garden has roses, tulips and a small pond with a wooden bench next to it. ".repeat(10))));
+        }
+        turns.push(turn("user", "What is my cat called? Answer with its name only.".into()));
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let sent = messages(&turns);
+        println!("{} bytes, context {:?}", sent.iter().filter_map(|m| m["content"].as_str()).map(str::len).sum::<usize>(), context_for(&sent));
+        // As before: Ollama's own default.
+        let body = json!({ "model": model, "messages": sent, "stream": false, "options": { "num_ctx": 4096 } });
+        let short: Value = rt.block_on(async { client(REPLY_TIMEOUT).unwrap().post(format!("{API}/api/chat")).json(&body).send().await.unwrap().json().await.unwrap() });
+        println!("4096: {} ({} tokens read)", short["message"]["content"], short["prompt_eval_count"]);
+        let at = std::time::Instant::now();
+        let long = rt.block_on(reply(&model, &turns, None)).unwrap();
+        println!("now: {long:?}, {:.1} s", at.elapsed().as_secs_f32());
+        assert!(long.contains("Milo"), "{long}");
+    }
 
     #[test]
     fn model_names_are_checked_before_any_request() {

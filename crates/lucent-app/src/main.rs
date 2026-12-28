@@ -32,8 +32,10 @@ mod ambiance;
 mod automations;
 mod autostart;
 mod diag;
+mod dictation;
 mod dock;
 mod floating;
+mod follow;
 mod genie_gpu;
 mod modes;
 mod motion;
@@ -61,6 +63,7 @@ mod presets;
 mod settings;
 mod wizard;
 mod shell;
+mod stage;
 mod switcher;
 mod toast;
 mod ui;
@@ -122,6 +125,8 @@ const WAVE_REACH: f32 = 70.0;
 const FOCUS_SETTLE: Duration = Duration::from_millis(600);
 /// The least frost (« Clair ↔ Givré », 0..1) behind a flyout or a menu, and how fast the glass comes in (s).
 const CARD_FROST: f32 = 0.55;
+/// The Start menu's: more blur and less smoke, so what is behind shows as soft light, not as a page of text.
+const START_FROST: f32 = 0.72;
 const CARD_GLASS_IN: f32 = 0.12;
 const POLL_NEAR: Duration = Duration::from_millis(8);
 const POLL_FAR: Duration = Duration::from_millis(100);
@@ -368,9 +373,21 @@ fn dock_client_rect(placed: RECT, size: PhysicalSize<u32>) -> RECT {
     RECT { right: placed.left + size.width as i32, bottom: placed.top + size.height as i32, ..placed }
 }
 
-/// The window must get taller (a bottom bar's top moves up): its new frame has to be presented before the move.
-fn grows_upward(now: RECT, next: RECT) -> bool {
-    next.bottom - next.top > now.bottom - now.top
+/// The notch's slow microphone check becomes the every-second one while Lucent has the user muted: that check is also
+/// what mutes an app that starts listening.
+fn watch_mic(needs: &mut Vec<widgets::Need>, muted: bool) {
+    use widgets::Need;
+    if needs.contains(&Need::MicCall) && (muted || needs.contains(&Need::Mic)) {
+        needs.retain(|&n| n != Need::MicCall);
+        needs.push(Need::Mic);
+    }
+}
+
+/// The native window of a top or bottom bar drawn in the strip `r`: as tall as its area `base` at all times, so that no
+/// menu moves it. 2 px short of the area, like a strip with all its room (`plan`). A top bar's strip may start higher.
+fn tall_rect(r: RECT, base: RECT, top: bool) -> RECT {
+    let edge = base.top + 2;
+    RECT { top: if top { edge.min(r.top) } else { edge }, bottom: r.bottom.max(base.bottom - 2), ..r }
 }
 
 fn pill_on_monitor([x, y, w, h]: [f32; 4], monitor: RECT) -> bool {
@@ -501,37 +518,83 @@ fn note_foreground(own_pid: u32) {
     }
 }
 
+/// An icon's picture by its key, drawn in an icon pack's `style` when it has one.
+fn read_icon(style: Option<&str>, key: &str) -> Option<Vec<Vec<u8>>> {
+    let decode = |bytes: &[u8]| style.map_or_else(|| ui::icons::icon_mips(bytes), |s| ui::iconpack::mips(s, bytes));
+    // Tray icons and clipboard thumbnails come as PNG data URLs: the key is the image itself.
+    if key.starts_with("brand:") {
+        widgets::brand::icon_mips(key)
+    } else if let Some(name) = key.strip_prefix("lucide:") {
+        ui::icons::lucide_mips(name)
+    } else if let Some(theme) = key.strip_prefix("lucent:") {
+        widgets::brand::capsule_png(theme).and_then(ui::icons::icon_mips)
+    } else if let Some(path) = key.strip_prefix("file:") {
+        // An image or .ico read as is (Gaming Hub: Steam and Riot ship their game icons as files), else the picture
+        // Windows shows for that file: some .ico files are not ones the decoder reads.
+        std::fs::read(path).ok().and_then(|b| decode(&b)).or_else(|| decode(&apps_enum::icon_png(path)?))
+    } else if let Some(name) = key.strip_prefix("media:") {
+        ui::icons::picture_bytes(name).and_then(|b| ui::icons::icon_mips(&b))
+    } else if key.starts_with("settings:") {
+        settings::nav_png(key).and_then(ui::icons::icon_mips)
+    } else if key.starts_with("metric:") {
+        widgets::system::metric_png(key).and_then(ui::icons::icon_mips)
+    } else if key.starts_with("devices:") {
+        widgets::devices::glyph_png(key).and_then(ui::icons::icon_mips)
+    } else if key.starts_with("picker:") {
+        picker::icon_png(key).and_then(ui::icons::icon_mips)
+    } else {
+        let png = if key.starts_with("data:") { ui::icons::picture_bytes(key) } else { apps_enum::icon_png(key) };
+        png.and_then(|png| decode(&png))
+    }
+}
+
 /// Decodes icons off the UI thread: lucent-core's PNG (disk cache or a fresh HICON / shell extraction) -> mips.
 fn start_icon_thread(proxy: EventLoopProxy<UserEvent>) -> Sender<String> {
     let (tx, rx) = mpsc::channel::<String>();
+    let walls = start_wall_thread(proxy.clone());
     let _ = std::thread::Builder::new().name("lucent-icons".into()).spawn(move || {
-        for key in rx {
-            // Tray icons and clipboard thumbnails come as PNG data URLs: the key is the image itself.
-            let mips = if key.starts_with("brand:") {
-                widgets::brand::icon_mips(&key)
-            } else if let Some(name) = key.strip_prefix("lucide:") {
-                ui::icons::lucide_mips(name)
-            } else if let Some(theme) = key.strip_prefix("lucent:") {
-                widgets::brand::capsule_png(theme).and_then(ui::icons::icon_mips)
-            } else if let Some(path) = key.strip_prefix("file:") {
-                // An image or .ico read as is (Gaming Hub: Steam and Riot ship their game icons as files), else the picture
-                // Windows shows for that file: some .ico files are not ones the decoder reads.
-                std::fs::read(path).ok().and_then(|b| ui::icons::icon_mips(&b)).or_else(|| ui::icons::icon_mips(&apps_enum::icon_png(path)?))
-            } else if let Some(name) = key.strip_prefix("media:") {
-                ui::icons::picture_bytes(name).and_then(|b| ui::icons::icon_mips(&b))
-            } else if key.starts_with("settings:") {
-                settings::nav_png(&key).and_then(ui::icons::icon_mips)
-            } else if key.starts_with("metric:") {
-                widgets::system::metric_png(&key).and_then(ui::icons::icon_mips)
-            } else if key.starts_with("devices:") {
-                widgets::devices::glyph_png(&key).and_then(ui::icons::icon_mips)
-            } else if key.starts_with("picker:") {
-                picker::icon_png(&key).and_then(ui::icons::icon_mips)
-            } else {
-                let png = if key.starts_with("data:") { ui::icons::picture_bytes(&key) } else { apps_enum::icon_png(&key) };
-                png.and_then(|png| ui::icons::icon_mips(&png))
+        let mut waiting = std::collections::VecDeque::new();
+        while let Some(key) = waiting.pop_front().or_else(|| rx.recv().ok()) {
+            waiting.extend(rx.try_iter());
+            if key.starts_with(ui::wallpaper::THUMB) {
+                let _ = walls.send(key);
+                continue;
+            }
+            let (style, key) = match ui::iconpack::split(&key) {
+                Some((style, of)) => (Some(style.to_string()), of.to_string()),
+                None => (None, key),
             };
-            if proxy.send_event(UserEvent::Icon(key, mips)).is_err() {
+            let real = |key: &str| style.as_ref().map_or_else(|| key.to_string(), |s| format!("pack:{s}|{key}"));
+            // A colour being dragged asks every icon again at each step: only the newest styles are drawn (one per screen).
+            if style.is_some() && waiting.iter().filter(|w| ui::iconpack::split(w).is_some_and(|(_, of)| of == key)).count() >= 4 {
+                if proxy.send_event(UserEvent::Icon(real(&key), None)).is_err() {
+                    return;
+                }
+                continue;
+            }
+            let mips = read_icon(style.as_deref(), &key);
+            if proxy.send_event(UserEvent::Icon(real(&key), mips)).is_err() {
+                return;
+            }
+        }
+    });
+    tx
+}
+
+/// Thumbnails of Settings › Wallpaper: on a thread of their own, a folder of 4K pictures must not hold up the app icons.
+fn start_wall_thread(proxy: EventLoopProxy<UserEvent>) -> Sender<String> {
+    let (tx, rx) = mpsc::channel::<String>();
+    let _ = std::thread::Builder::new().name("lucent-walls".into()).spawn(move || {
+        // Both halves are asked one after the other: the picture is read once.
+        let mut last: Option<(String, [Option<Vec<Vec<u8>>>; 2])> = None;
+        for key in rx {
+            let Some((side, src)) = key.strip_prefix(ui::wallpaper::THUMB).and_then(|k| k.split_once('|')) else { continue };
+            let side = usize::from(side == "1");
+            if last.as_ref().is_none_or(|(of, halves)| of != src || halves[side].is_none()) {
+                last = Some((src.to_string(), ui::wallpaper::thumb(src).map_or([None, None], |h| h.map(Some))));
+            }
+            let half = last.as_mut().and_then(|(_, h)| h[side].take());
+            if proxy.send_event(UserEvent::Icon(key, half)).is_err() {
                 return;
             }
         }
@@ -641,6 +704,25 @@ fn contrast_ratio(a: f32, b: f32) -> f32 {
 pub(crate) fn ink_target(bg: f32, current: f32) -> f32 {
     let margin = if current >= 0.5 { 0.02 } else { -0.02 };
     if contrast_ratio(INK_L, bg + margin) > contrast_ratio(1.0, bg + margin) { 1.0 } else { 0.0 }
+}
+
+/// The glass of an open flyout or menu over a backdrop of brightness `lum`; `start`: the Start menu's, a lit rim over a
+/// deeper blur.
+fn card_frost(theme: &str, level: f32, lum: f32, start: bool) -> lucent_render::Frost {
+    let mut frost = frost_preset(theme, level.max(if start { START_FROST } else { CARD_FROST }));
+    if start {
+        frost.rim *= 1.9;
+        frost.refraction *= 1.5;
+        // No sharp letters in the blur.
+        frost.clarity = 0.0;
+        frost.pure_light = 0.74;
+    }
+    bright_diffusion(frost, (10.0 * smoothstep(0.4, 0.8, lum)).round() / 10.0)
+}
+
+/// The smoke over it. The Start menu's follows the light behind it point by point (`Frost::pure_light`).
+fn card_smoke(lum: f32, start: bool) -> f32 {
+    if start { 0.42 } else { 0.58 + 0.1 * smoothstep(0.3, 0.8, lum) }
 }
 
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
@@ -774,6 +856,8 @@ struct Bar {
     accepts_files: bool,
     /// The GPU side changed (capture, icon, picture, size): present even if the scene is the same.
     dirty: bool,
+    /// Only the picture behind the glass changed.
+    new_backdrop: bool,
     /// Inputs of the last presented scene.
     last_scene: Option<SceneKey>,
     /// Theme whose stone is in the Start picture's texture (None: the user's picture, or none).
@@ -808,6 +892,11 @@ impl Bar {
         (x as f32 / self.sx() as f32, y as f32 / self.scale as f32)
     }
 
+    /// A point in the native window (physical px) -> CSS px in the strip.
+    fn client_local(&self, (x, y): (i32, i32)) -> (f32, f32) {
+        self.local((x, y - self.strip_top()))
+    }
+
     fn visible(&self) -> bool {
         (!self.full || self.peek) && !self.auto_hidden
     }
@@ -824,8 +913,8 @@ impl Bar {
 
     /// Place the window on `base` (the monitor's work area, or the whole monitor while the taskbar is hidden).
     fn layout(&mut self, base: RECT) {
-        let r = self.plan(base);
-        overlay::place(self.hwnd, r);
+        self.plan(base);
+        overlay::place(self.hwnd, self.native_rect());
         self.sync_client_size();
         self.capture_rect = None;
         self.sync_capture();
@@ -833,7 +922,7 @@ impl Bar {
     }
 
     /// `layout` without moving the window: room, placement and `window_rect` for `base`.
-    fn plan(&mut self, base: RECT) -> RECT {
+    fn plan(&mut self, base: RECT) {
         self.scale = self.monitor.scale_factor();
         self.squeeze = stretch::over(&base);
         self.base = base;
@@ -848,22 +937,34 @@ impl Bar {
         let r = self.dock.placement(base, self.scale, self.sx());
         self.dock.set_placement(base, r, self.scale);
         self.window_rect = r;
-        r
+    }
+
+    /// The window Windows knows: `window_rect` is the strip of it the bar draws in.
+    fn native_rect(&self) -> RECT {
+        if self.dock.side() { self.window_rect } else { tall_rect(self.window_rect, self.base, self.dock.top()) }
+    }
+
+    /// The strip's top in the native window.
+    fn strip_top(&self) -> i32 {
+        self.window_rect.top - self.native_rect().top
+    }
+
+    /// The strip, in the native window's current client area.
+    fn client_rect(&self, size: PhysicalSize<u32>) -> RECT {
+        let (r, client) = (self.window_rect, dock_client_rect(self.native_rect(), size));
+        RECT { right: client.right, bottom: client.bottom.min(r.bottom).max(r.top + 1), ..r }
     }
 
     /// During fullscreen startup Windows may queue a temporary size before the
     /// final placement. Use the current client area for layout, input and rendering
     /// together, even when it has returned to the planned size.
     fn sync_client_size(&mut self) {
-        self.sync_client(self.window.inner_size());
-    }
-
-    fn sync_client(&mut self, size: PhysicalSize<u32>) {
-        let r = self.window_rect;
-        let client = dock_client_rect(r, size);
+        let client = self.client_rect(self.window.inner_size());
         self.shared.set_window(client);
-        let (w, h) = ((client.right - r.left) as u32, (client.bottom - r.top) as u32);
-        self.renderer.resize(w, h, self.squeeze);
+        let (w, h) = ((client.right - client.left) as u32, (client.bottom - client.top) as u32);
+        // Only the strip takes the pointer: a tap elsewhere right after one on the bar still reaches the app under it.
+        overlay::clip(self.hwnd, w as i32, self.strip_top(), h as i32);
+        self.renderer.resize_in(w, h, self.squeeze, (self.base.bottom - self.base.top) as u32, self.strip_top());
         self.dock.set_window(w as f32 / self.sx() as f32, h as f32 / self.scale as f32);
     }
 
@@ -984,7 +1085,11 @@ impl Bar {
             }
             (self.origin, self.frame_size, self.lum_target, self.rel_lum_target) = (Some(origin), size, lum, rel_lum);
             self.card_lum = card_lum.unwrap_or(self.card_lum);
-            self.force();
+            self.new_backdrop = true;
+            // The sound wave redraws within a 60th of a second anyway: that draw shows it, one more would not be seen.
+            if self.wake_at.is_none_or(|w| w > Instant::now() + Duration::from_millis(17)) {
+                self.redraw();
+            }
         }
     }
 
@@ -995,12 +1100,14 @@ impl Bar {
         frost.refraction *= d.settings.glass_refraction as f32;
         let mut frost = bright_diffusion(frost, (10.0 * smoothstep(0.4, 0.8, self.lum)).round() / 10.0);
         let mut body = [0.0; 3];
+        let mut body_end = None;
         if self.test_pill {
             frost.pure = 1.0;
             body = [0.94, 0.5, 0.19];
         } else if self.body == Body::Pure {
             frost.pure = 1.0;
             body = [t.surface[0], t.surface[1], t.surface[2]];
+            body_end = t.surface_end.map(|c| [c[0], c[1], c[2]]);
         }
         // The cover backdrop (« Ambiance Musique » on a solid theme): the glass refracts the cover itself (`upload_flat`),
         // bulge included, with no white veil / rim lifting it (Frost White's glass did).
@@ -1020,6 +1127,8 @@ impl Bar {
             dpr: self.scale as f32,
             lum: self.lum.max(0.0),
             body,
+            body_end,
+            body_shift: d.colour_shift(),
             // Lucent's own switch decides: Windows' « Animation effects » is off on many tuned PCs and silently killed it.
             bulge: if d.settings.glass_bulge { 1.0 } else { 0.0 },
             edge_dir: if d.top() { -1.0 } else { 1.0 },
@@ -1033,15 +1142,15 @@ impl Bar {
             blob: d.melt_shape(),
             blob_ext: d.melt_ext(),
             reach: if d.dropping() { MELT_REACH } else if d.beat > 0.0 { WAVE_REACH } else { 0.0 },
+            join: None,
         }
     }
 
     /// The glass behind an open flyout / menu: the bar's, frosted deeper so a page of text reads over it.
     fn card_look(&self) -> Look {
         let s = &self.dock.settings;
-        let mut frost = frost_preset(&self.dock.theme.id, (s.glass_frost_level as f32).max(CARD_FROST));
+        let mut frost = card_frost(&self.dock.theme.id, s.glass_frost_level as f32, self.card_lum, self.dock.widgets.menu_shown());
         frost.refraction *= s.glass_refraction as f32;
-        let frost = bright_diffusion(frost, (10.0 * smoothstep(0.4, 0.8, self.card_lum)).round() / 10.0);
         Look { frost, radius: ui::menu::RADIUS, lum: self.card_lum, bulge: 0.0, edge_dir: 1.0, hollow: false, blob: [0.0; 4], blob_ext: 0.0, reach: 0.0, ..self.look() }
     }
 
@@ -1115,10 +1224,13 @@ impl Bar {
         self.sync_stone();
         // The open card turns to glass once the capture reaches behind it.
         let captured = self.card_captured();
+        let start = self.dock.widgets.menu_shown();
         let g = &mut self.dock.widgets.glass;
         g.shown = if captured { (g.shown + dt / CARD_GLASS_IN).min(1.0) } else { 0.0 };
-        g.smoke = 0.58 + 0.1 * smoothstep(0.3, 0.8, self.card_lum);
+        g.smoke = card_smoke(self.card_lum, start);
         let shown = g.shown;
+        let painted = self.live() && self.origin.is_some();
+        self.dock.widgets.glass.painted = painted;
         // The bar's writing eases to dark ink over a bright desktop (the first frame jumps straight to it).
         let ink_goal = if self.live() { ink_target(self.rel_lum_target, self.ink) } else { 0.0 };
         self.ink = if self.ink < 0.0 { ink_goal } else { self.ink + (ink_goal - self.ink) * (1.0 - (-dt / LUM_TAU).exp()) };
@@ -1128,33 +1240,20 @@ impl Bar {
             sfx::play(sound);
         }
         let r = self.dock.placement(self.base, self.scale, self.sx());
-        // A newly opened card (an app's right-click menu) needs a taller surface. Moving the window first showed the
-        // last compact frame at the new, higher top for a frame or two: a faded second bar above the dock. So the
-        // tall frame is presented first and the window moves once the GPU is done with it; a race now at worst
-        // leaves the old window showing the tall frame's empty top for one frame (no ghost).
-        if grows_upward(self.window_rect, r) {
+        // A newly opened card (an app's right-click menu) needs a taller strip: laid out and drawn again at once.
+        if r.bottom - r.top > self.window_rect.bottom - self.window_rect.top {
             acts.extend(frame.acts);
             load_icons.extend(frame.load_icons);
             load_pictures.extend(frame.load_pictures);
-            let r = self.plan(self.base);
-            self.sync_client(PhysicalSize::new((r.right - r.left) as u32, (r.bottom - r.top) as u32));
-            self.capture_rect = None;
-            self.sync_capture();
-            self.dirty = true;
+            self.layout(self.base);
             // `window_rect` is the tall rect now, so this draws the new layout without coming back here.
-            self.draw(index, watch, acts, load_icons, load_pictures);
-            self.renderer.finish();
-            overlay::place(self.hwnd, r);
-            self.sync_client_size();
-            self.sync_hit(index, watch);
-            self.redraw();
-            return false;
+            return self.draw(index, watch, acts, load_icons, load_pictures);
         }
         // Adaptive luminance, eased like the WebGL version (the first frame jumps straight to it).
         self.lum = if self.lum < 0.0 { self.lum_target } else { self.lum + (self.lum_target - self.lum) * (1.0 - (-dt / LUM_TAU).exp()) };
         let moving = frame.moving || (self.lum_target - self.lum).abs() > 0.004 || (ink_goal - self.ink).abs() > 0.002 || (captured && shown < 1.0);
 
-        self.card_area = frame.cards.iter().map(|c| Self::rect_of(self.to_screen(c.0))).fold(self.card_area.filter(|_| !frame.cards.is_empty()), |area, r| {
+        self.card_area = frame.cards.iter().map(|c| Self::rect_of(self.to_screen(c.full))).fold(self.card_area.filter(|_| !frame.cards.is_empty()), |area, r| {
             let a = area.unwrap_or(r);
             let w = self.window_rect;
             Some(RECT { left: a.left.min(r.left).max(w.left), top: a.top.min(r.top).max(w.top), right: a.right.max(r.right).min(w.right), bottom: a.bottom.max(r.bottom).min(w.bottom) })
@@ -1194,13 +1293,19 @@ impl Bar {
             glass.viewport[1] -= extra * s;
             glass.viewport[3] += 2.0 * extra * s;
         }
-        let cards: Vec<GlassDraw> = match self.origin.filter(|_| shown > 0.0 && self.live()) {
+        let mut cards: Vec<GlassDraw> = match self.origin.filter(|_| painted) {
             Some(o) => {
-                let look = self.card_look();
-                let one = |&([x, y, w, h], alpha): &([f32; 4], f32)| {
-                    let r = self.to_screen([x, y, w, h]);
+                let mut look = self.card_look();
+                // Near opaque until the capture reaches behind it, then a smoke over the glass.
+                let menu = self.dock.theme.menu;
+                look.body = [menu[0], menu[1], menu[2]];
+                look.body_end = None;
+                look.frost.pure = self.dock.widgets.glass.fill(menu[3].max(0.94));
+                let one = |c: &widgets::ui::Card| {
+                    let [x, y, w, h] = c.rect;
+                    let r = self.to_screen(c.rect);
                     GlassDraw {
-                        look: Look { opacity: alpha * shown, ..look },
+                        look: Look { opacity: c.alpha, radius: c.radius, ..look },
                         hover: Default::default(),
                         viewport: [(x - PAD) * s, (y - PAD) * s, (w + 2.0 * PAD) * s, (h + 2.0 * PAD) * s],
                         inner: [r[0] - o[0] as f32, r[1] - o[1] as f32, r[2], r[3]],
@@ -1210,24 +1315,31 @@ impl Bar {
             }
             None => Vec::new(),
         };
+        // Coming out of the bar: one piece of glass with it. A bar without a body of its own has nothing to hold it by.
+        let body = glass.look.opacity > 0.0 && !glass.look.hollow;
+        if let Some((c, card)) = frame.cards.iter().zip(&mut cards).find(|(c, _)| body && c.neck.1 > 0.0) {
+            lucent_render::join(&mut glass, card, c.neck.0.map(|v| v * s), c.neck.1 * s);
+        }
         // A widget redrawn by an event that changed nothing visible (the same CPU %) presents nothing.
         let scene = SceneKey { glass, over: frame.over, content: content_hash(&frame.quads, &frame.texts), cards: cards.clone() };
         // A genie owns the graphics device while a window pours into (or out of) the bar. Its own redraws are held
         // back meanwhile: measured on the RTX 5070, the bar's 16-49 ms frames cost the genie eight of its
         // forty-five frames (33-67 ms gaps), and holding them put every frame back on 16.7 ms.
         let genie = lucent_core::win32::genie::holds_dock();
-        let changed = self.dirty || self.last_scene.as_ref() != Some(&scene);
+        let changed = self.dirty || self.new_backdrop || self.last_scene.as_ref() != Some(&scene);
         if changed && !genie {
-            self.dirty = false;
+            let glass_only = !self.dirty && self.renderer.holds_items() && self.last_scene.as_ref().is_some_and(|last| last.same_items(&scene));
+            (self.dirty, self.new_backdrop) = (false, false);
             self.last_scene = Some(scene);
             self.window.pre_present_notify();
             let started = Instant::now();
-            if self.renderer.render(&glass, &cards, &frame.quads, &frame.texts, frame.over) {
+            // The scene cache is valid only after the swapchain accepts the frame.
+            let drawn = if glass_only { self.renderer.render_glass(&glass) } else { self.renderer.render(&glass, &cards, &frame.quads, &frame.texts, frame.over) };
+            if drawn {
                 if index == 0 && !self.presented {
                     shell::log_first_frame();
                 }
                 self.presented = true;
-                self.dirty = false;
             } else {
                 self.dirty = true;
                 if cfg!(debug_assertions) {
@@ -1306,7 +1418,8 @@ impl Bar {
 
     /// The preview card's live DWM thumbnails follow it (registered once it has faded in, dropped when it closes).
     fn sync_thumbs(&mut self) {
-        let live = if self.shown { self.dock.live_thumbs() } else { Vec::new() };
+        let mut live = if self.shown { self.dock.live_thumbs() } else { Vec::new() };
+        live.iter_mut().for_each(|(_, r)| r[1] += self.strip_top() as f32 / self.scale as f32);
         if live != self.thumbs {
             self.thumbs = live;
             let items = self.thumbs.iter().map(|(h, r)| (*h, r.map(f64::from))).collect();
@@ -1380,6 +1493,8 @@ struct App {
     /// The LiveIsland, made on the first track; when it wants its next frame.
     island: Option<island::Island>,
     island_wake: Option<Instant>,
+    /// The dictation's own pill, while it works and no notch is on screen.
+    dictation_pill: Option<dictation::Pill>,
     /// The toast overlay; when its next timer runs out.
     toasts: toast::Toasts,
     reset_toasts: toast::Toasts,
@@ -1397,6 +1512,10 @@ struct App {
     settings_save: Option<Instant>,
     /// Next look at the day / night theme and Windows' accent (`follow_look_now`).
     look_due: Option<Instant>,
+    /// The theme made from what the bar's colour follows (`bar:color`), None until it is read.
+    followed: Option<String>,
+    /// The bar's colours sent to the PC's lights, while that is on.
+    lights: Option<lucent_core::win32::lights::Lights>,
     login_sync: Option<autostart::Startup>,
     /// True while Settings › Widgets is live-previewing the real Hidden Icons flyout on the dock.
     tray_preview: bool,
@@ -1466,6 +1585,7 @@ fn copy_look(to: &mut Settings, from: &Settings) {
     to.dim_minimized = from.dim_minimized;
     to.minimized_opacity = from.minimized_opacity;
     to.bar_outline = from.bar_outline;
+    to.icon_pack = from.icon_pack.clone();
     to.dock_radius = from.dock_radius;
     to.glass_refraction = from.glass_refraction;
     to.start_button_width = from.start_button_width;
@@ -1532,11 +1652,20 @@ fn own_body(shared: Body, own: &Settings) -> Body {
     }
 }
 
+/// The installed app called `name`, ready to pin.
+fn find_app(name: &str) -> Option<apps_enum::Pin> {
+    let hit = app_search::search(name).into_iter().next()?;
+    let target = apps_enum::stable_target(&hit.path);
+    Some(apps_enum::Pin { icon_key: target.clone(), exe: apps_enum::target_exe(&target), target, name: hit.name })
+}
+
 /// What « Annuler » puts back.
 #[derive(Clone)]
 struct Snapshot {
     settings: Settings,
     layout: Vec<widgets::Item>,
+    /// Each screen's own layout (`layout:<screen>`, as stored).
+    screens: Vec<(String, String)>,
     start_list: Option<Vec<serde_json::Value>>,
     pins: Vec<apps_enum::Pin>,
 }
@@ -1599,10 +1728,11 @@ impl App {
         if self.undoing {
             return;
         }
-        let snap = Snapshot { settings: self.settings.clone(), layout: self.layout.clone(), start_list: self.start_list.clone(), pins: apps_enum::pins() };
+        let snap = Snapshot { settings: self.settings.clone(), layout: self.layout.clone(), screens: self.host.db().kv_prefix("layout:"), start_list: self.start_list.clone(), pins: apps_enum::pins() };
         let same = |a: &Snapshot| {
             serde_json::to_string(&a.settings).ok() == serde_json::to_string(&snap.settings).ok()
                 && a.layout == snap.layout
+                && a.screens == snap.screens
                 && a.start_list == snap.start_list
                 && serde_json::to_string(&a.pins).ok() == serde_json::to_string(&snap.pins).ok()
         };
@@ -1629,6 +1759,14 @@ impl App {
         if snap.layout != self.layout {
             self.edit_bar = 0;
             self.apply_layout(&snap.layout);
+        }
+        if snap.screens != self.host.db().kv_prefix("layout:") {
+            for (k, v) in &snap.screens {
+                if let Err(e) = self.host.db().kv_set(k, v) {
+                    eprintln!("lucent-obsidian: undo layout: {e}");
+                }
+            }
+            self.reload_bars(&[]);
         }
         self.apply_for(event_loop, 0, snap.settings);
         self.undoing = false;
@@ -1666,6 +1804,8 @@ impl App {
         } else {
             self.extra_needs(&mut needs);
         }
+        let muted = self.bars.first().and_then(|b| b.dock.widgets.data.get("mic").get("muted")?.as_bool()).unwrap_or(false);
+        watch_mic(&mut needs, muted);
         needs.sort();
         needs.dedup();
         // Told on every pass, and before the poll loop below starts: until the app says so, weather counts as shown.
@@ -1693,6 +1833,9 @@ impl App {
         // The LiveIsland follows the media session whatever the dock shows; pinned widgets read what they read on the bar.
         // The wheel over app icons sets their volume: the mixer is always read.
         needs.push(Need::Mixer);
+        if self.settings.bar_follow != "off" {
+            needs.push(Need::BarColor);
+        }
         // The music bulge and the cover ambiance follow the player even with no music widget on the bar.
         if self.island_item.is_some() || self.settings.sound_wave || self.settings.music_ambiance || self.settings.automations.track_toast {
             needs.push(Need::Media);
@@ -2025,6 +2168,7 @@ impl App {
             focus_at: None,
             accepts_files: false,
             dirty: true,
+            new_backdrop: false,
             last_scene: None,
             stone: None,
             refused: None,
@@ -2800,9 +2944,9 @@ impl App {
                     let bar = &self.bars[i];
                     let actual = overlay::actual_rect(bar.hwnd);
                     let stale = base != bar.base || monitor.scale_factor() != bar.scale || stretch::over(&base) != bar.squeeze;
-                    let off = actual.is_some_and(|r| r != bar.window_rect && Some(r) != bar.refused);
+                    let off = actual.is_some_and(|r| r != bar.native_rect() && Some(r) != bar.refused);
                     let bar = &mut self.bars[i];
-                    if !stale && !off && bar.shown && dock_client_rect(bar.window_rect, bar.window.inner_size()) != bar.shared.window() {
+                    if !stale && !off && bar.shown && bar.client_rect(bar.window.inner_size()) != bar.shared.window() {
                         // A display mode switch can swallow the last WM_SIZE.
                         bar.sync_client_size();
                         bar.sync_capture();
@@ -2813,7 +2957,7 @@ impl App {
                         lucent_core::win32::exit_log(&format!("lucent-obsidian: dock {i} placed again ({why})"));
                         let bar = &mut self.bars[i];
                         bar.layout(base);
-                        bar.refused = overlay::actual_rect(bar.hwnd).filter(|r| *r != bar.window_rect);
+                        bar.refused = overlay::actual_rect(bar.hwnd).filter(|r| *r != bar.native_rect());
                         moved = true;
                     }
                 }
@@ -2863,15 +3007,21 @@ impl App {
                     self.video_screens.push(mon);
                 }
                 // Always on screen, over maximized apps and games too, except over a fullscreen video.
-                for p in self.pinned.iter_mut().filter(|p| p.notch) {
+                // Lucent Stage has the screen for itself: the other floating widgets go too.
+                for p in &mut self.pinned {
                     let s = p.panel.scale;
                     let centre = (p.panel.pos.0 + (p.panel.card.0 as f64 * p.panel.sx() / 2.0) as i32, p.panel.pos.1 + (p.panel.card.1 as f64 * s / 2.0) as i32);
-                    if self.video_screens.contains(&pinned::monitor_at(centre)) {
+                    let at = pinned::monitor_at(centre);
+                    if self.video_screens.contains(&at) && (p.notch || stage::covers(at)) {
                         p.panel.hide();
                     } else {
                         p.panel.show();
                     }
                 }
+                if let Some(is) = &mut self.island {
+                    is.sync_visible();
+                }
+                self.sync_dictation(event_loop);
             }
             watch::Event::Maximized(i, on) => {
                 let Some(bar) = self.bars.get_mut(i) else { return };
@@ -2905,11 +3055,39 @@ impl App {
         }
     }
 
+    /// The dictation shows in the notch; with none on screen, in a pill on the screen of the app in front.
+    fn sync_dictation(&mut self, event_loop: &ActiveEventLoop) {
+        let on = self.bars.first().is_some_and(|b| dictation::on(&b.dock.widgets.data));
+        if !on || self.pinned.iter().any(|p| p.notch && p.panel.shown) {
+            self.dictation_pill = None;
+            return;
+        }
+        if self.dictation_pill.is_none() {
+            use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromWindow};
+            let monitor = unsafe { MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY) };
+            let bottom = self.settings.position == "top";
+            let exclude = self.panels_excluded();
+            let made = overlay::areas(monitor).ok_or_else(|| "no screen".to_string()).and_then(|(work, _)| dictation::Pill::new(event_loop, &mut self.gpus, work, bottom, self.lang, exclude));
+            match made {
+                Ok(p) => self.dictation_pill = Some(p),
+                Err(e) => {
+                    // The microphone never stays open with nothing on screen to say so.
+                    eprintln!("lucent-obsidian: dictation pill: {e}");
+                    lucent_core::dictation::cancel();
+                }
+            }
+        }
+        if let Some(p) = &self.dictation_pill {
+            p.panel.redraw();
+        }
+    }
+
     /// Every floating card and window but the toasts and the switcher, which are placed at each show.
     fn panels(&mut self) -> impl Iterator<Item = &mut panel::Panel> {
         self.pinned.iter_mut().map(|p| &mut p.panel)
             .chain(self.floaters.iter_mut().map(|f| &mut f.panel))
             .chain(self.island.as_mut().map(|i| &mut i.panel))
+            .chain(self.dictation_pill.as_mut().map(|p| &mut p.panel))
             .chain(self.picker.as_mut().map(|p| &mut p.panel))
             .chain(self.settings_panel.as_mut().map(|p| &mut p.panel))
             .chain(self.wizard.as_mut().map(|w| &mut w.panel))
@@ -3315,6 +3493,7 @@ impl App {
         let theme = bar.dock.music_theme().unwrap_or_else(|| bar.dock.theme.clone());
         let live = matches!(bar.dock.theme.id.as_str(), "liquid-glass" | "matte-glass");
         let pin = &mut self.pinned[k];
+        pin.auto_hide = self.settings.notch_auto_hide;
         pin.cover = if notch { None } else { bar.dock.backdrop_thumb() };
         pin.panel.ambient = bar.dock.ambient;
         // The music widget stays opaque off the bar, no glass behind it (the notch is the bar's glass).
@@ -3360,6 +3539,16 @@ impl App {
         p.wake = frame.wake.map(|w| Instant::now() + Duration::from_secs_f32(w));
         if settings {
             self.open_settings(event_loop, None);
+        }
+        if notch && self.pinned[k].auto_hide != self.settings.notch_auto_hide {
+            let mut s = self.settings.clone();
+            s.notch_auto_hide = !s.notch_auto_hide;
+            let hides = s.notch_auto_hide;
+            self.apply_settings(event_loop, s, true);
+            if hides {
+                let (title, sub) = (i18n::bi(self.lang, "L'encoche se masque sans le curseur", "The notch hides without the cursor"), i18n::bi(self.lang, "Pour la revoir : le curseur tout en haut de l'écran, au milieu", "To see it again: the cursor at the very top of the screen, in the middle"));
+                self.toast(event_loop, toast::Toast::new("notch-hides", "success", title, Some(sub.to_string())));
+            }
         }
         if notch && self.pinned[k].locked != self.settings.notch_locked {
             let mut s = self.settings.clone();
@@ -3760,6 +3949,7 @@ impl App {
 
     /// `new` with the theme of this part of the day and Windows' accent, when those follow (a `--theme` override wins).
     fn synced_look(&self, mut new: Settings) -> Settings {
+        lucent_core::appearance::sync_follow(&self.settings, &mut new, self.followed.as_deref());
         let night = if self.options.theme.is_some() { None } else { lucent_core::appearance::night_now(&new) };
         lucent_core::appearance::sync_day_night(&self.settings, &mut new, night);
         let accent = new.accent_windows.then(lucent_core::win32::color_mode::accent).flatten();
@@ -3767,10 +3957,48 @@ impl App {
         new
     }
 
+    /// The PC's lights take the bar's colours while that is on. `asked` = the switch was just turned: Lucent's effect
+    /// replaces the one SignalRGB shows, which comes back when it is turned off (never at start: another effect picked
+    /// in SignalRGB since then stays).
+    fn sync_lights(&mut self, asked: bool) {
+        use lucent_core::win32::lights;
+        const BEFORE: &str = "lights_before";
+        let on = self.settings.lights_out;
+        self.lights = on.then(lights::Lights::start);
+        if !asked {
+            return;
+        }
+        let r = if on {
+            if let Some(name) = lights::effect().filter(|n| n != lights::EFFECT) {
+                let _ = self.host.db().kv_set(BEFORE, &name);
+            }
+            lights::install().and_then(|()| lights::show(lights::EFFECT))
+        } else if lights::effect().as_deref() == Some(lights::EFFECT) {
+            self.host.db().kv_get(BEFORE).map_or(Ok(()), |name| lights::show(&name))
+        } else {
+            Ok(())
+        };
+        widgets::act::report("lights", r);
+        self.send_lights();
+    }
+
+    /// The main bar's colours and how hard the music hits, when they changed.
+    // shortcut: they pulse while the sound wave plays on that bar, reading the level a second time needs its own meter.
+    fn send_lights(&mut self) {
+        let (Some(lights), Some(bar)) = (&mut self.lights, self.bars.first()) else { return };
+        let t = &bar.dock.theme;
+        let (a, b) = match bar.dock.ambient {
+            Some([a, b, _]) => ([a[0], a[1], a[2], 1.0], [b[0], b[1], b[2], 1.0]),
+            None if t.surface[3] < 0.5 => (t.accent, t.accent),
+            None => (t.surface, t.surface_end.unwrap_or(t.surface)),
+        };
+        lights.send(follow::led(a), follow::led(b), (bar.dock.beat * 20.0).round() as u8 * 5);
+    }
+
     /// Day turned to night, or Windows' mode or accent changed: the look follows (never in front of a game: the theme
     /// can restart the glass capture). Not an undo step.
     fn follow_look_now(&mut self, event_loop: &ActiveEventLoop) {
-        if self.gaming.is_some() || (self.settings.auto_theme == "off" && !self.settings.accent_windows) {
+        if self.gaming.is_some() || (self.settings.auto_theme == "off" && !self.settings.accent_windows && self.settings.bar_follow == "off") {
             return;
         }
         let s = self.synced_look(self.settings.clone());
@@ -3803,6 +4031,10 @@ impl App {
         if new.bar_sounds && !old.bar_sounds {
             sfx::play(Sfx::On);
         }
+        sfx::set_launch_on(new.launch_sound);
+        if new.launch_sound && !old.launch_sound {
+            sfx::play(Sfx::Launch);
+        }
         if new.app_order != old.app_order {
             self.sync_tray_entries();
         }
@@ -3814,6 +4046,13 @@ impl App {
                 hook.set_enabled(new.app_attention_flash);
             }
         }
+        if new.bar_follow != old.bar_follow {
+            self.followed = None;
+            self.poller.now(Need::BarColor);
+        }
+        if new.lights_out != old.lights_out {
+            self.sync_lights(true);
+        }
         if new.music_ambiance != old.music_ambiance {
             self.sync_ambient();
         }
@@ -3823,6 +4062,14 @@ impl App {
         if new.notch_locked != old.notch_locked {
             for p in self.pinned.iter_mut().filter(|p| p.notch && p.locked != new.notch_locked) {
                 p.set_locked(new.notch_locked);
+            }
+        }
+        if new.stage_wallpaper && !old.stage_wallpaper {
+            stage::follow(&self.host, &self.rt);
+        }
+        if new.notch_auto_hide != old.notch_auto_hide {
+            for p in self.pinned.iter().filter(|p| p.notch) {
+                p.panel.redraw();
             }
         }
         // The diagnostics trail: whitelisted values, other keys by name only.
@@ -4004,6 +4251,12 @@ impl App {
         }
         if new.search_hotkey != old.search_hotkey {
             lucent_core::win32::sentinel::set_search_hotkey(new.search_hotkey);
+        }
+        if new.dictation != old.dictation {
+            lucent_core::win32::sentinel::set_dictation_hotkey(new.dictation.enabled.then_some(&new.dictation.hotkey));
+            if !new.dictation.enabled {
+                lucent_core::dictation::cancel();
+            }
         }
         if (&new.window_animation_style, &new.window_animation_speed, new.macos_window_animation) != (&old.window_animation_style, &old.window_animation_speed, old.macos_window_animation) {
             genie::set_style(&new.window_animation_style, &new.window_animation_speed);
@@ -4209,10 +4462,15 @@ impl App {
                 p.set_items(stored);
             }
         }
+        self.reload_bars(&added);
+    }
+
+    /// Every bar shows its stored layout; one `added` widget drops into it.
+    fn reload_bars(&mut self, added: &[String]) {
         let layouts: Vec<Vec<widgets::Item>> = self.bars.iter().map(|b| self.layout_of(&b.monitor)).collect();
         for (bar, l) in self.bars.iter_mut().zip(layouts) {
             bar.dock.reload_layout(l);
-            if let [one] = added.as_slice() {
+            if let [one] = added {
                 bar.dock.widget_added(one);
             }
             bar.sync_capture();
@@ -4442,6 +4700,7 @@ impl ApplicationHandler<UserEvent> for App {
         if !self.bars.is_empty() {
             return;
         }
+        self.sync_lights(false);
         if let Err(err) = self.sync_bars(event_loop) {
             self.error = Some(err);
             self.quit(event_loop, concat!("main.rs:", line!()));
@@ -4640,6 +4899,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.watch.poke();
             }
             UserEvent::Shell(shell::Event::SearchHotkey) => self.on_search_hotkey(),
+            UserEvent::Shell(shell::Event::DictationHotkey) => lucent_core::dictation::press(self.host.clone(), self.rt.clone(), overlay::can_show),
             UserEvent::Shell(shell::Event::DevicesChanged) => self.poller.refresh_if_wanted(widgets::Need::Usb),
             UserEvent::Shell(shell::Event::BrightnessChanged) => self.poller.refresh_if_wanted(widgets::Need::Brightness),
             UserEvent::Shell(shell::Event::WindowState) => {
@@ -4723,6 +4983,10 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::Data(topic, _) if topic == "admin:update" => self.set_admin_keys(true, true),
+            UserEvent::Data(topic, v) if topic == "bar:color" => {
+                self.followed = v.as_str().map(str::to_string);
+                self.follow_look_now(event_loop);
+            }
             UserEvent::Data(topic, v) if topic == "mode:profile" => {
                 if let Some(name) = v.as_str() {
                     self.profile(widgets::act::ProfileOp::Switch(name.into()), event_loop);
@@ -4734,23 +4998,78 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Data(topic, v) if topic == "chat:set" => {
                 let mut s = self.settings.clone();
                 let asked = v["changes"].as_array().map_or(&[][..], Vec::as_slice);
-                let done: Vec<String> = asked
+                let mut now = settings::ask::Bar {
+                    items: widgets::layout(self.host.db().kv_get("layout").as_deref(), &[]),
+                    off: s.disabled_modules.clone(),
+                    pins: apps_enum::pins(),
+                    apps: ui::drag::order_apps(self.apps.clone(), &s.app_order, 0).into_iter().map(|a| a.id).collect(),
+                };
+                let before = now.clone();
+                // The changes made to the widgets, made again on each screen's own bar.
+                let mut on_bar: Vec<settings::ask::Change> = Vec::new();
+                // What was asked and is so now, with « it changed something ».
+                let mut done: Vec<(String, bool)> = asked
                     .iter()
                     .filter_map(|c| {
                         let change = settings::ask::Change { row: c["row"].as_u64()? as usize, value: c["value"].as_str()?.into(), text: String::new() };
-                        let (what, value) = settings::ask::apply(&mut s, &change, self.lang)?;
-                        Some(lucent_core::i18n::ui_fill(self.lang, "chat.changed", &[("what", &what), ("value", &value)]))
+                        let ((what, value), moved) = if settings::ask::on_bar(change.row) {
+                            let was = now.clone();
+                            let done = now.apply(&change, c["app"].as_str(), self.lang, find_app)?;
+                            on_bar.push(change);
+                            (done, !now.same(&was))
+                        } else {
+                            (settings::ask::apply(&mut s, &change, self.lang)?, true)
+                        };
+                        Some((lucent_core::i18n::ui_fill(self.lang, "chat.changed", &[("what", &what), ("value", &value)]), moved))
                     })
                     .collect();
+                let refused = asked.len() - done.len();
+                // « Volume : off » when it already was says nothing, next to what did change.
+                if done.iter().any(|d| d.1) {
+                    done.retain(|d| d.1);
+                }
                 const REFUSED: &str = "This setting cannot be changed from the chat";
                 let answer = if done.is_empty() {
                     serde_json::json!({ "id": v["id"], "who": v["who"], "error": REFUSED })
                 } else {
+                    self.remember();
+                    let undoing = std::mem::replace(&mut self.undoing, true);
+                    s.disabled_modules = now.off.clone();
+                    if now.apps != before.apps {
+                        // The saved places of the apps closed right now stay, after the ones shown.
+                        let closed = s.app_order.iter().filter(|id| !now.apps.contains(id)).cloned().collect::<Vec<_>>();
+                        s.app_order = now.apps.iter().cloned().chain(closed).collect();
+                    }
+                    let ids = |pins: &[apps_enum::Pin]| pins.iter().map(|p| p.target.clone()).collect::<Vec<_>>();
+                    if ids(&now.pins) != ids(&before.pins) {
+                        if let Err(e) = apps_enum::save_pins(self.host.db(), now.pins.clone()) {
+                            eprintln!("lucent-obsidian: chat pins: {e}");
+                        }
+                    }
                     self.all_looks_follow(&s);
                     self.apply_settings(event_loop, s, true);
-                    let mut text = done.join("\n");
-                    if done.len() < asked.len() {
-                        text.push_str(&format!("\n{REFUSED} ({})", asked.len() - done.len()));
+                    let edited = std::mem::replace(&mut self.edit_bar, 0);
+                    let own: Vec<Vec<widgets::Item>> = self.bars.iter().map(|b| self.stored_layout_of(&b.monitor)).collect();
+                    if now.items != before.items {
+                        self.apply_layout(&now.items);
+                    }
+                    for (n, old) in own.iter().enumerate() {
+                        if !self.settings.bars_per_screen || on_bar.is_empty() {
+                            break;
+                        }
+                        self.edit_bar = n + 1;
+                        let items = self.edit_stored_layout();
+                        let new = settings::ask::own_layout(old, items.clone(), &before.off, &on_bar);
+                        if new != items {
+                            self.apply_layout(&new);
+                        }
+                    }
+                    self.edit_bar = edited;
+                    self.undoing = undoing;
+                    let _ = self.wake.send(());
+                    let mut text = done.iter().map(|d| d.0.as_str()).collect::<Vec<_>>().join("\n");
+                    if refused > 0 {
+                        text.push_str(&format!("\n{REFUSED} ({refused})"));
                     }
                     serde_json::json!({ "id": v["id"], "who": v["who"], "text": text, "changed": true })
                 };
@@ -4959,7 +5278,12 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(p) = self.settings_panel.as_ref().filter(|_| changed) {
                     p.panel.redraw();
                 }
+                if topic == "dictation" {
+                    self.sync_dictation(event_loop);
+                }
                 if topic == "media:state" {
+                    stage::heard(&self.host);
+                    stage::follow(&self.host, &self.rt);
                     self.sync_media_monitor();
                     self.sync_ambient();
                 }
@@ -4977,7 +5301,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::AltTab(key, wins, at) => self.on_alt_tab(event_loop, key, wins, at),
             UserEvent::DragHover(hwnd, at, pinnable) => {
                 let Some(bar) = self.bars.iter_mut().find(|b| b.hwnd.0 as isize == hwnd) else { return };
-                let p = at.map(|at| bar.local(at));
+                let p = at.map(|at| bar.client_local(at));
                 let slot = p.filter(|_| pinnable).and_then(|p| bar.dock.pin_destination(p));
                 if bar.dock.preview_pin(slot) {
                     bar.redraw();
@@ -5012,7 +5336,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Drop(hwnd, x, y, what) => {
                 let Some(bar) = self.bars.iter().find(|b| b.hwnd.0 as isize == hwnd) else { return };
-                let p = bar.local((x, y));
+                let p = bar.client_local((x, y));
                 let shelf = bar.dock.widgets.items.iter().any(|it| it.widget == "shelf");
                 if shelf && (matches!(what, Dropped::Text(_)) || bar.dock.on_shelf(p)) {
                     self.runner.send(Act::ShelfAdd(what));
@@ -5045,6 +5369,12 @@ impl ApplicationHandler<UserEvent> for App {
         if self.toasts.owns(id) || self.reset_toasts.owns(id) {
             return self.toast_event(id, event);
         }
+        if let Some(p) = self.dictation_pill.as_mut().filter(|p| p.panel.window.id() == id) {
+            if let (WindowEvent::RedrawRequested, Some(bar)) = (event, self.bars.first()) {
+                p.draw(&self.settings, &bar.dock.size, self.lang, &bar.dock.widgets.data);
+            }
+            return;
+        }
         if self.switcher.as_ref().is_some_and(|s| s.panel.window.id() == id) {
             return self.switcher_event(event);
         }
@@ -5074,6 +5404,7 @@ impl ApplicationHandler<UserEvent> for App {
                 let mut pics = Vec::new();
                 let settled = self.bars[i].draw(i, &self.watch, &mut acts, &mut load, &mut pics);
                 self.sync_preview_actions(i);
+                self.send_lights();
                 for a in acts {
                     // These change the dock's own app list: they run like its context-menu commands.
                     let cmd = match a {
@@ -5159,7 +5490,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::Resized(_) => {
                 let bar = &mut self.bars[i];
-                if bar.shown && overlay::restore_if_minimized(bar.hwnd, bar.window_rect) {
+                if bar.shown && overlay::restore_if_minimized(bar.hwnd, bar.native_rect()) {
                     return;
                 }
                 bar.sync_client_size();
@@ -5205,7 +5536,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let bar = &mut self.bars[i];
-                bar.cursor = (bar.window_rect.left + position.x as i32, bar.window_rect.top + position.y as i32);
+                bar.cursor = (bar.window_rect.left + position.x as i32, bar.native_rect().top + position.y as i32);
                 let p = bar.cursor_local();
                 bar.dock.pointer_move(p);
                 if let Some(cmd) = bar.dock.tear_off() {
@@ -5266,7 +5597,9 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::ScaleFactorChanged { mut inner_size_writer, .. } => {
                 let monitor = self.bars[i].monitor.clone();
                 if let Some((base, _)) = self.base(&monitor) {
-                    let r = self.bars[i].dock.placement(base, monitor.scale_factor(), monitor.scale_factor() * stretch::over(&base));
+                    let dock = &self.bars[i].dock;
+                    let r = dock.placement(base, monitor.scale_factor(), monitor.scale_factor() * stretch::over(&base));
+                    let r = if dock.side() { r } else { tall_rect(r, base, dock.top()) };
                     let _ = inner_size_writer.request_inner_size(PhysicalSize::new((r.right - r.left) as u32, (r.bottom - r.top) as u32));
                     self.bars[i].layout(base);
                     self.sync_bands();
@@ -5393,6 +5726,10 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
         }
+        if let Some(p) = self.dictation_pill.as_mut().filter(|p| p.wake.is_some_and(|w| now >= w)) {
+            p.wake = None;
+            p.panel.redraw();
+        }
         if self.island_wake.is_some_and(|w| now >= w) {
             self.island_wake = None;
             if let Some(is) = &self.island {
@@ -5484,7 +5821,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.windows_open = windows;
         }
         let save = self.island.as_ref().and_then(|is| is.save_at);
-        let next = self.bars.iter().filter_map(|b| b.wake_at).chain(self.media_due).chain(self.anims.values().map(|a| a.2)).chain(self.floaters.iter().filter_map(|f| f.due)).chain(self.pinned.iter().flat_map(|p| [p.wake, p.save_at]).flatten()).chain(self.island_wake).chain(save).chain(self.toast_due).chain(self.prayer_due).chain(self.calendar_due).chain(self.picker.as_ref().and_then(|p| p.wake)).chain(self.settings_panel.as_ref().and_then(|p| p.wake)).chain(self.settings_save).chain(self.look_due.filter(|_| self.settings.auto_theme != "off" || self.settings.accent_windows)).chain(self.switcher.as_ref().and_then(|s| s.due)).min();
+        let next = self.bars.iter().filter_map(|b| b.wake_at).chain(self.media_due).chain(self.anims.values().map(|a| a.2)).chain(self.floaters.iter().filter_map(|f| f.due)).chain(self.pinned.iter().flat_map(|p| [p.wake, p.save_at]).flatten()).chain(self.island_wake).chain(self.dictation_pill.as_ref().and_then(|p| p.wake)).chain(save).chain(self.toast_due).chain(self.prayer_due).chain(self.calendar_due).chain(self.picker.as_ref().and_then(|p| p.wake)).chain(self.settings_panel.as_ref().and_then(|p| p.wake)).chain(self.settings_save).chain(self.look_due.filter(|_| self.settings.auto_theme != "off" || self.settings.accent_windows)).chain(self.switcher.as_ref().and_then(|s| s.due)).min();
         let next = next.into_iter().chain(self.ambiance.due()).chain(self.ambient_cover_due).min();
         // A card carried by hand is moved here, not by Windows: the loop has to come back for it even when nothing
         // else is due.
@@ -5581,6 +5918,13 @@ struct SceneKey {
     over: (usize, usize),
     content: u64,
     cards: Vec<GlassDraw>,
+}
+
+impl SceneKey {
+    /// Only the bar's own glass differs (the sound wave, the picture behind it): the icons and texts stay on the GPU.
+    fn same_items(&self, new: &SceneKey) -> bool {
+        self.cards.is_empty() && new.cards.is_empty() && (self.over, self.content) == (new.over, new.content)
+    }
 }
 
 fn content_hash(quads: &[lucent_render::Quad], texts: &[lucent_render::TextDraw]) -> u64 {
@@ -5716,6 +6060,7 @@ fn main() {
     }
     let lang = Lang::parse(options.lang.as_deref().unwrap_or(&settings.language));
     sfx::set_on(settings.bar_sounds);
+    sfx::set_launch_on(settings.launch_sound);
     let options = Options { setup_wizard: options.setup_wizard || !settings.has_completed_setup, ..options };
     settings.language = lang.code().into();
     lucent_render::set_font(&settings.font);
@@ -5735,6 +6080,7 @@ fn main() {
     let proxy = event_loop.create_proxy();
     lucent_core::win32::os::set_eco_setting(settings.eco_mode);
     lucent_core::win32::sentinel::set_search_hotkey(settings.search_hotkey);
+    lucent_core::win32::sentinel::set_dictation_hotkey(settings.dictation.enabled.then_some(&settings.dictation.hotkey));
     shell::start_sentinel(proxy.clone());
     let watch = watch::start(proxy.clone());
     let preview_actions = preview_actions::start(proxy.clone());
@@ -5843,6 +6189,7 @@ fn main() {
         mods: ModifiersState::default(),
         island: None,
         island_wake: None,
+        dictation_pill: None,
         island_item: db_island,
         toasts: toast::Toasts::default(),
         reset_toasts: toast::Toasts::default(),
@@ -5854,6 +6201,8 @@ fn main() {
         windows_open: 0,
         settings_save: None,
         look_due: Some(Instant::now() + Duration::from_secs(2)),
+        followed: None,
+        lights: None,
         login_sync,
         tray_preview: false,
         wizard: None,
@@ -5952,6 +6301,32 @@ fn pick_media_bar(
 mod tests {
     use super::*;
 
+    /// The Start menu's clear glass over a white page, where white type is hardest to read.
+    #[test]
+    fn the_start_menu_reads_over_a_white_page() {
+        for id in ["liquid-glass", "matte-glass"] {
+            let t = ui::theme::theme(id, "");
+            let (light, dark) = (card_frost(id, 0.2, 1.0, true).pure_light, card_smoke(1.0, true));
+            let behind = std::array::from_fn(|i| if i < 3 { 1.0 - light + light * t.menu[i] } else { 1.0 });
+            assert!(light > dark && ui::theme::contrast(t.text, behind) >= 4.5, "{id}: {}", ui::theme::contrast(t.text, behind));
+        }
+    }
+
+    #[test]
+    fn a_muted_microphone_is_watched_every_second() {
+        use widgets::Need;
+        let after = |mut needs: Vec<Need>, muted| {
+            watch_mic(&mut needs, muted);
+            needs.sort();
+            needs.dedup();
+            needs
+        };
+        assert_eq!(after(vec![Need::MicCall], false), [Need::MicCall]);
+        assert_eq!(after(vec![Need::MicCall], true), [Need::Mic]);
+        assert_eq!(after(vec![Need::MicCall, Need::Mic], false), [Need::Mic]);
+        assert_eq!(after(vec![Need::Usb], true), [Need::Usb]);
+    }
+
     #[test]
     fn a_menu_closes_when_another_program_comes_to_the_front() {
         let own = |h: isize| h == 7;
@@ -6041,12 +6416,17 @@ mod tests {
     }
 
     #[test]
-    fn only_a_taller_window_presents_before_it_moves() {
-        let compact = RECT { left: 0, top: 980, right: 1920, bottom: 1080 };
-        let menu = RECT { top: 700, ..compact };
-        assert!(grows_upward(compact, menu));
-        assert!(!grows_upward(menu, compact));
-        assert!(!grows_upward(compact, RECT { left: -1920, right: 0, ..compact }));
+    fn a_menu_never_moves_the_native_window() {
+        let base = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        // Its pad hangs below the screen; with all its room, a raised bar's strip starts above it.
+        let bottom = RECT { top: 927, bottom: 1103, ..base };
+        assert_eq!(tall_rect(bottom, base, false), RECT { top: 2, bottom: 1103, ..base });
+        for top in [700, 25, -23] {
+            assert_eq!(tall_rect(RECT { top, ..bottom }, base, false), tall_rect(bottom, base, false));
+        }
+        let top = RECT { top: -23, bottom: 153, ..base };
+        assert_eq!(tall_rect(top, base, true), RECT { top: -23, bottom: 1078, ..base });
+        assert_eq!(tall_rect(RECT { bottom: 900, ..top }, base, true), tall_rect(top, base, true));
     }
 
     #[test]

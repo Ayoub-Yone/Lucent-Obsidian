@@ -7,6 +7,8 @@ pub const MAG_PEAK: f32 = 1.34;
 pub const MAG_LIFT: f32 = 4.0;
 /// How far the glass capsule swells over the hovered icon (px, toward the screen centre).
 pub const GLASS_BULGE: f32 = 8.5;
+/// The glass droplet's radius over an app, in resting icons: what the bulge is as wide as.
+pub const BULGE_PER_ICON: f32 = 0.77;
 /// Envelope / scale easing rate, 1/s (settles in ~0.22 s, no overshoot).
 pub const SPRING: f32 = 18.0;
 
@@ -76,7 +78,7 @@ pub struct Step {
     pub best: Option<usize>,
     /// Something still heads for its target.
     pub moving: bool,
-    /// Glass droplet radius target over the strip (0.6 slot), when the cursor is over it.
+    /// Glass droplet radius target over the strip (`BULGE_PER_ICON`), when the cursor is over it.
     pub radius: Option<f32>,
     /// How far the strip reaches past its resting left and right ends.
     pub reach: [f32; 2],
@@ -139,7 +141,7 @@ impl Magnifier {
                 SlotMotion { shift: shifts[i], scale: scales[i], lift: -MAG_LIFT * grow }
             })
             .collect();
-        Step { slots: out, best, moving, radius: over.then_some(slot * 0.6), reach }
+        Step { slots: out, best, moving, radius: over.then_some(icon * BULGE_PER_ICON), reach }
     }
 
     /// Immediately at rest (drag start, layout change mid-hover keeps the weight).
@@ -224,7 +226,7 @@ mod tests {
         let s = m.step(k, &slots, 65.0, true, MAG_PEAK, 38.0, None);
         assert!(!s.moving && s.best == Some(1) && s.slots[1].scale > 1.15 && s.slots[1].lift < -1.5);
         assert!(s.slots[0].scale > 1.05 && s.slots[0].scale < s.slots[1].scale);
-        assert_eq!(s.radius, Some(174.0f32 / 4.0 * 0.6), "the bulge is the same either way");
+        assert_eq!(s.radius, Some(38.0 * BULGE_PER_ICON), "the bulge is the same either way");
         // A rigid capsule still caps them.
         assert!((0..200).map(|_| m.step(k, &slots, 65.0, true, 1.1, 38.0, None)).last().unwrap().slots.iter().all(|m| m.scale <= 1.101));
     }
@@ -240,8 +242,7 @@ mod tests {
         }
         assert!(!step.moving && step.best == Some(1) && step.slots[1].scale > 1.3 && step.slots[1].lift < -3.0);
         assert!(step.slots[0].scale > 1.1 && step.slots[0].shift < -5.0 && step.slots[2].shift > 5.0, "its neighbours grow and move aside");
-        // Slot = strip width / count (130 / 3 here), not the 44 px pitch.
-        assert_eq!(step.radius, Some(130.0f32 / 3.0 * 0.6));
+        assert_eq!(step.radius, Some(38.0 * BULGE_PER_ICON), "as wide as the icon, however close the icons are");
         let mut frames = 0;
         loop {
             let s = m.step(k, &slots, 65.0, false, MAG_PEAK, 38.0, Some(FREE));

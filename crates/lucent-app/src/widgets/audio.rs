@@ -470,3 +470,35 @@ impl DockWidget for Mic {
         vec![Need::Mic]
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dock::Button;
+    use crate::i18n::Lang;
+    use crate::widgets::ui::{Input, pointer};
+
+    /// The devices a click at `p` in the volume flyout switches to, on a PC with 13 outputs and 11 microphones.
+    fn picked(p: (f32, f32)) -> Vec<String> {
+        let many = |kind: &str, n: usize| (0..n).map(|i| serde_json::json!({ "id": format!("{kind}{i}"), "name": "x", "isDefault": i == 0 })).collect::<Vec<_>>();
+        let mut data = crate::widgets::Data::default();
+        data.apply("audio:state", serde_json::json!({ "available": true, "volume": 50, "muted": false, "devices": many("out", 13), "inputs": many("mic", 11) }));
+        let (mut input, mut acts, mut volume) = (Input::default(), Vec::new(), Volume::default());
+        let mut frame = |input: &mut Input| pointer::with_data(input, Lang::En, &data, &mut acts, |ui| volume.flyout(ui, [0.0, 0.0, 300.0, 600.0]));
+        frame(&mut input);
+        input.pointer_down(Button::Left, p);
+        frame(&mut input);
+        input.pointer_up(Button::Left, p);
+        frame(&mut input);
+        acts.into_iter().filter_map(|a| if let Act::AudioDevice(id) = a { Some(id) } else { None }).collect()
+    }
+
+    #[test]
+    fn only_the_device_row_under_the_pointer_is_picked() {
+        assert_eq!(picked((100.0, 94.0)), ["out1"]);
+        // The outputs scrolled out of their list lie under the microphones, and both lists under the apps.
+        assert_eq!(picked((100.0, 190.0)), ["mic1"]);
+        assert_eq!(picked((100.0, 250.0)), [""; 0]);
+        assert_eq!(picked((100.0, 330.0)), [""; 0]);
+    }
+}

@@ -146,6 +146,8 @@ pub struct Theme {
     /// The Start button is the theme's app icon (tile + capsule) instead of the monochrome brand glyph.
     pub icon_theme: bool,
     pub surface: Rgba,
+    /// The other end of a gradient bar (`custom_colors`); `surface` is its start.
+    pub surface_end: Option<Rgba>,
     pub border: Rgba,
     pub card: Rgba,
     pub card_hover: Rgba,
@@ -163,7 +165,10 @@ pub struct Theme {
 
 /// A bar in the body colour of its obsidian (printed by scripts/gen_obsidian.py).
 fn matte(id: &str, tile: &str, light: bool) -> Theme {
-    let tile = hex(tile).expect("tile colour");
+    matte_in(id, hex(tile).expect("tile colour"), light)
+}
+
+fn matte_in(id: &str, tile: Rgba, light: bool) -> Theme {
     let ink = if light { hex("#111113") } else { hex("#F5F5F7") }.expect("ink");
     let step = |pct: f32| mix_oklch(tile, if light { [0.0, 0.0, 0.0, 1.0] } else { [1.0; 4] }, pct / 100.0);
     Theme {
@@ -171,6 +176,7 @@ fn matte(id: &str, tile: &str, light: bool) -> Theme {
         body: Body::Pure,
         icon_theme: true,
         surface: tile,
+        surface_end: None,
         border: [0.0; 4],
         card: step(if light { 5.0 } else { 8.0 }),
         card_hover: step(if light { 9.0 } else { 14.0 }),
@@ -185,6 +191,51 @@ fn matte(id: &str, tile: &str, light: bool) -> Theme {
     }
 }
 
+/// The user's own bar colour: `custom/#rrggbb`, or `custom/#rrggbb/#rrggbb` running from one to the other.
+pub fn custom_colors(id: &str) -> Option<(Rgba, Option<Rgba>)> {
+    let mut parts = id.strip_prefix("custom/")?.split('/');
+    let start = hex(parts.next()?)?;
+    let end = parts.next().map(|p| hex(p).ok_or(())).transpose().ok()?;
+    parts.next().is_none().then_some((start, end))
+}
+
+pub fn custom_id(start: Rgba, end: Option<Rgba>) -> String {
+    end.map_or_else(|| format!("custom/{}", to_hex(start)), |end| format!("custom/{}/{}", to_hex(start), to_hex(end)))
+}
+
+pub fn to_hex(c: Rgba) -> String {
+    let [r, g, b, _] = c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+    format!("#{r:02X}{g:02X}{b:02X}")
+}
+
+/// A bar in the user's own colours: the ink that reads best at both ends, cards as veils so a gradient shows through.
+fn custom(id: &str, start: Rgba, end: Option<Rgba>) -> Theme {
+    let worst = |ink: &str| hex(ink).map_or(0.0, |ink| contrast(start, ink).min(contrast(end.unwrap_or(start), ink)));
+    let light = worst("#111113") > worst("#F5F5F7");
+    let flat = matte_in(id, start, light);
+    let Some(end) = end else { return Theme { icon_theme: false, ..flat } };
+    let veil = |a: f32| if light { [0.0, 0.0, 0.0, a * 0.6] } else { [1.0, 1.0, 1.0, a] };
+    let ([l0, a0, b0], [l1, a1, b1]) = (oklab(start), oklab(end));
+    let mid = from_oklab([(l0 + l1) / 2.0, (a0 + a1) / 2.0, (b0 + b1) / 2.0], 1.0);
+    Theme { icon_theme: false, surface_end: Some(end), card: veil(0.09), card_hover: veil(0.16), menu: mid, ..flat }
+}
+
+/// Hue 0..360, saturation and value 0..1 (the colour picker's square).
+pub fn hsv(c: Rgba) -> [f32; 3] {
+    let (max, min) = (c[0].max(c[1]).max(c[2]), c[0].min(c[1]).min(c[2]));
+    let d = max - min;
+    let h = if d < 1e-5 { 0.0 } else if max == c[0] { ((c[1] - c[2]) / d).rem_euclid(6.0) } else if max == c[1] { (c[2] - c[0]) / d + 2.0 } else { (c[0] - c[1]) / d + 4.0 };
+    [h * 60.0, if max > 0.0 { d / max } else { 0.0 }, max]
+}
+
+pub fn from_hsv([h, s, v]: [f32; 3]) -> Rgba {
+    let c = [5.0, 3.0, 1.0].map(|n: f32| {
+        let k = (n + h.rem_euclid(360.0) / 60.0) % 6.0;
+        v - v * s * k.min(4.0 - k).clamp(0.0, 1.0)
+    });
+    [c[0], c[1], c[2], 1.0]
+}
+
 /// `THEMES[id]` (unknown ids are liquid glass, like ThemeEngine) with the user's accent.
 pub fn theme(id: &str, accent: &str) -> Theme {
     let white = |a| rgba(255, 255, 255, a);
@@ -193,6 +244,7 @@ pub fn theme(id: &str, accent: &str) -> Theme {
         body: Body::Live,
         icon_theme: false,
         surface: rgba(16, 18, 24, 0.30),
+        surface_end: None,
         border: white(0.2),
         card: white(0.045),
         card_hover: white(0.09),
@@ -283,7 +335,7 @@ pub fn theme(id: &str, accent: &str) -> Theme {
             shadow: 0.0,
             ..glass.clone()
         },
-        _ => glass,
+        _ => custom_colors(id).map_or(glass, |(start, end)| custom(id, start, end)),
     };
     t.accent = hex(accent).unwrap_or(rgba(0x0A, 0x84, 0xFF, 1.0));
     t
@@ -374,6 +426,23 @@ mod tests {
         assert_eq!((t.body, t.icon_theme), (Body::Pure, true));
         assert_eq!(t.accent, [1.0, 0.0, 0.0, 1.0]);
         assert_eq!(theme("nope", "bad").id, "liquid-glass");
+        // The user's own colours, one or two; anything else in the id is glass.
+        let own = theme("custom/#336699", "#0A84FF");
+        assert_eq!((own.body, own.surface, own.surface_end, own.icon_theme), (Body::Pure, hex("#336699").unwrap(), None, false));
+        let ramp = theme("custom/#0B2B33/#1F6F78", "#0A84FF");
+        assert_eq!(custom_id(ramp.surface, ramp.surface_end), "custom/#0B2B33/#1F6F78");
+        assert!(ramp.text[0] > 0.9, "white ink on a dark bar");
+        assert!(theme("custom/#E8C547/#F3E2A0", "#0A84FF").text[0] < 0.1, "dark ink on a light one");
+        for bad in ["custom/", "custom/red", "custom/#336699/", "custom/#336699/#1/x", "custom/#112233/#445566/#778899"] {
+            assert_eq!(theme(bad, "#0A84FF").id, "liquid-glass", "{bad}");
+        }
+        for c in ["#0A84FF", "#8E4115", "#C6C8CB", "#000000", "#30D158"] {
+            let c = hex(c).unwrap();
+            assert!(close(from_hsv(hsv(c)), c), "{c:?}");
+            // Any colour stays readable: 4.3 : 1 is the least two inks can promise on a mid tone.
+            let t = custom("custom/x", c, None);
+            assert!(contrast(t.surface, t.text) > 4.2, "{c:?}");
+        }
         assert_eq!(size("medium").height, 48.0);
         assert_eq!(size("large").icon, 36.0);
         // A dragged height scales every token; out-of-range ones are clamped.

@@ -66,6 +66,20 @@ impl Painter {
         out
     }
 
+    /// What was painted since `from` (quads, texts), only inside `r` (CSS px) and at `alpha`: a card still opening.
+    pub fn reveal(&mut self, from: (usize, usize), [x, y, w, h]: [f32; 4], alpha: f32) {
+        let s = self.s;
+        let cut = |c: [f32; 4]| [c[0].max(x * s), c[1].max(y * s), c[2].min((x + w) * s), c[3].min((y + h) * s)];
+        for q in &mut self.quads[from.0..] {
+            q.clip = cut(q.clip);
+            q.shape[3] *= alpha;
+        }
+        for t in &mut self.texts[from.1..] {
+            t.clip = cut(t.clip);
+            t.color[3] *= alpha;
+        }
+    }
+
     /// Fade what was painted since `from` (quads, texts) at the left and right ends of `r`, over `widths` (CSS px; 0 =
     /// a plain end). A shape in a fade is drawn in slices, each more see-through, so it works over live glass too.
     pub fn fade_ends(&mut self, m: &mut dyn Measure, from: (usize, usize), r: [f32; 4], widths: [f32; 2]) {

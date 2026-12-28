@@ -49,7 +49,7 @@ pub enum Event {
     Maximized(usize, bool),
     /// « Mode jeu »: a game is in front (every dock steps back, Lucent goes quiet) or not any more.
     Game(bool),
-    /// A fullscreen app that is no game (a video) is in front on dock `index`'s screen: the dynamic notch steps back.
+    /// A fullscreen app that is no game (a video, Lucent Stage) is in front on dock `index`'s screen: the dynamic notch steps back.
     Video(usize, bool),
 }
 
@@ -162,6 +162,8 @@ struct PerDock {
     full: Option<bool>,
     /// A fullscreen video (no game) is in front on this screen.
     video: bool,
+    /// Lucent Stage has this screen for itself (`stage_alone`).
+    stage: bool,
     /// The window that covers this screen (`covered_elsewhere`), 0 when none.
     cover: isize,
     maximized: bool,
@@ -182,6 +184,22 @@ struct PerDock {
 pub fn fullscreen_in_front(monitor: RECT) -> bool {
     let fg = foreground_info(unsafe { GetForegroundWindow() });
     should_hide_for(fg.as_ref(), monitor, fg.is_some() && d3d_fullscreen())
+}
+
+/// Another program (the taskbar and Alt+Tab too) is in front on `monitor`, over Lucent Stage when it is open there.
+fn app_over(fg: Option<&ForegroundInfo>, monitor: RECT) -> bool {
+    fg.is_some_and(|f| !f.own_process && f.monitor == monitor)
+}
+
+/// Lucent Stage has `monitor` for itself: the bar leaves it. A menu of ours takes the focus as it opens: with Lucent in front
+/// (but Stage), or nothing, the last answer stands (`was`), else the menu hid its own bar and closed at once.
+fn stage_alone(was: bool, covers: bool, fg: Option<&ForegroundInfo>, monitor: RECT) -> bool {
+    covers && if fg.is_none_or(|f| f.own_process && f.class != crate::stage::CLASS) { was } else { !app_over(fg, monitor) }
+}
+
+/// Nothing of the desktop shows on `monitor`: a fullscreen app, a maximized one, or snapped ones side by side.
+pub fn desktop_covered(monitor: RECT) -> bool {
+    fullscreen_in_front(monitor) || any_maximized_on(monitor) || any_snapped_on(monitor)
 }
 
 impl PerDock {
@@ -466,7 +484,9 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
                 front_max
             };
             let fullscreen = should_hide_for(fg.as_ref(), d.monitor, d3d);
-            let video = fullscreen && fg.as_ref().is_some_and(|f| !f.game && !f.own_process);
+            let stage = stage_alone(st.stage, crate::stage::covers(d.monitor), fg.as_ref(), d.monitor);
+            st.stage = stage;
+            let video = stage || (fullscreen && fg.as_ref().is_some_and(|f| !f.game && !f.own_process));
             if video != st.video {
                 st.video = video;
                 if !send(Event::Video(i, video)) {
@@ -520,6 +540,9 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             } else {
                 st.peek = false;
                 st.dwell.reset();
+            }
+            if stage {
+                (full, st.peek) = (true, false);
             }
             // Never behind a fullscreen app: only a dock on screen is put back over the taskbar.
             if !full && d.hwnd != 0 && crate::overlay::keep_above_taskbar(windows::Win32::Foundation::HWND(d.hwnd as *mut _), d.window) {
@@ -655,6 +678,25 @@ mod tests {
     fn fg(class: &str, rect: RECT, zoomed: bool) -> ForegroundInfo {
         let monitor = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
         ForegroundInfo { class: class.into(), own_process: false, zoomed, has_caption: true, has_thick_frame: true, rect, monitor, game: false, wallpaper: false }
+    }
+
+    #[test]
+    fn stage_keeps_its_screen_until_an_app_comes_over_it() {
+        let (here, there) = (RECT { left: 0, top: 0, right: 1920, bottom: 1080 }, RECT { left: 1920, top: 0, right: 3840, bottom: 1080 });
+        let app = |monitor, own_process| ForegroundInfo { monitor, own_process, ..fg("App", here, false) };
+        let stage = ForegroundInfo { class: crate::stage::CLASS.into(), ..app(here, true) };
+        let mut alone = false;
+        let mut step = |covers, fg: Option<&ForegroundInfo>| {
+            alone = stage_alone(alone, covers, fg, here);
+            alone
+        };
+        assert!(step(true, Some(&stage)));
+        assert!(step(true, Some(&app(there, false))), "working on the other screen");
+        assert!(step(true, Some(&app(here, true))), "the menu over Stage alone: the bar shows for it only");
+        assert!(!step(true, Some(&app(here, false))));
+        assert!(!step(true, None) && !step(true, Some(&app(here, true))), "the menu opened over that app takes the focus: its bar stays");
+        assert!(step(true, Some(&stage)));
+        assert!(!step(false, Some(&stage)), "closed");
     }
 
     #[test]

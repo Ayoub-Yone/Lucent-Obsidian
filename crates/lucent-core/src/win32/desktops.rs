@@ -94,6 +94,33 @@ pub fn task_view() -> Result<(), String> {
     held(&[VK_LWIN], &[VK_TAB])
 }
 
+/// Press a shortcut written like « Alt+Shift+L ».
+pub fn press(shortcut: &str) -> Result<(), String> {
+    let (modifiers, key) = keys(shortcut).ok_or("unknown shortcut")?;
+    held(&modifiers, &[key])
+}
+
+/// Its modifiers, at least one, and its letter, digit or F key.
+pub fn keys(shortcut: &str) -> Option<(Vec<VIRTUAL_KEY>, VIRTUAL_KEY)> {
+    let mut parts: Vec<String> = shortcut.split('+').map(|p| p.trim().to_ascii_lowercase()).collect();
+    let last = parts.pop()?;
+    let last = last.strip_prefix("key").or(last.strip_prefix("digit")).unwrap_or(&last);
+    let key = match last.as_bytes() {
+        [c] if c.is_ascii_alphanumeric() => c.to_ascii_uppercase() as u16,
+        [b'f', ..] => 0x6F + last[1..].parse::<u16>().ok().filter(|n| (1..=24).contains(n))?,
+        _ => return None,
+    };
+    let modifier = |p: &String| match p.as_str() {
+        "ctrl" | "control" | "commandorcontrol" | "cmdorctrl" => Some(VK_LCONTROL),
+        "alt" | "option" => Some(VIRTUAL_KEY(0xA4)),
+        "shift" => Some(VIRTUAL_KEY(0xA0)),
+        "super" | "meta" | "win" | "cmd" | "command" => Some(VK_LWIN),
+        _ => None,
+    };
+    let modifiers = parts.iter().map(modifier).collect::<Option<Vec<_>>>()?;
+    (!modifiers.is_empty()).then_some((modifiers, VIRTUAL_KEY(key)))
+}
+
 /// Tap `keys` one after the other while `modifiers` are held.
 fn held(modifiers: &[VIRTUAL_KEY], keys: &[VIRTUAL_KEY]) -> Result<(), String> {
     let send = |inputs: &[INPUT]| unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) } as usize == inputs.len();
