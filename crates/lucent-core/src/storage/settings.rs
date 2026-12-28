@@ -251,6 +251,8 @@ pub const MAX_DRAG_OFFSET: f64 = 4000.0;
 
 /// Largest « CSS personnalisé » kept (bytes).
 pub const MAX_CUSTOM_CSS: usize = 32 * 1024;
+/// Longest monitor name, characters.
+pub const MAX_BRIGHTNESS_NAME: usize = 40;
 
 /// Missing in settings from older releases, which used HKCU Run exclusively.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -461,6 +463,10 @@ pub struct Settings {
     pub lights_out: bool,
     /// Volume change per wheel notch (%), on the media widget, the player and the app icons (fast spins: twice).
     pub volume_step: f64,
+    /// Brightness change per wheel notch (whole %), on the brightness tile and its sliders.
+    pub brightness_step: f64,
+    /// The user's own monitor names (`brightness::Display::id` -> name); a missing one shows its default label.
+    pub brightness_names: std::collections::BTreeMap<String, String>,
     /// The volume of an app or of the music, after a wheel notch, on a drop of the bar's glass (else on a small badge).
     pub volume_drop: bool,
     /// The volume keys too: Lucent answers them, and Windows' own volume pop-up stays away.
@@ -682,6 +688,8 @@ impl Default for Settings {
             quick_toggles: ["wifi", "bluetooth", "hotspot", "focus"].map(String::from).to_vec(),
             widget_options: std::collections::BTreeMap::new(),
             volume_step: 2.0,
+            brightness_step: 5.0,
+            brightness_names: std::collections::BTreeMap::new(),
             volume_drop: false,
             volume_keys: false,
             music_bulge: 1.0,
@@ -874,6 +882,8 @@ impl Settings {
         settings.floating_dock_anchor = settings.floating_dock_anchor.filter(|p| p.x.is_finite() && p.y.is_finite()).map(|p| DockAnchor { x: p.x.clamp(0.0, 1.0), y: p.y.clamp(0.0, 1.0) });
         settings.window_gap = if settings.window_gap.is_finite() { settings.window_gap.clamp(0.0, MAX_DOCK_OFFSET) } else { 0.0 };
         settings.dock_offset = if settings.dock_offset.is_finite() { settings.dock_offset.clamp(0.0, MAX_DRAG_OFFSET) } else { DEFAULT_DOCK_OFFSET };
+        settings.brightness_step = if settings.brightness_step.is_finite() { settings.brightness_step.round().clamp(1.0, 20.0) } else { 5.0 };
+        settings.brightness_names.retain(|_, name| !name.trim().is_empty());
         if !matches!(settings.app_volume_step, 1 | 2 | 5) {
             settings.app_volume_step = 5;
         }
@@ -952,6 +962,16 @@ impl Settings {
             _ => tiles[slot] = id.into(),
         }
         self.start_tiles = tiles;
+    }
+
+    /// Names display `id`, trimmed and capped; an empty name brings its default label back.
+    pub fn set_brightness_name(&mut self, id: &str, name: &str) {
+        let name: String = name.trim().chars().take(MAX_BRIGHTNESS_NAME).collect();
+        if name.is_empty() {
+            self.brightness_names.remove(id);
+        } else {
+            self.brightness_names.insert(id.into(), name);
+        }
     }
 
     pub fn start_layout_ids(&self) -> Vec<&'static str> {
@@ -1096,7 +1116,7 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_FROST_LEVEL, DEFAULT_MINIMIZED_OPACITY, MAX_CUSTOM_CSS, MAX_DOCK_OFFSET, Settings};
+    use super::{DEFAULT_FROST_LEVEL, DEFAULT_MINIMIZED_OPACITY, MAX_BRIGHTNESS_NAME, MAX_CUSTOM_CSS, MAX_DOCK_OFFSET, Settings};
 
     #[test]
     fn minimax_service_defaults_to_china_and_reset_notifications_on() {
@@ -1204,6 +1224,29 @@ mod tests {
         assert_eq!(Settings::parse(r#"{"appVolumeStep":2}"#).0.app_volume_step, 2);
         assert_eq!(Settings::parse(r#"{"appVolumeStep":0}"#).0.app_volume_step, 5);
         assert_eq!(Settings::parse(r#"{"appVolumeStep":99}"#).0.app_volume_step, 5);
+    }
+
+    #[test]
+    fn the_brightness_step_is_a_whole_percent_and_defaults_to_five() {
+        let step = |json: &str| Settings::parse(json).0.brightness_step;
+        assert_eq!((Settings::default().brightness_step, step("{}")), (5.0, 5.0));
+        assert_eq!(step(r#"{"brightnessStep":2}"#), 2.0);
+        assert_eq!(step(r#"{"brightnessStep":2.4}"#), 2.0);
+        assert_eq!((step(r#"{"brightnessStep":0}"#), step(r#"{"brightnessStep":-3}"#), step(r#"{"brightnessStep":99}"#)), (1.0, 1.0, 20.0));
+    }
+
+    #[test]
+    fn monitor_names_are_trimmed_capped_and_cleared_by_an_empty_one() {
+        let mut s = Settings::parse("{}").0;
+        assert!(s.brightness_names.is_empty(), "a file from before the names still loads");
+        s.set_brightness_name("a", "  Left  ");
+        s.set_brightness_name("b", &"é".repeat(MAX_BRIGHTNESS_NAME + 5));
+        let mut s = Settings::parse(&serde_json::to_string(&s).unwrap()).0;
+        assert_eq!(s.brightness_names["a"], "Left");
+        assert_eq!(s.brightness_names["b"].chars().count(), MAX_BRIGHTNESS_NAME);
+        s.set_brightness_name("a", "   ");
+        assert!(!s.brightness_names.contains_key("a"));
+        assert!(Settings::parse(r#"{"brightnessNames":{"a":" "}}"#).0.brightness_names.is_empty());
     }
 
     #[test]

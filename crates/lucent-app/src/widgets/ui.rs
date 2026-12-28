@@ -1396,8 +1396,13 @@ pub(crate) mod pointer {
 
     /// `with_ui` over `data`, keeping what the frame asked for in `acts`.
     pub(crate) fn with_data<T>(input: &mut Input, lang: Lang, data: &crate::widgets::Data, acts: &mut Vec<Act>, f: impl FnOnce(&mut Ui) -> T) -> T {
+        with_settings(input, lang, data, &Default::default(), acts, f)
+    }
+
+    /// `with_data` under the user's own `settings`.
+    pub(crate) fn with_settings<T>(input: &mut Input, lang: Lang, data: &crate::widgets::Data, settings: &lucent_core::storage::settings::Settings, acts: &mut Vec<Act>, f: impl FnOnce(&mut Ui) -> T) -> T {
         let parts = crate::widgets::CxParts {
-            settings: &Default::default(),
+            settings,
             theme: &crate::ui::theme::theme("dark", ""),
             size: &crate::ui::theme::size("medium"),
             lang,

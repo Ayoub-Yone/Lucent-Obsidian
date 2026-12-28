@@ -440,7 +440,7 @@ fn modified_app_click(scale: f32) -> Option<dock::ModifiedAppClick> {
 fn start_cursor_thread(index: usize, proxy: EventLoopProxy<UserEvent>, shared: Arc<Shared>) {
     let _ = std::thread::Builder::new().name(format!("lucent-cursor-{index}")).spawn(move || {
         let mut last = (i32::MIN, i32::MIN);
-        let (mut was_near, mut was_down, mut was_esc) = (false, true, true);
+        let (mut was_near, mut was_down, mut was_esc, mut was_typing) = (false, true, true, false);
         let own_pid = unsafe { GetCurrentProcessId() };
         let own = |h: isize| apps_enum::window_pid(HWND(h as *mut core::ffi::c_void)) == own_pid;
         let mut front = None::<isize>;
@@ -467,16 +467,18 @@ fn start_cursor_thread(index: usize, proxy: EventLoopProxy<UserEvent>, shared: A
             if menu {
                 // Every button is read each time (no short circuit): a press left unread would count at the next look.
                 let down = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].map(|b| key_pressed(b.0)).contains(&true);
-                let esc = key_down(VK_ESCAPE.0) && !shared.keyboard.load(Ordering::Relaxed);
+                // The Escape that ends a rename gives the keyboard back while still held: it does not close the flyout too.
+                let typing = shared.keyboard.load(Ordering::Relaxed);
+                let esc = key_down(VK_ESCAPE.0);
                 let now_front = unsafe { GetForegroundWindow() }.0 as isize;
                 let left = shared.context_menu.load(Ordering::Relaxed) && front.is_some_and(|f| front_changed(f, now_front, own));
                 if now_front != 0 {
                     front = Some(now_front);
                 }
-                if left || (esc && !was_esc) || (down && !was_down && p.is_some_and(|p| !shared.shape.lock().contains(p))) {
+                if left || (esc && !was_esc && !typing && !was_typing) || (down && !was_down && p.is_some_and(|p| !shared.shape.lock().contains(p))) {
                     let _ = proxy.send_event(UserEvent::Dismiss(index));
                 }
-                (was_down, was_esc) = (down, esc);
+                (was_down, was_esc, was_typing) = (down, esc, typing);
             } else {
                 (was_down, was_esc, front) = (true, true, None);
             }
@@ -4941,6 +4943,7 @@ impl ApplicationHandler<UserEvent> for App {
                     s.sound_wave = w.sound_wave;
                     s.show_lyrics = w.show_lyrics;
                     s.app_icons = w.app_icons;
+                    s.brightness_names = w.brightness_names;
                     s.game_mode = w.game_mode;
                     s.tray_pinned = w.tray_pinned;
                     s.widget_options = w.widget_options;

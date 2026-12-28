@@ -5,12 +5,16 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
+use lucent_core::i18n::bi;
+use lucent_core::storage::settings::MAX_BRIGHTNESS_NAME;
 use lucent_render::Quad;
 use serde_json::Value;
 
+use super::caret::Caret;
+use super::chat::tool;
 use super::data::{flag, list, num, text};
 use super::format;
-use super::ui::{AMBER, GREEN, RED, Ui, glyph, text_w};
+use super::ui::{AMBER, GREEN, KeyIn, RED, Ui, glyph, text_w};
 use super::{Act, Cx, DockWidget, Need, Span, span_width};
 use crate::dock::Measure;
 use crate::ui::paint::Align;
@@ -270,10 +274,14 @@ fn devices(ui: &mut Ui, r: [f32; 4], y: f32, title: &str, rows: &[Value], n: u64
     top + view + 10.0
 }
 
-/// Screens: the laptop panel (WMI) and DDC/CI monitors. Wheel over the tile: ±5 % on every display.
+/// Screens: the laptop panel (WMI) and DDC/CI monitors. Wheel over the tile: one step
+/// (`brightness_step`) on every display. The flyout's pencils name them.
 #[derive(Default)]
 struct Brightness {
     local: HashMap<String, Pending>,
+    /// The display being renamed (its id) and its new name.
+    renaming: Option<(String, String)>,
+    caret: Caret,
 }
 
 impl Brightness {
@@ -310,6 +318,12 @@ impl Brightness {
         self.local.insert(id.to_string(), Pending { value: v, at: Instant::now() });
         ui.act(Act::Brightness(id.to_string(), v as u32));
     }
+
+    fn rename(&mut self, ui: &mut Ui) {
+        if let Some((id, name)) = self.renaming.take() {
+            ui.act(Act::BrightnessName(id, name));
+        }
+    }
 }
 
 impl DockWidget for Brightness {
@@ -333,9 +347,10 @@ impl DockWidget for Brightness {
             ui.toggle_flyout = true;
         }
         let lines = ui.wheel(r);
+        let step = cx.settings.brightness_step;
         if lines != 0.0 {
             for (id, _, v) in &list {
-                self.set(ui, id, v + if lines > 0.0 { 5.0 } else { -5.0 });
+                self.set(ui, id, v + if lines > 0.0 { step } else { -step });
             }
         }
         let main = list.first().map(|d| d.2);
@@ -363,7 +378,7 @@ impl DockWidget for Brightness {
         };
         let vw = 38.0;
         let sw = w - vw - 8.0;
-        if let Some(nv) = ui.slider(1, [ui.at([x, 0.0, w, 0.0], 0.0, sw), cy - crate::widgets::ls(2.0), sw, 4.0], v as f32 / 100.0, AMBER, cx.rtl, 0.05) {
+        if let Some(nv) = ui.slider(1, [ui.at([x, 0.0, w, 0.0], 0.0, sw), cy - crate::widgets::ls(2.0), sw, 4.0], v as f32 / 100.0, AMBER, cx.rtl, step as f32 / 100.0) {
             for (id, _, _) in &list {
                 self.set(ui, id, nv as f64 * 100.0);
             }
@@ -379,19 +394,62 @@ impl DockWidget for Brightness {
         let cx = ui.cx;
         let small = cx.size.small;
         ui.label(cx.t("widget.brightness.name"), 13.0, 600, r[0], r[2], r[1] + 9.0, Align::Start, cx.theme.text);
+        let list = self.displays(cx);
+        // Its monitor was unplugged: nothing is left to rename.
+        self.renaming.take_if(|(id, _)| !list.iter().any(|d| d.0 == *id));
+        for key in ui.keys() {
+            match (key, &mut self.renaming) {
+                (KeyIn::Enter, Some(_)) => self.rename(ui),
+                (KeyIn::Escape, Some(_)) => self.renaming = None,
+                (KeyIn::Text(s), Some((_, name))) if name.chars().count() + s.chars().count() > MAX_BRIGHTNESS_NAME => {}
+                (key, Some((_, name))) => {
+                    self.caret.key(name, &key);
+                }
+                _ => {}
+            }
+        }
+        let (rename, cancel) = (bi(cx.lang, "Renommer", "Rename"), bi(cx.lang, "Annuler", "Cancel"));
         let mut y = r[1] + 30.0;
-        for (k, (id, label, v)) in self.displays(cx).into_iter().enumerate() {
+        for (k, (id, label, v)) in list.into_iter().enumerate() {
             let pct = format::percent(cx.lang, v);
-            let pw = text_w(ui.m, &pct, small, 400);
-            ui.label(&label, small, 400, ui.at(r, 0.0, r[2] - pw - 8.0), r[2] - pw - 8.0, y + 7.0, Align::Start, cx.theme.text);
-            ui.label_ltr(&pct, small, 400, ui.at(r, r[2] - pw, pw), pw + 1.0, y + 7.0, Align::Start, cx.theme.muted);
-            if let Some(nv) = ui.slider(10 + k as u64, [r[0] + 7.0, y + 22.0, r[2] - 14.0, 4.0], v as f32 / 100.0, AMBER, cx.rtl, 0.05) {
+            if let Some((_, name)) = self.renaming.as_ref().filter(|(i, _)| *i == id) {
+                let w = r[2] - 56.0;
+                ui.text_field([ui.at(r, 0.0, w), y - 4.0, w, 26.0], name, &label, Some(&mut self.caret), small);
+                if tool(ui, [ui.at(r, w + 6.0, 24.0), y - 3.0, 24.0, 24.0], glyph::CHECK, rename, cx.theme.accent) {
+                    self.rename(ui);
+                } else if tool(ui, [ui.at(r, w + 32.0, 24.0), y - 3.0, 24.0, 24.0], glyph::CLOSE, cancel, cx.theme.muted) {
+                    self.renaming = None;
+                }
+                // The field is taller than the label: its slider moves down, out from under it.
+                y += 12.0;
+            } else {
+                let pw = text_w(ui.m, &pct, small, 400);
+                let name = cx.settings.brightness_names.get(&id);
+                let w = r[2] - pw - 8.0 - 26.0;
+                let lw = ui.label(name.unwrap_or(&label), small, 400, ui.at(r, 0.0, w), w, y + 7.0, Align::Start, cx.theme.text);
+                if tool(ui, [ui.at(r, lw + 4.0, 22.0), y - 2.0, 22.0, 16.0], '\u{E70F}', rename, cx.theme.muted) {
+                    self.renaming = Some((id.clone(), name.cloned().unwrap_or_default()));
+                    self.caret = Caret::default();
+                }
+                ui.label_ltr(&pct, small, 400, ui.at(r, r[2] - pw, pw), pw + 1.0, y + 7.0, Align::Start, cx.theme.muted);
+            }
+            if let Some(nv) = ui.slider(10 + k as u64, [r[0] + 7.0, y + 22.0, r[2] - 14.0, 4.0], v as f32 / 100.0, AMBER, cx.rtl, cx.settings.brightness_step as f32 / 100.0) {
                 self.set(ui, &id, nv as f64 * 100.0);
             }
             y += 40.0;
         }
-        ui.label(cx.t("brightness.hint"), small - 1.0, 400, r[0], r[2], y + 6.0, Align::Start, cx.theme.faint);
+        let hint = cx.tf("brightness.hint", &[("n", &cx.settings.brightness_step.to_string())]);
+        ui.label(&hint, small - 1.0, 400, r[0], r[2], y + 6.0, Align::Start, cx.theme.faint);
         y + 14.0 - r[1]
+    }
+
+    fn opened(&mut self, _acts: &mut Vec<Act>) {
+        self.renaming = None;
+    }
+
+    /// The keyboard is taken only while a name is typed.
+    fn wants_focus(&self) -> bool {
+        self.renaming.is_some()
     }
 
     fn needs(&self, _open: bool) -> Vec<Need> {
@@ -477,6 +535,7 @@ mod tests {
     use crate::dock::Button;
     use crate::i18n::Lang;
     use crate::widgets::ui::{Input, pointer};
+    use lucent_core::storage::settings::Settings;
 
     /// The devices a click at `p` in the volume flyout switches to, on a PC with 13 outputs and 11 microphones.
     fn picked(p: (f32, f32)) -> Vec<String> {
@@ -500,5 +559,81 @@ mod tests {
         assert_eq!(picked((100.0, 190.0)), ["mic1"]);
         assert_eq!(picked((100.0, 250.0)), [""; 0]);
         assert_eq!(picked((100.0, 330.0)), [""; 0]);
+    }
+
+    /// One frame of `w` (its flyout, else its tile) with two monitors at 50 %. Returns the acts and the texts shown.
+    fn bright(w: &mut Brightness, s: &Settings, mut input: Input, flyout: bool) -> (Vec<Act>, Vec<String>) {
+        let mut data = crate::widgets::Data::default();
+        let monitor = |id: &str| serde_json::json!({ "id": id, "name": "", "internal": false, "percent": 50 });
+        data.apply("brightness", serde_json::json!([monitor("a"), monitor("b")]));
+        let mut acts = Vec::new();
+        let texts = pointer::with_settings(&mut input, Lang::En, &data, s, &mut acts, |ui| {
+            if flyout {
+                w.flyout(ui, [0.0, 0.0, 276.0, 600.0]);
+            } else {
+                w.tile(ui, [0.0, 0.0, 200.0, 48.0], Span::Two);
+            }
+            ui.take_a11y().into_iter().filter(|a| a.role == accesskit::Role::Label).map(|a| a.name).collect()
+        });
+        (acts, texts)
+    }
+
+    fn typed(keys: Vec<KeyIn>) -> Input {
+        Input { keys, ..Input::default() }
+    }
+
+    fn click(x: f32, y: f32) -> Input {
+        Input { cursor: (x, y), press_at: Some((x, y, Button::Left)), release: Some((x, y, Button::Left)), ..Input::default() }
+    }
+
+    #[test]
+    fn a_notch_changes_the_brightness_by_the_step_everywhere() {
+        let level = |id: &str, v: u32| Act::Brightness(id.into(), v);
+        for step in [5, 2, 1] {
+            let s = Settings { brightness_step: step as f64, ..Default::default() };
+            let turn = |x: f32, y: f32, wheel: f32, flyout: bool| bright(&mut Brightness::default(), &s, Input { cursor: (x, y), wheel, ..Input::default() }, flyout).0;
+            // The tile, then its slider: every display. A fast spin is not doubled.
+            for x in [15.0, 80.0] {
+                assert_eq!(turn(x, 24.0, 1.0, false), [level("a", 50 + step), level("b", 50 + step)]);
+                assert_eq!(turn(x, 24.0, -3.0, false), [level("a", 50 - step), level("b", 50 - step)]);
+            }
+            // The flyout's sliders: only the one under the pointer.
+            assert_eq!(turn(100.0, 54.0, 1.0, true), [level("a", 50 + step)]);
+            assert_eq!(turn(100.0, 94.0, -1.0, true), [level("b", 50 - step)]);
+            let (_, texts) = bright(&mut Brightness::default(), &s, Input::default(), true);
+            assert!(texts.iter().any(|t| t.contains(&format!("±{step}%"))), "{texts:?}");
+        }
+    }
+
+    #[test]
+    fn a_monitor_is_renamed_from_the_flyout() {
+        let (mut w, mut s) = (Brightness::default(), Settings::default());
+        // The pencil follows the label, 49 px wide in the test's measure.
+        let pencil = |row: f32| click(64.0, 36.0 + 40.0 * row);
+        let shows = |w: &mut Brightness, s: &Settings, name: &str| bright(w, s, Input::default(), true).1.iter().any(|t| t == name);
+        assert!(shows(&mut w, &s, "Display 1") && shows(&mut w, &s, "Display 2") && !w.wants_focus());
+        // Enter saves, and the keyboard is only held meanwhile.
+        bright(&mut w, &s, pencil(1.0), true);
+        assert!(w.wants_focus());
+        let (acts, _) = bright(&mut w, &s, typed(vec![KeyIn::Text("Left".into()), KeyIn::Enter]), true);
+        assert_eq!((acts, w.wants_focus()), (vec![Act::BrightnessName("b".into(), "Left".into())], false));
+        s.set_brightness_name("b", "Left");
+        assert!(shows(&mut w, &s, "Left") && shows(&mut w, &s, "Display 1") && !shows(&mut w, &s, "Display 2"));
+        // Escape saves nothing.
+        bright(&mut w, &s, pencil(1.0), true);
+        let (acts, _) = bright(&mut w, &s, typed(vec![KeyIn::Text("x".into()), KeyIn::Escape]), true);
+        assert!(acts.is_empty() && !w.wants_focus());
+        // Text past the longest name is not taken, and an emptied field gives the default label back.
+        bright(&mut w, &s, pencil(1.0), true);
+        bright(&mut w, &s, typed(vec![KeyIn::Text("x".repeat(MAX_BRIGHTNESS_NAME))]), true);
+        assert_eq!(w.renaming, Some(("b".into(), "Left".into())));
+        let (acts, _) = bright(&mut w, &s, typed(vec![KeyIn::SelectAll, KeyIn::Backspace, KeyIn::Enter]), true);
+        assert_eq!(acts, [Act::BrightnessName("b".into(), String::new())]);
+        s.set_brightness_name("b", "");
+        assert!(shows(&mut w, &s, "Display 2"));
+        // A flyout closed while renaming opens again without the field.
+        bright(&mut w, &s, pencil(0.0), true);
+        w.opened(&mut Vec::new());
+        assert!(!w.wants_focus());
     }
 }

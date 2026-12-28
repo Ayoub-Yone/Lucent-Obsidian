@@ -49,6 +49,8 @@ pub enum Act {
     Brightness(String, u32),
     /// Every display: a level, or (true) a step up or down.
     BrightnessAll(i32, bool),
+    /// Name a display (its id); an empty name brings the default label back.
+    BrightnessName(String, String),
     Radio(&'static str, bool),
     Hotspot(bool),
     KeyboardLayout(i64),
@@ -713,6 +715,7 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
             }
             poller.now(Need::Brightness);
         }
+        Act::BrightnessName(id, name) => edit_settings(host, |s| s.set_brightness_name(&id, &name)),
         Act::MicMute(m) => match microphone::set_mute(m) {
             Ok(s) => emit("mic", value(&s)),
             Err(e) => report("microphone", Err(e)),

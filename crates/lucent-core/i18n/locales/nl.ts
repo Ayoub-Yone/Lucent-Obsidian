@@ -364,7 +364,7 @@ export const nl: Dictionary = {
   "brightness.none": "Geen instelbaar scherm",
   "brightness.internal": "Ingebouwd scherm",
   "brightness.monitor": "Scherm {n}",
-  "brightness.hint": "Scrollwiel boven de tegel: ±5% op elk scherm · externe monitoren via DDC/CI",
+  "brightness.hint": "Scrollwiel boven de tegel: ±{n}% op elk scherm · externe monitoren via DDC/CI",
   "widget.volume.name": "Volume",
   "widget.volume.desc": "Systeemvolume, dempen en uitvoerapparaat",
   "widget.hidden-tray.name": "Verborgen pictogrammen",

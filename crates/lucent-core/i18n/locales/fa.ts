@@ -364,7 +364,7 @@ export const fa: Dictionary = {
   "brightness.none": "صفحه قابل تنظیمی نیست",
   "brightness.internal": "نمایشگر داخلی",
   "brightness.monitor": "نمایشگر {n}",
-  "brightness.hint": "چرخ ماوس روی کاشی: ±۵٪ روی همه نمایشگرها · مانیتورهای خارجی از طریق DDC/CI",
+  "brightness.hint": "چرخ ماوس روی کاشی: ±{n}٪ روی همه نمایشگرها · مانیتورهای خارجی از طریق DDC/CI",
   "widget.volume.name": "صدا",
   "widget.volume.desc": "صدای سیستم، قطع صدا و دستگاه خروجی",
   "widget.hidden-tray.name": "نمادهای پنهان",

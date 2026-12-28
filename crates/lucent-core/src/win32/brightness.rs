@@ -22,7 +22,7 @@ use windows::Win32::Devices::Display::{
     SetMonitorBrightness,
 };
 use windows::Win32::Foundation::{LPARAM, RECT};
-use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW};
+use windows::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoSetProxyBlanket, CoUninitialize, EOAC_NONE,
     RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
@@ -93,6 +93,16 @@ impl Drop for Physical {
     }
 }
 
+/// The monitor's device path: unlike `\\.\DISPLAY1`, it stays the same when Windows renumbers the displays (another
+/// port gives another path). `gdi` itself when Windows names none.
+fn device_path(gdi: &[u16; 32]) -> String {
+    const EDD_GET_DEVICE_INTERFACE_NAME: u32 = 1;
+    let mut d = DISPLAY_DEVICEW { cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
+    let found = unsafe { EnumDisplayDevicesW(PCWSTR(gdi.as_ptr()), 0, &mut d, EDD_GET_DEVICE_INTERFACE_NAME) }.as_bool();
+    let path = from_wide(&d.DeviceID);
+    if found && !path.is_empty() { path } else { from_wide(gdi) }
+}
+
 fn physical_monitors() -> Vec<Physical> {
     unsafe extern "system" fn cb(hmon: HMONITOR, _: HDC, _: *mut RECT, lparam: LPARAM) -> BOOL {
         let out = unsafe { &mut *(lparam.0 as *mut Vec<HMONITOR>) };
@@ -108,7 +118,7 @@ fn physical_monitors() -> Vec<Physical> {
         unsafe {
             let mut info = MONITORINFOEXW::default();
             info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-            let device = if GetMonitorInfoW(hmon, &mut info as *mut _ as *mut _).as_bool() { from_wide(&info.szDevice) } else { String::new() };
+            let device = if GetMonitorInfoW(hmon, &mut info as *mut _ as *mut _).as_bool() { device_path(&info.szDevice) } else { String::new() };
             let mut count = 0u32;
             if GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut count).is_err() || count == 0 {
                 continue;

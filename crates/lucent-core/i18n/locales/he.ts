@@ -345,7 +345,7 @@ export const he: Dictionary = {
   "brightness.none": "אין מסך הניתן לכוונון",
   "brightness.internal": "מסך מובנה",
   "brightness.monitor": "מסך {n}",
-  "brightness.hint": "גלגלת העכבר מעל האריח: ±5% בכל המסכים · צגים חיצוניים דרך DDC/CI",
+  "brightness.hint": "גלגלת העכבר מעל האריח: ±{n}% בכל המסכים · צגים חיצוניים דרך DDC/CI",
   "widget.volume.name": "עוצמת קול",
   "widget.volume.desc": "עוצמת הקול של המערכת, השתקה והתקן פלט",
   "widget.hidden-tray.name": "סמלים מוסתרים",

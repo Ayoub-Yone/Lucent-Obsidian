@@ -364,7 +364,7 @@ export const ar: Dictionary = {
   "brightness.none": "لا توجد شاشة قابلة للضبط",
   "brightness.internal": "الشاشة المدمجة",
   "brightness.monitor": "الشاشة {n}",
-  "brightness.hint": "العجلة فوق البلاطة: ±5% على كل الشاشات · الشاشات الخارجية عبر DDC/CI",
+  "brightness.hint": "العجلة فوق البلاطة: ±{n}% على كل الشاشات · الشاشات الخارجية عبر DDC/CI",
   "widget.volume.name": "الصوت",
   "widget.volume.desc": "صوت النظام والكتم وجهاز الإخراج",
   "widget.hidden-tray.name": "الأيقونات المخفية",

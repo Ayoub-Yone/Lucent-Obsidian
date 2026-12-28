@@ -1570,6 +1570,7 @@ fn build() -> Table {
         seg(&["1", "2", "5"], |s| s.app_volume_step.to_string(), |s, v| s.app_volume_step = v.parse().unwrap_or(2), |l, v| format::percent(l, v.parse().unwrap_or(0.0))),
     )
     .show = |s| s.bar_scroll_volume;
+    b.row(K("settings.brightnessStep"), None, Ctl::Slider { get: |s| s.brightness_step, set: |s, v| s.brightness_step = v, min: 1.0, max: 20.0, step: 1.0, fmt: format::percent });
     b.row(
         Label::TrayIconSize,
         None,

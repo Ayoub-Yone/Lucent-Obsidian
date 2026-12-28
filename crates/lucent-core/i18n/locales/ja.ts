@@ -364,7 +364,7 @@ export const ja: Dictionary = {
   "brightness.none": "調整できる画面がありません",
   "brightness.internal": "内蔵ディスプレイ",
   "brightness.monitor": "ディスプレイ {n}",
-  "brightness.hint": "タイル上でホイール: すべての画面で ±5% · 外部モニターは DDC/CI",
+  "brightness.hint": "タイル上でホイール: すべての画面で ±{n}% · 外部モニターは DDC/CI",
   "widget.volume.name": "音量",
   "widget.volume.desc": "システム音量、ミュート、出力デバイス",
   "widget.hidden-tray.name": "隠れているアイコン",

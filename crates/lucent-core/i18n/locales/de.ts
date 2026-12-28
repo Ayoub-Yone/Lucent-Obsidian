@@ -364,7 +364,7 @@ export const de: Dictionary = {
   "brightness.none": "Kein regelbarer Bildschirm",
   "brightness.internal": "Integriertes Display",
   "brightness.monitor": "Bildschirm {n}",
-  "brightness.hint": "Mausrad über der Kachel: ±5 % auf allen Bildschirmen · externe Monitore per DDC/CI",
+  "brightness.hint": "Mausrad über der Kachel: ±{n} % auf allen Bildschirmen · externe Monitore per DDC/CI",
   "widget.volume.name": "Lautstärke",
   "widget.volume.desc": "Systemlautstärke, Stumm und Ausgabegerät",
   "widget.hidden-tray.name": "Ausgeblendete Symbole",

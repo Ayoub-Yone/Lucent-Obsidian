@@ -311,6 +311,7 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ("settings.musicBulge", "Bubble strength", "Intensité de la bulle"),
     ("settings.accentControls", "Media buttons in the accent color", "Boutons média en couleur d'accent"),
     ("settings.volumeStep", "Volume step of the mouse wheel", "Pas du volume à la molette"),
+    ("settings.brightnessStep", "Brightness step of the mouse wheel", "Pas de la luminosité à la molette"),
     ("settings.gamePerformance", "In-game performance", "Performances en jeu"),
     ("settings.gameMode", "Game mode", "Mode jeu"),
     ("settings.quickToggles", "Quick toggles", "Interrupteurs rapides"),
