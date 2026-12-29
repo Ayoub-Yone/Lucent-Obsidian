@@ -201,8 +201,15 @@ CREATE TABLE IF NOT EXISTS secrets (
 /// `lucent.db.damaged-<time>`. Rows only the broken index still knew are lost (they were unreadable anyway).
 // shortcut: a table whose scan itself fails midway is skipped whole; copy row by row if that is ever seen.
 fn rebuild(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    let with = |p: &std::path::Path, suffix: &str| {
+        let mut s = p.as_os_str().to_owned();
+        s.push(suffix);
+        PathBuf::from(s)
+    };
     let fresh = path.with_extension("db.rebuild");
-    let _ = std::fs::remove_file(&fresh);
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(with(&fresh, suffix));
+    }
     {
         let conn = Connection::open(&fresh)?;
         conn.execute_batch(SCHEMA)?;
@@ -215,11 +222,6 @@ fn rebuild(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
         }
         conn.execute_batch("DETACH old")?;
     }
-    let with = |p: &std::path::Path, suffix: &str| {
-        let mut s = p.as_os_str().to_owned();
-        s.push(suffix);
-        PathBuf::from(s)
-    };
     let damaged = with(path, &format!(".damaged-{}", now_ts()));
     // The old WAL must leave with its db: replayed onto the fresh file it would corrupt it again.
     for suffix in ["-wal", "-shm"] {
@@ -252,8 +254,16 @@ impl Db {
     /// so settings silently never loaded nor saved. It is rebuilt from every row a table scan still reads.
     pub(crate) fn open_file(path: &std::path::Path) -> rusqlite::Result<Db> {
         let mut conn = Connection::open(path)?;
-        let healthy = conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)).is_ok_and(|s| s == "ok");
-        if !healthy {
+        let corrupt = match conn.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0)) {
+            Ok(s) => s != "ok",
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if matches!(e.code, rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase) =>
+            {
+                true
+            }
+            Err(err) => return Err(err),
+        };
+        if corrupt {
             drop(conn);
             if let Err(err) = rebuild(path) {
                 eprintln!("[lucent] could not rebuild the damaged database: {err}");

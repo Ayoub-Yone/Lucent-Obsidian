@@ -2,10 +2,13 @@
 //! in `%APPDATA%\…\site_icons`. No file means no icon yet, and the tile keeps its globe.
 
 use std::io::Cursor;
+use std::net::IpAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use image::{ImageFormat, Rgba, RgbaImage};
+use once_cell::sync::Lazy;
 use reqwest::{Client, Url};
 
 use crate::storage::db::data_dir;
@@ -14,6 +17,52 @@ const MAX_PAGE: usize = 512 * 1024;
 const MAX_ICON: usize = 1024 * 1024;
 /// Declared icons tried before giving up, `/favicon.ico` included.
 const TRIES: usize = 4;
+
+static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+static ICON_CLIENT: Lazy<Result<Client, String>> = Lazy::new(|| {
+    Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(8))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                attempt.error("too many redirects")
+            } else if !is_public_url(attempt.url()) {
+                attempt.error("blocked redirect target")
+            } else {
+                attempt.follow()
+            }
+        }))
+        .user_agent(concat!("Mozilla/5.0 (Windows NT 10.0) LucentObsidian/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| e.to_string())
+});
+
+/// Rejects non-HTTP(S) schemes, `localhost`, and private/loopback/link-local IP literals.
+fn is_public_url(url: &Url) -> bool {
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = url.host_str() else { return false };
+    let host = host.trim_matches(['[', ']']);
+    if host.is_empty() || host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => !v4.is_loopback() && !v4.is_private() && !v4.is_link_local() && !v4.is_unspecified(),
+            IpAddr::V6(v6) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    !v4.is_loopback() && !v4.is_private() && !v4.is_link_local() && !v4.is_unspecified()
+                } else {
+                    let seg0 = v6.segments()[0];
+                    !v6.is_loopback() && !v6.is_unspecified() && (seg0 & 0xfe00) != 0xfc00 && (seg0 & 0xffc0) != 0xfe80
+                }
+            }
+        };
+    }
+    true
+}
 
 /// Where the icon of the site at `url` is kept (whether or not it is there). The name is a hash (FNV-1a) of the
 /// address without its query, so the folder does not spell out the user's links.
@@ -26,15 +75,13 @@ pub fn path(url: &str) -> PathBuf {
 /// Downloads the icon of the site at `url` into `path(url)`.
 pub async fn fetch(url: &str) -> Result<(), String> {
     let mut page = Url::parse(url).map_err(|e| e.to_string())?;
+    if !is_public_url(&page) {
+        return Err("blocked non-public URL".into());
+    }
     // A query can carry a one-time token: the icon does not need it.
     page.set_query(None);
     page.set_fragment(None);
-    let client = Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(8))
-        .user_agent(concat!("Mozilla/5.0 (Windows NT 10.0) LucentObsidian/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = ICON_CLIENT.clone()?;
 
     // An unreadable page (sign-in wall, bot check) can still serve /favicon.ico.
     let (base, html) = match get(&client, page.clone(), MAX_PAGE, false).await {
@@ -46,13 +93,21 @@ pub async fn fetch(url: &str) -> Result<(), String> {
     icons.extend(base.join("/favicon.ico"));
 
     for icon in icons {
+        if !is_public_url(&icon) {
+            continue;
+        }
         let Ok((_, bytes)) = get(&client, icon, MAX_ICON, true).await else { continue };
         let Some(png) = to_png(&bytes) else { continue };
         let to = path(url);
-        let part = to.with_extension("part");
+        let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let part = to.with_extension(format!("{}.{}.part", std::process::id(), id));
         std::fs::create_dir_all(to.parent().ok_or("no folder")?).map_err(|e| e.to_string())?;
         std::fs::write(&part, png).map_err(|e| e.to_string())?;
-        return std::fs::rename(&part, &to).map_err(|e| e.to_string());
+        let res = std::fs::rename(&part, &to).map_err(|e| e.to_string());
+        if res.is_err() {
+            let _ = std::fs::remove_file(&part);
+        }
+        return res;
     }
     Err("no readable icon".into())
 }
@@ -204,5 +259,17 @@ mod tests {
     fn one_file_per_page_whatever_its_query() {
         assert_eq!(path("https://a.test/x?token=1"), path("https://a.test/x#y"));
         assert_ne!(path("https://a.test/x"), path("https://a.test/y"));
+    }
+
+    #[test]
+    fn rejects_non_public_icon_urls() {
+        assert!(is_public_url(&Url::parse("https://example.com/favicon.ico").unwrap()));
+        assert!(!is_public_url(&Url::parse("http://127.0.0.1:8080/favicon.ico").unwrap()));
+        assert!(!is_public_url(&Url::parse("http://localhost/favicon.ico").unwrap()));
+        assert!(!is_public_url(&Url::parse("http://169.254.169.254/latest/meta-data/").unwrap()));
+        assert!(!is_public_url(&Url::parse("http://10.0.0.1/favicon.ico").unwrap()));
+        assert!(!is_public_url(&Url::parse("http://[::1]/favicon.ico").unwrap()));
+        assert!(!is_public_url(&Url::parse("http://[::ffff:127.0.0.1]/favicon.ico").unwrap()));
+        assert!(!is_public_url(&Url::parse("file:///C:/Windows/win.ini").unwrap()));
     }
 }

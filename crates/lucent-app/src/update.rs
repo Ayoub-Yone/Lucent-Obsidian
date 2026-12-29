@@ -18,6 +18,15 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 /// « Update now » (Start menu): install as soon as the download is verified.
 static INSTALL_WHEN_READY: AtomicBool = AtomicBool::new(false);
 
+/// Guarantees `BUSY` is cleared even if a check or download unwinds on panic.
+struct BusyGuard;
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        BUSY.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Checks at start, then every 3 hours, until an update is found (then it waits for the user).
 pub async fn watch(host: HostRef) {
     loop {
@@ -50,6 +59,7 @@ pub async fn check(host: HostRef) {
     if BUSY.swap(true, Ordering::SeqCst) {
         return;
     }
+    let _busy = BusyGuard;
     host.emit("update", json!({ "state": "checking" }));
     let r = updater::check(VERSION).await;
     if let Ok(Some(rel)) = &r {
@@ -58,7 +68,6 @@ pub async fn check(host: HostRef) {
     if let Err(CheckError::Failed(e)) = &r {
         diagnostics::note("updater", "error", e);
     }
-    BUSY.store(false, Ordering::SeqCst);
     host.emit("update", checked(&r));
 }
 
@@ -67,6 +76,7 @@ pub async fn download(host: HostRef) {
     if BUSY.swap(true, Ordering::SeqCst) {
         return;
     }
+    let _busy = BusyGuard;
     let last = Mutex::new(Instant::now() - Duration::from_secs(1));
     let r = updater::download(&rel, |got, total| {
         // At most 10 repaints a second, and always the last chunk.
@@ -79,7 +89,6 @@ pub async fn download(host: HostRef) {
     .await;
     let v = match r {
         Ok(path) if INSTALL_WHEN_READY.swap(false, Ordering::SeqCst) => {
-            BUSY.store(false, Ordering::SeqCst);
             host.emit("update", json!({ "state": "verified", "release": rel, "path": path }));
             host.emit("update:install", json!(path));
             return;
@@ -91,7 +100,6 @@ pub async fn download(host: HostRef) {
             json!({ "state": "failed", "release": rel, "error": e })
         }
     };
-    BUSY.store(false, Ordering::SeqCst);
     host.emit("update", v);
 }
 

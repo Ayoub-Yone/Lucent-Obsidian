@@ -55,13 +55,33 @@ pub fn parse(manifest: &str) -> Result<Release, String> {
     Ok(r)
 }
 
-/// `major.minor.patch[-pre]` as comparable parts; a pre-release sorts before its release. Pure.
-fn key(v: &str) -> Option<(u64, u64, u64, bool, String)> {
+/// Maximum installer download size (256 MiB) to guard against unbounded memory growth.
+const MAX_INSTALLER_BYTES: usize = 256 << 20;
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PrePart {
+    Num(u64),
+    Text(String),
+}
+
+/// `major.minor.patch[-pre]` as comparable parts; a pre-release sorts before its release,
+/// and numeric pre-release identifiers compare numerically per SemVer 2.0.0. Pure.
+fn key(v: &str) -> Option<(u64, u64, u64, bool, Vec<PrePart>)> {
     let v = v.trim().trim_start_matches('v');
     let (core, pre) = v.split_once('-').map_or((v, ""), |(c, p)| (c, p));
     let mut it = core.split('.').map(|n| n.parse::<u64>().ok());
     let (a, b, c) = (it.next()??, it.next().unwrap_or(Some(0))?, it.next().unwrap_or(Some(0))?);
-    Some((a, b, c, pre.is_empty(), pre.to_string()))
+    let pre_parts = if pre.is_empty() {
+        Vec::new()
+    } else {
+        pre.split('.')
+            .map(|part| match part.parse::<u64>() {
+                Ok(n) => PrePart::Num(n),
+                Err(_) => PrePart::Text(part.to_string()),
+            })
+            .collect()
+    };
+    Some((a, b, c, pre.is_empty(), pre_parts))
 }
 
 /// True when `latest` is a newer version than `current`. Unparsable versions are never newer.
@@ -81,6 +101,10 @@ fn client() -> Result<reqwest::Client, String> {
         .user_agent(concat!("LucentObsidian/", env!("CARGO_PKG_VERSION"), " (Windows)"))
         .build()
         .map_err(|e| e.to_string())
+}
+
+fn custom_feed() -> bool {
+    std::env::var("LUCENT_UPDATE_FEED").ok().is_some_and(|f| !f.trim().is_empty())
 }
 
 fn is_url(s: &str) -> bool {
@@ -122,19 +146,30 @@ pub fn download_path(version: &str) -> PathBuf {
 /// its signature (`signed(bytes, base64 .sig)`, against `PUBKEY`). The file is written only once both match; a failed
 /// check leaves nothing on disk.
 pub async fn download(r: &Release, progress: impl Fn(u64, Option<u64>), signed: impl Fn(&[u8], &str) -> Result<(), String>) -> Result<PathBuf, String> {
-    let bytes = if is_url(&r.url) {
+    let bytes = if r.url.starts_with("https://") || (r.url.starts_with("http://") && custom_feed()) {
         let mut resp = client()?.get(&r.url).send().await.map_err(|e| e.to_string())?.error_for_status().map_err(|e| e.to_string())?;
         let total = resp.content_length();
-        let mut bytes = Vec::with_capacity(total.unwrap_or(0).min(256 << 20) as usize);
+        if total.is_some_and(|len| len > MAX_INSTALLER_BYTES as u64) {
+            return Err("installer download exceeds size limit".into());
+        }
+        let mut bytes = Vec::with_capacity(total.unwrap_or(0).min(MAX_INSTALLER_BYTES as u64) as usize);
         while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+            if bytes.len().saturating_add(chunk.len()) > MAX_INSTALLER_BYTES {
+                return Err("installer download exceeds size limit".into());
+            }
             bytes.extend_from_slice(&chunk);
             progress(bytes.len() as u64, total);
         }
         bytes
-    } else {
+    } else if !is_url(&r.url) && custom_feed() {
         let b = std::fs::read(&r.url).map_err(|e| format!("{}: {e}", r.url))?;
+        if b.len() > MAX_INSTALLER_BYTES {
+            return Err("installer download exceeds size limit".into());
+        }
         progress(b.len() as u64, Some(b.len() as u64));
         b
+    } else {
+        return Err("update URL must use https://".into());
     };
     verify(&bytes, r)?;
     signed(&bytes, &r.signature)?;
@@ -207,6 +242,8 @@ mod tests {
         assert!(newer("0.9.9", "0.10.0"));
         assert!(newer("v1.2.3", "2.0"));
         assert!(newer("1.0.0-beta.2", "1.0.0"));
+        assert!(newer("1.0.0-alpha.2", "1.0.0-alpha.10"));
+        assert!(!newer("1.0.0-alpha.10", "1.0.0-alpha.2"));
         assert!(!newer("1.0.0", "1.0.0-rc.1"));
         assert!(!newer("1.0.0", "1.0.0"));
         assert!(!newer("1.0.1", "1.0.0"));
