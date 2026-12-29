@@ -46,9 +46,10 @@ const INSET: f32 = 16.0;
 const CARD_R: f32 = 16.0;
 const PILL_H: f32 = 28.0;
 const FIELD_H: f32 = 32.0;
-/// `Ui::scroll` ids: the pane, the search results.
+/// `Ui::scroll` ids: the pane, the search results, the sidebar.
 const PANE: u64 = 10;
 const RESULTS: u64 = 11;
+const TABS: u64 = 12;
 /// A search jump outlines its row this long.
 const FLASH: Duration = Duration::from_millis(1400);
 /// City / mosque search starts this long after the last key.
@@ -1888,11 +1889,13 @@ fn build() -> Table {
     b.tab = Tab::About;
     b.sec(Native(Text::UpdatesTitle), None);
     b.row(Label::None, None, Ctl::Custom(Custom::Update));
+    b.sec(K("settings.support"), None);
+    b.row(K("settings.supportLabel"), Some("settings.supportHint"), Ctl::Actions(&[(Raw("Ko-fi"), Cmd::Url(SUPPORT_URL))]));
+    b.row(K("settings.supportButton"), None, toggle!(support_button));
     b.sec(Native(Text::DiagTitle), Some("report.snapshotHint"));
     b.row(Label::None, None, Ctl::Custom(Custom::Diagnostics));
     b.sec(Raw("Lucent Obsidian"), None);
     b.row(K("report.title"), Some("report.rowHint"), Ctl::Actions(&[(K("report.open"), Cmd::Url(ISSUES_URL))]));
-    b.row(K("settings.supportLabel"), Some("settings.supportHint"), Ctl::Actions(&[(Raw("Ko-fi"), Cmd::Url(SUPPORT_URL))]));
     // The server holds every wallpaper seen in the Lucent video.
     b.row(Label::Discord, None, Ctl::Actions(&[(Raw("discord.gg/y2U57CQ5CC"), Cmd::Url(DISCORD_URL))]));
     b.row(Raw("GitHub"), None, Ctl::Actions(&[(Raw("github.com/Ayoub-Yone/Lucent-Obsidian"), Cmd::Url(GITHUB_URL))]));
@@ -2641,13 +2644,15 @@ impl State {
             }
         } else {
             let mut pick = None;
-            ui.clipped(area, |ui| {
-                let mut y = top;
+            // Every tab fits at the full height (About was cut off below the last ones); a short screen scrolls them.
+            let content = NAV.iter().map(|(_, items)| 24.0 + items.len() as f32 * 30.0).sum::<f32>() - 6.0;
+            ui.scroll(TABS, area, content, |ui, off| {
+                let mut y = top - off;
                 for (group, items) in NAV {
                     ui.label(&tr(lang, group).to_uppercase(), 10.0, 600, ui.at(sb, pad, iw), iw, y + 8.0, Align::Start, t.faint);
-                    y += 20.0;
+                    y += 18.0;
                     for &tab in items.iter() {
-                        let row = [area[0], y, area[2], 32.0];
+                        let row = [area[0], y, area[2], 28.0];
                         self.hot.push(row);
                         let on = tab == self.tab;
                         // 2.x: the current tab is a lit glass row with a hairline, never an accent fill.
@@ -2656,17 +2661,17 @@ impl State {
                         } else if ui.hovered(row) {
                             ui.quad(Quad::new(row[0], row[1], row[2], row[3], veil(&t, 0.05)).radius(10.0));
                         }
-                        // Icon tile: 22 px, its corners rounded in the picture (≈ radius 6: row 8 - padding 5, concentric).
-                        let tile = [ui.at(row, 6.0, 22.0), y + 5.0, 22.0, 22.0];
+                        // Icon tile: 22 px, its corners rounded in the picture (≈ radius 6: row 9 - padding 3, concentric).
+                        let tile = [ui.at(row, 6.0, 22.0), y + 3.0, 22.0, 22.0];
                         if !ui.loaded_icon(nav_key(tab), tile) {
                             ui.quad(Quad::new(tile[0], tile[1], tile[2], tile[3], nav_tint(tab)).radius(6.0));
                         }
                         let lw = row[2] - 44.0;
-                        ui.label(tab_label(lang, tab), 12.5, if on { 600 } else { 500 }, ui.at(row, 36.0, lw), lw, y + 16.0, Align::Start, t.text);
+                        ui.label(tab_label(lang, tab), 12.5, if on { 600 } else { 500 }, ui.at(row, 36.0, lw), lw, y + 14.0, Align::Start, t.text);
                         if ui.clicked(row) {
                             pick = Some(tab);
                         }
-                        y += 34.0;
+                        y += 30.0;
                     }
                     y += 6.0;
                 }
@@ -2884,7 +2889,23 @@ impl State {
         let label_w = ui.measure(pin_label, 12.5, 500).min(pw * 0.4);
         let pin_w = label_w + 8.0 + 34.0;
         let pin_off = pw - 44.0 - pin_w;
-        let title_w = pin_off - 12.0;
+        // The Ko-fi button, on every page unless turned off in About. A narrow window keeps its title instead.
+        let ask = tr(lang, "settings.supportLabel");
+        let ask_w = ui.measure(ask, 12.5, 600) + 44.0;
+        let ask_off = pin_off - 20.0 - ask_w;
+        let asks = s.support_button && ask_off > ui.measure(title, 20.0, 600) + 12.0;
+        let title_w = if asks { ask_off } else { pin_off } - 12.0;
+        if asks {
+            let b = [ui.at(pane, ask_off, ask_w), hy - 15.0, ask_w, 30.0];
+            self.hot.push(b);
+            let ink = theme::ink_on(t.accent);
+            ui.quad(Quad::new(b[0], b[1], b[2], b[3], if ui.hovered(b) { theme::lighten(t.accent, 0.04) } else { t.accent }).radius(15.0));
+            ui.glyph(glyph::COFFEE, 14.0, ui.at(b, 13.0, 14.0) + 7.0, hy, ink);
+            ui.label(ask, 12.5, 600, ui.at(b, 32.0, ask_w - 44.0), ask_w - 44.0, hy, Align::Start, ink);
+            if ui.clicked(b) {
+                p.acts.push(Act::Open(SUPPORT_URL.into()));
+            }
+        }
         ui.label(title, 20.0, 600, ui.at(pane, 0.0, title_w), title_w, hy, Align::Start, t.text);
         ui.label(pin_label, 12.5, 500, ui.at(pane, pin_off, label_w), label_w, hy, Align::Start, t.muted);
         self.hot.push([ui.at(pane, pin_off, pin_w), hy - 16.0, pin_w, 32.0]);

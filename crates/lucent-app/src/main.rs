@@ -4384,6 +4384,19 @@ impl App {
         if out.frame.moving {
             w.panel.redraw();
         }
+        for key in out.frame.icons {
+            match self.icon_cache.get(&key) {
+                Some(mips) => {
+                    w.panel.set_icon(&key, mips);
+                    w.panel.redraw();
+                }
+                None => {
+                    if self.requested.insert(key.clone()) {
+                        let _ = self.icons.send(key);
+                    }
+                }
+            }
+        }
         for a in out.frame.acts {
             self.runner.send(a);
         }

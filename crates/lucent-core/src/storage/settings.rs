@@ -403,6 +403,8 @@ pub struct Settings {
     pub launch_method: LaunchMethod,
     /// Keep the Settings window above other apps after it loses focus.
     pub settings_always_on_top: bool,
+    /// The Ko-fi button at the top of Settings.
+    pub support_button: bool,
     /// « Mode économie (PC peu puissant) »: live glass at 15 fps, slower hardware sampling. A missing
     /// value (fresh install or an older settings document) starts on when the PC is low-end.
     pub eco_mode: bool,
@@ -663,6 +665,7 @@ impl Default for Settings {
             launch_at_login: true,
             launch_method: LaunchMethod::Registry,
             settings_always_on_top: false,
+            support_button: true,
             eco_mode: crate::win32::os::low_end_pc(),
             accent: "#0A84FF".into(),
             auto_theme: "off".into(),
