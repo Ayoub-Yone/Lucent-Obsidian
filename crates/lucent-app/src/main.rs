@@ -4204,6 +4204,7 @@ impl App {
                 // The docks are rebuilt on the processor just picked: the old devices and the genie overlay on them go
                 // first, so the new ones are built on the chosen adapter.
                 self.gpus.clear();
+                diag::clear_gpus();
                 self.genie_installed = false;
             }
             self.bars.clear();
