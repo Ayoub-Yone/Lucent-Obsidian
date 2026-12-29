@@ -587,6 +587,8 @@ pub struct Dock {
     work_height: f32,
     window_y: f32,
     attention_apps: HashSet<String>,
+    /// App id -> icon key of the overlay icon the app put on its taskbar button (Discord's unread count).
+    badges: HashMap<String, String>,
     attention_phase: Option<(bool, Instant)>,
     /// « Bounce »: when each app asking for attention started to jump.
     attention_starts: HashMap<String, Instant>,
@@ -778,6 +780,7 @@ impl Dock {
             work_height: 1.0,
             window_y: 0.0,
             attention_apps: HashSet::new(),
+            badges: HashMap::new(),
             attention_phase: None,
             attention_starts: HashMap::new(),
             launching: HashMap::new(),
@@ -1621,6 +1624,10 @@ impl Dock {
         // Each app has its own jumps: a new one does not start the others again.
         self.attention_starts.retain(|id, _| self.attention_apps.contains(id));
         true
+    }
+
+    pub fn set_badges(&mut self, badges: HashMap<String, String>) {
+        self.badges = badges;
     }
 
     /// « Bounce »: how high (CSS px) each icon asking for attention is now, and when to draw again.
@@ -2494,6 +2501,7 @@ impl Dock {
         }
         let focus = self.widgets.wants_focus();
         let mut load_icons = Vec::new();
+        self.widgets.want_icons.extend(self.badges.values().cloned());
         for k in std::mem::take(&mut self.widgets.want_icons) {
             // `get` keeps the icons on show the most recently used layers.
             if self.icons.get(&k).is_none() {
@@ -2650,6 +2658,11 @@ impl Dock {
                 Some(layer) => icon.icon(layer),
                 None => Quad::new(icx - size / 2.0, icy - size / 2.0, size, size, t.track).radius(size * 0.22).opacity(glyph_alpha),
             });
+            // The app's own overlay icon, on the corner Windows gives it.
+            if let Some(layer) = self.badges.get(&app.id).and_then(|key| self.icons.peek(key)) {
+                let side = size * 0.46;
+                quads.push(Quad::new(icx + size / 2.0 - side * 0.85, icy + size / 2.0 - side * 0.85, side, side, [0.0; 4]).icon(layer).opacity(a));
+            }
             // Running / focused indicator under the icon, with a soft accent glow on the focused app.
             let dw = self.dots.get(&app.id).copied().unwrap_or(0.0);
             if dw > 0.3 {
@@ -2761,8 +2774,9 @@ impl Dock {
         if lit < 1.0 {
             text(p, with_alpha(t.text, 0.38));
             let done = tw / p.s * lit;
-            let from = if widgets::caret::is_rtl(&line.1) { x + w - 12.0 - done } else { x + 12.0 };
-            p.clipped([from, y, done, h], |p| text(p, t.text));
+            let rtl = widgets::caret::is_rtl(&line.1);
+            let from = if rtl { x + w - 12.0 - done } else { x + 12.0 };
+            p.filled([from, y, done, h], rtl, |p, a| { text(p, with_alpha(t.text, a)); });
         } else {
             text(p, t.text);
         }
@@ -3047,6 +3061,7 @@ impl Dock {
             }
             self.sfx_key = key;
         }
+        self.pull_tray(p);
         if self.move_tray(p) { return; }
         let p = self.cursor;
         if let Some((k, off)) = self.sbar {
@@ -4454,7 +4469,8 @@ mod tests {
                 texts.into_iter().filter(|t| t.text == text).collect::<Vec<_>>()
             };
             // The first word is sung, the second one starts.
-            let [dim, lit] = &at(2000)[..] else { panic!("dimmed, then its sung part") };
+            // (then the pixel under the edge, part lit)
+            let [dim, lit, ..] = &at(2000)[..] else { panic!("dimmed, then its sung part") };
             assert!(dim.color[3] < lit.color[3] * 0.5 && dim.x == lit.x);
             let char_w = lit.style.size * 0.5;
             let (start, end) = (lit.x, lit.x + text.chars().count() as f32 * char_w);
@@ -4868,6 +4884,19 @@ mod tests {
         d.set_attention_apps(HashSet::new());
         d.set_attention_apps(HashSet::from(["a".to_string()]));
         assert!(d.attention_lifts(at(6.0), &slots).1.is_some());
+    }
+
+    #[test]
+    fn an_overlay_icon_is_loaded_then_drawn_on_its_app() {
+        let mut d = dock(Lang::En);
+        for _ in 0..3 { d.frame(1.0, &mut Fixed, 1.0); }
+        let before = d.frame(1.0, &mut Fixed, 1.0).quads.len();
+        d.set_badges(HashMap::from([("a".to_string(), "data:image/png;base64,AA".to_string())]));
+        assert_eq!(d.frame(1.0, &mut Fixed, 1.0).load_icons, ["data:image/png;base64,AA"]);
+        d.icons.assign("data:image/png;base64,AA");
+        assert_eq!(d.frame(1.0, &mut Fixed, 1.0).quads.len(), before + 1);
+        d.set_badges(HashMap::new());
+        assert_eq!(d.frame(1.0, &mut Fixed, 1.0).quads.len(), before);
     }
 
     #[test]

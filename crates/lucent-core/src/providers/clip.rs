@@ -22,14 +22,16 @@ struct Hit {
     secs: i64,
     /// YouTube's « official artist channel » note.
     artist_channel: bool,
+    /// The label's sound over a still cover (« Provided to YouTube by … »).
+    still: bool,
 }
 
 /// The best videos of a track, best first (some refuse to play outside YouTube, the next one stands in). `track` is its
 /// lyrics, if any.
 pub async fn find(artist: &str, title: &str, duration_ms: i64, track: &[Line]) -> Result<Vec<Clip>, String> {
     let client = lyrics::client()?;
-    let (artist, title) = (super::spotifast::clean_artist(artist), super::spotifast::clean_title(title));
-    let hits = rank(search(&client, &format!("{artist} {title} official video")).await?, &artist, &title, duration_ms / 1000);
+    let (everyone, artist, title) = (artist, super::spotifast::clean_artist(artist), super::spotifast::clean_title(title));
+    let hits = rank(search(&client, &format!("{artist} {title} official video")).await?, everyone, &title, duration_ms / 1000);
     if hits.is_empty() {
         return Ok(Vec::new());
     }
@@ -69,7 +71,8 @@ fn collect(v: &Value, out: &mut Vec<Hit>) {
                 if id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
                     let secs = s("/lengthText/simpleText").split(':').try_fold(0i64, |t, p| Some(t * 60 + p.parse::<i64>().ok()?)).unwrap_or(0);
                     let artist_channel = r["ownerBadges"].to_string().contains("VERIFIED_ARTIST");
-                    out.push(Hit { id, title: s("/title/runs/0/text"), channel: s("/ownerText/runs/0/text"), secs, artist_channel });
+                    let still = r["detailedMetadataSnippets"].to_string().contains("Provided to YouTube by");
+                    out.push(Hit { id, title: s("/title/runs/0/text"), channel: s("/ownerText/runs/0/text"), secs, artist_channel, still });
                 }
             }
             o.values().for_each(|v| collect(v, out));
@@ -80,18 +83,22 @@ fn collect(v: &Value, out: &mut Vec<Hit>) {
 }
 
 /// The videos that are this song's, best first: the title in the video's, the artist in its title or channel, a length a
-/// clip can have, no lyric video, cover or remix unless the track is one.
+/// clip can have, no lyric video, cover or remix unless the track is one. A visualizer only from the artist's own channel:
+/// some songs have nothing else. After their real clips, before anyone's copies. `artist` may name several: one is enough.
 fn rank(hits: Vec<Hit>, artist: &str, title: &str, secs: i64) -> Vec<Hit> {
-    const OTHER: [&str; 24] = [
-        "lyric", "paroles", "letra", "testo", "audio", "remix", "speed", "sped", "slowed", "reaction", "live", "cover", "type beat", "karaoke",
-        "instrumental", "nightcore", "8d", "visualizer", "visualiser", "teaser", "behind", "making of", "1 hour", "tutorial",
+    const OTHER: [&str; 22] = [
+        "lyric", "paroles", "letra", "testo", "audio", "remix", "speed", "sped", "slowed", "react", "live", "cover", "type beat", "karaoke",
+        "instrumental", "nightcore", "8d", "teaser", "behind", "making of", "1 hour", "tutorial",
     ];
     const CLIP: [&str; 6] = ["official", "officiel", "oficial", "ufficiale", "clip", "music video"];
     let words = |s: &str| fold(s).split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
-    let (title, artist) = (words(title), words(artist));
+    let title = words(title);
+    let mut artists: Vec<String> = [", ", ";", " & ", " x ", " X ", " feat. ", " ft. "].iter().fold(vec![artist.to_string()], |all, by| all.iter().flat_map(|a| a.split(by).map(String::from)).collect());
+    artists.iter_mut().for_each(|a| *a = words(a));
+    artists.retain(|a| !a.is_empty());
     // Whole words: « live » is not in « alive ».
     let has = |text: &str, part: &str| format!(" {text} ").contains(&format!(" {part}"));
-    if title.is_empty() || artist.is_empty() {
+    if title.is_empty() || artists.is_empty() {
         return Vec::new();
     }
     let mut scored: Vec<(i32, Hit)> = hits
@@ -99,11 +106,21 @@ fn rank(hits: Vec<Hit>, artist: &str, title: &str, secs: i64) -> Vec<Hit> {
         .filter_map(|h| {
             let (t, c) = (words(&h.title), words(&h.channel));
             let fits = secs <= 0 || (h.secs * 10 >= secs * 7 && h.secs <= secs * 5 / 2 + 60);
-            let topic = h.channel.ends_with("- Topic");
-            if !fits || topic || !has(&t, &title) || !(has(&t, &artist) || has(&c, &artist)) || OTHER.iter().any(|w| has(&t, w) && !has(&title, w)) {
+            let topic = h.still || h.channel.ends_with("- Topic");
+            let by = |text: &str| artists.iter().any(|a| has(text, a));
+            if !fits || topic || !has(&t, &title) || !(by(&t) || by(&c)) || OTHER.iter().any(|w| has(&t, w) && !has(&title, w)) {
                 return None;
             }
-            Some((2 * i32::from(h.artist_channel) + i32::from(CLIP.iter().any(|w| has(&t, w))), h))
+            let clip = i32::from(CLIP.iter().any(|w| has(&t, w)));
+            let score = match (h.artist_channel, ["visualizer", "visualiser"].iter().any(|w| has(&t, w) && !has(&title, w))) {
+                (true, false) => 4 + clip,
+                // A clip put out by two channels together (« A and B ») may come without the note.
+                (false, false) if by(&c) && h.channel.contains(" and ") => 3,
+                (true, true) => 2,
+                (false, false) => clip,
+                (false, true) => return None,
+            };
+            Some((score, h))
         })
         .collect();
     // Stable: YouTube's own order breaks ties.
@@ -198,7 +215,7 @@ mod tests {
     use super::*;
 
     fn hit(id: &str, title: &str, channel: &str, secs: i64, artist_channel: bool) -> Hit {
-        Hit { id: id.into(), title: title.into(), channel: channel.into(), secs, artist_channel }
+        Hit { id: id.into(), title: title.into(), channel: channel.into(), secs, artist_channel, still: false }
     }
 
     #[test]
@@ -220,13 +237,43 @@ mod tests {
     }
 
     #[test]
+    fn the_artists_own_visualizer_stands_in_for_a_missing_clip() {
+        let ids = |h: Vec<Hit>| rank(h, "Werenoi", "FBI", 182).into_iter().map(|h| h.id).collect::<Vec<_>>();
+        let mut hits = vec![
+            hit("copy", "Werenoi - FBI (Clip Officiel)", "Khorcheni PROD", 185, false),
+            hit("fan", "Werenoi - FBI (Visualizer)", "RAP FR", 182, false),
+            hit("own", "Werenoi - FBI (Official Visualizer)", "Werenoi", 182, true),
+            hit("audio", "Werenoi - FBI (Audio)", "Werenoi", 182, true),
+            hit("named", "Werenoi - FBI", "Werenoi Fans", 182, false),
+        ];
+        assert_eq!(ids(hits.clone()), ["own", "copy", "named"]);
+        hits.push(hit("clip", "Werenoi - FBI", "Werenoi", 190, true));
+        assert_eq!(ids(hits), ["clip", "own", "copy", "named"]);
+    }
+
+    #[test]
+    fn a_clip_put_out_by_two_channels_passes_before_the_still_cover_and_the_copies() {
+        // As YouTube answered on 2026-12-27.
+        let hits = vec![
+            hit("clip", "Freeze Corleone 667 x GAZO - SELECT", "Mangemort Squad and GAZO OFFICIEL", 222, false),
+            Hit { still: true, ..hit("cover", "SELECT", "GAZO OFFICIEL", 219, true) },
+            hit("copy", "Freeze Corleone 667 & GAZO - SELECT (Official Music Video)", "Smart Froggy", 222, false),
+            hit("react", "My dad reacts to GAZO - SELECT", "Skilaw & l'Padre", 352, false),
+        ];
+        for artist in ["Gazo, Freeze corleone", "Gazo & Freeze Corleone", "Freeze Corleone x Gazo", "Gazo"] {
+            assert_eq!(rank(hits.clone(), artist, "SELECT", 218).into_iter().map(|h| h.id).collect::<Vec<_>>(), ["clip", "copy"], "{artist}");
+        }
+    }
+
+    #[test]
     fn search_answers_give_ids_lengths_and_channels() {
         let v = json!({ "a": [{ "videoRenderer": { "videoId": "UcLj3wLcQF4", "title": { "runs": [{ "text": "T" }] }, "lengthText": { "simpleText": "1:02:57" },
-            "ownerText": { "runs": [{ "text": "C" }] }, "ownerBadges": [{ "metadataBadgeRenderer": { "style": "BADGE_STYLE_TYPE_VERIFIED_ARTIST" } }] } },
+            "ownerText": { "runs": [{ "text": "C" }] }, "ownerBadges": [{ "metadataBadgeRenderer": { "style": "BADGE_STYLE_TYPE_VERIFIED_ARTIST" } }],
+            "detailedMetadataSnippets": [{ "snippetText": { "runs": [{ "text": "Provided to YouTube by X" }] } }] } },
             { "videoRenderer": { "videoId": "\"><script>" } }] });
         let mut out = Vec::new();
         collect(&v, &mut out);
-        assert_eq!(out, [hit("UcLj3wLcQF4", "T", "C", 3777, true)]);
+        assert_eq!(out, [Hit { still: true, ..hit("UcLj3wLcQF4", "T", "C", 3777, true) }]);
     }
 
     #[test]
@@ -258,7 +305,7 @@ mod tests {
     #[ignore]
     fn live_clip() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        for (artist, title, ms) in [("RnBoi, Nono La Grinta", "AVEC MOI", 182_000), ("The Weeknd", "Blinding Lights", 200_000), ("Aya Nakamura", "Djadja", 171_000), ("Queen", "Bohemian Rhapsody - Remastered 2011", 354_000), ("Daft Punk", "One More Time", 320_000)] {
+        for (artist, title, ms) in [("Werenoi", "FBI", 182_000), ("Werenoi", "Chemin de diamant", 0), ("Werenoi", "Animal", 0), ("Gazo, Freeze corleone", "PALANTIR", 199_000), ("Gazo, Freeze corleone", "SELECT", 218_581), ("Mister You", "Le Guide De La Debrouille (feat. Intouchable)", 266_021), ("RnBoi, Nono La Grinta", "AVEC MOI", 182_000), ("The Weeknd", "Blinding Lights", 200_000), ("Aya Nakamura", "Djadja", 171_000), ("Queen", "Bohemian Rhapsody - Remastered 2011", 354_000), ("Daft Punk", "One More Time", 320_000)] {
             rt.block_on(async {
                 let l = lyrics::fetch(artist, title, "", ms / 1000).await.unwrap_or_default();
                 println!("{title}: {} lines, words {} -> {:?}", l.len(), l.iter().any(|l| !l.2.is_empty()), find(artist, title, ms, &l).await);

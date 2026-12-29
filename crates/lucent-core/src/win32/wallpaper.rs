@@ -64,6 +64,13 @@ pub fn set(id: Option<&str>, picture: &Path) -> Result<(), String> {
     })
 }
 
+/// No picture on any screen: the plain colour chosen in Windows.
+pub fn clear() -> Result<(), String> {
+    use windows::Win32::UI::WindowsAndMessaging::{SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SystemParametersInfoW};
+    let mut none = [0u16];
+    unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, Some(none.as_mut_ptr().cast()), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) }.map_err(|e| e.message().to_string())
+}
+
 /// The user's own pictures: `Pictures\Lucent Wallpapers`.
 pub fn folder() -> Option<PathBuf> {
     let p = unsafe { SHGetKnownFolderPath(&FOLDERID_Pictures, KF_FLAG_DEFAULT, None) }.ok()?;

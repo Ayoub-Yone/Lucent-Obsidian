@@ -47,15 +47,66 @@ pub async fn around(m: &MediaState) -> Option<Queue> {
     }
 }
 
+fn same_artist(a: &str, b: &str) -> bool {
+    let (a, b) = (fold(a), fold(b));
+    a.is_empty() || b.is_empty() || a.contains(&b) || b.contains(&a) || a.split(',').any(|a| b.contains(a.trim()))
+}
+
+/// Whether this PC has a player that starts a song from its address: Kernl.
+pub fn plays_links() -> bool {
+    use windows::Win32::System::Registry::{HKEY_CLASSES_ROOT, RRF_RT_REG_SZ, RegGetValueW};
+    use windows::core::w;
+    unsafe { RegGetValueW(HKEY_CLASSES_ROOT, w!("kernl"), w!("URL Protocol"), RRF_RT_REG_SZ, None, None, None) }.is_ok()
+}
+
+/// The address that makes Kernl play this song, open or not: its number is in Kernl's own queue, else YouTube Music's
+/// public search has it (the same numbers).
+pub async fn link(title: &str, artist: &str) -> Option<String> {
+    let kept = tokio::task::spawn_blocking(kernl_session).await.ok()?;
+    let mut id = kept.and_then(|v| number(kept_songs(&v), title, artist));
+    if id.is_none() {
+        // « params »: songs only, no video.
+        let body = json!({ "context": { "client": { "clientName": "WEB_REMIX", "clientVersion": "1.20250101.01.00", "hl": "en" } }, "query": format!("{artist} {title}"), "params": "EgWKAQIIAWoKEAkQBRAKEAMQBA==" });
+        let res = lyrics::client().ok()?.post("https://music.youtube.com/youtubei/v1/search?prettyPrint=false").json(&body).send().await.ok()?;
+        let mut list = Vec::new();
+        results(&res.error_for_status().ok()?.json().await.ok()?, &mut list);
+        id = number(list, title, artist);
+    }
+    Some(format!("kernl://track?id={}", id?))
+}
+
+/// (number, title, artist) of the songs in Kernl's queue.
+fn kept_songs(v: &Value) -> Vec<(String, String, String)> {
+    let list = v.pointer("/state/queue").and_then(Value::as_array);
+    list.into_iter().flatten().map(|t| (word(t, "/id"), word(t, "/title"), word(t, "/artists"))).collect()
+}
+
+/// The same from a page of search results.
+fn results(v: &Value, out: &mut Vec<(String, String, String)>) {
+    match v {
+        Value::Object(o) => {
+            if let Some(r) = o.get("musicResponsiveListItemRenderer") {
+                let column = |i: usize| word(r, &format!("/flexColumns/{i}/musicResponsiveListItemFlexColumnRenderer/text/runs/0/text"));
+                out.push((word(r, "/playlistItemData/videoId"), column(0), column(1)));
+            }
+            o.values().for_each(|v| results(v, out));
+        }
+        Value::Array(a) => a.iter().for_each(|v| results(v, out)),
+        _ => {}
+    }
+}
+
+/// The number of that very song: another one of the same artist is no answer. It goes into an address.
+fn number(list: Vec<(String, String, String)>, title: &str, artist: &str) -> Option<String> {
+    let title = fold(title);
+    let safe = |id: &str| !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    list.into_iter().find(|(id, t, a)| safe(id) && fold(t) == title && same_artist(a, artist)).map(|s| s.0)
+}
+
 /// The two sides of the playing song, found by its title: of several, the one nearest to where the app says it is.
 fn split(list: &[Track], at: usize, m: &MediaState) -> Option<Queue> {
     let title = fold(&m.title);
-    let artist = fold(&m.artist);
-    let same = |t: &Track| {
-        let a = fold(&t.artist);
-        a.is_empty() || artist.is_empty() || a.contains(&artist) || artist.contains(&a) || a.split(',').any(|a| artist.contains(a.trim()))
-    };
-    let i = (0..list.len()).filter(|&i| fold(&list[i].title) == title).min_by_key(|&i| (!same(&list[i]), i.abs_diff(at)))?;
+    let i = (0..list.len()).filter(|&i| fold(&list[i].title) == title).min_by_key(|&i| (!same_artist(&list[i].artist, &m.artist), i.abs_diff(at)))?;
     Some(Queue { past: list[..i].iter().rev().take(REACH).cloned().collect(), next: list[i + 1..].iter().take(REACH).cloned().collect() })
 }
 
@@ -77,12 +128,37 @@ fn liner() -> Option<(Vec<Track>, usize)> {
 
 /// Kernl plays in a WebView2: Windows only knows it under the engine's name, which any app may bear.
 fn kernl() -> Option<(Vec<Track>, usize)> {
+    session(&kernl_session()?)
+}
+
+fn kernl_session() -> Option<Value> {
     let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("com.kernl.desktop/EBWebView/Default/Local Storage/leveldb");
-    session(&stored(&dir, "http://tauri.localhost", "kernl_player_session_v2", "")?)
+    stored(&dir, "http://tauri.localhost", "kernl_player_session_v2", "")
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Playlist {
+    pub id: String,
+    /// An https address.
+    pub cover: Option<String>,
+}
+
+/// The playlist `m` plays from. Only Kernl tells, by its id, without its name. `now`: only if the app says it is at this
+/// song, or right beside it. It writes that a few seconds late, and another playlist may have the song too. Reads files.
+pub fn playlist(m: &MediaState, now: bool) -> Option<Playlist> {
+    by_kernl(m).then(kernl_session)?.and_then(|v| playing_from(&v, m, now))
+}
+
+fn playing_from(v: &Value, m: &MediaState, now: bool) -> Option<Playlist> {
+    let (list, at) = session(v)?;
+    let near = if now { list.get(at.saturating_sub(1)..(at + 2).min(list.len()))? } else { &list[..] };
+    split(near, at, m)?;
+    let id = word(v, "/state/playbackContext").strip_prefix("playlist:").filter(|id| !id.is_empty()).map(|id| format!("kernl:{id}"))?;
+    Some(Playlist { id, cover: https(word(v, "/state/playbackContextCover")) })
 }
 
 /// Whether Kernl may be what plays `m`.
-fn by_kernl(m: &MediaState) -> bool {
+pub fn by_kernl(m: &MediaState) -> bool {
     let app = m.source_app.to_ascii_lowercase();
     app.contains("msedgewebview2") || app.contains("kernl")
 }
@@ -395,6 +471,19 @@ mod tests {
     }
 
     #[test]
+    fn the_playlist_is_the_playing_songs() {
+        let songs: Vec<Value> = ["A", "B", "C", "D"].iter().map(|t| json!({ "title": t, "artists": "x" })).collect();
+        let v = json!({ "state": { "queue": songs, "currentIndex": 0, "playbackContext": "playlist:pl_1", "playbackContextCover": "https://a/b" } });
+        let of = |title: &str, now| playing_from(&v, &MediaState { title: title.into(), artist: "x".into(), ..Default::default() }, now);
+        let p = Playlist { id: "kernl:pl_1".into(), cover: Some("https://a/b".into()) };
+        assert_eq!([of("A", true), of("B", true), of("D", false)], [Some(p.clone()), Some(p.clone()), Some(p)]);
+        assert_eq!([of("D", true), of("E", false)], [None, None], "far from where the app is; not in it");
+        let mut album = v.clone();
+        album["state"]["playbackContext"] = json!("album:1");
+        assert_eq!(playing_from(&album, &MediaState { title: "A".into(), ..Default::default() }, false), None);
+    }
+
+    #[test]
     fn a_log_gives_its_newest_value_and_broken_files_nothing() {
         let dir = std::env::temp_dir().join(format!("lucent-queue-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -438,6 +527,32 @@ mod tests {
         assert_eq!(context(b"..context_uri\x12'spotify:playlist:37i9dQZF1F5p3rmiWPIYgZ\x0a").as_deref(), Some("playlist/37i9dQZF1F5p3rmiWPIYgZ"));
     }
 
+    #[test]
+    fn the_number_of_a_song_is_of_that_very_song() {
+        let row = |id: &str, title: &str, artist: &str| {
+            let column = |t: &str| json!({ "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": t }, { "text": " • " }] } } });
+            json!({ "musicResponsiveListItemRenderer": { "playlistItemData": { "videoId": id }, "flexColumns": [column(title), column(artist)] } })
+        };
+        let mut list = Vec::new();
+        results(&json!({ "contents": [row("aa", "Comme Toi", "Josman"), row("b&x=1", "Memento MORI", "Josman"), row("c_-1", "Memento MORI", "Josman")] }), &mut list);
+        assert_eq!(number(list.clone(), "memento mori", "Josman").as_deref(), Some("c_-1"));
+        assert_eq!(number(list.clone(), "Memento MORI", "Gazo"), None);
+        assert_eq!(number(list, "Walking Trophy", "Josman"), None);
+        let kept = json!({ "state": { "queue": [{ "id": "nhys3nF4ZDU", "title": "Reflections", "artists": "The Neighbourhood" }] } });
+        assert_eq!(number(kept_songs(&kept), "Reflections", "The Neighbourhood").as_deref(), Some("nhys3nF4ZDU"));
+    }
+
+    /// `cargo test -p lucent-core live_link -- --ignored --nocapture`: two songs, one that Kernl's queue does not have.
+    #[test]
+    #[ignore]
+    fn live_link() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        assert!(plays_links());
+        for (title, artist) in [("Sweater Weather", "The Neighbourhood"), ("Memento MORI", "Josman")] {
+            println!("{title}: {:?}", rt.block_on(link(title, artist)).unwrap());
+        }
+    }
+
     /// `cargo test -p lucent-core live_queue -- --ignored --nocapture`: this PC's own players and the public pages.
     #[test]
     #[ignore]
@@ -451,6 +566,7 @@ mod tests {
         if let Some((list, at)) = kernl() {
             println!("kernl: {} songs, at {at}: {:?}", list.len(), list.get(at));
             let m = MediaState { title: list[at].title.clone(), artist: list[at].artist.clone(), source_app: "msedgewebview2.exe".into(), ..Default::default() };
+            println!("  {:?}", playlist(&m, true));
             println!("  next {:?}", around(&m).await.unwrap().next.iter().take(4).map(|t| &t.title).collect::<Vec<_>>());
         }
         let d = stored(&roaming().unwrap().join("Deezer/Local Storage/leveldb"), "file://", "com.deezer.kmp.queue.", ".queueSync").unwrap();

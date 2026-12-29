@@ -71,13 +71,31 @@ pub(super) struct TrayPress {
     at: (f32, f32),
     cursor: (f32, f32),
     dragging: bool,
+    /// Pulled off the strip, where it is pinned: a drop away from the bar removes it.
+    pulled: bool,
 }
 
 impl Dock {
     pub(super) fn press_tray(&mut self, p: (f32, f32), screen: (f32, f32)) -> bool {
         let Some(id) = tray::hit(&self.widgets, &self.size, &self.settings.tray_icon_size, self.rtl(), p) else { return false };
-        self.tray_press = Some(TrayPress { id, at: screen, cursor: screen, dragging: false });
+        self.tray_press = Some(TrayPress { id, at: screen, cursor: screen, dragging: false, pulled: false });
         true
+    }
+
+    /// A pinned icon dragged away from the bar leaves the strip and follows the cursor. An app's own right-click menu
+    /// hides Lucent's « Remove from the bar », so this is the way out that always works.
+    pub(super) fn pull_tray(&mut self, screen: (f32, f32)) {
+        let Some(Press { key: Some(Key::App(key)), at, button: Button::Left, .. }) = &self.press else { return };
+        let Some(icon) = key.strip_prefix(PREFIX).and_then(|pin| pinned(&self.widgets.data, pin)) else { return };
+        let [x, y, w, h] = self.screen_pill();
+        let away = if self.side() { (x - screen.0).max(screen.0 - x - w) } else { (y - screen.1).max(screen.1 - y - h) };
+        if away <= PULL_OUT { return; }
+        self.tray_press = Some(TrayPress { id: text(icon, "id").to_owned(), at: *at, cursor: screen, dragging: true, pulled: true });
+        self.press = None;
+        self.drag = None;
+        self.mag.reset();
+        self.close_preview();
+        self.widgets.close();
     }
 
     pub(super) fn move_tray(&mut self, p: (f32, f32)) -> bool {
@@ -116,8 +134,10 @@ impl Dock {
             }
             return None;
         }
-        let slot = self.pin_destination(p)?;
         let icon = find(&self.widgets.data, &press.id)?;
+        let Some(slot) = self.pin_destination(p) else {
+            return press.pulled.then(|| self.unpin_tray(&press.id, &tray::pin_name(icon)));
+        };
         let key = format!("{PREFIX}{}|{}", tray::pin_name(icon), press.id);
         // Keep the relative order of hidden pins. Rank only the previously unranked prefix.
         let mut order = self.settings.app_order.clone();
@@ -146,7 +166,7 @@ impl Dock {
         let pinning = self.pin_slot.is_some() && icon.is_some();
         let (status, symbol) = if pinning { (GREEN, glyph::CHECK) } else { (RED, glyph::CLOSE) };
         let pin = i18n::ui(self.lang, "tray.dropPin");
-        let cancel = i18n::ui(self.lang, "tray.dropCancel");
+        let cancel = i18n::ui(self.lang, if press.pulled { "tray.unpin" } else { "tray.dropCancel" });
         let hint = i18n::ui(self.lang, "tray.dragToPin");
         let action = i18n::ui(self.lang, "sysmenu.cancel");
 
@@ -198,7 +218,7 @@ impl Dock {
         let tx = if rtl { x + 12.0 } else { ix + size + 14.0 };
         let tw = w - size - 38.0;
         p.label(m, if pinning { pin } else { cancel }, 13.0, 600, tx, tw, cy - 10.0, align, t.text);
-        if pinning {
+        if pinning || (press.pulled && icon.is_some()) {
             let kx = if rtl { tx + tw - key_w } else { tx };
             p.quad(Quad::new(kx, cy + 1.0, key_w, 18.0, with_alpha(t.text, 0.12)).radius(5.0).border(1.0, t.border));
             p.label(m, "Esc", 11.0, 600, kx, key_w, cy + 10.0, Align::Center, t.text);

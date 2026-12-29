@@ -140,6 +140,7 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ("wallpaper.own", "My wallpapers", "Mes fonds d'écran"),
     ("wallpaper.ownDesc", "The pictures of the folder Lucent Wallpapers, in Pictures.", "Les images du dossier Lucent Wallpapers, dans Images."),
     ("wallpaper.everyScreen", "Every screen", "Tous les écrans"),
+    ("wallpaper.back", "Put my old wallpaper back", "Remettre l'ancien fond"),
     ("wallpaper.add", "Add a picture", "Ajouter une image"),
     ("wallpaper.folder", "Open the folder", "Ouvrir le dossier"),
     ("wallpaper.loading", "Looking for pictures…", "Recherche des images…"),

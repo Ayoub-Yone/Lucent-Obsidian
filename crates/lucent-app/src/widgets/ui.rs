@@ -816,7 +816,11 @@ impl<'a> Ui<'a> {
         if fill > 0.0 {
             let fw = w * fill.min(1.0);
             let from = if caret::is_rtl(text) { x + w - fw } else { x };
-            self.clipped([from, cy - size * 1.5, fw, size * 3.0], |ui| ui.text(text, size, weight, x, cy, color));
+            let c = self.fade(color);
+            let (p, m) = (&mut *self.p, &mut *self.m);
+            p.filled([from, cy - size * 1.5, fw, size * 3.0], from > x, |p, a| {
+                p.text(m, text, size, weight, false, x, cy, false, with_alpha(c, a));
+            });
         }
         w
     }

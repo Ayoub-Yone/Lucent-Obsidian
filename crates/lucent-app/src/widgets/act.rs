@@ -249,6 +249,8 @@ pub enum Act {
     WallpaperSet(String, Option<usize>),
     /// Pick a picture (owner HWND, title), copied to the user's folder and shown on that screen.
     WallpaperAdd(isize, String, Option<usize>),
+    /// Put back what each screen showed before Lucent changed it.
+    WallpaperBack,
     /// Open the user's wallpaper folder.
     WallpaperFolder,
     /// Refetch every configured provider (accounts, places or handles changed).
@@ -483,15 +485,38 @@ pub fn wallpapers() -> Value {
     let mut windows = wallpaper::pictures(&wallpaper::windows_folder());
     // Windows keeps a 280 px preview of Spotlight among its wallpapers.
     windows.retain(|p| image::image_dimensions(p).is_ok_and(|(w, _)| w >= 1280));
-    serde_json::json!({ "shown": screens.iter().map(|s| &s.picture).collect::<Vec<_>>(), "own": own, "windows": windows })
+    serde_json::json!({ "before": !crate::ui::wallpaper::before(&screens).is_empty(), "shown": screens.iter().map(|s| &s.picture).collect::<Vec<_>>(), "own": own, "windows": windows })
 }
+
+/// One change of the wallpaper at a time: quick clicks would lose the first picture.
+static WALLS: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 /// `src` on screen number `screen` (the bars' numbers, from 1), or on every screen, each at its own size.
 fn show_wallpaper(src: &str, screen: Option<usize>) -> Result<(), String> {
     use lucent_core::win32::wallpaper;
+    let _one = WALLS.lock();
     let screens = wallpaper::screens()?;
     for s in screens.iter().enumerate().filter(|(i, _)| screen.is_none_or(|n| n == i + 1)).map(|(_, s)| s) {
-        wallpaper::set(Some(&s.id), &crate::ui::wallpaper::file_for(src, s.size)?)?;
+        let file = crate::ui::wallpaper::file_for(src, s.size)?;
+        if file.is_file() {
+            // Read again: the screen before this one was just changed.
+            crate::ui::wallpaper::remember(&wallpaper::screens()?, s, &file)?;
+        }
+        wallpaper::set(Some(&s.id), &file)?;
+    }
+    Ok(())
+}
+
+fn wallpaper_back() -> Result<(), String> {
+    use lucent_core::win32::wallpaper;
+    let _one = WALLS.lock();
+    let before = crate::ui::wallpaper::before(&wallpaper::screens()?);
+    // The plain colour is for every screen at once: first.
+    if before.values().any(|(first, _)| first.is_empty()) {
+        wallpaper::clear()?;
+    }
+    for (id, (first, _)) in before.iter().filter(|(_, (first, _))| !first.is_empty()) {
+        wallpaper::set(Some(id), first.as_ref())?;
     }
     Ok(())
 }
@@ -1141,6 +1166,13 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
             slow("wallpaper-pick", move || {
                 let r = crate::overlay::pick_image(owner, &title).and_then(|p| p.map_or(Ok(()), |p| show_wallpaper(&crate::ui::wallpaper::add(&p)?.to_string_lossy(), screen)));
                 report("wallpaper", r);
+                poller.now(Need::Wallpapers);
+            })
+        }
+        Act::WallpaperBack => {
+            let poller = poller.clone();
+            slow("wallpaper-back", move || {
+                report("wallpaper", wallpaper_back());
                 poller.now(Need::Wallpapers);
             })
         }

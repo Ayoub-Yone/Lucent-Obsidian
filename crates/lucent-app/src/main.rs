@@ -154,7 +154,8 @@ enum UserEvent {
     Cursor(usize, i32, i32),
     /// Escape or a click in another window while a menu of dock `0` is open.
     Dismiss(usize),
-    Apps(Vec<AppEntry>, HashSet<String>),
+    /// The apps, those asking for attention, and the overlay icon of those that show one.
+    Apps(Vec<AppEntry>, HashSet<String>, HashMap<String, String>),
     /// An icon decoded (None: no icon for that key).
     Icon(String, Option<Vec<Vec<u8>>>),
     /// A widget picture decoded: mips and the box its image covers.
@@ -352,6 +353,8 @@ struct Shared {
     keyboard: AtomicBool,
     /// Cleared when the dock is dropped (monitor change): its cursor thread ends.
     gone: AtomicBool,
+    /// On screen, for `lost_click`.
+    visible: AtomicBool,
 }
 
 impl Shared {
@@ -433,6 +436,21 @@ fn modified_app_click(scale: f32) -> Option<dock::ModifiedAppClick> {
     })
 }
 
+/// A press on the bar that Windows gave to another program (reported with a VR headset connected): which one, for
+/// exit.log. Never a window title.
+fn lost_click(own: u32) -> Option<String> {
+    use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
+    let hwnd = HWND(overlay::under_cursor() as *mut core::ffi::c_void);
+    let pid = apps_enum::window_pid(hwnd);
+    if pid == 0 || pid == own {
+        return None;
+    }
+    let mut class = [0u16; 64];
+    let n = unsafe { GetClassNameW(hwnd, &mut class) }.max(0) as usize;
+    let path = apps_enum::process_image_path(pid).unwrap_or_default();
+    Some(format!("a click on the bar went to {} ({})", path.rsplit('\\').next().unwrap_or("?"), String::from_utf16_lossy(&class[..n])))
+}
+
 /// Polls the cursor for dock `index` (no hook): every 100 ms while it is away, every 8 ms near the dock or while a
 /// menu is open, and only sends positions while near (plus the one that leaves). A resting cursor sends nothing.
 /// While a menu is open it also watches Escape and presses outside Lucent: the dock never takes the keyboard focus
@@ -444,6 +462,7 @@ fn start_cursor_thread(index: usize, proxy: EventLoopProxy<UserEvent>, shared: A
         let own_pid = unsafe { GetCurrentProcessId() };
         let own = |h: isize| apps_enum::window_pid(HWND(h as *mut core::ffi::c_void)) == own_pid;
         let mut front = None::<isize>;
+        let (mut was_held, mut lost) = (true, HashSet::new());
         while !shared.gone.load(Ordering::Relaxed) {
             let p = overlay::cursor();
             let menu = shared.menu_open.load(Ordering::Relaxed);
@@ -464,6 +483,14 @@ fn start_cursor_thread(index: usize, proxy: EventLoopProxy<UserEvent>, shared: A
                 }
             }
             was_near = is_near;
+            let held = left_held();
+            if held && !was_held && shared.visible.load(Ordering::Relaxed) && p.is_some_and(|p| shared.shape.lock().contains(p)) {
+                // Once per program: a line for every click would fill the log.
+                if let Some(line) = lost_click(own_pid).filter(|l| lost.insert(l.clone())) {
+                    lucent_core::win32::exit_log(&line);
+                }
+            }
+            was_held = held;
             if menu {
                 // Every button is read each time (no short circuit): a press left unread would count at the next look.
                 let down = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].map(|b| key_pressed(b.0)).contains(&true);
@@ -490,14 +517,18 @@ fn start_cursor_thread(index: usize, proxy: EventLoopProxy<UserEvent>, shared: A
 fn start_apps_thread(proxy: EventLoopProxy<UserEvent>, wake: Receiver<()>) {
     let _ = std::thread::Builder::new().name("lucent-apps".into()).spawn(move || {
         let own = unsafe { GetCurrentProcessId() };
-        let mut last: Option<(Vec<AppEntry>, HashSet<String>)> = None;
+        let mut last = None;
         loop {
             note_foreground(own);
             let list = apps_enum::list_apps();
             let attention = dock::attention::app_ids(&list);
-            if last.as_ref().is_none_or(|(l, a)| *l != list || *a != attention) {
-                last = Some((list.clone(), attention.clone()));
-                if proxy.send_event(UserEvent::Apps(list, attention)).is_err() {
+            let badges: HashMap<String, String> = list.iter()
+                .filter_map(|a| Some((a.id.clone(), a.windows.iter().find_map(|w| lucent_core::win32::tray_host::badge(w.hwnd as isize))?)))
+                .collect();
+            let now = (list, attention, badges);
+            if last.as_ref() != Some(&now) {
+                last = Some(now.clone());
+                if proxy.send_event(UserEvent::Apps(now.0, now.1, now.2)).is_err() {
                     return;
                 }
             }
@@ -986,6 +1017,7 @@ impl Bar {
     fn sync_hit(&mut self, index: usize, watch: &watch::Watch) {
         let (pill, radius, popups, card) = self.dock.shape();
         let s = self.scale as f32;
+        self.shared.visible.store(self.visible() && !self.dock.slid_away(), Ordering::Relaxed);
         self.shared.menu_open.store(!popups.is_empty() || self.dock.tray_dragging(), Ordering::Relaxed);
         self.shared.context_menu.store(self.dock.context_menu_open(), Ordering::Relaxed);
         let rects: Vec<RECT> = std::iter::once(pill).chain(popups.iter().copied()).chain(card).map(|r| Self::rect_of(self.to_screen(r))).collect();
@@ -1449,6 +1481,7 @@ struct App {
     gpus: Vec<Gpu>,
     apps: Vec<AppEntry>,
     flashing_apps: HashSet<String>,
+    badges: HashMap<String, String>,
     attention: Option<dock::attention::Hook>,
     /// Decoded icons, uploaded to every dock (one decode per icon whatever the number of monitors).
     icon_cache: lru::LruCache<String, Vec<Vec<u8>>>,
@@ -2178,6 +2211,7 @@ impl App {
             bar.renderer.set_media(m.w, m.h, &m.frames[self.media_due.map_or(0, |_| bar.dock.media_frame)].0);
         }
         bar.dock.set_attention_apps(self.flashing_apps.clone());
+        bar.dock.set_badges(self.badges.clone());
         // Only upload icons used on this monitor. Widgets request their own pictures when painted.
         for key in bar.dock.set_apps(self.apps.clone()) {
             if let Some(mips) = self.icon_cache.get(&key) {
@@ -3324,7 +3358,7 @@ impl App {
         for bar in &mut self.bars {
             let (s, sx) = (bar.scale as f32, bar.sx() as f32);
             let (l, t) = (bar.window_rect.left as f32, bar.window_rect.top as f32);
-            let lure = self.pinned.iter().map(|p| &p.panel).chain(self.island.as_ref().map(|is| &is.panel)).map(|p| {
+            let lure = self.pinned.iter().filter(|p| p.docks()).map(|p| &p.panel).chain(self.island.as_ref().map(|is| &is.panel)).map(|p| {
                 let ps = p.scale as f32;
                 [(p.pos.0 as f32 - l) / sx, (p.pos.1 as f32 - t) / s, p.card.0 * p.sx() as f32 / sx, p.card.1 * ps / s]
             }).find(|r| {
@@ -3438,6 +3472,7 @@ impl App {
             s.dynamic_notch = true;
             self.apply_settings(event_loop, s, true);
         }
+        self.update_lures();
         self.save_pinned();
         self.sync_demand();
     }
@@ -4781,15 +4816,17 @@ impl ApplicationHandler<UserEvent> for App {
                     bar.redraw();
                 }
             }
-            UserEvent::Apps(list, attention) => {
+            UserEvent::Apps(list, attention, badges) => {
                 self.apps = list;
                 self.sync_media_monitor();
                 if dock::tray_pins::enabled(&self.settings.app_order) {
                     self.sync_tray_entries();
                 }
                 self.flashing_apps = attention;
+                self.badges = badges;
                 for bar in &mut self.bars {
                     bar.dock.set_attention_apps(self.flashing_apps.clone());
+                    bar.dock.set_badges(self.badges.clone());
                     for key in bar.dock.set_apps(self.apps.clone()) {
                         match self.icon_cache.get(&key) {
                             Some(mips) => {
@@ -5655,12 +5692,12 @@ impl ApplicationHandler<UserEvent> for App {
             for p in &mut self.pinned {
                 p.save_at = None;
             }
-            // A card dragged back onto a capsule goes back on the dock (not the notch: a bar at the top lies under it).
-            if let Some(k) = self.pinned.iter().position(|p| !p.notch && !p.desk && self.over_dock(&p.panel)) {
+            // A card dragged back onto a capsule goes back on the dock.
+            if let Some(k) = self.pinned.iter().position(|p| p.docks() && self.over_dock(&p.panel)) {
                 let p = self.pinned.remove(k);
                 self.dock_back_all(&p);
             }
-            if let Some(k) = self.pinned.iter().position(|p| !p.notch && !p.desk && in_notch_zone(&p.panel)) {
+            if let Some(k) = self.pinned.iter().position(|p| p.docks() && in_notch_zone(&p.panel)) {
                 self.hang_notch(event_loop, k);
             }
             self.save_pinned();
@@ -6090,6 +6127,8 @@ fn main() {
     if let Some(hook) = &attention {
         hook.set_enabled(settings.app_attention_flash);
     }
+    let badge_wake = wake.clone();
+    lucent_core::win32::tray_host::on_badge(move || { let _ = badge_wake.send(()); });
     start_apps_thread(proxy.clone(), wake_rx);
     let icons = start_icon_thread(proxy.clone());
     let pictures = start_picture_thread(proxy.clone());
@@ -6157,6 +6196,7 @@ fn main() {
         gpus: Vec::new(),
         apps: Vec::new(),
         flashing_apps: HashSet::new(),
+        badges: HashMap::new(),
         attention,
         // 87 KB each; one that left is read again from the disk cache.
         icon_cache: lru::LruCache::new(std::num::NonZeroUsize::new(96).unwrap()),

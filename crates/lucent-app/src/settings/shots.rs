@@ -181,7 +181,9 @@ fn shots_of_settings() {
             };
             input.end_frame();
             if n == 0 && tab == Tab::Wallpaper {
-                data.apply("wallpapers", crate::widgets::act::wallpapers());
+                let mut walls = crate::widgets::act::wallpapers();
+                walls["before"] = true.into();
+                data.apply("wallpapers", walls);
             }
             let keys = keys.iter().filter_map(|k| icons.ask(k)).collect();
             load(keys, &mut icons, stage.r());

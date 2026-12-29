@@ -87,6 +87,8 @@ pub struct Panel {
     /// last captured frame (frame px), with its mean luminance.
     pub live: Option<String>,
     inner: [f32; 4],
+    /// Screen position of that frame's top-left pixel.
+    origin: [i32; 2],
     lum: f32,
     /// Deep matte frost over the live desktop (Settings, System Settings style): heavy blur, no lens refraction.
     pub matte: bool,
@@ -162,6 +164,7 @@ impl Panel {
             instance: "panel".into(),
             live: None,
             inner: [0.0, 0.0, 32.0, 16.0],
+            origin: [0; 2],
             lum: 0.0,
         };
         panel.place(pos);
@@ -209,6 +212,7 @@ impl Panel {
         }
         self.sync_region();
         self.sync_capture();
+        self.aim();
         self.dirty = true;
     }
 
@@ -240,17 +244,27 @@ impl Panel {
             let x = (inner[0].max(0.0) as u32).min(f.width);
             let y = (inner[1].max(0.0) as u32).min(f.height);
             let on = [x, y, ((inner[0] + inner[2]).max(0.0) as u32).min(f.width).saturating_sub(x), ((inner[1] + inner[3]).max(0.0) as u32).min(f.height).saturating_sub(y)];
-            (inner, crate::pill_luminance(&f.bgra, f.width, on).0)
+            (inner, f.origin, crate::pill_luminance(&f.bgra, f.width, on).0)
         });
-        let Some((inner, lum)) = got else { return };
+        let Some((inner, origin, lum)) = got else { return };
         // Live glass is excluded from screenshots: this line is the proof a card gets its capture.
         if cfg!(debug_assertions) && !self.is_live() {
             eprintln!("lucent-obsidian: {label} first frame");
         }
         self.inner = inner;
+        self.origin = origin;
         self.lum = lum;
         self.dirty = true;
         self.window.request_redraw();
+    }
+
+    /// The card moved: the held frame stays where it is on the screen, the glass shows another part of it. Without this the
+    /// card carried its old picture along until the next capture.
+    fn aim(&mut self) {
+        if self.is_live() {
+            self.inner = shape_in_frame(self.pos, (self.sx(), self.scale), self.shape(), self.origin);
+            self.redraw();
+        }
     }
 
     /// Turn live glass on (a capture label) or off (back to the flat frame).
@@ -292,6 +306,7 @@ impl Panel {
         self.pos = pos;
         overlay::place(self.hwnd, self.window_rect(pos));
         self.sync_capture();
+        self.aim();
         // The pointer did not move, the window did: what the card thinks where the cursor is inside it has to follow
         // (`CursorMoved` never comes while the window follows the cursor).
         if let Some((cx, cy)) = overlay::cursor() {
@@ -312,6 +327,7 @@ impl Panel {
             self.place(self.pos);
         } else {
             self.sync_capture();
+            self.aim();
         }
     }
 

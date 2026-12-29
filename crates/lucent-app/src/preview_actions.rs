@@ -3,11 +3,10 @@
 use std::time::Duration;
 use std::sync::mpsc::{self, Sender};
 
-use lucent_core::win32::{apps_enum::{self, AppEntry}, media_smtc::{self, MediaCommand}};
+use lucent_core::win32::{apps_enum::{self, AppEntry}, media_smtc::{self, MediaCommand, Status}};
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session,
     GlobalSystemMediaTransportControlsSessionManager as MediaManager,
-    GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
@@ -102,17 +101,14 @@ fn media_session(manager: &MediaManager, target: &Target) -> Option<Session> {
 }
 
 fn media_actions(session: &Session) -> Vec<Action> {
-    let Ok(info) = session.GetPlaybackInfo() else { return Vec::new() };
-    let Ok(c) = info.Controls() else { return Vec::new() };
-    let playing = info.PlaybackStatus().ok() == Some(Status::Playing);
-    let toggle = c.IsPlayPauseToggleEnabled().unwrap_or(false);
-    let previous = c.IsPreviousEnabled().unwrap_or(false).then_some(Action::Previous);
-    let play = if playing {
-        (toggle || c.IsPauseEnabled().unwrap_or(false)).then_some(Action::Pause)
+    let Some(c) = media_smtc::playback(session) else { return Vec::new() };
+    let previous = c.previous.then_some(Action::Previous);
+    let play = if c.status == Status::Playing {
+        (c.toggle || c.pause).then_some(Action::Pause)
     } else {
-        (toggle || c.IsPlayEnabled().unwrap_or(false)).then_some(Action::Play)
+        (c.toggle || c.play).then_some(Action::Play)
     };
-    let next = c.IsNextEnabled().unwrap_or(false).then_some(Action::Next);
+    let next = c.next.then_some(Action::Next);
     [previous, play, next].into_iter().flatten().collect()
 }
 

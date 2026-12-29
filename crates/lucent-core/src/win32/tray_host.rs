@@ -12,6 +12,10 @@
 //! (crash, restart) = the window goes at the next tick, so a starting Explorer never finds a taskbar that is not its
 //! own. Its thread does nothing else, and forwarding gives up on a hung Explorer.
 //! Nothing is read from another process: the data is what the app itself sent.
+//!
+//! A second invisible window stands in for Explorer's button band (`TaskbandHWND`): `ITaskbarList3` looks it up on the
+//! first `Shell_TrayWnd`, and fails without it, so Discord's unread count never arrived. It notes the overlay icons
+//! (`badge`) and hands the rest to Explorer.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
@@ -27,7 +31,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows,
+    AllowSetForegroundWindow, GetPropW, RemovePropW, SetPropW, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows,
     FindWindowW, GetCursorPos, GetMessageW, GetWindowRect, HICON, HWND_TOPMOST, InSendMessage, IsWindow, MSG, MSGFLT_ALLOW, PostMessageW,
     RegisterClassW, RegisterWindowMessageW, SC_TASKLIST, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SendMessageTimeoutW, SendNotifyMessageW,
     SetTimer, SetWindowPos, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
@@ -500,7 +504,10 @@ pub fn click(exe_lower: &str, click: Click) -> bool {
 
 /// Hand a message to Explorer's taskbar and return its answer (0 when it is gone or hung).
 fn forward(msg: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
-    let Some(real) = taskbar::primary() else { return 0 };
+    taskbar::primary().map_or(0, |real| forward_to(real, msg, wparam, lparam))
+}
+
+fn forward_to(real: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
     let mut answer = 0usize;
     unsafe {
         SendMessageTimeoutW(real, msg, wparam, lparam, SMTO_ABORTIFHUNG, FORWARD_TIMEOUT_MS, Some(&mut answer));
@@ -528,6 +535,92 @@ fn on_copy_data(wparam: WPARAM, lparam: LPARAM) -> isize {
     }
     record(&n);
     answer
+}
+
+/// What `ITaskbarList3` sends to the button band (seen on Windows 11 with a stand-in band on a private desktop).
+const BAND_PROP: windows::core::PCWSTR = w!("TaskbandHWND");
+const BAND_FIRST: u32 = WM_USER + 50;
+const BAND_LAST: u32 = WM_USER + 85;
+const BAND_OVERLAY_ICON: u32 = WM_USER + 79;
+
+static BAND: AtomicIsize = AtomicIsize::new(0);
+/// Overlay icons by window: the process that owned it, and the PNG data URL.
+static BADGES: Lazy<Mutex<std::collections::HashMap<isize, (u32, String)>>> = Lazy::new(Default::default);
+static ON_BADGE: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+
+/// Called on the host thread each time an app sets, changes or removes its overlay icon.
+pub fn on_badge(f: impl Fn() + Send + Sync + 'static) {
+    let _ = ON_BADGE.set(Box::new(f));
+}
+
+/// The overlay icon (Discord's unread count) `hwnd` shows on its taskbar button.
+pub fn badge(hwnd: isize) -> Option<String> {
+    let (pid, png) = BADGES.lock().get(&hwnd)?.clone();
+    (apps_enum::window_pid(HWND(hwnd as *mut c_void)) == pid).then_some(png)
+}
+
+/// The sender destroys its icon when this message returns: it is drawn now.
+fn set_badge(hwnd: isize, icon: HICON) {
+    let window = HWND(hwnd as *mut c_void);
+    let png = if icon.is_invalid() { None } else { apps_enum::native_icon_png(icon) };
+    let mut badges = BADGES.lock();
+    badges.retain(|&h, _| unsafe { IsWindow(Some(HWND(h as *mut c_void))) }.as_bool());
+    match png {
+        Some(png) => badges.insert(hwnd, (apps_enum::window_pid(window), format!("data:image/png;base64,{}", STANDARD.encode(png)))),
+        None => badges.remove(&hwnd),
+    };
+    drop(badges);
+    if let Some(changed) = ON_BADGE.get() {
+        changed();
+    }
+}
+
+/// These carry shared memory made for this very process (thumbnail buttons, tooltip, clip, the overlay's description):
+/// Explorer could not open it. The sender
+/// frees it itself once the message returns.
+fn band_shares_memory(msg: u32) -> bool {
+    matches!(msg.wrapping_sub(WM_USER), 76 | 77 | 80 | 81 | 85)
+}
+
+unsafe extern "system" fn band_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if band_shares_memory(msg) {
+        return LRESULT(0);
+    }
+    if !matches!(msg, BAND_FIRST..=BAND_LAST) && (msg < 0xC000 || msg != unsafe { RegisterWindowMessageW(w!("SHELLHOOK")) }) {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    if msg == BAND_OVERLAY_ICON {
+        set_badge(wparam.0 as isize, HICON(lparam.0 as *mut c_void));
+    }
+    let real = taskbar::primary().map(|tray| HWND(unsafe { GetPropW(tray, BAND_PROP) }.0)).filter(|band| !band.is_invalid());
+    let Some(real) = real else { return LRESULT(0) };
+    if unsafe { InSendMessage() }.as_bool() {
+        return LRESULT(forward_to(real, msg, wparam, lparam));
+    }
+    let _ = unsafe { PostMessageW(Some(real), msg, wparam, lparam) };
+    LRESULT(0)
+}
+
+fn create_band(host: HWND) {
+    unsafe {
+        let instance = GetModuleHandleW(None).ok().map(Into::into);
+        let made = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("LucentTaskBand"), w!(""), WS_POPUP, 0, 0, 0, 0, None, None, instance, None);
+        let Ok(band) = made else { return };
+        // Lucent running as administrator still hears ordinary apps.
+        for msg in BAND_FIRST..=BAND_LAST {
+            let _ = ChangeWindowMessageFilterEx(band, msg, MSGFLT_ALLOW, None);
+        }
+        BAND.store(band.0 as isize, Ordering::SeqCst);
+        let _ = SetPropW(host, BAND_PROP, Some(windows::Win32::Foundation::HANDLE(band.0)));
+    }
+}
+
+fn destroy_band(host: HWND) {
+    unsafe {
+        let _ = RemovePropW(host, BAND_PROP);
+        let _ = DestroyWindow(HWND(BAND.swap(0, Ordering::SeqCst) as *mut c_void));
+    }
+    BADGES.lock().clear();
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -663,6 +756,7 @@ fn create_host(real: HWND) {
                 let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, None);
             }
             HOST.store(hwnd.0 as isize, Ordering::SeqCst);
+            create_band(hwnd);
             restore_cache();
             raise(hwnd, real);
             ask_for_icons(real);
@@ -751,6 +845,7 @@ fn tick() {
             flush_cache(Instant::now());
         }
         None if alive => {
+            destroy_band(host);
             unsafe {
                 let _ = DestroyWindow(host);
             }
@@ -775,6 +870,7 @@ pub fn start(app: HostRef) {
             eprintln!("[lucent] could not register the tray host class");
             return;
         }
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(band_proc), lpszClassName: w!("LucentTaskBand"), ..wc });
         tick();
         SetTimer(None, 0, TICK_MS, None);
         let mut msg = MSG::default();
@@ -819,6 +915,65 @@ mod tests {
         put(808, 4);
         b[944..960].copy_from_slice(&[9; 16]);
         b
+    }
+
+    #[test]
+    fn an_overlay_icon_is_kept_until_the_app_removes_it() {
+        use windows::Win32::UI::WindowsAndMessaging::{GetDesktopWindow, IDI_WARNING, LoadIconW};
+        let hwnd = unsafe { GetDesktopWindow() }.0 as isize;
+        set_badge(hwnd, unsafe { LoadIconW(None, IDI_WARNING) }.unwrap());
+        assert!(badge(hwnd).is_some_and(|png| png.starts_with("data:image/png;base64,")));
+        BADGES.lock().get_mut(&hwnd).unwrap().0 ^= 1;
+        assert_eq!(badge(hwnd), None, "the handle belongs to another program now");
+        set_badge(hwnd, HICON::default());
+        assert!(!BADGES.lock().contains_key(&hwnd));
+        assert!(!band_shares_memory(BAND_OVERLAY_ICON) && band_shares_memory(BAND_LAST));
+    }
+
+    /// The real `ITaskbarList3` against the band, on a private desktop: nothing reaches the taskbar in use.
+    #[test]
+    #[ignore]
+    fn live_overlay_icon_from_itaskbarlist() {
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
+        use windows::Win32::UI::Shell::{ITaskbarList3, TaskbarList};
+        use windows::Win32::UI::WindowsAndMessaging::{IDI_WARNING, LoadIconW};
+        windows::core::link!("user32.dll" "system" fn CreateDesktopW(name: windows::core::PCWSTR, device: *const c_void, mode: *const c_void, flags: u32, access: u32, security: *const c_void) -> *mut c_void);
+        windows::core::link!("user32.dll" "system" fn SetThreadDesktop(desktop: *mut c_void) -> BOOL);
+        let desk = unsafe { CreateDesktopW(w!("lucent-badge-test"), std::ptr::null(), std::ptr::null(), 0, 0x1000_0000, std::ptr::null()) } as isize;
+        assert_ne!(desk, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || unsafe {
+            assert!(SetThreadDesktop(desk as *mut c_void).as_bool());
+            unsafe extern "system" fn plain(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+                unsafe { DefWindowProcW(h, m, w, l) }
+            }
+            let class = |name, proc| RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), lpszClassName: name, ..Default::default() });
+            class(w!("Shell_TrayWnd"), plain);
+            class(w!("LucentTaskBand"), band_proc);
+            let make = || CreateWindowExW(Default::default(), w!("Shell_TrayWnd"), w!(""), WS_POPUP, 0, 0, 1, 1, None, None, None, None).unwrap();
+            let app = make();
+            let host = make();
+            // `app` is found first or `host` is: both lead to the band.
+            create_band(host);
+            let _ = SetPropW(app, BAND_PROP, Some(GetPropW(host, BAND_PROP)));
+            tx.send(app.0 as isize).unwrap();
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                DispatchMessageW(&msg);
+            }
+        });
+        let app = rx.recv().unwrap();
+        std::thread::spawn(move || unsafe {
+            assert!(SetThreadDesktop(desk as *mut c_void).as_bool());
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let list: ITaskbarList3 = CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER).unwrap();
+            list.HrInit().unwrap();
+            let hwnd = HWND(app as *mut c_void);
+            list.SetOverlayIcon(hwnd, LoadIconW(None, IDI_WARNING).unwrap(), w!("3 unread")).unwrap();
+            assert!(badge(app).is_some());
+            list.SetOverlayIcon(hwnd, HICON::default(), None).unwrap();
+            assert!(badge(app).is_none());
+        }).join().unwrap();
     }
 
     #[test]

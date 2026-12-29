@@ -1,6 +1,6 @@
 //! Pinned widgets: a dock widget pulled off the bar and dropped anywhere on screen keeps living there, in a glass card
 //! of its tile size, above every window. Dragged anywhere on the card (past 5 px, so its own clicks still work), a
-//! right-click puts it back on the dock. Kept in `kv.pinned_widgets`. The media widget floats as the LiveIsland instead.
+//! right-click puts it back on the dock (not a desktop widget or the notch itself, which have their switches). Kept in `kv.pinned_widgets`. The media widget floats as the LiveIsland instead.
 //!
 //! Dynamic notch (« Encoche dynamique »): a card let go in the top-centre of a screen (or the setting) becomes a
 //! notch hanging from the top edge, centred; it grows under the cursor (the media widget opens its large player).
@@ -698,13 +698,17 @@ impl Pinned {
                 if self.over_game() {
                     return Out::None;
                 }
-                // The open notch: the page under the cursor is the one that leaves.
-                if self.notch && self.tab == 0 {
+                // A desktop widget goes by its switch in the menu, the notch by its own: a stray right-click took them away.
+                if self.desk {
+                    return Out::None;
+                }
+                // The open notch: the page under the cursor is the one that leaves, never the last.
+                if self.notch {
                     let c = self.panel.input.cursor;
-                    if let Some(i) = self.slots.iter().position(|s| crate::widgets::ui::inside(*s, c)) {
-                        for _ in 0..i {
-                            self.turn(1);
-                        }
+                    let page = self.slots.iter().position(|s| crate::widgets::ui::inside(*s, c)).filter(|_| self.tab == 0 && self.grow > 0.85 && !self.pages.is_empty());
+                    let Some(i) = page else { return Out::None };
+                    for _ in 0..i {
+                        self.turn(1);
                     }
                 }
                 return Out::Close;
@@ -788,6 +792,12 @@ impl Pinned {
             self.panel.input.keys.push(k);
             self.panel.redraw();
         }
+    }
+
+    /// Whether the bar takes this card back, and reaches for it: not the notch (a bar at the top lies under it), nor a
+    /// desktop widget.
+    pub fn docks(&self) -> bool {
+        !self.notch && !self.desk
     }
 
     /// The window takes the keyboard while the page clicked last has a text field: without it the keys went to the window

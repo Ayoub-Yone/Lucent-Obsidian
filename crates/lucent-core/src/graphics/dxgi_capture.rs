@@ -136,6 +136,33 @@ const BLUR_MARGIN: i32 = 64;
 /// Nothing moved behind the glass for this long: the rest of the screen (a video, a chat) is looked at half as often.
 const STILL_AFTER: Duration = Duration::from_secs(1);
 
+/// Read around a floating card that is being moved, or whose picture is a still: it stays over what the picture holds.
+const CARD_MARGIN: i32 = 256;
+/// A floating card that has not moved for this long is at rest.
+const CARD_REST: Duration = Duration::from_millis(400);
+/// With Lucent Stage moving behind the icons, a desktop without a change for this long is one Windows does not report.
+const UNTOLD: Duration = Duration::from_millis(500);
+
+/// When Lucent Stage, as the wallpaper, last said that it is seen and moving.
+static BACKDROP_MOVED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Lucent Stage is on the desktop, seen and moving (said again several times a second).
+pub fn backdrop_moves() {
+    *BACKDROP_MOVED.lock() = Some(Instant::now());
+}
+
+/// On some PCs the duplication reports nothing while Stage plays (its picture may go to the screen on an overlay plane of
+/// its own) and the glass kept an old one: a new duplication opens on the picture of now.
+fn untold(stage: Option<Duration>, since_change: Duration) -> bool {
+    since_change >= UNTOLD && stage.is_some_and(|s| s < Duration::from_secs(1))
+}
+
+/// A change that is not only Lucent's own glass (`own`) drawing itself. None = everything changed.
+fn beyond(changes: Option<&[RECT]>, own: &[RECT]) -> bool {
+    let within = |r: &RECT, o: &RECT| r.left >= o.left && r.top >= o.top && r.right <= o.right && r.bottom <= o.bottom;
+    changes.is_none_or(|c| c.iter().any(|r| !own.iter().any(|o| within(r, o))))
+}
+
 /// The time one turn of a capture loop takes at least. `still`: since the picture behind the glass last changed.
 fn frame_budget(eco: bool, still: Duration) -> Duration {
     Duration::from_millis(1000 / if eco || still >= STILL_AFTER { ECO_MAX_FPS } else { MAX_FPS })
@@ -398,8 +425,12 @@ static EXTRAS: Lazy<Mutex<HashMap<String, Arc<ExtraSlot>>>> = Lazy::new(|| Mutex
 struct ExtraSlot {
     hwnd: isize,
     rect: Mutex<RECT>,
+    /// When `rect` last changed (None: not since the slot was made).
+    moved: Mutex<Option<Instant>>,
     frame: Mutex<FrameBuffer>,
     force: AtomicBool,
+    /// Snapshot mode: the still is out of date (`retake_snapshot_soon`).
+    retake: AtomicBool,
 }
 
 pub fn set_extra_enabled(enabled: bool) {
@@ -433,12 +464,13 @@ pub fn set_overlay_rect(label: &str, hwnd: isize, rect: RECT) {
         let mut current = slot.rect.lock();
         if *current != rect {
             *current = rect;
+            *slot.moved.lock() = Some(Instant::now());
             slot.force.store(true, Ordering::SeqCst);
         }
         return;
     }
     // New dock, or its window was rebuilt (monitor change): a fresh slot; the old thread sees it replaced.
-    let slot = Arc::new(ExtraSlot { hwnd, rect: Mutex::new(rect), frame: Mutex::new(FrameBuffer::empty()), force: AtomicBool::new(true) });
+    let slot = Arc::new(ExtraSlot { hwnd, rect: Mutex::new(rect), moved: Mutex::new(None), frame: Mutex::new(FrameBuffer::empty()), force: AtomicBool::new(true), retake: AtomicBool::new(false) });
     map.insert(label.to_string(), slot.clone());
     drop(map);
     let label = label.to_string();
@@ -468,6 +500,7 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
     let overlay = !label.starts_with("dock");
     let mut snapped: Option<RECT> = None;
     let mut was_snap = false;
+    let mut was_moving = false;
     loop {
         let current = EXTRAS.lock().get(&label).is_some_and(|s| Arc::ptr_eq(s, &slot));
         if !current || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
@@ -483,6 +516,15 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
         let active = glass.load(Ordering::SeqCst) && unsafe { IsWindowVisible(hwnd) }.as_bool();
         let snap = SNAPSHOT.load(Ordering::SeqCst);
         if std::mem::replace(&mut was_snap, snap) != snap || !active {
+            snapped = None;
+            capture = None;
+            slot.force.store(true, Ordering::SeqCst);
+        }
+        // A card being moved is read live in snapshot mode too, and its still is taken once it rests: a still per step put
+        // the exclusion on and off all along the way, and the card blinked and trailed an old picture.
+        let moving = overlay && slot.moved.lock().is_some_and(|at| at.elapsed() < CARD_REST);
+        let rested = std::mem::replace(&mut was_moving, moving) && !moving;
+        if snap && (slot.retake.swap(false, Ordering::SeqCst) || rested) {
             snapped = None;
             capture = None;
             slot.force.store(true, Ordering::SeqCst);
@@ -542,7 +584,11 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
             }
         }
         let Some(cap) = capture.as_mut() else { continue };
-        let region = if snap && !overlay { still_band(&rect, &cap.desktop) } else { inflate(&rect, BLUR_MARGIN) };
+        let region = match (snap, overlay) {
+            (true, false) => still_band(&rect, &cap.desktop),
+            (_, true) if snap || moving => inflate(&rect, CARD_MARGIN),
+            _ => inflate(&rect, BLUR_MARGIN),
+        };
         let Some((local, pill)) = cap.local_rect(&region).zip(cap.local_rect(&rect)) else {
             std::thread::sleep(Duration::from_millis(200));
             continue;
@@ -591,7 +637,7 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
                         slot.force.store(*placed != rect, Ordering::SeqCst);
                         drop(placed);
                         let d = cap.desktop;
-                        snapped = snap.then(|| RECT { left: local.left + d.left, top: local.top + d.top, right: local.right + d.left, bottom: local.bottom + d.top });
+                        snapped = (snap && !moving).then(|| RECT { left: local.left + d.left, top: local.top + d.top, right: local.right + d.left, bottom: local.bottom + d.top });
                     }
                     if let Some(seq) = seq {
                         cap.moved_at = Instant::now();
@@ -604,7 +650,8 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
         // Extra docks follow the desktop at 30 fps like the main one (frames identical to the last are still dropped,
         // so a still wallpaper costs nothing); eco mode keeps them at 15 (an animated wallpaper re-reads, sends and
         // re-blurs a frame every tick: ~40 % of one core at 30 fps in a debug build).
-        let budget = frame_budget(crate::win32::os::eco(), cap.moved_at.elapsed());
+        // A card on the move keeps up with the hand.
+        let budget = if moving { Duration::from_millis(16) } else { frame_budget(crate::win32::os::eco(), cap.moved_at.elapsed()) };
         if let Some(rest) = budget.checked_sub(started.elapsed()) {
             std::thread::sleep(rest);
         }
@@ -619,7 +666,8 @@ fn rearm_snapshot() {
     }
 }
 
-/// Snapshot mode: the Windows taskbar was just hidden, the still may have it behind the bar. Taken again once it is gone.
+/// Snapshot mode: what the stills show just changed (the Windows taskbar was hidden, Lucent Stage turned to another
+/// picture). Taken again, bar and cards, once that has settled.
 pub fn retake_snapshot_soon() {
     static PENDING: AtomicBool = AtomicBool::new(false);
     if !SNAPSHOT.load(Ordering::SeqCst) || PENDING.swap(true, Ordering::SeqCst) {
@@ -628,6 +676,9 @@ pub fn retake_snapshot_soon() {
     let spawned = std::thread::Builder::new().name("lucent-resnap".into()).spawn(|| {
         std::thread::sleep(Duration::from_millis(700));
         PENDING.store(false, Ordering::SeqCst);
+        for slot in EXTRAS.lock().values() {
+            slot.retake.store(true, Ordering::SeqCst);
+        }
         rearm_snapshot();
         wake();
     });
@@ -764,6 +815,8 @@ struct ScreenState {
     /// None: made again by the next `next`, whose first frame is the whole current image.
     duplication: Option<IDXGIOutputDuplication>,
     fresh: bool,
+    /// When something other than Lucent's own glass last changed (`untold`).
+    changed_at: Instant,
     /// Lost (mode change, secure desktop): every capture drops it and finds its output again.
     dead: bool,
     /// Frames acquired so far, what each of the last ones changed (None = everything), and the last whole image. The last
@@ -829,6 +882,10 @@ impl Screen {
         if st.dead {
             return Err(DXGI_ERROR_ACCESS_LOST.into());
         }
+        // Stage plays on the main screen, the one that holds (0, 0).
+        if !st.fresh && contains_point(&self.desktop, 0, 0) && untold(BACKDROP_MOVED.lock().map(|at| at.elapsed()), st.changed_at.elapsed()) {
+            (st.duplication, st.latest, st.changed_at) = (None, None, Instant::now());
+        }
         if st.seq > *seen {
             if let Some(texture) = st.latest.clone() {
                 let changes = changes_since(&st.log, *seen);
@@ -873,6 +930,9 @@ impl Screen {
         } else {
             Some(Vec::new())
         };
+        if beyond(changes.as_deref(), &self.own_glass()) {
+            st.changed_at = Instant::now();
+        }
         st.seq += 1;
         *seen = st.seq;
         if self.users.load(Ordering::SeqCst) > 1 {
@@ -890,6 +950,14 @@ impl Screen {
             st.log.clear();
         }
         Ok(Frame { state: st, texture, held: true, changes })
+    }
+
+    /// Where Lucent's own glass is on this monitor, its edge and shadow included, output-local px.
+    fn own_glass(&self) -> Vec<RECT> {
+        let (x, y) = (self.desktop.left, self.desktop.top);
+        let bar = *CAPTURE_RECT.lock();
+        let cards = EXTRAS.lock().values().map(|s| *s.rect.lock()).collect::<Vec<_>>();
+        bar.into_iter().chain(cards).map(|r| inflate(&RECT { left: r.left - x, top: r.top - y, right: r.right - x, bottom: r.bottom - y }, BLUR_MARGIN)).collect()
     }
 
     /// The whole image, kept in `into` (reused) for the other captures of this monitor.
@@ -1091,7 +1159,7 @@ impl Screen {
                 }
                 format!("DuplicateOutput: {e} ({})", adapter.GetDesc1().map(|d| from_wide(&d.Description)).unwrap_or_default())
             })?;
-            let state = ScreenState { duplication: Some(duplication), fresh: true, dead: false, seq: 0, log: VecDeque::new(), latest: None, metadata: Vec::new() };
+            let state = ScreenState { duplication: Some(duplication), fresh: true, changed_at: Instant::now(), dead: false, seq: 0, log: VecDeque::new(), latest: None, metadata: Vec::new() };
             Ok(Screen { device, context, output, desktop: desc.DesktopCoordinates, users: AtomicUsize::new(0), state: Mutex::new(state) })
         }
     }
@@ -1499,6 +1567,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_silent_duplication_under_a_moving_stage_is_made_again() {
+        let ms = Duration::from_millis;
+        assert!(untold(Some(ms(100)), ms(500)));
+        assert!(!untold(Some(ms(100)), ms(499)), "Windows reports the changes: nothing to do");
+        assert!(!untold(None, ms(9000)) && !untold(Some(ms(1000)), ms(9000)), "no Stage, covered or paused: a still desktop");
+        // The bar's clock ticking is no news of the desktop.
+        let r = |x: i32| RECT { left: x, top: 0, right: x + 10, bottom: 10 };
+        let bar = [RECT { left: 0, top: 0, right: 100, bottom: 50 }];
+        assert!(!beyond(Some(&[r(5), r(80)]), &bar) && !beyond(Some(&[]), &bar));
+        assert!(beyond(Some(&[r(5), r(95)]), &bar) && beyond(None, &bar));
+    }
+
+    #[test]
     fn a_still_picture_is_looked_at_less_often() {
         let ms = |eco, still| frame_budget(eco, Duration::from_millis(still)).as_millis();
         assert_eq!([ms(false, 0), ms(false, 999), ms(false, 1000), ms(true, 0)], [33, 33, 66, 66]);
@@ -1569,6 +1650,52 @@ mod tests {
         drop(a);
         b.screen.refresh();
         assert_eq!(read(&mut b).len(), 200 * 100 * 4);
+    }
+
+    /// Live: a card dragged in snapshot mode is excluded once for the whole way, then shows in captures again on a still
+    /// of where it was let go (`cargo test -p lucent-core live_a_dragged_card -- --ignored`; `LUCENT_LIVE_X` = left edge).
+    #[test]
+    #[ignore]
+    fn live_a_dragged_card_blinks_once() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOSIZE, SetWindowPos, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE};
+        let left: i32 = std::env::var("LUCENT_LIVE_X").ok().and_then(|x| x.parse().ok()).unwrap_or(200);
+        let at = |i: i32| RECT { left: left + 8 * i, top: 300, right: left + 8 * i + 200, bottom: 420 };
+        let hwnd = unsafe { CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, windows::core::w!("STATIC"), None, WS_POPUP | WS_VISIBLE, left, 300, 200, 120, None, None, None, None) }.expect("window");
+        let raw = hwnd.0 as isize;
+        let affinity = || {
+            let mut a = 0u32;
+            let _ = unsafe { GetWindowDisplayAffinity(hwnd, &mut a) };
+            a
+        };
+        set_snapshot(true);
+        ENABLED.store(true, Ordering::SeqCst);
+        set_overlay_rect("live-card", raw, at(0));
+        std::thread::sleep(Duration::from_millis(1200));
+        let still = affinity();
+        let (mut flips, mut last, mut frames, mut seq) = (0, still, 0, 0);
+        for i in 0..60 {
+            let r = at(i);
+            let _ = unsafe { SetWindowPos(hwnd, Some(HWND_TOPMOST), r.left, r.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE) };
+            set_overlay_rect("live-card", raw, r);
+            std::thread::sleep(Duration::from_millis(16));
+            let now = affinity();
+            flips += i32::from(now != last);
+            last = now;
+            let s = with_extra("live-card", |f| f.seq).unwrap_or(0);
+            frames += i32::from(s != seq);
+            seq = s;
+        }
+        std::thread::sleep(Duration::from_millis(1500));
+        let end = affinity();
+        let origin = with_extra("live-card", |f| (f.origin, f.width as i32));
+        clear_overlay("live-card");
+        ENABLED.store(false, Ordering::SeqCst);
+        set_snapshot(false);
+        let _ = unsafe { DestroyWindow(hwnd) };
+        eprintln!("flips {flips}, pictures {frames} in 60 steps, {origin:?}");
+        assert_eq!((still, flips, end), (WDA_NONE.0, 1, WDA_NONE.0));
+        let (origin, w) = origin.expect("a picture");
+        assert!(origin[0] <= at(59).left && origin[0] + w >= at(59).right, "the still is of where the card rests");
     }
 
     #[test]

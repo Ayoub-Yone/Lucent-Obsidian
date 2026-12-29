@@ -66,6 +66,25 @@ impl Painter {
         out
     }
 
+    /// The sung share of a line of text: `f` paints it inside `r`, whose moving edge (the right one, the left one if `rtl`)
+    /// falls between two pixels. Text is cut at whole pixels, so the pixel under the edge is painted apart, as strong as
+    /// it is covered: a slow word fills smoothly, not pixel by pixel. `f` gets that strength.
+    pub fn filled(&mut self, [x, y, w, h]: [f32; 4], rtl: bool, mut f: impl FnMut(&mut Painter, f32)) {
+        let px = 1.0 / self.s;
+        let edge = (if rtl { x } else { x + w }) * self.s;
+        let whole = if rtl { edge.ceil() } else { edge.floor() } * px;
+        let part = (edge - whole * self.s).abs();
+        // Clips are rounded outwards to whole pixels: a hair inside, or a rounding error would light one pixel more.
+        let hair = 0.02 * px;
+        let (body, last) = if rtl { ([whole + hair, y, x + w - whole - hair, h], whole - px) } else { ([x, y, whole - x - hair, h], whole) };
+        if body[2] > 0.0 {
+            self.clipped(body, |p| f(p, 1.0));
+        }
+        if part > 0.004 {
+            self.clipped([last + hair, y, px - 2.0 * hair, h], |p| f(p, part));
+        }
+    }
+
     /// What was painted since `from` (quads, texts), only inside `r` (CSS px) and at `alpha`: a card still opening.
     pub fn reveal(&mut self, from: (usize, usize), [x, y, w, h]: [f32; 4], alpha: f32) {
         let s = self.s;
@@ -213,6 +232,25 @@ mod tests {
         assert_eq!(ellipsize("abc", 30.0, w), "abc");
         assert_eq!(ellipsize("abcdef", 40.0, w), "abc…");
         assert_eq!(ellipsize("abcdef", 5.0, w), "");
+    }
+
+    #[test]
+    fn a_slow_word_fills_a_little_more_at_every_frame() {
+        // 30 px sung in 4 s at 60 fps: 0.125 px a frame, on a 100 % and a 150 % screen, left to right and right to left.
+        for (s, rtl) in [(1.0, false), (1.5, false), (1.0, true), (1.5, true)] {
+            let lit = |ms: f32| {
+                let (w, mut sum) = (30.0 * ms / 4000.0, 0.0);
+                let x = if rtl { 700.3 - w } else { 700.3 };
+                Painter::new(s, (2000.0, 100.0)).filled([x, 0.0, w, 20.0], rtl, |p, a| {
+                    let c = p.clip_px();
+                    // What the text renderer draws of it: whole pixels.
+                    sum += (c[2].ceil() - c[0].floor()) * a;
+                });
+                sum
+            };
+            let steps: Vec<f32> = (6..240).map(|n| lit((n + 1) as f32 * 1000.0 / 60.0) - lit(n as f32 * 1000.0 / 60.0)).collect();
+            assert!(steps.iter().all(|d| (d - 0.125 * s).abs() < 0.02), "{s} {rtl}: {steps:?}");
+        }
     }
 
     #[test]

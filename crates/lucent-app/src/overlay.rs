@@ -695,7 +695,7 @@ pub fn notch_touched() {
 }
 
 /// The window under the mouse, 0 = none.
-fn under_cursor() -> isize {
+pub fn under_cursor() -> isize {
     let mut p = windows::Win32::Foundation::POINT::default();
     unsafe { GetCursorPos(&mut p) }.map_or(0, |()| unsafe { windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(p) }.0 as isize)
 }
