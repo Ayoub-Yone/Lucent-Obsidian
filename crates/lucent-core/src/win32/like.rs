@@ -12,7 +12,7 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, Co
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationInvokePattern, IUIAutomationTogglePattern, ToggleState_On, TreeScope_Descendants, UIA_BoundingRectanglePropertyId,
-    UIA_ButtonControlTypeId, UIA_ControlTypePropertyId, UIA_InvokePatternId, UIA_NamePropertyId, UIA_TogglePatternId,
+    UIA_ButtonControlTypeId, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId, UIA_InvokePatternId, UIA_NamePropertyId, UIA_TogglePatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowRect, IsIconic, IsWindowVisible};
 use windows::core::{BOOL, Interface};
@@ -35,8 +35,10 @@ static LIKED: parking_lot::Mutex<Option<(Song, bool)>> = parking_lot::Mutex::new
 
 /// While it plays, a like made in the player itself shows this soon.
 const LOOK: Duration = Duration::from_secs(2);
-/// A new song: looked for this long after its title, then again (pages settle slowly), then no more.
+/// A new song: looked for this long after its title, then again (pages settle slowly), then every `AGAIN` while it
+/// plays: its tab may come in front, its window may open.
 const TRIES: [Duration; 3] = [Duration::from_millis(700), Duration::from_secs(3), Duration::from_secs(8)];
+const AGAIN: Duration = Duration::from_secs(10);
 
 fn song(m: &MediaState) -> Song {
     (m.title.clone(), m.artist.clone(), m.source_app.clone())
@@ -75,6 +77,7 @@ pub fn start(changed: impl Fn() + Send + 'static) {
         let Ok(uia) = automation() else { return };
         let (mut at, mut playing) = (Song::default(), false);
         let mut button: Option<Button> = None;
+        let mut asked: Option<(bool, bool)> = None;
         let mut tries = 0;
         let mut next: Option<Instant> = None;
         loop {
@@ -85,30 +88,31 @@ pub fn start(changed: impl Fn() + Send + 'static) {
             match msg {
                 Ok(Msg::Now(to, plays)) => {
                     if to != at {
-                        (at, tries) = (to, 0);
+                        (at, tries, asked) = (to, 0, None);
                         next = (!at.0.is_empty()).then(|| Instant::now() + TRIES[0]);
                     } else if plays && !playing && next.is_none() {
-                        next = button.is_some().then(Instant::now);
+                        next = Some(Instant::now());
                     }
                     playing = plays;
                 }
                 Ok(Msg::Press(reply)) => {
-                    let done = read(&uia, &at, &mut button).ok_or_else(|| "this player has no like button".to_string()).and_then(|(b, liked)| b.press(liked).map(|to| (liked, to)));
-                    if let Ok((_, Some(to))) = &done {
+                    let done = read(&uia, &at, &mut button).ok_or_else(|| "this player has no like button".to_string()).and_then(|(b, says)| b.press(settled(says, &mut asked, b.minimized())).map(|to| (says, to)));
+                    if let Ok((says, Some(to))) = &done {
+                        asked = Some((*says, *to));
                         publish(&at, Some(*to), &changed);
                         next = Some(Instant::now() + LOOK);
                     }
                     let _ = reply.send(done.map(|(_, to)| to.is_some()));
                 }
                 Err(RecvTimeoutError::Timeout) => {
-                    let liked = read(&uia, &at, &mut button).map(|r| r.1);
+                    let liked = read(&uia, &at, &mut button).map(|(b, says)| settled(says, &mut asked, b.minimized()));
                     publish(&at, liked, &changed);
                     next = if liked.is_some() {
                         tries = 0;
                         playing.then(|| Instant::now() + LOOK)
                     } else {
                         tries += 1;
-                        TRIES.get(tries).map(|&d| Instant::now() + d)
+                        TRIES.get(tries).copied().or(playing.then_some(AGAIN)).map(|d| Instant::now() + d)
                     };
                 }
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -118,6 +122,13 @@ pub fn start(changed: impl Fn() + Send + 'static) {
     if let Err(e) = std::thread::Builder::new().name("lucent-like".into()).spawn(run) {
         super::exit_log(&format!("[lucent] spawn like thread failed: {e}"));
     }
+}
+
+/// The page of a minimized browser takes the press but stands still until it is seen again: while it says what it said
+/// before, `asked` (what it said, what was asked of it) is the truth.
+fn settled(says: bool, asked: &mut Option<(bool, bool)>, minimized: bool) -> bool {
+    *asked = asked.filter(|a| minimized && a.0 == says);
+    asked.map_or(says, |a| a.1)
 }
 
 fn publish(at: &Song, liked: Option<bool>, changed: &impl Fn()) {
@@ -228,6 +239,10 @@ struct Button {
 }
 
 impl Button {
+    fn minimized(&self) -> bool {
+        unsafe { IsIconic(HWND(self.window as *mut _)).as_bool() }
+    }
+
     /// Liked or not, as the button says it now.
     fn liked(&self) -> Option<bool> {
         unsafe {
@@ -267,17 +282,19 @@ fn read<'a>(uia: &IUIAutomation, song: &Song, button: &'a mut Option<Button>) ->
 fn find(uia: &IUIAutomation, window: isize, spotify: bool) -> Option<Button> {
     let hwnd = HWND(window as *mut _);
     unsafe {
-        // Minimized: no button has a place, so none can be told from the others.
-        if IsIconic(hwnd).as_bool() {
-            return None;
-        }
+        let root = uia.ElementFromHandle(hwnd).ok()?;
         let mut r = RECT::default();
         GetWindowRect(hwnd, &mut r).ok()?;
+        // Minimized, a window is a stub, but its page keeps its size and its buttons their place in it.
+        if IsIconic(hwnd).as_bool() {
+            let page = uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_DocumentControlTypeId.0)).ok()?;
+            r = root.FindFirst(TreeScope_Descendants, &page).ok()?.CurrentBoundingRectangle().ok()?;
+        }
         let cache = uia.CreateCacheRequest().ok()?;
         cache.AddProperty(UIA_NamePropertyId).ok()?;
         cache.AddProperty(UIA_BoundingRectanglePropertyId).ok()?;
         let buttons = uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_ButtonControlTypeId.0)).ok()?;
-        let all = uia.ElementFromHandle(hwnd).ok()?.FindAllBuildCache(TreeScope_Descendants, &buttons, &cache).ok()?;
+        let all = root.FindAllBuildCache(TreeScope_Descendants, &buttons, &cache).ok()?;
         let (mut found, mut places) = (Vec::new(), Vec::new());
         for i in 0..all.Length().ok()? {
             let Ok(e) = all.GetElement(i) else { continue };
@@ -357,6 +374,19 @@ mod tests {
         assert_eq!(pick(&[(Kind::Add, 300, 330)], (0, 1000)), None, "another song of the page");
         assert_eq!(pick(&[bar, (Kind::Video, 400, 430)], (0, 1000)), Some(1), "YouTube's video has its own words");
         assert_eq!(pick(&[(Kind::Like, 0, 0)], (0, 1000)), None);
+    }
+
+    #[test]
+    fn a_page_that_stands_still_does_not_take_the_like_back() {
+        let mut asked = Some((false, true));
+        assert!(settled(false, &mut asked, true), "minimized: still says what it said");
+        asked = Some((false, false));
+        assert!(!settled(false, &mut asked, true), "pressed again: taken back");
+        asked = Some((false, true));
+        assert!(settled(true, &mut asked, true), "it moved: believed again");
+        assert!(!settled(false, &mut asked, true));
+        asked = Some((false, true));
+        assert!(!settled(false, &mut asked, false), "seen: the player is right");
     }
 
     #[test]
