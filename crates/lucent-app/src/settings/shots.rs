@@ -655,7 +655,7 @@ fn shots_of_the_stage_button() {
         let h = d.window_height();
         d.set_window(900.0, h);
         d.set_layout([("media", span), ("clock", Span::Two)].map(|(id, span)| Item { instance: id.into(), widget: id.into(), span }).to_vec());
-        d.widgets.data.apply("media:state", json!({ "available": true, "title": "Avec moi", "artist": "RnBoi, Nono La Grinta", "status": "Playing", "sourceApp": "Spotify.exe", "positionMs": 40_000, "durationMs": 182_000, "canNext": true, "canPrevious": true }));
+        d.widgets.data.apply("media:state", json!({ "available": true, "title": "Avec moi", "artist": "RnBoi, Nono La Grinta", "status": "Playing", "sourceApp": "Spotify.exe", "positionMs": 40_000, "durationMs": 182_000, "canNext": true, "canPrevious": true, "liked": span != Span::Three }));
         let mut stage = Stage::new(900.0, h);
         stage.r().upload(32, 16, &[60, 60, 60, 255].repeat(32 * 16));
         let mut frame = d.frame(1.0 / 60.0, stage.r().text(), SCALE);
@@ -665,16 +665,17 @@ fn shots_of_the_stage_button() {
         }
         let p = frame.pill;
         let y = p[1] + p[3] / 2.0;
-        d.pointer_move((p[0] + 60.0, y));
-        for _ in 0..30 {
-            frame = d.frame(1.0 / 60.0, stage.r().text(), SCALE);
-        }
         let glass = GlassDraw {
             look: look(&d.theme, frost_preset(&d.theme.id, 0.2), d.radius(), PAD, 0.0),
             hover: Hover::default(),
             viewport: [(p[0] - PAD) * SCALE, (p[1] - PAD) * SCALE, (p[2] + 2.0 * PAD) * SCALE, (p[3] + 2.0 * PAD) * SCALE],
             inner: [0.0, 0.0, 32.0, 16.0],
         };
+        stage.save(&format!("stage-button-{name}-rest"), &glass, &frame.quads, &frame.texts);
+        d.pointer_move((p[0] + 60.0, y));
+        for _ in 0..30 {
+            frame = d.frame(1.0 / 60.0, stage.r().text(), SCALE);
+        }
         stage.save(&format!("stage-button-{name}"), &glass, &frame.quads, &frame.texts);
         let mut opened = Vec::new();
         for x in (p[0] as i32..(p[0] + p[2]) as i32).step_by(4) {

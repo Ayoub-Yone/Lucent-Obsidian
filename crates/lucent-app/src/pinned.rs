@@ -190,7 +190,7 @@ const ON_BUTTON: u8 = 2;
 struct Padlock {
     /// The closed notch, then its padlock, its back / play-pause (the cover) / forward buttons and the call chip, physical
     /// px from the window's corner.
-    rects: parking_lot::Mutex<[[f32; 4]; 6]>,
+    rects: parking_lot::Mutex<[[f32; 4]; 7]>,
     over: AtomicU8,
 }
 
@@ -248,7 +248,7 @@ fn wait_hooked(ms: u32) {
 
 impl Padlock {
     fn watch(panel: &Panel) -> Arc<Padlock> {
-        let lock = Arc::new(Padlock { rects: parking_lot::Mutex::new([[0.0; 4]; 6]), over: AtomicU8::new(AWAY) });
+        let lock = Arc::new(Padlock { rects: parking_lot::Mutex::new([[0.0; 4]; 7]), over: AtomicU8::new(AWAY) });
         let (weak, window, hwnd): (Weak<Padlock>, _, _) = (Arc::downgrade(&lock), Arc::downgrade(&panel.window), panel.hwnd.0 as isize);
         let _ = std::thread::Builder::new().name("lucent-padlock".into()).spawn(move || {
             let hwnd = windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void);
@@ -285,7 +285,7 @@ impl Padlock {
     }
 }
 
-fn zone(rects: &[[f32; 4]; 6], p: (f32, f32)) -> u8 {
+fn zone(rects: &[[f32; 4]; 7], p: (f32, f32)) -> u8 {
     let on = |r: &[f32; 4]| crate::widgets::ui::inside(*r, p);
     if rects[1..].iter().any(on) { ON_BUTTON } else if on(&rects[0]) { ON_NOTCH } else { AWAY }
 }
@@ -974,9 +974,11 @@ impl Pinned {
         let mut scrolled = false;
         let mut slots: Vec<[f32; 4]> = Vec::new();
         let mut keys = [0.0; 4];
-        let mut skips = [[0.0; 4]; 3];
+        let mut skips = [[0.0; 4]; 4];
         // Once shown the track buttons stay: between two tracks the player is empty for a moment, and the notch opened under the click.
         let has_media = !text(m, "title").is_empty() || !thumb.is_empty() || self.keys[2] > 0.0;
+        // The heart's room in the closed notch, for a player that has one.
+        let loved = if has_media && m["liked"].is_boolean() { 22.0 } else { 0.0 };
         WHEEL_ON.store(has_media, Ordering::Relaxed);
         let (mut lock_hit, mut eye_hit, mut tab_hit, mut settings) = (false, false, None, false);
         let mut frame = self.panel.draw(style, data, |ui, r| {
@@ -1027,10 +1029,12 @@ impl Pinned {
                     if ui.icon_button(fwd, glyph::NEXT, 10.0, white, None) {
                         ui.act(Act::Media(MediaCommand::Next));
                     }
-                    keys = [ui.at(r, 0.0, 78.0), r[1], 78.0, r[3]];
+                    let love = [ui.at(r, 76.0, 22.0), cy - 11.0, 22.0, 22.0];
+                    crate::widgets::media::heart(ui, love, 10.0, m, white);
+                    keys = [ui.at(r, 0.0, 78.0 + loved), r[1], 78.0 + loved, r[3]];
                     let art = [ui.at(r, 28.0, 20.0), cy - 10.0, 20.0, 20.0];
                     let toggle = [ui.at(r, 27.0, 22.0), cy - 11.0, 22.0, 22.0];
-                    skips = [back, toggle, fwd];
+                    skips = [back, toggle, fwd, if loved > 0.0 { love } else { [0.0; 4] }];
                     if thumb.is_empty() || !ui.picture(&crate::island::cover_key(&thumb), &thumb, art, true, 6.0) {
                         ui.music_note(art, muted);
                     }
@@ -1044,11 +1048,12 @@ impl Pinned {
                     if playing {
                         // Three still bars: the track plays (no animation: the notch never redraws on its own).
                         for (i, h) in [7.0f32, 11.0, 8.0].into_iter().enumerate() {
-                            let bx = ui.at(r, 82.0 + i as f32 * 4.0, 2.5);
+                            let bx = ui.at(r, 82.0 + loved + i as f32 * 4.0, 2.5);
                             ui.quad(Quad::new(bx, cy - h / 2.0, 2.5, h, cx.theme.accent).radius(1.25));
                         }
                     }
                 }
+                extra_w += loved;
                 let mut end = r[2] - 8.0;
                 let lyric_end = end - if charge.is_some() { BATT_W } else { 0.0 } - if call.is_some() { CALL_W } else { 0.0 } - if unread > 0 { 34.0 } else { 0.0 } - if has_media { time_w } else { 0.0 } - if dictating { crate::dictation::CHIP_W } else { 0.0 } - 8.0;
                 // In the middle, or before the chips when they reach it.
@@ -1057,12 +1062,12 @@ impl Pinned {
                 let padlock = locked && vol.level().is_none() && (over != AWAY || line.is_none());
                 if let Some(v) = vol.level() {
                     // In the line's place, and the padlock's for that moment.
-                    let x = if playing { 100.0 } else { 84.0 };
+                    let x = loved + if playing { 100.0 } else { 84.0 };
                     let w = (lyric_end - x).max(60.0);
                     level(ui, v, ui.at(r, x, w), w, cy);
                 } else if let Some((l, pos, p, next)) = line.as_ref().filter(|_| !padlock) {
                     // The sung line, lit as it is sung; too long, it slides across its time (the media tile's way).
-                    let x = if playing { 100.0 } else { 84.0 };
+                    let x = loved + if playing { 100.0 } else { 84.0 };
                     let w = (lyric_end - x).max(20.0);
                     let x0 = ui.at(r, x, w);
                     let size = 12.0;
@@ -1108,7 +1113,8 @@ impl Pinned {
                     let off = if has_media { end - time_w } else { 14.0 };
                     ui.label(t, 11.0, 600, ui.at(r, off, time_w), time_w, cy, Align::Start, white);
                     if has_media {
-                        (end, extra_w) = (off, time_w);
+                        end = off;
+                        extra_w += time_w;
                     }
                 }
                 if dictating {
@@ -1263,8 +1269,8 @@ impl Pinned {
             let (r, s, sx) = (self.panel.card_rect(), self.panel.scale as f32, self.panel.sx() as f32);
             let (top, h) = (r[1] + TUCK, r[3] - TUCK);
             // Still closing, or hidden: nothing to click.
-            let [lock, back, toggle, fwd, call] = if g == 0.0 && self.away == 0.0 { [lock_at, skips[0], skips[1], skips[2], call_key] } else { [[0.0; 4]; 5] };
-            *l.rects.lock() = [[r[0], top, r[2], h.max(PEEK)], lock, back, toggle, fwd, call].map(|[x, y, w, h]| [x * sx, y * s, w * sx, h * s]);
+            let [lock, back, toggle, fwd, love, call] = if g == 0.0 && self.away == 0.0 { [lock_at, skips[0], skips[1], skips[2], skips[3], call_key] } else { [[0.0; 4]; 6] };
+            *l.rects.lock() = [[r[0], top, r[2], h.max(PEEK)], lock, back, toggle, fwd, love, call].map(|[x, y, w, h]| [x * sx, y * s, w * sx, h * s]);
         }
         // The open notch takes the size its pages asked for (next frame).
         let used_h = if g > 0.85 && tab != 1 { used_h.clamp(if tab == 2 { 0.0 } else { SLOT_H }, SLOT_MAX_H).round() } else { self.slot_h };
@@ -1369,14 +1375,14 @@ mod tests {
         assert!(!notch_hides(false, true, false), "the microphone is on");
         assert!(!notch_hides(false, false, true), "a page is being typed in or dragged");
         // Locked and hidden, the strip left at the top edge still answers the cursor.
-        let mut rects = [[0.0; 4]; 6];
+        let mut rects = [[0.0; 4]; 7];
         rects[0] = [100.0, 0.0, 230.0, PEEK];
         assert_eq!((zone(&rects, (215.0, 0.0)), zone(&rects, (215.0, 16.0))), (ON_NOTCH, AWAY));
     }
 
     #[test]
     fn a_locked_notch_takes_the_mouse_on_its_buttons_only() {
-        let rects = [[100.0, 0.0, 230.0, 32.0], [203.0, 4.0, 24.0, 24.0], [104.0, 5.0, 22.0, 22.0], [127.0, 5.0, 22.0, 22.0], [152.0, 5.0, 22.0, 22.0], [270.0, 0.0, 64.0, 32.0]];
+        let rects = [[100.0, 0.0, 230.0, 32.0], [203.0, 4.0, 24.0, 24.0], [104.0, 5.0, 22.0, 22.0], [127.0, 5.0, 22.0, 22.0], [152.0, 5.0, 22.0, 22.0], [176.0, 5.0, 10.0, 22.0], [270.0, 0.0, 64.0, 32.0]];
         assert_eq!(zone(&rects, (215.0, 16.0)), ON_BUTTON);
         assert_eq!(zone(&rects, (115.0, 16.0)), ON_BUTTON, "back");
         assert_eq!(zone(&rects, (163.0, 16.0)), ON_BUTTON, "forward");
@@ -1385,7 +1391,7 @@ mod tests {
         assert_eq!(zone(&rects, (215.0, 1.0)), ON_NOTCH, "above the padlock");
         assert_eq!(zone(&rects, (90.0, 16.0)), AWAY);
         assert_eq!(zone(&rects, (300.0, 16.0)), ON_BUTTON, "the call chip");
-        assert_eq!(zone(&[[0.0; 4]; 6], (0.0, 0.0)), AWAY, "not laid out yet");
+        assert_eq!(zone(&[[0.0; 4]; 7], (0.0, 0.0)), AWAY, "not laid out yet");
     }
 
     #[test]
@@ -1453,7 +1459,7 @@ mod tests {
                 let mut gpus = Vec::new();
                 let size = crate::ui::theme::size("medium");
                 let now = chrono::Utc::now().timestamp_millis();
-                let song = json!({ "available": true, "title": "Blue", "artist": "Yone", "status": "Playing", "positionMs": 0, "durationMs": 200_000 });
+                let song = json!({ "available": true, "title": "Blue", "artist": "Yone", "status": "Playing", "positionMs": 0, "durationMs": 200_000, "canSeek": true, "canNext": true, "canPrevious": true, "liked": true });
                 let talk = |phase: &str| json!({ "phase": phase, "since": now - 7_000 });
                 // Name, theme, language, clock, locked, open, topics.
                 let cases = [
@@ -1498,6 +1504,24 @@ mod tests {
                     p.draw(&style, &data);
                     // The chip stays out of the track's buttons and bars.
                     println!("{name}: pill {} px, extra {}", p.rest.0, p.extra_w);
+                }
+                // The song's heart on the other players: floating (small, large) and the card.
+                for (name, lang, liked) in [("liked", Lang::Fr, json!(true)), ("not-liked", Lang::Ar, json!(false)), ("no-heart", Lang::En, Value::Null)] {
+                    let settings = lucent_core::storage::settings::Settings { theme: "black".into(), ..Default::default() };
+                    let theme = crate::ui::theme::theme("black", "");
+                    let style = Style { settings: &settings, theme: &theme, size: &size, lang };
+                    let song = json!({ "available": true, "title": "A rather long song title here", "artist": "Yone", "status": "Playing", "positionMs": 0, "durationMs": 200_000, "canSeek": true, "canNext": true, "canPrevious": true, "liked": liked });
+                    let mut data = Data::default();
+                    data.apply("media:state", song.clone());
+                    let mut i = crate::island::Island::new(event_loop, &mut gpus, lang, (0, 0), false).unwrap();
+                    i.shots(&style, song, &dir, name);
+                    let item = Item { instance: "media".into(), widget: "media".into(), span: Span::Two };
+                    let mut p = Pinned::new(event_loop, &mut gpus, &Saved { item, pos: (0, 0), notch: false, desk: true, pages: vec![], locked: false }, &size, lang, false).unwrap();
+                    for _ in 0..4 {
+                        p.draw(&style, &data);
+                    }
+                    p.panel.shot = Some(dir.join(format!("card-{name}.png")));
+                    p.draw(&style, &data);
                 }
                 // The eye crossed out: hidden, the cursor at the top edge brings it back and opens it, and it goes when that leaves.
                 let settings = lucent_core::storage::settings::Settings::default();

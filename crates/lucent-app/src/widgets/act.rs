@@ -11,6 +11,7 @@ use lucent_core::providers::{api_poller, prayer_times, site_icon};
 use lucent_core::storage::{media, secrets, shelf};
 use lucent_core::win32::file_drag::Dropped;
 use lucent_core::win32::games;
+use lucent_core::win32::like;
 use lucent_core::win32::media_smtc::{self, MediaCommand};
 use lucent_core::win32::power::{self, PowerAction};
 use lucent_core::win32::{app_search, apps_enum, audio, bluetooth, brightness, clipboard, desktops, microphone, notifications, recent, telemetry, tray_icons, usb, wifi, working_set};
@@ -45,6 +46,8 @@ pub enum Act {
     AppVolume(u32, u32),
     AppMute(u32, bool),
     Media(MediaCommand),
+    /// The playing song in or out of its player's likes.
+    Like,
     Seek(i64),
     Brightness(String, u32),
     /// Every display: a level, or (true) a step up or down.
@@ -534,6 +537,11 @@ fn wallpaper_back() -> Result<(), String> {
     Ok(())
 }
 
+/// Like the playing song, or take it back; a player that asks from which list comes to the front.
+pub(crate) fn like() -> Result<(), String> {
+    if like::press()? { Ok(()) } else { apps_enum::show_player(&media_smtc::latest().source_app) }
+}
+
 fn slow(name: &str, f: impl FnOnce() + Send + 'static) {
     let _ = std::thread::Builder::new().name(format!("lucent-act-{name}")).spawn(f);
 }
@@ -741,6 +749,7 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
             Err(e) => report("app mute", Err(e)),
         },
         Act::Media(c) => report("media", media_smtc::send(c)),
+        Act::Like => slow("like", || report("like", like())),
         Act::Seek(ms) => report("seek", media_smtc::seek(ms)),
         Act::Brightness(id, p) => {
             report("brightness", brightness::set(&id, p).map(drop));

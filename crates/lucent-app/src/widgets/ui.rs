@@ -68,6 +68,8 @@ pub mod glyph {
     pub const PREV: char = '\u{F8AC}';
     pub const NEXT: char = '\u{F8AD}';
     pub const MUSIC: char = '\u{EC4F}';
+pub const HEART: char = '\u{EB51}';
+pub const HEART_FULL: char = '\u{EB52}';
     pub const CALENDAR: char = '\u{E787}';
     pub const NOTE: char = '\u{E70B}';
     pub const DESKTOPS: char = '\u{E7C4}';

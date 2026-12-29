@@ -121,6 +121,8 @@ pub struct MediaState {
     /// Shuffle on / off and repeat (0 off, 1 the track, 2 the list); None = the player has no such switch.
     pub shuffle: Option<bool>,
     pub repeat: Option<i32>,
+    /// In the likes of the player (`like`); None = it shows no like button.
+    pub liked: Option<bool>,
 }
 
 struct Request {
@@ -1001,15 +1003,17 @@ fn run(app: Sink, rx: Receiver<Msg>, wake: WakeSink) {
         if controls_changed {
             app.emit("media:controls", serde_json::Value::Null);
         }
-        let state = match &manager {
+        let mut state = match &manager {
             Some(m) => poller.snapshot(m),
             None => MediaState::default(),
         };
+        state.liked = super::like::of(&state);
         if last_sent.as_ref() != Some(&state) {
             quick_recheck = false;
             if let Some(latest) = LATEST.get() {
                 *latest.lock() = state.clone();
             }
+            super::like::now(&state);
             let mut state = state;
             // An unchanged cover (a data URL, often 50-300 KB) stays out of the event: every timeline or play / pause
             // update re-sent it to each webview, which parsed it on its main thread. `coverKept`: keep the one you have.
@@ -1039,6 +1043,8 @@ pub fn start(app: Sink) {
         return;
     }
     let _ = LATEST.set(parking_lot::Mutex::new(MediaState::default()));
+    let look = wake.clone();
+    super::like::start(move || drop(look.lock().send(Msg::Timeline)));
     if let Err(err) = std::thread::Builder::new()
         .name("lucent-media".into())
         .spawn(move || run(app, rx, wake))

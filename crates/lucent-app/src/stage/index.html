@@ -782,12 +782,14 @@ function fonts() {
   }));
 }
 addEventListener("storage", e => { if (e.key?.startsWith("font:")) fonts(); if (e.key === "clock:at") moved(); if (e.key === "clock:size") stretch(...e.newValue.split(",").map(Number)); });
+let shortcut = false; // the player likes by its shortcut only
 function buttons() {
   const p = playing(), name = (id, t) => { $(id).title = t || ""; $(id).setAttribute("aria-label", t || ""); };
   $("play").style.display = p ? "none" : ""; $("pause").style.display = p ? "" : "none";
   name("toggle", p ? T.pause : T.play); name("previous", T.previous); name("next", T.next); name("shuffle", T.shuffle); name("like", T.like); name("never", T.never); name("repeat", T.repeat);
   name("tlist", T.list); name("twords", T.lyrics); name("tclip", T.clip && T.clip + "\n" + T.shift); name("tfont", T.font); name("close", T.close); name("seek", T.seek); name("volume", T.volume);
   $("previous").disabled = !S.canPrevious; $("next").disabled = !S.canNext; $("seek").disabled = !S.canSeek;
+  $("like").hidden = S.liked == null && !shortcut; if (S.liked != null) $("like").ariaPressed = S.liked;
   $("shuffle").disabled = S.shuffle == null; $("shuffle").ariaPressed = !!S.shuffle;
   $("repeat").disabled = S.repeat == null; $("repeat").ariaPressed = !!S.repeat; $("one").style.display = S.repeat === 1 ? "" : "none";
   $("tlist").ariaPressed = on.list; $("twords").ariaPressed = on.words; $("tclip").ariaPressed = on.clip;
@@ -925,7 +927,7 @@ function hear(m) {
     picture($("art"), cover);
   }
   if (m.history) songs = m.history;
-  if ("queue" in m && m.key === key) { queue = m.queue; $("like").hidden = !m.like; }
+  if ("queue" in m && m.key === key) { queue = m.queue; shortcut = m.like; buttons(); }
   if ("playlist" in m && m.key === key) { from = m.playlist; playlist(); }
   if (m.lyrics && m.key === key) { lines = m.lyrics.map(l => [l[0], l[1], l[2] || []]); starts = lines.map((_, i) => comes(i)); line = -2; }
   if ("mood" in m && m.key === key) mood = m.mood; // from the next line on
@@ -949,7 +951,7 @@ for (const id of ["toggle", "previous", "next", "shuffle", "repeat"]) $(id).oncl
   if (id === "next") leap(1);
   if (id === "previous") held = { ms: 0, at: Date.now(), of: S.positionAt }; // the players first go back to its start
 };
-// The player does not tell whether it is liked already: the heart only shows what was asked here.
+// A player whose heart cannot be read (S.liked is null) but has a shortcut: ours only shows what was asked here.
 $("like").onclick = () => { say("like"); $("like").ariaPressed = $("like").ariaPressed !== "true"; };
 $("never").onclick = () => {
   if (!from || !S.title) return;

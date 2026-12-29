@@ -423,7 +423,13 @@ fn command(hwnd: HWND, said: &str) {
         "toggle" => Box::new(|| media_smtc::send(MediaCommand::TogglePlayPause)),
         "next" => Box::new(|| media_smtc::send(MediaCommand::Next)),
         "previous" => Box::new(|| media_smtc::send(MediaCommand::Previous)),
-        "like" => Box::new(|| lucent_core::win32::desktops::press(&queue::like_shortcut(&media_smtc::latest()).ok_or("this player has no like")?)),
+        "like" => Box::new(|| {
+            let m = media_smtc::latest();
+            match queue::like_shortcut(&m).filter(|_| m.liked.is_none()) {
+                Some(keys) => lucent_core::win32::desktops::press(&keys),
+                None => crate::widgets::act::like(),
+            }
+        }),
         "name" | "never" | "again" => {
             let host = STAGE.with(|s| {
                 let mut s = s.try_borrow_mut().ok()?;

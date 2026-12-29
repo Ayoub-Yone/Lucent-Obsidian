@@ -75,6 +75,16 @@ pub(crate) fn open_stage(ui: &mut Ui, b: [f32; 4], size: f32, color: lucent_rend
     hit
 }
 
+/// The song's heart, full once liked. Nothing for a player that shows no like button. True on a click.
+pub(crate) fn heart(ui: &mut Ui, b: [f32; 4], size: f32, m: &Value, color: lucent_render::Rgba) -> bool {
+    let Some(liked) = m["liked"].as_bool() else { return false };
+    let hit = ui.icon_button(b, if liked { glyph::HEART_FULL } else { glyph::HEART }, size, color, None);
+    if hit {
+        ui.act(Act::Like);
+    }
+    hit
+}
+
 pub(crate) fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
@@ -241,16 +251,21 @@ impl Media {
 
     /// Prev / play / next, left to right whatever the language, the group at the reading end. `reserve` is the room
     /// kept past the group for the open-app button. True: one was hit.
-    fn transport(&mut self, ui: &mut Ui, r: [f32; 4], m: &Value, full: bool, on_cover: bool, reserve: f32) -> bool {
+    fn transport(&mut self, ui: &mut Ui, r: [f32; 4], m: &Value, full: bool, on_cover: bool, reserve: f32, loved: bool) -> bool {
         let playing = text(m, "status") == "Playing";
         let cy = r[1] + r[3] / 2.0;
         let (small_b, play_b, gap, end) = controls(r[3]);
-        let w = if full { small_b * 2.0 + play_b + gap * 2.0 } else { play_b };
+        let w = if full { small_b * 2.0 + play_b + gap * 2.0 } else { play_b } + if loved { small_b + gap } else { 0.0 };
         let x0 = ui.at(r, r[2] - end - reserve - w, w);
         let ink = if on_cover { [1.0; 4] } else { ui.t().text };
         let faint = with_alpha(ink, 0.3);
         let mut hit = false;
         let mut x = x0;
+        if loved {
+            let ink = ui.media_ink(ink);
+            hit |= heart(ui, [x, cy - small_b / 2.0, small_b, small_b], small_b * 0.5, m, ink);
+            x += small_b + gap;
+        }
         if full {
             let can = flag(m, "canPrevious");
             if ui.icon_button([x, cy - small_b / 2.0, small_b, small_b], glyph::PREV, small_b * 0.5, if can { ui.media_ink(ink) } else { faint }, None) && can {
@@ -332,6 +347,14 @@ impl DockWidget for Media {
             "" => source_name(text(m, "sourceApp")),
             a => a.to_string(),
         };
+        let mut hit = false;
+        let tw = if m["liked"].is_boolean() {
+            let ink = ui.media_ink(text_c);
+            hit = heart(ui, [ui.at(r, r[2] - pad - 30.0, 30.0), art[1] + 15.0, 30.0, 30.0], 16.0, m, ink);
+            tw - 38.0
+        } else {
+            tw
+        };
         ui.label(title, 15.0, 700, ui.at(r, tx, tw), tw, art[1] + 20.0, Align::Start, text_c);
         ui.label(&second, 12.0, 400, ui.at(r, tx, tw), tw, art[1] + 40.0, Align::Start, muted);
         // Seek bar with both times, then the transport centred under it.
@@ -347,7 +370,6 @@ impl DockWidget for Media {
         let mid = r[0] + r[2] / 2.0;
         let ink = ui.media_ink(text_c);
         let playing = text(m, "status") == "Playing";
-        let mut hit = false;
         if ui.icon_button([mid - 66.0, ty - 16.0, 32.0, 32.0], glyph::PREV, 15.0, ink, None) {
             ui.act(Act::Media(MediaCommand::Previous));
             hit = true;
@@ -473,13 +495,28 @@ impl DockWidget for Media {
         let open_b = (small_b * 2.0 / 3.0).max(12.0);
         let open_w = if text(m, "sourceApp").is_empty() { 0.0 } else { open_b + gap };
         let corner = [ui.at(r, r[2] - end - open_b, open_b), cy - open_b / 2.0, open_b, open_b];
-        let controls_w = (if full { small_b * 2.0 + play_b + gap * 2.0 } else { play_b }) + open_w;
+        // Always there on a wide tile; on the others under the pointer, or the title had no room left.
+        let loved = m["liked"].is_boolean();
+        let always = loved && span == Span::Three;
+        let controls_w = (if full { small_b * 2.0 + play_b + gap * 2.0 } else { play_b }) + if always { small_b + gap } else { 0.0 } + open_w;
         // A click opens Lucent Stage; the card's button comes up before the transport, over the title's end: nothing else
         // moves, and the title has all its room without the pointer. A square tile has it in the open-app button's place.
         let more = [ui.at(r, r[2] - end - controls_w - gap - open_b, open_b), cy - open_b / 2.0, open_b, open_b];
+        let love = if full { [ui.at(r, r[2] - end - controls_w - 2.0 * gap - open_b - small_b, small_b), cy - small_b / 2.0, small_b, small_b] } else { art };
         let staged = full && ui.hovered(r);
+        let love_up = loved && !always && ui.hovered(r);
         let more = if full || open_w == 0.0 { more } else { corner };
-        let hit = self.transport(ui, r, m, full, on_cover, open_w) | ui.hovered(corner) | (staged && ui.hovered(more));
+        let hit = self.transport(ui, r, m, full, on_cover, open_w, always) | ui.hovered(corner) | (staged && ui.hovered(more)) | (love_up && ui.hovered(love));
+        if love_up {
+            let ink = if full {
+                ui.media_ink(ink)
+            } else {
+                // On the cover of a square tile.
+                ui.quad(Quad::new(art[0], art[1], art[2], art[3], [0.0, 0.0, 0.0, 0.5]).radius(inner_radius));
+                [1.0; 4]
+            };
+            heart(ui, love, small_b * 0.5, m, ink);
+        }
         if ui.hovered(r) {
             if full {
                 open_source(ui, corner, m, ui.media_ink(ink));
@@ -489,7 +526,7 @@ impl DockWidget for Media {
             }
         }
         let x = if on_cover { 12.0 } else { art_side + 12.0 };
-        let tw = end + controls_w + 4.0 + if staged { gap + open_b } else { 0.0 };
+        let tw = end + controls_w + 4.0 + if staged { gap + open_b } else { 0.0 } + if love_up && full { gap + small_b } else { 0.0 };
         let w = (r[2] - x - tw).max(10.0);
         let second = match text(m, "artist") {
             "" => source_name(text(m, "sourceApp")),
@@ -606,13 +643,21 @@ impl DockWidget for Media {
             "" => cx.t("media.notPlaying"),
             t => t,
         };
-        ui.label(title, font, 600, r[0], r[2], y + 8.0, Align::Start, text_c);
+        let tw = if m["liked"].is_boolean() {
+            let ink = ui.media_ink(text_c);
+            heart(ui, [ui.at(r, r[2] - 30.0, 30.0), y + 2.0, 30.0, 30.0], 16.0, m, ink);
+            r[2] - 38.0
+        } else {
+            r[2]
+        };
+        let tx = ui.at(r, 0.0, tw);
+        ui.label(title, font, 600, tx, tw, y + 8.0, Align::Start, text_c);
         y += 18.0;
         let second = match text(m, "artist") {
             "" => source_name(text(m, "sourceApp")),
             a => a.to_string(),
         };
-        ui.label(&second, small, 400, r[0], r[2], y + 8.0, Align::Start, muted_c);
+        ui.label(&second, small, 400, tx, tw, y + 8.0, Align::Start, muted_c);
         y += 26.0;
         if flag(m, "canSeek") && num(m, "durationMs").unwrap_or(0.0) > 0.0 {
             let pos = self.seek_bar(ui, [r[0], y, r[2], 4.0], [0.0; 4], m);
@@ -1038,6 +1083,37 @@ mod tests {
         // The lit speaker at the top goes back to the player.
         click(&mut media, (311.0, 22.0), &mut acts);
         assert!(!media.mixer && !media.needs(false).contains(&Need::Mixer));
+    }
+
+    #[test]
+    fn a_heart_likes_and_does_nothing_else() {
+        use crate::widgets::ui::{Input, pointer::with_data};
+        let r = [0.0, 0.0, 260.0, 38.0];
+        // Every place of the tile: what a click there asks for.
+        let sweep = |span: Span, song: Value| -> Vec<Vec<Act>> {
+            let mut data = crate::widgets::Data::default();
+            data.apply("media:state", song);
+            (0..130).map(|x| {
+                let (mut media, mut input, mut acts) = (Media::default(), Input::default(), Vec::new());
+                let at = (x as f32 * 2.0, 19.0);
+                input.cursor = at;
+                input.pointer_down(crate::dock::Button::Left, at);
+                with_data(&mut input, lucent_core::i18n::Lang::En, &data, &mut acts, |ui| media.tile(ui, r, span));
+                input.pointer_up(crate::dock::Button::Left, at);
+                with_data(&mut input, lucent_core::i18n::Lang::En, &data, &mut acts, |ui| media.tile(ui, r, span));
+                acts.retain(|a| matches!(a, Act::Like | Act::Stage | Act::Media(_)));
+                acts
+            }).collect()
+        };
+        let song = |liked: Value| json!({ "available": true, "status": "Playing", "title": "Song", "artist": "Band", "sourceApp": "Spotify.exe", "canNext": true, "canPrevious": true, "liked": liked });
+        for span in [Span::One, Span::Two, Span::Three] {
+            for liked in [true, false] {
+                let hits: Vec<_> = sweep(span, song(json!(liked))).into_iter().filter(|a| a.contains(&Act::Like)).collect();
+                assert!(hits.len() >= 8, "wide enough to hit: {}", hits.len());
+                assert!(hits.iter().all(|a| *a == [Act::Like]), "{hits:?}");
+            }
+            assert!(!sweep(span, song(Value::Null)).iter().any(|a| a.contains(&Act::Like)), "no heart for a player without one");
+        }
     }
 
     #[test]
