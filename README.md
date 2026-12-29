@@ -2,13 +2,17 @@
 
 A glass bar that replaces the Windows 10 and 11 taskbar (x64). It is the next version of [Lucent](https://github.com/Ayoub-Yone/Lucent), rewritten as one native Rust program: no WebView, no browser engine in the bar (only the full-screen music player opens one, for the video, and closes it with it).
 
+<a href="https://ko-fi.com/ayoubyone"><img src="docs/support.png" alt="Support Lucent on Ko-fi" height="52"></a>
+
+Lucent is free and has no ads. A tip helps keep it going.
+
 ### [Download Lucent Obsidian for Windows](https://github.com/Ayoub-Yone/Lucent-Obsidian/releases/latest)
 
 1. On that page, under **Assets**, click `LucentObsidian_<version>_x64-setup.exe`.
 2. Run it. If SmartScreen warns you (the app is not signed), click **More info**, then **Run anyway**.
 3. The bar appears at the bottom of the screen. Press **Ctrl + Alt + Shift + R** at any time to get the Windows taskbar back.
 
-[Join the Discord](https://discord.gg/y2U57CQ5CC) · [Support the project on Ko-fi](https://ko-fi.com/ayoubyone)
+[Join the Discord](https://discord.gg/y2U57CQ5CC)
 
 ![The music player pulled off the bar, with live lyrics](docs/player.jpg)
 
