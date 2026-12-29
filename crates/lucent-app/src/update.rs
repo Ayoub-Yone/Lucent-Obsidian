@@ -18,13 +18,27 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 /// « Update now » (Start menu): install as soon as the download is verified.
 static INSTALL_WHEN_READY: AtomicBool = AtomicBool::new(false);
 
-/// Checks at start, then every 3 hours, until an update is found (then it waits for the user).
+const POLL_SECS: u64 = 15 * 60;
+const ERROR_BACKOFF_SECS: [u64; 4] = [30, 60, 120, 300];
+
+/// Delay before the next background update check. Pure.
+pub fn next_check_delay(failed: bool, failures: u32) -> Duration {
+    if failed {
+        let idx = (failures as usize).saturating_sub(1).min(ERROR_BACKOFF_SECS.len() - 1);
+        Duration::from_secs(ERROR_BACKOFF_SECS[idx])
+    } else {
+        Duration::from_secs(POLL_SECS)
+    }
+}
+
+/// Checks immediately at start, retries quickly after transient errors (30 s -> 5 min),
+/// and re-checks every 15 minutes so new releases appear without restarting or opening Settings.
 pub async fn watch(host: HostRef) {
+    let mut failures: u32 = 0;
     loop {
-        if FOUND.lock().is_none() {
-            check(host.clone()).await;
-        }
-        tokio::time::sleep(Duration::from_secs(3 * 3600)).await;
+        let failed = check_inner(host.clone(), true).await;
+        failures = if failed { failures.saturating_add(1) } else { 0 };
+        tokio::time::sleep(next_check_delay(failed, failures)).await;
     }
 }
 
@@ -47,11 +61,19 @@ pub fn checked(r: &Result<Option<Release>, CheckError>) -> Value {
 }
 
 pub async fn check(host: HostRef) {
+    let _ = check_inner(host, false).await;
+}
+
+async fn check_inner(host: HostRef, silent_if_found: bool) -> bool {
     if BUSY.swap(true, Ordering::SeqCst) {
-        return;
+        return false;
     }
-    host.emit("update", json!({ "state": "checking" }));
+    let prev = FOUND.lock().clone();
+    if !(silent_if_found && prev.is_some()) {
+        host.emit("update", json!({ "state": "checking" }));
+    }
     let r = updater::check(VERSION).await;
+    let failed = matches!(&r, Err(CheckError::Failed(_)));
     if let Ok(Some(rel)) = &r {
         *FOUND.lock() = Some(rel.clone());
     }
@@ -59,7 +81,18 @@ pub async fn check(host: HostRef) {
         diagnostics::note("updater", "error", e);
     }
     BUSY.store(false, Ordering::SeqCst);
+    if silent_if_found {
+        if let Some(old) = &prev {
+            if let Ok(Some(rel)) = &r {
+                if rel.version != old.version {
+                    host.emit("update", checked(&r));
+                }
+            }
+            return failed;
+        }
+    }
     host.emit("update", checked(&r));
+    failed
 }
 
 pub async fn download(host: HostRef) {
@@ -138,5 +171,15 @@ mod tests {
         assert_eq!(checked(&Ok(None))["state"], "latest");
         assert_eq!(checked(&Err(CheckError::NoRelease))["state"], "no-release");
         assert_eq!(checked(&Err(CheckError::Failed("offline".into())))["error"], "offline");
+    }
+
+    #[test]
+    fn next_check_delay_retries_errors_fast_and_polls_regularly() {
+        assert_eq!(next_check_delay(false, 0), Duration::from_secs(15 * 60));
+        assert_eq!(next_check_delay(true, 1), Duration::from_secs(30));
+        assert_eq!(next_check_delay(true, 2), Duration::from_secs(60));
+        assert_eq!(next_check_delay(true, 3), Duration::from_secs(120));
+        assert_eq!(next_check_delay(true, 4), Duration::from_secs(300));
+        assert_eq!(next_check_delay(true, 9), Duration::from_secs(300));
     }
 }

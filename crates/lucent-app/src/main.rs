@@ -5953,6 +5953,9 @@ impl ApplicationHandler<UserEvent> for App {
                 eprintln!("lucent-obsidian: {key}: {e}");
             }
         }
+        if !self.pending_toasts.is_empty() && self.gaming.is_none() && self.bars.first().is_some_and(|b| !b.full) && self.toast_anchor().is_some() {
+            self.flush_pending_toasts(event_loop);
+        }
         if !self.toasts.is_empty() {
             if let Some(a) = self.toast_anchor() {
                 self.toasts.set_anchor(a);
