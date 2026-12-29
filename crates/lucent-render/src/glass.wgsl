@@ -193,6 +193,9 @@ fn cursorX() -> f32 { return u_hoverX() - cu.pad.x - cu.geo.x; }
 // Outward swell of the rim (device px): Gaussian droplet minus a wider Gaussian (capillary pinches);
 // the motion leans it.
 fn dropletPx(x: f32) -> f32 {
+    if (u_hoverActive() <= 0.0001) {
+        return 0.0;
+    }
     let dx = x - cursorX();
     let lean = clamp(u_hoverVel() / 1400.0, -1.0, 1.0);
     // Clamped: D3D's tanh is (e^2x - 1) / (e^2x + 1), NaN past x ≈ 44 (inf / inf). A droplet resting far from a
@@ -398,9 +401,19 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
     let centreSharp = 0.55 * (1.0 - smoothstep(0.4, 0.8, u_lum()));
     let sharpMix = u_clarity() * mix(centreSharp, 1.0, pw(rimF, 0.8));
     var col: vec3f;
-    col.r = mix(frost(uv + disp).r, clearTex(uv + disp).r, sharpMix);
-    col.g = mix(frost(uv).g, clearTex(uv).g, sharpMix);
-    col.b = mix(frost(uv - disp).b, clearTex(uv - disp).b, sharpMix);
+    if (bevel2 > 0.0) {
+        if (sharpMix > 0.001) {
+            col.r = mix(frost(uv + disp).r, clearTex(uv + disp).r, sharpMix);
+            col.g = mix(frost(uv).g, clearTex(uv).g, sharpMix);
+            col.b = mix(frost(uv - disp).b, clearTex(uv - disp).b, sharpMix);
+        } else {
+            col = vec3f(frost(uv + disp).r, frost(uv).g, frost(uv - disp).b);
+        }
+    } else if (sharpMix > 0.001) {
+        col = mix(frost(uv), clearTex(uv), sharpMix);
+    } else {
+        col = frost(uv);
+    }
 
     // Vibrancy: luminance-preserving saturation boost.
     let luma = dot(col, vec3f(0.2126, 0.7152, 0.0722));

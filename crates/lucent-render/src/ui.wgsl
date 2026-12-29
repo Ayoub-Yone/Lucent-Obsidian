@@ -145,18 +145,29 @@ fn fs_ui(v: VsOut) -> @location(0) vec4f {
     }
     var col = vec4f(fill.rgb * fill.a, fill.a);
 
-    // Both textures sampled in uniform control flow (mip selection needs the derivatives), then picked.
+    // Compute UV derivatives once in uniform control flow, then sample only the texture this quad actually uses.
+    // Solid, gradient, and shadow quads (tex.x < 0.5) do zero texture fetches instead of three wasted ones.
     let inset = v.tex.z;
     let q = (v.local - inset) / max(size - 2.0 * inset, vec2f(1.0));
     let tuv = mix(v.uv.xy, v.uv.zw, q);
-    // tex.x = 1 + sharpening (`ICON_SHARPEN`) for an icon.
-    // Below 1, tex.x = 1 - blur / 10: the icon's shadow (`Quad::icon_shadow`), `blur` mip levels down.
-    let icon = textureSampleBias(t_icons, s_ui, tuv, i32(v.tex.y + 0.5), select(clamp(1.0 - v.tex.x, -0.5, 0.0), 10.0 - 10.0 * v.tex.x, v.tex.x < 1.0));
-    let media = textureSample(t_media, s_ui, tuv);
-    // tex.x = 3 + mip bias: a blurred picture (the mini player's backdrop).
-    let picture = textureSampleBias(t_pictures, s_ui, tuv, i32(v.tex.y + 0.5), max(v.tex.x - 3.0, 0.0));
-    let inside = step(0.0, q.x) * step(q.x, 1.0) * step(0.0, q.y) * step(q.y, 1.0);
-    let texel = select(select(picture, media, v.tex.x < 2.5), icon, v.tex.x < 1.5) * inside * step(0.5, v.tex.x);
+    let dx = dpdx(tuv);
+    let dy = dpdy(tuv);
+    var texel = vec4f(0.0);
+    if v.tex.x >= 0.5 && q.x >= 0.0 && q.x <= 1.0 && q.y >= 0.0 && q.y <= 1.0 {
+        if v.tex.x < 1.5 {
+            // tex.x = 1 + sharpening (`ICON_SHARPEN`) for an icon.
+            // Below 1, tex.x = 1 - blur / 10: the icon's shadow (`Quad::icon_shadow`), `blur` mip levels down.
+            let bias = select(clamp(1.0 - v.tex.x, -0.5, 0.0), 10.0 - 10.0 * v.tex.x, v.tex.x < 1.0);
+            let k = exp2(bias);
+            texel = textureSampleGrad(t_icons, s_ui, tuv, i32(v.tex.y + 0.5), dx * k, dy * k);
+        } else if v.tex.x < 2.5 {
+            texel = textureSampleGrad(t_media, s_ui, tuv, dx, dy);
+        } else {
+            // tex.x = 3 + mip bias: a blurred picture (the mini player's backdrop).
+            let k = exp2(max(v.tex.x - 3.0, 0.0));
+            texel = textureSampleGrad(t_pictures, s_ui, tuv, i32(v.tex.y + 0.5), dx * k, dy * k);
+        }
+    }
     if v.tex.w > 0.5 {
         // Mask: the icon's coverage in the fill colour, nothing under it.
         col = col * texel.a;
