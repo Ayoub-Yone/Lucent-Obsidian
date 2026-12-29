@@ -90,6 +90,7 @@ struct State {
     auto_hide: bool,
     hide_on_fullscreen: bool,
     hide_on_maximized: bool,
+    fullscreen_dwell_reveal: bool,
     game_mode: bool,
     edge: Option<DockEdge>,
     /// « Seulement sur le bureau »: an app window in front slides the dock away like auto-hide.
@@ -105,6 +106,9 @@ pub struct Rules {
     pub auto_hide: bool,
     pub hide_on_fullscreen: bool,
     pub hide_on_maximized: bool,
+    /// The restored « cursor on the edge » toggle: a dock hidden by a fullscreen or maximized window comes back on a
+    /// rest at the docked edge instead of staying hidden until the window changes.
+    pub fullscreen_dwell_reveal: bool,
     /// « Mode jeu »: a game in front (even windowed) hides the dock on its screen.
     pub game_mode: bool,
     pub edge: DockEdge,
@@ -130,6 +134,7 @@ impl Watch {
         s.generation += 1;
         (s.docks, s.auto_hide, s.hide_on_fullscreen, s.edge, s.desktop_only, s.game_mode, s.keep_others) = (docks, r.auto_hide, r.hide_on_fullscreen, Some(r.edge), r.desktop_only, r.game_mode, r.keep_others);
         s.hide_on_maximized = r.hide_on_maximized;
+        s.fullscreen_dwell_reveal = r.fullscreen_dwell_reveal;
         s.adaptive_keep_stretched = r.adaptive_keep_stretched;
         s.adaptive_split_stretch = r.adaptive_split_stretch;
         drop(s);
@@ -301,6 +306,12 @@ pub fn maximized_on(fg: Option<&ForegroundInfo>, monitor: RECT) -> bool {
     })
 }
 
+/// « Come back as soon as the cursor touches the edge »: a dock hidden by a maximized window or a fullscreen app
+/// (not a game) comes back on a rest at the docked edge when the toggle is on.
+fn dwell_reveal_allowed(reveal: bool, only_max: bool, fullscreen: bool, gaming: bool) -> bool {
+    reveal && (only_max || (fullscreen && !gaming))
+}
+
 /// Any visible, uncloaked, maximized app window on `monitor`: keeps the adaptive bar stretched when a smaller
 /// unmaximized window is opened on top of a maximized app.
 fn any_maximized_on(monitor: RECT) -> bool {
@@ -450,7 +461,7 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
     let mut game_hwnd: isize = 0;
     let mut game_mon = RECT::default();
     loop {
-        let (docks, auto_hide, hide_full, hide_max, edge, desktop_only, game_mode, keep_others, adaptive_keep_stretched, adaptive_split_stretch) = {
+        let (docks, auto_hide, hide_full, hide_max, edge, desktop_only, game_mode, keep_others, adaptive_keep_stretched, adaptive_split_stretch, dwell_reveal) = {
             let mut s = state.lock();
             if s.generation != generation {
                 generation = s.generation;
@@ -461,7 +472,7 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
                     st.auto = AutoHide::default();
                 }
             }
-            (s.docks.clone(), s.auto_hide, s.hide_on_fullscreen, s.hide_on_maximized, s.edge.unwrap_or(DockEdge::Bottom), s.desktop_only, s.game_mode, s.keep_others, s.adaptive_keep_stretched, s.adaptive_split_stretch)
+            (s.docks.clone(), s.auto_hide, s.hide_on_fullscreen, s.hide_on_maximized, s.edge.unwrap_or(DockEdge::Bottom), s.desktop_only, s.game_mode, s.keep_others, s.adaptive_keep_stretched, s.adaptive_split_stretch, s.fullscreen_dwell_reveal)
         };
         let now = Instant::now();
         let front = unsafe { GetForegroundWindow() };
@@ -562,7 +573,10 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             // screen whose game is not in front (focus on another screen) gets its bar back at the edge.
             if keep {
                 full = false;
-            } else if full && (covered_elsewhere || only_max) {
+            // « Come back as soon as the cursor touches the edge »: the restored fullscreen reveal toggle. Over a
+            // maximized window as well as a fullscreen one, a rest at the edge shows the dock (short dwell, as before
+            // v3.0.29). Off: a maximized hide keeps its 600 ms guard, a fullscreen hide stays hidden.
+            } else if full && (covered_elsewhere || dwell_reveal_allowed(dwell_reveal, only_max, fullscreen, gaming)) {
                 if let Some(c) = cursor {
                     let margin = (AUTO_HIDE_MARGIN * d.scale).round() as i32;
                     let at_edge = d.touches_reveal_edge(c, edge);
@@ -570,7 +584,7 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
                     if st.peek {
                         st.peek = at_edge || near_any(c, &d.rects, margin) || in_edge_gap(c, &d.rects, d.monitor, edge);
                     } else {
-                        let wait = if only_max { MAXIMIZED_DWELL } else { FULLSCREEN_DWELL };
+                        let wait = if only_max && !dwell_reveal { MAXIMIZED_DWELL } else { FULLSCREEN_DWELL };
                         st.peek = st.dwell.step_for(at_edge && !st.landed, buttons_down(), c, now, wait);
                     }
                     fast |= at_edge || st.peek;
@@ -737,6 +751,14 @@ mod tests {
         assert!(!step(true, None) && !step(true, Some(&app(here, true))), "the menu opened over that app takes the focus: its bar stays");
         assert!(step(true, Some(&stage)));
         assert!(!step(false, Some(&stage)), "closed");
+    }
+
+    #[test]
+    fn the_edge_toggle_reveals_a_maximized_or_fullscreen_hide_but_never_a_game() {
+        assert!(dwell_reveal_allowed(true, true, false, false), "maximized window");
+        assert!(dwell_reveal_allowed(true, false, true, false), "fullscreen video");
+        assert!(!dwell_reveal_allowed(true, false, true, true), "a game never reveals at the edge");
+        assert!(!dwell_reveal_allowed(false, true, false, false), "the toggle is the gate");
     }
 
     #[test]

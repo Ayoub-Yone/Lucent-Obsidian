@@ -722,10 +722,6 @@ pub fn list() -> Vec<TrayIcon> {
             continue;
         }
         covered_exes.insert(lower.clone());
-        // Skip icons explicitly marked `NIS_HIDDEN` by their owner app.
-        if live.hidden {
-            continue;
-        }
         let reg = entries.iter().find(|e| same_program(&e.exe.to_ascii_lowercase(), &lower, &running));
         shown.push((lower.clone(), reg.map(|r| r.tooltip.clone()).unwrap_or_default()));
         let tip = live.tip.as_deref().filter(|s| !s.is_empty());

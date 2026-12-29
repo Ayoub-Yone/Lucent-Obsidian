@@ -328,6 +328,12 @@ pub const MAX_BAR_EXTRA: f64 = 48.0;
 /// Hidden Icons panel icon size range (logical px) for the continuous slider.
 pub const MIN_TRAY_ICON_SIZE: f64 = 14.0;
 pub const MAX_TRAY_ICON_SIZE: f64 = 36.0;
+/// « App icon size »: scales only the application icons in the bar (1.0 = the size preset's own edge).
+pub const MIN_APP_ICON_SCALE: f64 = 0.7;
+pub const MAX_APP_ICON_SCALE: f64 = 1.2;
+/// « App icon spacing »: logical px between the app icons in the bar (2.0 = the preset's own gap).
+pub const MIN_APP_ICON_GAP: f64 = 0.0;
+pub const MAX_APP_ICON_GAP: f64 = 16.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DockAnchor {
@@ -340,6 +346,10 @@ pub struct DockAnchor {
 pub struct Settings {
     pub theme: String,
     pub size: String,
+    /// Only the app icons in the bar, relative to the preset's app-icon edge (1.0 = unchanged).
+    pub app_icon_scale: f64,
+    /// Logical px between the app icons in the bar (2.0 = the preset's own gap).
+    pub app_icon_gap: f64,
     pub position: String,
     pub desktop_double_click_icons: bool,
     pub dock_snap: bool,
@@ -628,6 +638,8 @@ impl Default for Settings {
         Self {
             theme: "beige".into(), // the Lucent icon colour; a new install starts in Lucent, not the WinGlass glass
             size: "medium".into(),
+            app_icon_scale: 1.0,
+            app_icon_gap: 2.0,
             position: "bottom".into(),
             desktop_double_click_icons: false,
             dock_snap: true,
@@ -881,6 +893,8 @@ impl Settings {
             }
         }
         settings.glass_frost_level = if settings.glass_frost_level.is_finite() { settings.glass_frost_level.clamp(0.0, 1.0) } else { DEFAULT_FROST_LEVEL };
+        settings.app_icon_scale = if settings.app_icon_scale.is_finite() { settings.app_icon_scale.clamp(MIN_APP_ICON_SCALE, MAX_APP_ICON_SCALE) } else { 1.0 };
+        settings.app_icon_gap = if settings.app_icon_gap.is_finite() { settings.app_icon_gap.clamp(MIN_APP_ICON_GAP, MAX_APP_ICON_GAP) } else { 2.0 };
         settings.dock_radius = if settings.dock_radius.is_finite() { settings.dock_radius.clamp(8.0, 34.0) } else { 22.0 };
         settings.glass_refraction = if settings.glass_refraction.is_finite() { settings.glass_refraction.clamp(0.5, 2.0) } else { 1.0 };
         settings.minimized_opacity = if settings.minimized_opacity.is_finite() { settings.minimized_opacity.clamp(0.2, 1.0) } else { DEFAULT_MINIMIZED_OPACITY };
@@ -1116,7 +1130,7 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_FROST_LEVEL, DEFAULT_MINIMIZED_OPACITY, MAX_CUSTOM_CSS, MAX_DOCK_OFFSET, Settings};
+    use super::{DEFAULT_FROST_LEVEL, DEFAULT_MINIMIZED_OPACITY, MAX_APP_ICON_GAP, MAX_APP_ICON_SCALE, MAX_CUSTOM_CSS, MAX_DOCK_OFFSET, MIN_APP_ICON_GAP, MIN_APP_ICON_SCALE, Settings};
 
     #[test]
     fn minimax_service_defaults_to_china_and_reset_notifications_on() {
@@ -1442,6 +1456,24 @@ mod tests {
         assert_eq!(Settings::parse(r#"{"schema":11,"trayIconSize":"4"}"#).0.tray_icon_size, "14");
         assert_eq!(Settings::parse(r#"{"schema":11,"trayIconSize":"NaN"}"#).0.tray_icon_size, "medium");
         assert_eq!(Settings::parse(r#"{"schema":11,"trayIconSize":"huge"}"#).0.tray_icon_size, "medium");
+    }
+
+    #[test]
+    fn app_icon_scale_defaults_to_one_and_is_clamped() {
+        assert_eq!(Settings::default().app_icon_scale, 1.0);
+        assert_eq!(Settings::parse(r#"{"schema":11}"#).0.app_icon_scale, 1.0);
+        assert_eq!(Settings::parse(r#"{"schema":11,"appIconScale":1.15}"#).0.app_icon_scale, 1.15);
+        assert_eq!(Settings::parse(r#"{"schema":11,"appIconScale":9}"#).0.app_icon_scale, MAX_APP_ICON_SCALE);
+        assert_eq!(Settings::parse(r#"{"schema":11,"appIconScale":0.0}"#).0.app_icon_scale, MIN_APP_ICON_SCALE);
+    }
+
+    #[test]
+    fn app_icon_gap_defaults_to_two_pixels_and_is_clamped() {
+        assert_eq!(Settings::default().app_icon_gap, 2.0);
+        assert_eq!(Settings::parse(r#"{"schema":11}"#).0.app_icon_gap, 2.0);
+        assert_eq!(Settings::parse(r#"{"schema":11,"appIconGap":9}"#).0.app_icon_gap, 9.0);
+        assert_eq!(Settings::parse(r#"{"schema":11,"appIconGap":99}"#).0.app_icon_gap, MAX_APP_ICON_GAP);
+        assert_eq!(Settings::parse(r#"{"schema":11,"appIconGap":-4}"#).0.app_icon_gap, MIN_APP_ICON_GAP);
     }
 }
 

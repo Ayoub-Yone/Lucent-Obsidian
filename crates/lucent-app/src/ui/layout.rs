@@ -85,16 +85,20 @@ pub fn start_tile(size: &Size) -> f32 {
     size.height - 2.0 * size.padding - 2.0
 }
 
-/// An app's icon in the bar: 72 % of its height (`size.icon`, 62 %, stays the base of the hidden icons card).
+/// An app's icon in the bar. Normally 1.15 × `size.icon`; `Size::app_icon` carries the « App icon size » setting so
+/// only the app icons grow when the user asks for it (the bar height and the other tiles keep `size.icon`).
 pub fn app_icon(size: &Size) -> f32 {
-    size.icon * 1.15
+    size.app_icon
 }
 
 pub fn slot_width(size: &Size) -> f32 {
     app_icon(size) + 4.0
 }
 
-pub const SLOT_GAP: f32 = 2.0;
+/// Distance between two app icons (logical px): `Size::app_gap`, the « App icon spacing » setting.
+pub fn slot_gap(size: &Size) -> f32 {
+    size.app_gap
+}
 pub const DESKTOP_W: f32 = 14.0;
 
 /// `start_ratio`: the Start button's width in tiles (1..4, `startButtonWidth`); `strip`: the layout entries;
@@ -123,7 +127,7 @@ pub fn dock(size: &Size, start_ratio: f32, start_slot: usize, strip: &[Strip], e
                 }
                 for i in 0..apps {
                     let before = if i == 0 && apps > 0 { lead } else { 0.0 };
-                    children.push(Child { node: Node::App(i), w: slot_width(size), before, after: if i + 1 < apps { SLOT_GAP } else { 0.0 } });
+                    children.push(Child { node: Node::App(i), w: slot_width(size), before, after: if i + 1 < apps { slot_gap(size) } else { 0.0 } });
                 }
                 children.push(Child { node: Node::Separator, w: 1.0, before: size.gap + 2.0, after: size.gap + 2.0 });
             }
@@ -189,6 +193,28 @@ mod tests {
             // 1 px of air, then the 3 px dot.
             assert!(app_icon(&s) / 2.0 + 4.0 <= s.height / 2.0, "{id}");
         }
+    }
+
+    #[test]
+    fn the_app_icon_edge_scales_without_touching_the_other_tokens() {
+        let base = size("medium");
+        assert_eq!(app_icon(&base), base.icon * 1.15);
+        let scaled = Size { app_icon: 40.0, ..base };
+        assert_eq!((app_icon(&scaled), slot_width(&scaled)), (40.0, 44.0));
+        assert_eq!((scaled.height, scaled.icon, scaled.font, scaled.small), (base.height, base.icon, base.font, base.small));
+    }
+
+    #[test]
+    fn the_app_icon_gap_is_the_space_between_apps_only() {
+        let base = size("medium");
+        let wide = Size { app_gap: 10.0, ..base };
+        let strip = [Strip::Apps(3)];
+        let (a, b) = (dock(&base, 1.0, 0, &strip, 0.0, false), dock(&wide, 1.0, 0, &strip, 0.0, false));
+        let gap = |l: &DockLayout| { let (p, q) = (l.get(Node::App(0)).unwrap(), l.get(Node::App(1)).unwrap()); q.x - (p.x + p.w) };
+        assert_eq!((gap(&a), gap(&b)), (2.0, 10.0));
+        assert_eq!(b.width - a.width, 16.0, "three apps: the two inner gaps grow by 8 px each");
+        assert_eq!((b.get(Node::Start).unwrap().w, b.get(Node::Desktop).unwrap().w), (a.get(Node::Start).unwrap().w, a.get(Node::Desktop).unwrap().w));
+        assert_eq!(b.get(Node::App(0)).unwrap().w, a.get(Node::App(0)).unwrap().w, "the icons themselves keep their width");
     }
 
     #[test]

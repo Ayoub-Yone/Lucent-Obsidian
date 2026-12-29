@@ -692,10 +692,20 @@ enum PreviewPress {
     Control(PreviewAction),
 }
 
+/// The size tokens from the settings, with the « App icon size » scale applied to the app icon edge only. The bar
+/// height, the padding, the text and every widget still use the size preset's own tokens (`Size::icon`).
+fn dock_size(settings: &Settings) -> Size {
+    let mut size = theme::size(&settings.size);
+    let cap = (size.height - 8.0).max(8.0);
+    size.app_icon = (size.app_icon * settings.app_icon_scale as f32).clamp(8.0, cap);
+    size.app_gap = settings.app_icon_gap as f32;
+    size
+}
+
 impl Dock {
     pub fn new(settings: Settings, lang: Lang) -> Dock {
         let theme = theme::theme(&settings.theme, &settings.accent);
-        let size = theme::size(&settings.size);
+        let size = dock_size(&settings);
         let side = settings.side();
         let mut dock = Dock {
             droplet: Droplet::new(size.height),
@@ -918,8 +928,10 @@ impl Dock {
     pub fn apply_settings(&mut self, settings: Settings, lang: Lang) {
         self.theme = theme::theme(&settings.theme, &settings.accent);
         if settings.size != self.settings.size {
-            self.size = theme::size(&settings.size);
+            self.size = dock_size(&settings);
             self.droplet = Droplet::new(self.size.height);
+        } else if settings.app_icon_scale != self.settings.app_icon_scale || settings.app_icon_gap != self.settings.app_icon_gap {
+            self.size = dock_size(&settings);
         }
         if lang != self.lang {
             self.lang = lang;
@@ -1400,7 +1412,7 @@ impl Dock {
             if self.side() { y + h / 2.0 } else { self.pin_center(&self.layout.get(Node::Empty)?)? }
         } else {
             let node = self.layout.get(Node::App(slot.min(self.apps.len() - 1)))?;
-            let step = if self.side() { self.tile() + self.size.gap.max(4.0) } else { node.w + layout::SLOT_GAP };
+            let step = if self.side() { self.tile() + self.size.gap.max(4.0) } else { node.w + self.size.app_gap };
             self.pin_center(&node)? + if after != self.rtl() { step / 2.0 } else { -step / 2.0 }
         };
         if self.side() {
@@ -2154,7 +2166,7 @@ impl Dock {
         let wslots = self.widget_slots();
         let wdrag_to = self.widget_target();
         let wstep = wdrag_to.and_then(|(f, _)| wslots.get(f)).map_or(0.0, |s| s.2 + self.size.gap);
-        let step = layout::slot_width(&self.size) + layout::SLOT_GAP;
+        let step = layout::slot_width(&self.size) + layout::slot_gap(&self.size);
         let items = self.layout.items.clone();
         // The open-apps group (centre from the pill centre, width with its gaps) while it is dragged.
         let apps_block = self.adrag.as_ref().and_then(|_| {
@@ -3114,7 +3126,7 @@ impl Dock {
                     self.settings.set_dock_content_height(height);
                 }
                 if self.settings.size != old_size {
-                    self.size = theme::size(&self.settings.size);
+                    self.size = dock_size(&self.settings);
                     self.droplet = Droplet::new(self.size.height);
                     self.settings.start_button_width = self.kept_start(tiles, b.start) as f64;
                 }
@@ -4298,6 +4310,18 @@ mod tests {
         assert_eq!(d.set_apps(vec![app("a", &[]), app("b", &[(7, true, false)]), app("c", &[(8, false, true), (9, false, false)])]).len(), 3);
         d.frame(1.0 / 60.0, &mut Fixed, 1.0);
         d
+    }
+
+    #[test]
+    fn the_app_icon_scale_changes_only_the_app_icon_edge() {
+        let mut d = dock(Lang::En);
+        let (app, height, icon, pad, gap) = (layout::app_icon(&d.size), d.size.height, d.size.icon, d.size.padding, d.size.gap);
+        d.apply_settings(Settings { app_icon_scale: 1.15, ..d.settings.clone() }, Lang::En);
+        assert!((layout::app_icon(&d.size) - app * 1.15).abs() < 0.01, "the app icon grows");
+        assert_eq!(layout::slot_width(&d.size), layout::app_icon(&d.size) + 4.0, "its slot follows it");
+        assert_eq!((d.size.height, d.size.icon, d.size.padding, d.size.gap), (height, icon, pad, gap), "the bar and the other tiles stay");
+        d.apply_settings(Settings { app_icon_scale: 1.0, ..d.settings.clone() }, Lang::En);
+        assert_eq!(layout::app_icon(&d.size), app);
     }
 
     fn centre(d: &Dock, id: &str) -> (f32, f32) {
