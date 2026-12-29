@@ -2301,6 +2301,7 @@ impl App {
         self.sync_icon_rects();
         self.sync_keys();
         self.sync_media_monitor();
+        self.watch.poke();
         self.bars_failed = 0;
         self.flush_pending_toasts(event_loop);
         Ok(())
