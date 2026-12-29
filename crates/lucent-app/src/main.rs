@@ -326,19 +326,20 @@ struct Shape {
     radius: f32,
     /// Open menu / widget flyout cards.
     popups: Vec<[f32; 4]>,
+    card: Vec<[f32; 4]>,
 }
 
 impl Shape {
     fn contains(&self, p: (i32, i32)) -> bool {
         let p = (p.0 as f32, p.1 as f32);
-        self.popups.iter().any(|&m| ui::menu::inside(m, p)) || dock::in_capsule(self.pill, self.radius, p)
+        self.popups.iter().any(|&m| ui::menu::inside(m, p)) || self.card.iter().any(|&m| ui::menu::inside(m, p)) || dock::in_capsule(self.pill, self.radius, p)
     }
 
     /// Within `margin` px of the capsule or an open menu or card (the window itself is as wide as the screen).
     fn near(&self, p: (i32, i32), margin: i32) -> bool {
         let (x, y, m) = (p.0 as f32, p.1 as f32, margin as f32);
         let hit = |r: [f32; 4]| r[2] > 0.0 && r[3] > 0.0 && x >= r[0] - m && x < r[0] + r[2] + m && y >= r[1] - m && y < r[1] + r[3] + m;
-        hit(self.pill) || self.popups.iter().any(|&r| hit(r))
+        hit(self.pill) || self.popups.iter().any(|&r| hit(r)) || self.card.iter().any(|&r| hit(r))
     }
 }
 
@@ -1022,8 +1023,8 @@ impl Bar {
         self.shared.visible.store(self.visible() && !self.dock.slid_away(), Ordering::Relaxed);
         self.shared.menu_open.store(!popups.is_empty() || self.dock.tray_dragging(), Ordering::Relaxed);
         self.shared.context_menu.store(self.dock.context_menu_open(), Ordering::Relaxed);
-        let rects: Vec<RECT> = std::iter::once(pill).chain(popups.iter().copied()).chain(card).map(|r| Self::rect_of(self.to_screen(r))).collect();
-        *self.shared.shape.lock() = Shape { pill: self.to_screen(pill), radius: radius * s, popups: popups.into_iter().map(|m| self.to_screen(m)).collect() };
+        let rects: Vec<RECT> = std::iter::once(pill).chain(popups.iter().copied()).chain(card.iter().copied()).map(|r| Self::rect_of(self.to_screen(r))).collect();
+        *self.shared.shape.lock() = Shape { pill: self.to_screen(pill), radius: radius * s, popups: popups.into_iter().map(|m| self.to_screen(m)).collect(), card: card.into_iter().map(|m| self.to_screen(m)).collect() };
         let hold = self.dock.holds();
         watch.update(index, |d| (d.rects, d.hold, d.window, d.scale) = (rects, hold, self.window_rect, self.scale));
         let interactive = self.visible() && (self.dock.holds_pointer() || self.dock.interactive_at(self.cursor_local()));
@@ -5641,6 +5642,18 @@ impl ApplicationHandler<UserEvent> for App {
                 bar.sync_hit(i, &self.watch);
                 bar.redraw();
             }
+            WindowEvent::CursorLeft { .. } => {
+                let bar = &mut self.bars[i];
+                bar.cursor = overlay::cursor().unwrap_or((bar.window_rect.left - 1_000, bar.window_rect.top - 1_000));
+                let p = bar.cursor_local();
+                bar.dock.pointer_move(p);
+                if let Some(cmd) = bar.dock.tear_off() {
+                    return self.tear_off(event_loop, i, cmd);
+                }
+                let bar = &mut self.bars[i];
+                bar.sync_hit(i, &self.watch);
+                bar.redraw();
+            }
             WindowEvent::MouseInput { state, button, .. } => {
                 let button = match button {
                     MouseButton::Left => Button::Left,
@@ -6567,12 +6580,13 @@ mod tests {
 
     #[test]
     fn the_hit_shape_covers_the_capsule_and_the_menu() {
-        let s = Shape { pill: [100.0, 500.0, 300.0, 48.0], radius: 24.0, popups: vec![[120.0, 300.0, 230.0, 77.0]] };
+        let s = Shape { pill: [100.0, 500.0, 300.0, 48.0], radius: 24.0, popups: vec![[120.0, 300.0, 230.0, 77.0]], card: vec![[600.0, 200.0, 220.0, 174.0]] };
         assert!(s.near((60, 520), 48) && s.near((130, 260), 48), "just beside the capsule, just above the menu");
+        assert!(s.near((700, 160), 48) && s.contains((700, 300)), "over the preview card, far from the capsule and the menu");
         assert!(!s.near((800, 520), 48) && !s.near((300, 200), 48), "elsewhere in the bar's window");
         assert!(s.contains((250, 524)) && s.contains((130, 310)));
         assert!(!s.contains((101, 501)), "rounded corner");
-        assert!(!s.contains((50, 524)) && !s.contains((250, 450)));
+        assert!(!s.contains((50, 524)) && !s.contains((250, 220)));
     }
 
     #[test]
