@@ -52,11 +52,15 @@ type R<T> = Result<T, String>;
 static CACHE: Lazy<Mutex<HashMap<String, ProviderResult>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 pub static CLIENT: Lazy<Client> = Lazy::new(|| {
     Client::builder()
+        .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(20))
         .user_agent(concat!("Lucent/", env!("CARGO_PKG_VERSION"), " (Windows)"))
         .build()
         .expect("build HTTP client")
 });
+
+/// Upper bound on JSON API responses read by `send_json` (8 MiB).
+const MAX_API_BYTES: usize = 8 * 1024 * 1024;
 
 pub fn snapshot() -> Vec<ProviderResult> {
     CACHE.lock().values().cloned().collect()
@@ -84,14 +88,24 @@ impl Ctx {
 // ---------------------------------------------------------------------------------------------
 
 async fn send_json(req: RequestBuilder) -> R<Value> {
-    let resp = req.send().await.map_err(|e| format!("network error: {e}"))?;
+    let mut resp = req.send().await.map_err(|e| format!("network error: {e}"))?;
     let status = resp.status();
-    let text = resp.text().await.map_err(|e| e.to_string())?;
+    if resp.content_length().is_some_and(|len| len > MAX_API_BYTES as u64) {
+        return Err("response exceeds size limit".into());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if body.len().saturating_add(chunk.len()) > MAX_API_BYTES {
+            return Err("response exceeds size limit".into());
+        }
+        body.extend_from_slice(&chunk);
+    }
     if !status.is_success() {
+        let text = String::from_utf8_lossy(&body);
         let snippet: String = text.chars().take(160).collect();
         return Err(format!("HTTP {}: {}", status.as_u16(), snippet.trim()));
     }
-    serde_json::from_str(&text).map_err(|e| format!("invalid JSON: {e}"))
+    serde_json::from_slice(&body).map_err(|e| format!("invalid JSON: {e}"))
 }
 
 fn num(v: &Value) -> Option<f64> {
