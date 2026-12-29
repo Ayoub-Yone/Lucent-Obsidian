@@ -225,6 +225,39 @@ Function un.onInit
   SetRegView 64
 FunctionEnd
 
+; Sets $R7 = 1 if the machine-wide MSI edition of Lucent is installed (shares %APPDATA%\lucent).
+Function un.HasMsiLucent
+  StrCpy $R7 0
+  StrCpy $R1 0
+  ${Do}
+    EnumRegKey $R2 HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall" $R1
+    ${If} $R2 == ""
+      ${Break}
+    ${EndIf}
+    IntOp $R1 $R1 + 1
+    ReadRegStr $R3 HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\$R2" "DisplayName"
+    ReadRegStr $R4 HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\$R2" "URLInfoAbout"
+    StrCpy $R5 $R2 1
+    ${If} $R5 == "{"
+    ${AndIf} $R3 == "Lucent"
+    ${AndIf} $R4 != ""
+      StrLen $R6 $R4
+      StrCpy $R8 0
+      ${DoWhile} $R8 <= $R6
+        StrCpy $R9 $R4 22 $R8
+        ${If} $R9 == "github.com/Ayoub-Yone/"
+          StrCpy $R7 1
+          ${Break}
+        ${EndIf}
+        IntOp $R8 $R8 + 1
+      ${Loop}
+      ${If} $R7 = 1
+        ${Break}
+      ${EndIf}
+    ${EndIf}
+  ${Loop}
+FunctionEnd
+
 Section "Uninstall"
   ${If} ${FileExists} "$INSTDIR\${BIN}"
     nsExec::Exec '"$INSTDIR\${BIN}" --quit'
@@ -272,7 +305,9 @@ Section "Uninstall"
   ${IfNot} ${Errors}
     RMDir /r "$APPDATA\lucent-obsidian"
     ReadRegStr $2 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Lucent" "InstallLocation"
+    Call un.HasMsiLucent
     ${If} $2 == ""
+    ${AndIf} $R7 = 0
       RMDir /r "$APPDATA\lucent"
     ${EndIf}
   ${EndIf}
