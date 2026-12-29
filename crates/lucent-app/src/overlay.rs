@@ -1010,15 +1010,51 @@ fn place_on_desktop(hwnd: HWND) {
     let _ = unsafe { SetWindowPos(hwnd, Some(after), 0, 0, 0, 0, flags) };
 }
 
+/// Finds a visible topmost Windows toast/notification banner (`Windows.UI.Core.CoreWindow`)
+/// using class name and toast-like geometry so we never need `OpenProcess` (AV-friendly).
+fn visible_toast_banner() -> Option<HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetClassNameW, GetWindowRect, IsWindowVisible, WS_EX_TOPMOST};
+    use windows::core::BOOL;
+    unsafe extern "system" fn each(hwnd: HWND, out: LPARAM) -> BOOL {
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            return true.into();
+        }
+        let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+        if ex & WS_EX_TOPMOST.0 == 0 {
+            return true.into();
+        }
+        let mut class = [0u16; 64];
+        let len = unsafe { GetClassNameW(hwnd, &mut class) } as usize;
+        if len == 0 || String::from_utf16_lossy(&class[..len]) != "Windows.UI.Core.CoreWindow" {
+            return true.into();
+        }
+        let mut r = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut r) }.is_err() {
+            return true.into();
+        }
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        // Typical Windows 10/11 toast banner dimensions (avoid matching full-screen Start/Action Center hosts).
+        if (240..=520).contains(&w) && (60..=480).contains(&h) {
+            unsafe { *(out.0 as *mut isize) = hwnd.0 as isize };
+            return false.into();
+        }
+        true.into()
+    }
+    let mut found: isize = 0;
+    let _ = unsafe { EnumWindows(Some(each), LPARAM(&mut found as *mut isize as isize)) };
+    (found != 0).then(|| HWND(found as *mut core::ffi::c_void))
+}
+
 pub fn raise_floats() {
     use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, SWP_ASYNCWINDOWPOS, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE};
     let list = FLOATS.lock().map(|f| f.clone()).unwrap_or_default();
     let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS;
+    let after = visible_toast_banner().unwrap_or(HWND_TOPMOST);
     for h in list {
         let hwnd = HWND(h as *mut core::ffi::c_void);
-        // Always on top, games and fullscreen apps included.
+        // Stay above normal apps/games, but yield to active Windows toast notification banners.
         if unsafe { IsWindowVisible(hwnd) }.as_bool() {
-            let _ = unsafe { SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags) };
+            let _ = unsafe { SetWindowPos(hwnd, Some(after), 0, 0, 0, 0, flags) };
         }
     }
     for h in DESKS.lock().map(|d| d.clone()).unwrap_or_default() {

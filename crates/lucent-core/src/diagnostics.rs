@@ -233,7 +233,45 @@ pub fn monitors() -> Vec<Value> {
     unsafe {
         let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut out as *mut Vec<Value> as isize));
     }
+    let active_hz = active_refresh_rates();
+    for m in &mut out {
+        if let (Some(lx), Some(ly)) = (m["rect"][0].as_i64(), m["rect"][1].as_i64()) {
+            if let Some(&hz) = active_hz.get(&(lx as i32, ly as i32)) {
+                m["refreshHz"] = json!(hz);
+            }
+        }
+    }
     out
+}
+
+/// Active signal refresh rates keyed by monitor top-left `(x, y)` from `QueryDisplayConfig`.
+/// Reports true VRR/HDR signal rates (e.g. 165 Hz) when `EnumDisplaySettingsW` only returns desktop mode (60 Hz).
+fn active_refresh_rates() -> std::collections::HashMap<(i32, i32), u32> {
+    use windows::Win32::Devices::Display::{
+        DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+    };
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    let mut map = std::collections::HashMap::new();
+    let (mut n_paths, mut n_modes) = (0u32, 0u32);
+    if unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut n_paths, &mut n_modes) } != ERROR_SUCCESS {
+        return map;
+    }
+    let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); n_paths as usize];
+    let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); n_modes as usize];
+    if unsafe { QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut n_paths, paths.as_mut_ptr(), &mut n_modes, modes.as_mut_ptr(), None) } != ERROR_SUCCESS {
+        return map;
+    }
+    for p in paths.iter().take(n_paths as usize) {
+        let Some(mode) = modes.get(unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize) else { continue };
+        let source = unsafe { mode.Anonymous.sourceMode };
+        let num = p.targetInfo.refreshRate.Numerator;
+        let den = p.targetInfo.refreshRate.Denominator;
+        if den > 0 && num > 0 {
+            let hz = ((num as f64 / den as f64).round() as u32).clamp(1, 1000);
+            map.insert((source.position.x, source.position.y), hz);
+        }
+    }
+    map
 }
 
 /// Last lines of `%APPDATA%\lucent\exit.log` (quits, panics, DXGI failures, watchdog notes).

@@ -22,6 +22,11 @@ pub fn note_gpu(name: &str, backend: &str, kind: &str, driver: &str, driver_info
     }
 }
 
+/// Drop previously recorded GPU adapters (called when switching `gpu_preference`).
+pub fn clear_gpus() {
+    GPUS.lock().clear();
+}
+
 /// The adapters in use, « name (type) »; « — » before the first device.
 pub fn gpu_line() -> String {
     let g = GPUS.lock();
