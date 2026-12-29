@@ -363,7 +363,7 @@ export const zh: Dictionary = {
   "brightness.none": "没有可调节的屏幕",
   "brightness.internal": "内置显示器",
   "brightness.monitor": "显示器 {n}",
-  "brightness.hint": "在磁贴上滚动滚轮：所有屏幕 ±5% · 外接显示器通过 DDC/CI",
+  "brightness.hint": "在磁贴上滚动滚轮：所有屏幕 ±{n}% · 外接显示器通过 DDC/CI",
   "widget.volume.name": "音量",
   "widget.volume.desc": "系统音量、静音和输出设备",
   "widget.hidden-tray.name": "隐藏的图标",

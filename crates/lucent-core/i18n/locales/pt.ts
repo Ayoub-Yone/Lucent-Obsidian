@@ -368,7 +368,7 @@ export const pt: Dictionary = {
   "brightness.none": "Nenhuma tela ajustável",
   "brightness.internal": "Tela integrada",
   "brightness.monitor": "Tela {n}",
-  "brightness.hint": "Roda sobre o bloco: ±5% em todas as telas · monitores externos via DDC/CI",
+  "brightness.hint": "Roda sobre o bloco: ±{n}% em todas as telas · monitores externos via DDC/CI",
   "widget.volume.name": "Volume",
   "widget.volume.desc": "Volume do sistema, mudo e dispositivo de saída",
   "widget.hidden-tray.name": "Ícones ocultos",

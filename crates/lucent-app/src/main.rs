@@ -326,19 +326,20 @@ struct Shape {
     radius: f32,
     /// Open menu / widget flyout cards.
     popups: Vec<[f32; 4]>,
+    card: Vec<[f32; 4]>,
 }
 
 impl Shape {
     fn contains(&self, p: (i32, i32)) -> bool {
         let p = (p.0 as f32, p.1 as f32);
-        self.popups.iter().any(|&m| ui::menu::inside(m, p)) || dock::in_capsule(self.pill, self.radius, p)
+        self.popups.iter().any(|&m| ui::menu::inside(m, p)) || self.card.iter().any(|&m| ui::menu::inside(m, p)) || dock::in_capsule(self.pill, self.radius, p)
     }
 
     /// Within `margin` px of the capsule or an open menu or card (the window itself is as wide as the screen).
     fn near(&self, p: (i32, i32), margin: i32) -> bool {
         let (x, y, m) = (p.0 as f32, p.1 as f32, margin as f32);
         let hit = |r: [f32; 4]| r[2] > 0.0 && r[3] > 0.0 && x >= r[0] - m && x < r[0] + r[2] + m && y >= r[1] - m && y < r[1] + r[3] + m;
-        hit(self.pill) || self.popups.iter().any(|&r| hit(r))
+        hit(self.pill) || self.popups.iter().any(|&r| hit(r)) || self.card.iter().any(|&r| hit(r))
     }
 }
 
@@ -458,7 +459,7 @@ fn lost_click(own: u32) -> Option<String> {
 fn start_cursor_thread(index: usize, proxy: EventLoopProxy<UserEvent>, shared: Arc<Shared>) {
     let _ = std::thread::Builder::new().name(format!("lucent-cursor-{index}")).spawn(move || {
         let mut last = (i32::MIN, i32::MIN);
-        let (mut was_near, mut was_down, mut was_esc) = (false, true, true);
+        let (mut was_near, mut was_down, mut was_esc, mut was_typing) = (false, true, true, false);
         let own_pid = unsafe { GetCurrentProcessId() };
         let own = |h: isize| apps_enum::window_pid(HWND(h as *mut core::ffi::c_void)) == own_pid;
         let mut front = None::<isize>;
@@ -494,16 +495,18 @@ fn start_cursor_thread(index: usize, proxy: EventLoopProxy<UserEvent>, shared: A
             if menu {
                 // Every button is read each time (no short circuit): a press left unread would count at the next look.
                 let down = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].map(|b| key_pressed(b.0)).contains(&true);
-                let esc = key_down(VK_ESCAPE.0) && !shared.keyboard.load(Ordering::Relaxed);
+                // The Escape that ends a rename gives the keyboard back while still held: it does not close the flyout too.
+                let typing = shared.keyboard.load(Ordering::Relaxed);
+                let esc = key_down(VK_ESCAPE.0);
                 let now_front = unsafe { GetForegroundWindow() }.0 as isize;
                 let left = shared.context_menu.load(Ordering::Relaxed) && front.is_some_and(|f| front_changed(f, now_front, own));
                 if now_front != 0 {
                     front = Some(now_front);
                 }
-                if left || (esc && !was_esc) || (down && !was_down && p.is_some_and(|p| !shared.shape.lock().contains(p))) {
+                if left || (esc && !was_esc && !typing && !was_typing) || (down && !was_down && p.is_some_and(|p| !shared.shape.lock().contains(p))) {
                     let _ = proxy.send_event(UserEvent::Dismiss(index));
                 }
-                (was_down, was_esc) = (down, esc);
+                (was_down, was_esc, was_typing) = (down, esc, typing);
             } else {
                 (was_down, was_esc, front) = (true, true, None);
             }
@@ -1022,8 +1025,8 @@ impl Bar {
         self.shared.visible.store(self.visible() && !self.dock.slid_away(), Ordering::Relaxed);
         self.shared.menu_open.store(!popups.is_empty() || self.dock.tray_dragging(), Ordering::Relaxed);
         self.shared.context_menu.store(self.dock.context_menu_open(), Ordering::Relaxed);
-        let rects: Vec<RECT> = std::iter::once(pill).chain(popups.iter().copied()).chain(card).map(|r| Self::rect_of(self.to_screen(r))).collect();
-        *self.shared.shape.lock() = Shape { pill: self.to_screen(pill), radius: radius * s, popups: popups.into_iter().map(|m| self.to_screen(m)).collect() };
+        let rects: Vec<RECT> = std::iter::once(pill).chain(popups.iter().copied()).chain(card.iter().copied()).map(|r| Self::rect_of(self.to_screen(r))).collect();
+        *self.shared.shape.lock() = Shape { pill: self.to_screen(pill), radius: radius * s, popups: popups.into_iter().map(|m| self.to_screen(m)).collect(), card: card.into_iter().map(|m| self.to_screen(m)).collect() };
         let hold = self.dock.holds();
         watch.update(index, |d| (d.rects, d.hold, d.window, d.scale) = (rects, hold, self.window_rect, self.scale));
         let interactive = self.visible() && (self.dock.holds_pointer() || self.dock.interactive_at(self.cursor_local()));
@@ -2925,6 +2928,10 @@ impl App {
                 // A lost GPU device draws nothing again: a new copy of Lucent takes over (it closes this one, taskbar first).
                 if lucent_render::device_lost() {
                     self.restart("restarting with a new GPU device");
+                }
+                // Live glass was refused on this card: the new copy runs on the screen's own one. Not behind a game (see below).
+                if self.gaming.is_none() && dxgi_capture::wants_new_start() {
+                    self.restart("restarting on the screen's own graphics card, for the live glass");
                 }
                 // A driver update takes the card away for some seconds, and Lucent started meanwhile on the processor: it
                 // moves to the card once that is back for good. Not behind a game, where a restart could take its focus.
@@ -5036,6 +5043,7 @@ impl ApplicationHandler<UserEvent> for App {
                     s.show_lyrics = w.show_lyrics;
                     s.app_icons = w.app_icons;
                     s.hidden_apps = w.hidden_apps;
+                    s.brightness_names = w.brightness_names;
                     s.game_mode = w.game_mode;
                     s.tray_pinned = w.tray_pinned;
                     s.widget_options = w.widget_options;
@@ -5645,6 +5653,18 @@ impl ApplicationHandler<UserEvent> for App {
                 // (`UserEvent::Cursor`), and would leave a preview open with the pointer far away (#287).
                 let left = overlay::cursor().filter(|&p| !bar.shared.shape.lock().near(p, NEAR_PX));
                 bar.cursor = left.unwrap_or((bar.window_rect.left + position.x as i32, bar.native_rect().top + position.y as i32));
+                let p = bar.cursor_local();
+                bar.dock.pointer_move(p);
+                if let Some(cmd) = bar.dock.tear_off() {
+                    return self.tear_off(event_loop, i, cmd);
+                }
+                let bar = &mut self.bars[i];
+                bar.sync_hit(i, &self.watch);
+                bar.redraw();
+            }
+            WindowEvent::CursorLeft { .. } => {
+                let bar = &mut self.bars[i];
+                bar.cursor = overlay::cursor().unwrap_or((bar.window_rect.left - 1_000, bar.window_rect.top - 1_000));
                 let p = bar.cursor_local();
                 bar.dock.pointer_move(p);
                 if let Some(cmd) = bar.dock.tear_off() {
@@ -6580,12 +6600,13 @@ mod tests {
 
     #[test]
     fn the_hit_shape_covers_the_capsule_and_the_menu() {
-        let s = Shape { pill: [100.0, 500.0, 300.0, 48.0], radius: 24.0, popups: vec![[120.0, 300.0, 230.0, 77.0]] };
+        let s = Shape { pill: [100.0, 500.0, 300.0, 48.0], radius: 24.0, popups: vec![[120.0, 300.0, 230.0, 77.0]], card: vec![[600.0, 200.0, 220.0, 174.0]] };
         assert!(s.near((60, 520), 48) && s.near((130, 260), 48), "just beside the capsule, just above the menu");
+        assert!(s.near((700, 160), 48) && s.contains((700, 300)), "over the preview card, far from the capsule and the menu");
         assert!(!s.near((800, 520), 48) && !s.near((300, 200), 48), "elsewhere in the bar's window");
         assert!(s.contains((250, 524)) && s.contains((130, 310)));
         assert!(!s.contains((101, 501)), "rounded corner");
-        assert!(!s.contains((50, 524)) && !s.contains((250, 450)));
+        assert!(!s.contains((50, 524)) && !s.contains((250, 220)));
     }
 
     #[test]

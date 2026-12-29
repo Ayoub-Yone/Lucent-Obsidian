@@ -233,7 +233,7 @@ fn model_line(cx: &Cx, id: &str) -> String {
 }
 
 /// A small picture to click that says its `name` to a screen reader.
-fn tool(ui: &mut Ui, r: [f32; 4], g: char, name: &str, color: Rgba) -> bool {
+pub(super) fn tool(ui: &mut Ui, r: [f32; 4], g: char, name: &str, color: Rgba) -> bool {
     let color = if ui.hovered(r) { ui.t().text } else { color };
     ui.glyph(g, 12.5, r[0] + r[2] / 2.0, r[1] + r[3] / 2.0, color);
     ui.clicked_named(r, name)

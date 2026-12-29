@@ -39,6 +39,17 @@ fn level(count: f64, max: f64) -> usize {
     }
 }
 
+/// Between two days of the heatmap.
+const DAY_GAP: f32 = 1.5;
+
+/// How many of the `have` weeks fill `w` x `h`, and the side of a day: seven days take the height, and the last week
+/// that would not quite fit makes them a hair smaller, so the squares end where the room does.
+fn heatmap(w: f32, h: f32, have: usize) -> (usize, f32) {
+    let day = ((h - 6.0 * DAY_GAP) / 7.0).max(1.0);
+    let n = (((w + DAY_GAP) / (day + DAY_GAP)).ceil().max(1.0) as usize).min(have.max(1));
+    (n, day.min((w - (n as f32 - 1.0) * DAY_GAP) / n as f32).max(1.0))
+}
+
 struct Github;
 
 impl DockWidget for Github {
@@ -67,18 +78,13 @@ impl DockWidget for Github {
         }
         let all: Vec<Vec<f64>> = list(d, "weeks").iter().map(|w| w.as_array().map_or_else(Vec::new, |days| days.iter().map(|c| c.as_f64().unwrap_or(0.0)).collect())).collect();
         let max = all.iter().flatten().copied().fold(1.0, f64::max);
-        let n = match span {
-            Span::Three => 48,
-            Span::Two => 26,
-            _ => 10,
-        };
-        let weeks = &all[all.len().saturating_sub(n)..];
-        if weeks.is_empty() {
+        if all.is_empty() {
             return;
         }
-        let gap = 1.5;
+        let gap = DAY_GAP;
         let (gx, gw, gh) = (x, r[2] - x - 10.0, r[3] - 8.0);
-        let cell = ((gh - 6.0 * gap) / 7.0).min((gw - (weeks.len() as f32 - 1.0) * gap) / weeks.len() as f32).max(1.0);
+        let (n, cell) = heatmap(gw, gh, all.len());
+        let weeks = &all[all.len() - n..];
         let left = if cx.rtl { r[0] + 10.0 } else { r[0] + gx };
         let top = r[1] + (r[3] - (7.0 * cell + 6.0 * gap)) / 2.0;
         let track = cx.theme.track;
@@ -189,6 +195,23 @@ impl DockWidget for ApiCounter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fixed 26 weeks left a quarter of the double tile empty.
+    #[test]
+    fn the_heatmap_fills_its_tile() {
+        use crate::widgets::{span_width, tile_height};
+        for id in ["xs", "compact", "medium", "large", "60", "72", "48/12"] {
+            let size = crate::ui::theme::size(id);
+            for span in [Span::One, Span::Two] {
+                let (w, h) = (span_width(&size, span) - 50.0, tile_height(&size) - 8.0);
+                let (n, day) = heatmap(w, h, 52);
+                let (wide, tall) = (n as f32 * (day + DAY_GAP) - DAY_GAP, 7.0 * (day + DAY_GAP) - DAY_GAP);
+                assert!(wide <= w + 0.01 && wide > w - 1.0, "{id} {span:?}: {n} weeks take {wide} of {w}");
+                assert!(tall <= h + 0.01 && tall > h * 0.75, "{id} {span:?}: {tall} of {h}");
+            }
+        }
+        assert_eq!(heatmap(156.0, 30.0, 4).0, 4, "a new account shows what it has");
+    }
 
     #[test]
     fn heatmap_levels_follow_the_webview_quartiles() {

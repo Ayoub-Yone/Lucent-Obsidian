@@ -368,7 +368,7 @@ export const uk: Dictionary = {
   "brightness.none": "Немає екрана з регулюванням",
   "brightness.internal": "Вбудований екран",
   "brightness.monitor": "Екран {n}",
-  "brightness.hint": "Коліщатко над плиткою: ±5% на всіх екранах · зовнішні монітори через DDC/CI",
+  "brightness.hint": "Коліщатко над плиткою: ±{n}% на всіх екранах · зовнішні монітори через DDC/CI",
   "widget.volume.name": "Гучність",
   "widget.volume.desc": "Гучність системи, вимкнення звуку й пристрій виведення",
   "widget.hidden-tray.name": "Приховані значки",

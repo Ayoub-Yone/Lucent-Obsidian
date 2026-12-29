@@ -936,9 +936,13 @@ impl<'a> Ui<'a> {
         self.lens_switch([x, cy - crate::widgets::ls(10.0), 36.0, 20.0], on, None)
     }
 
-    /// A switch's eased travel 0..1 (~0.2 s); `held`: where the pointer holds it.
-    fn switch_travel(&mut self, key: u64, on: bool, held: Option<f32>) -> f32 {
-        let target = if on { 1.0 } else { 0.0 };
+    /// A value (0..1) that eases to `target` at the switches' pace, at rest the first time it is drawn.
+    pub fn glide(&mut self, n: u64, target: f32) -> f32 {
+        self.travel(self.id(n), target, None)
+    }
+
+    /// Eased travel 0..1 (~0.2 s); `held`: where the pointer holds it.
+    fn travel(&mut self, key: u64, target: f32, held: Option<f32>) -> f32 {
         let now = std::time::Instant::now();
         let mut p = match self.input.anim.get(&key) {
             _ if held.is_some() => held.unwrap_or(target),
@@ -978,7 +982,7 @@ impl<'a> Ui<'a> {
                 held = Some((if on { 1.0 } else { 0.0 } + dx / (r[2] - r[3])).clamp(0.0, 1.0));
             }
         }
-        let p = self.switch_travel(key, on, held);
+        let p = self.travel(key, if on { 1.0 } else { 0.0 }, held);
         let mix = |a: [f32; 4], b: [f32; 4]| [a[0] + (b[0] - a[0]) * p, a[1] + (b[1] - a[1]) * p, a[2] + (b[2] - a[2]) * p, a[3] + (b[3] - a[3]) * p];
         let rad = r[3] / 2.0;
         // On = the accent colour (any hue picked in Settings), shaded from lit top to deep bottom.
@@ -1409,8 +1413,13 @@ pub(crate) mod pointer {
 
     /// `with_ui` over `data`, keeping what the frame asked for in `acts`.
     pub(crate) fn with_data<T>(input: &mut Input, lang: Lang, data: &crate::widgets::Data, acts: &mut Vec<Act>, f: impl FnOnce(&mut Ui) -> T) -> T {
+        with_settings(input, lang, data, &Default::default(), acts, f)
+    }
+
+    /// `with_data` under the user's own `settings`.
+    pub(crate) fn with_settings<T>(input: &mut Input, lang: Lang, data: &crate::widgets::Data, settings: &lucent_core::storage::settings::Settings, acts: &mut Vec<Act>, f: impl FnOnce(&mut Ui) -> T) -> T {
         let parts = crate::widgets::CxParts {
-            settings: &Default::default(),
+            settings,
             theme: &crate::ui::theme::theme("dark", ""),
             size: &crate::ui::theme::size("medium"),
             lang,

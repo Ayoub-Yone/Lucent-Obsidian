@@ -63,6 +63,11 @@ pub fn set_paused(paused: bool) {
     dxgi_capture::set_paused(paused);
 }
 
+/// Live glass cannot run here: this Windows is too old, or the screen refuses to be read.
+pub fn unavailable() -> bool {
+    !dxgi_capture::live_supported() || dxgi_capture::failed()
+}
+
 pub fn status() -> String {
     if !dxgi_capture::live_supported() {
         let os = crate::win32::os::version();

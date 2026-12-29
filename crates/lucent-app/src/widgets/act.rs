@@ -44,6 +44,7 @@ pub enum Act {
     Mute(bool),
     AudioDevice(String),
     AppVolume(u32, u32),
+    AppOutput(u32, String),
     AppMute(u32, bool),
     Media(MediaCommand),
     /// The playing song in or out of its player's likes.
@@ -52,6 +53,8 @@ pub enum Act {
     Brightness(String, u32),
     /// Every display: a level, or (true) a step up or down.
     BrightnessAll(i32, bool),
+    /// Name a display (its id); an empty name brings the default label back.
+    BrightnessName(String, String),
     Radio(&'static str, bool),
     Hotspot(bool),
     KeyboardLayout(i64),
@@ -744,6 +747,10 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
             Ok(l) => emit("mixer", value(&l)),
             Err(e) => report("app volume", Err(e)),
         },
+        Act::AppOutput(pid, id) => match audio::set_app_output(pid, id) {
+            Ok(l) => emit("mixer", value(&l)),
+            Err(e) => report("app output", Err(e)),
+        },
         Act::AppMute(pid, m) => match audio::set_app_mute(pid, m) {
             Ok(l) => emit("mixer", value(&l)),
             Err(e) => report("app mute", Err(e)),
@@ -762,6 +769,7 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
             }
             poller.now(Need::Brightness);
         }
+        Act::BrightnessName(id, name) => edit_settings(host, |s| s.set_brightness_name(&id, &name)),
         Act::MicMute(m) => match microphone::set_mute(m) {
             Ok(s) => emit("mic", value(&s)),
             Err(e) => report("microphone", Err(e)),

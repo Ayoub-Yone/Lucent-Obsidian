@@ -368,7 +368,7 @@ export const pl: Dictionary = {
   "brightness.none": "Brak regulowanego ekranu",
   "brightness.internal": "Wbudowany ekran",
   "brightness.monitor": "Ekran {n}",
-  "brightness.hint": "Kółko nad kafelkiem: ±5% na każdym ekranie · monitory zewnętrzne przez DDC/CI",
+  "brightness.hint": "Kółko nad kafelkiem: ±{n}% na każdym ekranie · monitory zewnętrzne przez DDC/CI",
   "widget.volume.name": "Głośność",
   "widget.volume.desc": "Głośność systemu, wyciszenie i urządzenie wyjściowe",
   "widget.hidden-tray.name": "Ukryte ikony",

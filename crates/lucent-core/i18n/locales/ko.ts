@@ -368,7 +368,7 @@ export const ko: Dictionary = {
   "brightness.none": "조절 가능한 화면 없음",
   "brightness.internal": "내장 디스플레이",
   "brightness.monitor": "디스플레이 {n}",
-  "brightness.hint": "타일 위에서 휠: 모든 화면 ±5% · 외부 모니터는 DDC/CI",
+  "brightness.hint": "타일 위에서 휠: 모든 화면 ±{n}% · 외부 모니터는 DDC/CI",
   "widget.volume.name": "볼륨",
   "widget.volume.desc": "시스템 볼륨, 음소거, 출력 장치",
   "widget.hidden-tray.name": "숨겨진 아이콘",

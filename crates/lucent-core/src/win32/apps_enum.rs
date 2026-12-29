@@ -1777,9 +1777,13 @@ pub fn minimize_window(hwnd: HWND) {
 }
 
 /// Restore any window. On an elevated window `ShowWindow` is access-denied; `SwitchToThisWindow`
-/// (the Alt+Tab path) is allowed and restores it.
+/// (the Alt+Tab path) is allowed and restores it. A window that is not minimized stays as it is: SW_RESTORE would take
+/// a maximized one back to its small size.
 pub fn restore_window(hwnd: HWND) {
     unsafe {
+        if !IsIconic(hwnd).as_bool() {
+            return;
+        }
         let _ = ShowWindow(hwnd, SW_RESTORE);
         if IsIconic(hwnd).as_bool() {
             SwitchToThisWindow(hwnd, true);

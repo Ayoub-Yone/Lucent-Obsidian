@@ -2384,6 +2384,12 @@ impl Dock {
                 }
             }
         }
+        if self.preview.is_some() {
+            let key = crate::ui::icons::lucide_key("x");
+            if self.icons.get(&key).is_none() {
+                self.widgets.want_icons.push(key);
+            }
+        }
         let mut p = Painter::new(s, self.window);
         self.paint_clear_capsules(&mut p);
         self.paint_start(&mut p, hovered.as_ref());
@@ -2871,9 +2877,15 @@ impl Dock {
                 let c = it.close;
                 let on = self.preview_press == Some(PreviewPress::Window(i, true)) || preview::inside(c, self.cursor);
                 p.quad(Quad::new(c[0], c[1], c[2], c[3], if on { t.track } else { t.card_hover }).radius(c[2] / 2.0).opacity(a));
-                let style = TextStyle { size: 13.0 * p.s, weight: 600, icons: false };
-                let gw = m.measure("\u{00D7}", style)[0] / p.s;
-                p.text(m, "\u{00D7}", 13.0, 600, false, c[0] + (c[2] - gw) / 2.0, c[1] + c[3] / 2.0, false, color);
+                let (cx, cy) = (c[0] + c[2] / 2.0, c[1] + c[3] / 2.0);
+                match self.icons.peek(&crate::ui::icons::lucide_key("x")) {
+                    Some(layer) => {
+                        p.quad(Quad::new(cx - 6.25, cy - 6.25, 12.5, 12.5, color).mask(layer));
+                    }
+                    None => {
+                        p.glyph(m, crate::widgets::ui::glyph::CLOSE, 10.0, cx + 0.25, cy, color);
+                    }
+                }
             }
             // Thumbnail box: DWM draws the live window over it; a minimized window shows its app icon instead.
             let th = it.thumb;

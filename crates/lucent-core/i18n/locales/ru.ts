@@ -368,7 +368,7 @@ export const ru: Dictionary = {
   "brightness.none": "Нет экрана с регулировкой",
   "brightness.internal": "Встроенный экран",
   "brightness.monitor": "Экран {n}",
-  "brightness.hint": "Колёсико над плиткой: ±5% на всех экранах · внешние мониторы через DDC/CI",
+  "brightness.hint": "Колёсико над плиткой: ±{n}% на всех экранах · внешние мониторы через DDC/CI",
   "widget.volume.name": "Громкость",
   "widget.volume.desc": "Громкость системы, отключение звука и устройство вывода",
   "widget.hidden-tray.name": "Скрытые значки",

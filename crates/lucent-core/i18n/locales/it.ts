@@ -368,7 +368,7 @@ export const it: Dictionary = {
   "brightness.none": "Nessuno schermo regolabile",
   "brightness.internal": "Schermo integrato",
   "brightness.monitor": "Schermo {n}",
-  "brightness.hint": "Rotellina sul riquadro: ±5% su tutti gli schermi · monitor esterni via DDC/CI",
+  "brightness.hint": "Rotellina sul riquadro: ±{n}% su tutti gli schermi · monitor esterni via DDC/CI",
   "widget.volume.name": "Volume",
   "widget.volume.desc": "Volume di sistema, muto e dispositivo di uscita",
   "widget.hidden-tray.name": "Icone nascoste",

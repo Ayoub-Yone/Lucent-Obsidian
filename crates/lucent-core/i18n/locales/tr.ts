@@ -368,7 +368,7 @@ export const tr: Dictionary = {
   "brightness.none": "Ayarlanabilir ekran yok",
   "brightness.internal": "Yerleşik ekran",
   "brightness.monitor": "Ekran {n}",
-  "brightness.hint": "Kutucuk üzerinde tekerlek: tüm ekranlarda ±%5 · harici monitörler DDC/CI ile",
+  "brightness.hint": "Kutucuk üzerinde tekerlek: tüm ekranlarda ±%{n} · harici monitörler DDC/CI ile",
   "widget.volume.name": "Ses",
   "widget.volume.desc": "Sistem ses düzeyi, sessiz ve çıkış aygıtı",
   "widget.hidden-tray.name": "Gizli Simgeler",

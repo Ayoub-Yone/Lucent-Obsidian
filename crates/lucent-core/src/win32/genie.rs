@@ -1512,4 +1512,38 @@ mod tests {
             let _ = DestroyWindow(hwnd);
         }
     }
+
+    /// A maximized window with no kept picture is restored once, unseen: restoring it again as it lands took it out of
+    /// maximized, so it filled the screen and then jumped to its small size.
+    #[test]
+    #[ignore = "draws on the real desktop"]
+    fn live_restore_keeps_a_maximized_window_maximized() {
+        use windows::Win32::UI::WindowsAndMessaging::{IsZoomed, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW, WS_VISIBLE};
+        unsafe {
+            for (first, zoomed) in [(&[SW_MAXIMIZE][..], true), (&[], false), (&[SW_MAXIMIZE, SW_RESTORE], false)] {
+                let x: i32 = std::env::var("LUCENT_LIVE_X").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+                let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), w!("Genie test"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, x + 200, 150, 900, 600, None, None, None, None).unwrap();
+                for &show in first {
+                    let _ = ShowWindow(hwnd, show);
+                }
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                assert!(IsIconic(hwnd).as_bool());
+                restore(hwnd, RECT { left: x + 900, top: 1000, right: x + 948, bottom: 1048 }, |_| {});
+                let end = Instant::now() + Duration::from_millis(2500);
+                while Instant::now() < end {
+                    let mut msg = MSG::default();
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    // The right size all along, not only once it has landed.
+                    assert!(IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() == zoomed);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert!(!busy() && !IsIconic(hwnd).as_bool());
+                assert_eq!(IsZoomed(hwnd).as_bool(), zoomed);
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+    }
 }
