@@ -468,7 +468,7 @@ const FADE = 550, SIGN = 3900; // `#clip`, out; YouTube's sign
 function videoTime(c) {
   const ms = position();
   let shift = 0;
-  for (const [from, by] of c.sync) if (from <= ms) shift = by;
+  for (const [from, by] of c.sync || []) if (from <= ms) shift = by;
   return (ms + shift + nudge(c.id)) / 1000;
 }
 function startClip() {
@@ -524,13 +524,18 @@ function song(s, src) {
   t.textContent = s.title; a.textContent = s.artist; p.dir = "auto"; p.append(t, a);
   return [art(src), p];
 }
+function cssUrl(src) {
+  if (!src) return "";
+  return `url("${String(src).replace(/[\\"\r\n]/g, c => "\\" + c)}")`;
+}
 function clock() {
   const d = new Date(), o = T.hour12 == null ? {} : { hour12: T.hour12 };
   put("date", d.toLocaleDateString(T.lang, { weekday: "short", day: "numeric", month: "short" }));
   // The digits alone, even in a 12-hour clock.
   const parts = new Intl.DateTimeFormat(T.lang, { hour: "2-digit", minute: "2-digit", ...o }).formatToParts(d);
-  const get = k => parts.find(p => p.type === k).value;
-  put("time", get("hour") + ":" + get("minute"));
+  const get = (k, fallback) => parts.find(p => p.type === k)?.value ?? fallback;
+  const pad = n => String(n).padStart(2, "0");
+  put("time", get("hour", pad(d.getHours())) + ":" + get("minute", pad(d.getMinutes())));
   glass(); moved();
 }
 /* Where the clock was put: how far from its own place, in parts of the screen, and never out of it. */
@@ -679,7 +684,11 @@ async function glass() {
   body.style.maskImage = top.style.maskImage = `url("${mask}")`; body.style.backdropFilter = `url(#${id}) brightness(1.12) saturate(1.5)`;
   moved();
 }
-addEventListener("resize", () => { glass(); moved(); });
+let resizeFrame = 0;
+addEventListener("resize", () => {
+  if (resizeFrame) return;
+  resizeFrame = requestAnimationFrame(() => { resizeFrame = 0; glass(); moved(); });
+});
 /* The picture of `box`, changed once it can be drawn. */
 async function picture(box, src) {
   if (box.src === src) return;
@@ -811,7 +820,12 @@ function ways() {
   }
   return f;
 }
-addEventListener("storage", e => { if (e.key === "appear") { line = -2; fonts(); } if (e.key?.startsWith("font:")) fonts(); if (e.key === "clock:at") moved(); if (e.key === "clock:size") stretch(...e.newValue.split(",").map(Number)); });
+addEventListener("storage", e => {
+  if (e.key === "appear") { line = -2; fonts(); }
+  if (e.key?.startsWith("font:")) fonts();
+  if (e.key === "clock:at") moved();
+  if (e.key === "clock:size") stretch(...(e.newValue ? e.newValue.split(",").map(n => Number(n) || 1) : [1, 1]));
+});
 let shortcut = false; // the player likes by its shortcut only
 function buttons() {
   const p = playing(), name = (id, t) => { $(id).title = t || ""; $(id).setAttribute("aria-label", t || ""); };
@@ -903,7 +917,7 @@ function leap(by) {
   guess.far += by; guess.title = s.title; guess.artist = s.artist; until(4000);
   hear({ guess: true, key: "guess " + s.title + "\u001f" + s.artist, state: { ...S, title: s.title, artist: s.artist, status: "Playing", positionMs: 0, positionAt: 0, durationMs: 0, canSeek: false } });
   $("seek").value = 0; $("seek").style.setProperty("--at", "0%");
-  if (s.cover) { picture($("art"), s.cover); $("cover").style.backgroundImage = `url("${s.cover}")`; }
+  if (s.cover) { picture($("art"), s.cover); $("cover").style.backgroundImage = cssUrl(s.cover); }
 }
 function until(ms) { clearTimeout(guess.timer); guess.timer = setTimeout(settle, ms); }
 /* It never came: back to what plays, with all that was said meanwhile. */
@@ -912,7 +926,7 @@ function settle() {
   guess = null; cls.remove("wait");
   ({ key, S, lines, starts, clips, mood, queue, cover, coverOf } = was);
   line = -2; which = 0; startClip();
-  picture($("art"), cover); $("cover").style.backgroundImage = cover ? `url("${cover}")` : "";
+  picture($("art"), cover); $("cover").style.backgroundImage = cssUrl(cover);
   track(); buttons(); list();
   kept.forEach(hear);
 }
@@ -933,7 +947,7 @@ function hear(m) {
   if ("covered" in m) {
     const was = idle;
     idle = m.covered; cls.toggle("idle", idle);
-    if (was && !idle) { requestAnimationFrame(frame); if (late) { late = false; startClip(); } }
+    if (was && !idle) { clock(); requestAnimationFrame(frame); if (late) { late = false; startClip(); } }
     return;
   }
   if ("level" in m) { level = m.level; return; }
@@ -951,7 +965,7 @@ function hear(m) {
   }
   if (m.cover) {
     cover = m.cover.src;
-    $("cover").style.backgroundImage = cover ? `url("${cover}")` : "";
+    $("cover").style.backgroundImage = cssUrl(cover);
     colors(m.cover.colors); coverOf = key;
     if (!cls.contains("in")) intro();
     picture($("art"), cover);
@@ -970,8 +984,11 @@ function hear(m) {
 function ahead(to) {
   if (!queue) return null;
   const all = [...queue.next.toReversed(), { title: S.title, artist: S.artist, cover: null }, ...queue.past], at = queue.next.length;
-  const i = all.map((s, i) => [s.title === to.title ? Math.abs(i - at) : 1e9, i]).sort((a, b) => a[0] - b[0])[0];
-  return i[0] < 1e9 ? { next: all.slice(0, i[1]).toReversed(), past: all.slice(i[1] + 1) } : null;
+  const lower = v => (v || "").toLowerCase();
+  const pick = pred => all.map((s, i) => [pred(s) ? Math.abs(i - at) : 1e9, i]).sort((a, b) => a[0] - b[0])[0];
+  const both = pick(s => lower(s.title) === lower(to.title) && lower(s.artist) === lower(to.artist));
+  const best = both[0] < 1e9 ? both : pick(s => s.title === to.title);
+  return best[0] < 1e9 ? { next: all.slice(0, best[1]).toReversed(), past: all.slice(best[1] + 1) } : null;
 }
 window.chrome?.webview?.addEventListener("message", e => hear(e.data));
 
@@ -1019,7 +1036,7 @@ addEventListener("keydown", e => {
   if (!$("about").hidden && e.key === "Escape") { $("iname").blur(); about(false); $("playlist").focus(); return e.preventDefault(); }
   if (e.target.id === "iname") return wake();
   const side = e.key === "ArrowLeft" ? -1 : e.key === "ArrowRight" ? 1 : 0;
-  if (e.target.id === "volume" && e.key.startsWith("Arrow")) return wake();
+  if ((e.target.id === "volume" || e.target.id === "seek") && e.key.startsWith("Arrow")) return wake();
   if (e.key === "Escape") { if ($("fonts").hidden) quit(); else { $("fonts").hidden = true; $("tfont").focus(); } }
   else if (e.key === "ArrowUp" || e.key === "ArrowDown") turn(e.key === "ArrowUp" ? -1 : 1);
   else if (side && e.shiftKey) shiftClip(side * 100);
@@ -1031,7 +1048,7 @@ addEventListener("keydown", e => {
 document.addEventListener("dragstart", e => e.preventDefault());
 
 $("dust").style.boxShadow = Array.from({ length: 90 }, () => `${(Math.random() * 100).toFixed(1)}vw ${(Math.random() * 200).toFixed(1)}vh 0 ${(Math.random() * .6).toFixed(1)}px rgb(255 255 255 / ${(.2 + Math.random() * .6).toFixed(2)})`).join();
-clock(); setInterval(clock, 1000); buttons(); wake(); requestAnimationFrame(frame);
+clock(); setInterval(() => { if (!idle) clock(); }, 1000); buttons(); wake(); requestAnimationFrame(frame);
 say("ready");
 </script>
 </body>

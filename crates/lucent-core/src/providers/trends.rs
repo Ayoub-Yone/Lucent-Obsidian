@@ -15,7 +15,34 @@ pub struct Trend {
 }
 
 fn unescape(s: &str) -> String {
-    [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&#39;", "'"), ("&amp;", "&")].iter().fold(s.trim().to_string(), |s, (from, to)| s.replace(from, to))
+    let s = s.trim();
+    let s = s.strip_prefix("<![CDATA[").and_then(|inner| inner.strip_suffix("]]>")).unwrap_or(s);
+    let named = [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&#39;", "'")]
+        .iter()
+        .fold(s.to_string(), |acc, (from, to)| acc.replace(from, to));
+    let mut out = String::with_capacity(named.len());
+    let mut rest = named.as_str();
+    while let Some(idx) = rest.find("&#") {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx + 2..];
+        if let Some(semi) = after.find(';') {
+            let num = &after[..semi];
+            let parsed = if let Some(hex) = num.strip_prefix('x').or_else(|| num.strip_prefix('X')) {
+                u32::from_str_radix(hex, 16).ok()
+            } else {
+                num.parse::<u32>().ok()
+            };
+            if let Some(ch) = parsed.and_then(char::from_u32) {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push_str("&#");
+        rest = after;
+    }
+    out.push_str(rest);
+    out.replace("&amp;", "&")
 }
 
 /// The feed's items, the most searched first. Pure.
@@ -45,7 +72,8 @@ pub fn country() -> String {
     let mut buf = [0u16; 16];
     let mut size = std::mem::size_of_val(&buf) as u32;
     let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, w!(r"Control Panel\International\Geo"), w!("Name"), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut size)) };
-    let name = String::from_utf16_lossy(&buf).trim_end_matches('\0').to_ascii_uppercase();
+    let units = (size as usize / 2).min(buf.len());
+    let name = String::from_utf16_lossy(&buf[..units]).trim_end_matches('\0').to_ascii_uppercase();
     if r.is_ok() && name.len() == 2 && name.bytes().all(|b| b.is_ascii_uppercase()) { name } else { "US".into() }
 }
 
@@ -70,7 +98,7 @@ mod tests {
     fn the_feed_is_read_most_searched_first() {
         let xml = "<rss><channel><title>Daily Search Trends</title>
             <item><title>thunder &amp; pistons</title><ht:approx_traffic>200+</ht:approx_traffic><pubDate>Tue, 22 Dec 2026 17:10:00 -0800</pubDate></item>
-            <item><title>pleine lune noël</title><ht:approx_traffic>10,000+</ht:approx_traffic><pubDate>Tue, 22 Dec 2026 16:00:00 -0800</pubDate></item>
+            <item><title><![CDATA[pleine lune no&#xEB;l]]></title><ht:approx_traffic>10,000+</ht:approx_traffic><pubDate>Tue, 22 Dec 2026 16:00:00 -0800</pubDate></item>
             <item><title></title></item>
             <item><title>no numbers</title></item></channel></rss>";
         let list = parse(xml);

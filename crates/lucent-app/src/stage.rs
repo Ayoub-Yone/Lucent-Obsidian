@@ -334,6 +334,9 @@ unsafe fn setup(controller: &ICoreWebView2Controller, hwnd: HWND) -> windows::co
         s.SetIsStatusBarEnabled(false)?;
         s.SetIsZoomControlEnabled(false)?;
         s.SetAreHostObjectsAllowed(false)?;
+        if let Ok(s3) = s.cast::<ICoreWebView2Settings3>() {
+            let _ = s3.SetAreBrowserAcceleratorKeysEnabled(false);
+        }
         view.cast::<ICoreWebView2_8>()?.SetIsMuted(true)?;
         let page = HSTRING::from(lucent_core::storage::db::data_dir().join("stage").join("page").as_os_str());
         view.cast::<ICoreWebView2_3>()?.SetVirtualHostNameToFolderMapping(&HSTRING::from(HOST), &page, COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY_CORS)?;
@@ -451,7 +454,8 @@ fn command(hwnd: HWND, said: &str) {
         "skip" => {
             let Some((by, title)) = arg.split_once(' ') else { return };
             let (by, title) = (by.parse().unwrap_or(0), title.to_string());
-            Box::new(move || skip(by, &title))
+            let _ = std::thread::Builder::new().name("lucent-stage-skip".into()).spawn(move || report("media", skip(by, &title)));
+            return;
         }
         "play" => {
             let Ok(song) = serde_json::from_str::<Value>(arg) else { return };
@@ -469,7 +473,22 @@ fn command(hwnd: HWND, said: &str) {
         },
         _ => return,
     };
-    let _ = std::thread::Builder::new().name("lucent-stage-act".into()).spawn(move || report("media", act()));
+    dispatch_action(act);
+}
+
+/// Runs fast Stage commands on one reused worker thread instead of spawning a new OS thread per click or volume tick.
+fn dispatch_action(act: Box<dyn FnOnce() -> Result<(), String> + Send>) {
+    static WORKER: std::sync::OnceLock<Sender<Box<dyn FnOnce() -> Result<(), String> + Send>>> = std::sync::OnceLock::new();
+    let tx = WORKER.get_or_init(|| {
+        let (tx, rx) = channel::<Box<dyn FnOnce() -> Result<(), String> + Send>>();
+        let _ = std::thread::Builder::new().name("lucent-stage-act".into()).spawn(move || {
+            while let Ok(job) = rx.recv() {
+                report("media", job());
+            }
+        });
+        tx
+    });
+    let _ = tx.send(act);
 }
 
 /// The player `source` in Windows' mixer.
