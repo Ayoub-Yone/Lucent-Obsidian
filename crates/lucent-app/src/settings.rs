@@ -49,6 +49,7 @@ const FIELD_H: f32 = 32.0;
 /// `Ui::scroll` ids: the pane, the search results.
 const PANE: u64 = 10;
 const RESULTS: u64 = 11;
+const NAV_SCROLL: u64 = 12;
 /// A search jump outlines its row this long.
 const FLASH: Duration = Duration::from_millis(1400);
 /// City / mosque search starts this long after the last key.
@@ -145,6 +146,25 @@ fn nav_tint(tab: Tab) -> [f32; 4] {
         Tab::About => (0x5E, 0x9C, 0xF0),
     };
     [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]
+}
+
+fn nav_content_h() -> f32 {
+    NAV.iter().map(|(_, items)| 20.0 + items.len() as f32 * 34.0 + 6.0).sum()
+}
+
+fn nav_tab_top(tab: Tab) -> f32 {
+    let mut y = 0.0;
+    for (_, items) in NAV {
+        y += 20.0;
+        for &t in items.iter() {
+            if t == tab {
+                return y;
+            }
+            y += 34.0;
+        }
+        y += 6.0;
+    }
+    0.0
 }
 
 impl Tab {
@@ -2036,6 +2056,8 @@ struct State {
     target: usize,
     tab: Tab,
     shown_tab: Option<Tab>,
+    nav_off: f32,
+    nav_tab: Option<Tab>,
     query: String,
     focus: Option<Focus>,
     edit: String,
@@ -2516,6 +2538,8 @@ impl State {
             target: 0,
             tab,
             shown_tab: None,
+            nav_off: 0.0,
+            nav_tab: None,
             query: String::new(),
             focus: None,
             edit: String::new(),
@@ -2641,8 +2665,16 @@ impl State {
             }
         } else {
             let mut pick = None;
-            ui.clipped(area, |ui| {
-                let mut y = top;
+            if self.nav_tab != Some(self.tab) {
+                self.nav_tab = Some(self.tab);
+                let y = nav_tab_top(self.tab);
+                let want = if y < self.nav_off { y } else if y + 34.0 > self.nav_off + area[3] { y + 34.0 - area[3] } else { self.nav_off };
+                ui.scroll_to(NAV_SCROLL, want);
+            }
+            self.hot.push([ui.at(area, area[2] - 10.0, 10.0), area[1], 10.0, area[3]]);
+            ui.scroll(NAV_SCROLL, area, nav_content_h(), |ui, off| {
+                self.nav_off = off;
+                let mut y = top - off;
                 for (group, items) in NAV {
                     ui.label(&tr(lang, group).to_uppercase(), 10.0, 600, ui.at(sb, pad, iw), iw, y + 8.0, Align::Start, t.faint);
                     y += 20.0;
@@ -3995,6 +4027,14 @@ mod tests {
         for r in &tb.rows {
             assert_eq!(tb.secs[r.sec].tab, r.tab, "a section spans two tabs");
         }
+    }
+
+    #[test]
+    fn the_sidebar_nav_overflows_the_panel_and_about_sits_last() {
+        assert_eq!(nav_content_h(), 606.0);
+        assert!(nav_content_h() > H - 120.0, "the nav is taller than the sidebar area at full height");
+        assert_eq!(nav_tab_top(Tab::General), 20.0);
+        assert_eq!(nav_tab_top(Tab::About), nav_content_h() - 40.0);
     }
 
     #[test]
