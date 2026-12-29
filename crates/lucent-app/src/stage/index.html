@@ -112,6 +112,14 @@ body:not(.in) #glass i { opacity: .004; }
 #lyric .calm span { transform: translateY(.14em); filter: blur(3px); transition: opacity .75s ease-out, transform 1s cubic-bezier(.16, 1, .3, 1), filter .75s ease-out; }
 #lyric .calm span.soon:not(.on) { opacity: .1; transform: translateY(.14em); filter: blur(3px); }
 #lyric .calm span.on { transform: none; filter: none; }
+/* Smooth: each word glides in from a side of its own (`showLine` goes round the circle), with no bounce and no tilt on the way. */
+#lyric .smooth span { transform: translate(var(--dx), calc(var(--y) + var(--dy))) rotate(var(--r)); filter: blur(5px); transition: opacity .5s ease-out, transform 1s cubic-bezier(.16, 1, .3, 1), filter .5s ease-out; }
+#lyric .smooth span.soon:not(.on) { opacity: 0; transform: translate(var(--dx), calc(var(--y) + var(--dy))) rotate(var(--r)); filter: blur(5px); }
+#lyric .smooth span.on { transform: translateY(var(--y)) rotate(var(--r)); filter: none; }
+#lyric .smooth b { transform: translate(.1em, 0); transition: opacity .5s ease-out, transform .8s cubic-bezier(.16, 1, .3, 1); }
+#lyric .smooth b.on { transform: none; }
+/* While `showLine` puts the words where they start from. */
+#lyric .set.set.set :is(span, b) { transition: none; }
 .words-off #lyric { display: none; }
 
 /* The playing song in the middle, the next ones above it, the last ones under it, smaller and further back as they go.
@@ -329,20 +337,24 @@ function slide(e, frames, duration, easing) {
   return e.animate(frames, { duration, easing });
 }
 let line = -1, words = [], sung = [], starts = [], verse = null, mood = "";
+/* How the words come: "auto" follows the song's mood, else always the same way. `feel` is the one of the line that shows. */
+const WAYS = ["auto", "spring", "smooth", "calm", "festive"];
+let feel = "";
+const way = () => { const w = pref("appear", "auto"); return w === "auto" || !WAYS.includes(w) ? mood : w; };
 function comes(i) {
   const at = lines[i][0], w = i ? wordsOf(i - 1).at(-1) : null, last = w?.rest?.at(-1)?.at ?? w?.at ?? 0;
   return Math.min(at - RISE, Math.max(at - GLIDE, last + READ));
 }
 function showLine(i) {
   const again = line === -2, old = verse;
-  line = i; verse = null;
+  line = i; verse = null; feel = slow.matches ? "" : way();
   words = i < 0 ? [] : wordsOf(i); sung = [];
   // The same words, better timed: in place.
   if (old && again && words.map(w => w.word).join() === old.dataset.words) old.remove();
-  else if (old) slide(old, [{}, { opacity: 0, offset: .75 }, { opacity: 0, transform: "translateY(-10vh)", filter: "blur(5px)" }], old.matches(".calm") ? 1000 : 620, "cubic-bezier(.3, 0, .2, 1)").onfinish = () => old.remove();
+  else if (old) slide(old, [{}, { opacity: 0, offset: .75 }, { opacity: 0, transform: "translateY(-10vh)", filter: "blur(5px)" }], old.matches(".calm, .smooth") ? 1000 : 620, "cubic-bezier(.3, 0, .2, 1)").onfinish = () => old.remove();
   if (!words.length) return;
   const n = lines[i][1].length, box = verse = document.createElement("div");
-  box.className = "verse " + (slow.matches ? "" : mood); box.dir = "auto"; box.dataset.words = words.map(w => w.word).join();
+  box.className = "verse set " + feel; box.dir = "auto"; box.dataset.words = words.map(w => w.word).join();
   box.style.fontSize = n < 34 ? "" : n < 60 ? "7.200vh" : "5.600vh";
   box.append(...words.flatMap(w => { w.el = document.createElement("span"); w.el.textContent = w.word;
     if (w.rest?.length) {
@@ -359,12 +371,18 @@ function showLine(i) {
     const x = (w.el.offsetLeft + w.el.offsetWidth / 2 - mid) / mid;
     w.el.style.setProperty("--r", (x * 6).toFixed(2) + "deg");
     w.el.style.setProperty("--y", (x * x * 3).toFixed(2) + "vh");
-    if (mood !== "festive") continue;
+    if (feel === "smooth") {
+      const a = words.indexOf(w) * 2.4; // the golden angle: two words that follow never come from the same side
+      w.el.style.setProperty("--dx", Math.cos(a).toFixed(2) + "em"); w.el.style.setProperty("--dy", Math.sin(a).toFixed(2) + "em");
+    }
+    if (feel !== "festive") continue;
     const any = most => (Math.random() * 2 - 1) * most, side = words.indexOf(w) % 2 ? 1 : -1; // one leans left, the next right
     const lots = { r: side * (1.5 + Math.random() * 4) + "deg", y: any(1) + "vh", dx: any(1.1) + "em", dy: any(.9) + "em", spin: any(32) + "deg", big: .95 + Math.random() * .14 };
     for (const k in lots) w.el.style.setProperty("--" + k, lots[k]);
     w.el.classList.toggle("tint", Math.random() < .18);
   }
+  // Read where they start before any may come: one sung at once would otherwise not move.
+  getComputedStyle(words[0].el).transform; box.classList.remove("set");
 }
 let idle = false; // the wallpaper while windows hide it: nothing moves
 const mmss = ms => { const s = Math.floor(ms / 1000), h = Math.floor(s / 3600), two = n => String(n).padStart(2, "0"); return h ? `${h}:${two(Math.floor(s / 60) % 60)}:${two(s % 60)}` : `${Math.floor(s / 60)}:${two(s % 60)}`; };
@@ -374,7 +392,7 @@ function frame() {
   let i = starts.findLastIndex(at => at <= ms);
   if (i !== line) showLine(i);
   sung.forEach((w, n) => {
-    w.el.classList.toggle("on", w.at - (mood === "calm" ? 200 : RISE) <= ms); // a slow fade starts earlier
+    w.el.classList.toggle("on", w.at - (feel === "calm" || feel === "smooth" ? 200 : RISE) <= ms); // a slow fade starts earlier
     w.el.classList.toggle("soon", w.at - SOON <= ms && (!n || sung[n - 1].at - RISE <= ms)); // one at a time
   });
   if (!T.wall && S.durationMs && !$("seek").matches(":active")) {
@@ -779,9 +797,21 @@ function fonts() {
       f.append(b);
     }
     return f;
-  }));
+  }), ways());
 }
-addEventListener("storage", e => { if (e.key?.startsWith("font:")) fonts(); if (e.key === "clock:at") moved(); if (e.key === "clock:size") stretch(...e.newValue.split(",").map(Number)); });
+/* The line that shows is sung again the new way, as a preview. */
+function ways() {
+  const f = document.createElement("fieldset"), l = document.createElement("legend"), now = pref("appear", "auto");
+  l.textContent = T.appear; f.append(l);
+  for (const w of WAYS) {
+    const b = document.createElement("button");
+    b.type = "button"; b.textContent = T.ways?.[w]; b.ariaPressed = w === now;
+    b.onclick = () => { localStorage.setItem("appear", w); line = -2; fonts(); $("fonts").lastElementChild.children[WAYS.indexOf(w) + 1].focus(); };
+    f.append(b);
+  }
+  return f;
+}
+addEventListener("storage", e => { if (e.key === "appear") { line = -2; fonts(); } if (e.key?.startsWith("font:")) fonts(); if (e.key === "clock:at") moved(); if (e.key === "clock:size") stretch(...e.newValue.split(",").map(Number)); });
 let shortcut = false; // the player likes by its shortcut only
 function buttons() {
   const p = playing(), name = (id, t) => { $(id).title = t || ""; $(id).setAttribute("aria-label", t || ""); };
