@@ -67,12 +67,15 @@ pub(crate) fn speaker(volume: f64, muted: bool) -> char {
 
 #[derive(Default)]
 struct Volume {
+    routing: Option<u32>,
     pending: Option<Pending>,
     apps: HashMap<u32, Pending>,
     last_wheel: Option<Instant>,
 }
 
 impl DockWidget for Volume {
+    fn opened(&mut self, _: &mut Vec<Act>) { self.routing = None; }
+
     fn width(&mut self, _cx: &Cx, m: &mut dyn Measure, span: Span, size: &Size) -> f32 {
         // `fit="icon"`: 4 px 7 px around the glyph and the StableValue « 100% ».
         if span == Span::One { 7.0 + 17.0 + 8.0 + text_w(m, "100%", size.small, 600) + 7.0 + 2.0 } else { span_width(size, span) }
@@ -133,6 +136,56 @@ impl DockWidget for Volume {
         let cx = ui.cx;
         let (text_c, muted_c, faint, accent) = (cx.theme.text, cx.theme.muted, cx.theme.faint, cx.theme.accent);
         let s = cx.data.get("audio:state");
+        if let Some(pid) = self.routing {
+            let apps = cx.data.get("mixer");
+            if let Some(app) = apps.as_array().and_then(|rows| rows.iter().find(|a| num(a, "pid") == Some(pid as f64))) {
+                let outputs = list(s, "devices");
+                let current = text(app, "output");
+                let top = r[1] + 38.0;
+                if ui.icon_button([ui.at(r, 0.0, 32.0), r[1], 32.0, 32.0], '\u{E72B}', 16.0, text_c, None) {
+                    self.routing = None;
+                }
+                let title = format!("{} · {}", text(app, "name"), cx.t("volume.output"));
+                ui.label(&title, 13.0, 600, ui.at(r, 38.0, r[2] - 42.0), r[2] - 42.0, r[1] + 16.0, Align::Start, text_c);
+                let height = 34.0 * (1 + outputs.len()) as f32;
+                let view = height.min((r[3] - 38.0).clamp(68.0, 340.0));
+                let mut picked = None;
+                ui.scroll(5, [r[0], top, r[2], view], height, |ui, off| {
+                    for k in 0..=outputs.len() {
+                        let y = top + 34.0 * k as f32 - off;
+                        let (id, name) = if k == 0 {
+                            ("", lucent_core::i18n::bi(cx.lang, "Périphérique par défaut du système", "Follow system default"))
+                        } else {
+                            let d = &outputs[k - 1];
+                            (text(d, "id"), text(d, "name"))
+                        };
+                        let selected = id.eq_ignore_ascii_case(current);
+                        if ui.row([r[0], y, r[2], 34.0]) {
+                            picked = Some(id.to_owned());
+                        }
+                        ui.label(
+                            name,
+                            12.0,
+                            400,
+                            ui.at(r, 6.0, r[2] - 36.0),
+                            r[2] - 36.0,
+                            y + 17.0,
+                            Align::Start,
+                            if selected { accent } else { text_c },
+                        );
+                        if selected {
+                            ui.glyph(glyph::CHECK, 13.0, ui.at(r, r[2] - 24.0, 14.0) + 7.0, y + 17.0, accent);
+                        }
+                    }
+                });
+                if let Some(id) = picked {
+                    ui.act(Act::AppOutput(pid, id));
+                    self.routing = None;
+                }
+                return 38.0 + view;
+            }
+            self.routing = None;
+        }
         let muted = flag(s, "muted");
         let shown = resolve(&mut self.pending, num(s, "volume"), 1.5).unwrap_or(0.0);
         let small = cx.size.small;
@@ -171,7 +224,7 @@ impl DockWidget for Volume {
             y += 22.0;
         }
         let max_h = (r[3] - (y - r[1])).clamp(APP_ROW, 420.0 - (y - r[1]).min(300.0));
-        let view = app_rows(ui, [r[0], y, r[2], max_h], apps, &mut self.apps, 2);
+        let view = mixer_rows(ui, [r[0], y, r[2], max_h], apps, &mut self.apps, 2, Some(&mut self.routing));
         y + view - r[1]
     }
 
@@ -186,6 +239,10 @@ pub(crate) const APP_ROW: f32 = 44.0;
 /// Every app's own volume (`mixer`) in `r` (its height: the most the list takes), scrolled past that (`scroll` id `n`):
 /// icon, name, percent, mute and slider. `levels` holds the levels asked and not reported yet. Returns the height used.
 pub(crate) fn app_rows(ui: &mut Ui, r: [f32; 4], apps: &[Value], levels: &mut HashMap<u32, Pending>, n: u64) -> f32 {
+    mixer_rows(ui, r, apps, levels, n, None)
+}
+
+fn mixer_rows(ui: &mut Ui, r: [f32; 4], apps: &[Value], levels: &mut HashMap<u32, Pending>, n: u64, mut routing: Option<&mut Option<u32>>) -> f32 {
     let cx = ui.cx;
     let (text_c, muted_c, accent, small) = (cx.theme.text, cx.theme.muted, cx.theme.accent, cx.size.small);
     let (list_top, row_h) = (r[1], APP_ROW);
@@ -222,7 +279,16 @@ pub(crate) fn app_rows(ui: &mut Ui, r: [f32; 4], apps: &[Value], levels: &mut Ha
                     sends.push(Act::AppMute(pid, !app_muted));
                 }
                 // The 14 px knob overhangs the track by 7 px: the scroll view clips at the card edge, so leave it room.
-                let sw = inner[2] - 38.0;
+                let routable = routing.is_some() && a["output"].is_string() && pid != 0 && !flag(a, "isSystem");
+                let sw = inner[2] - 38.0 - if routable { 30.0 } else { 0.0 };
+                if routable {
+                    let color = if text(a, "output").is_empty() { muted_c } else { accent };
+                    if ui.icon_button([ui.at(inner, inner[2] - 26.0, 26.0), by - 13.0, 26.0, 26.0], '\u{E7F5}', 15.0, color, None) {
+                        if let Some(target) = routing.as_deref_mut() {
+                            *target = Some(pid);
+                        }
+                    }
+                }
                 if let Some(v) = ui.slider(100 + pid as u64, [ui.at(inner, 30.0, sw), by - 2.0, sw, 4.0], shown as f32 / 100.0, accent, cx.rtl, 0.02) {
                     let v = (v * 100.0).round() as f64;
                     levels.insert(pid, Pending { value: v, at: Instant::now() });
@@ -491,6 +557,23 @@ mod tests {
         input.pointer_up(Button::Left, p);
         frame(&mut input);
         acts.into_iter().filter_map(|a| if let Act::AudioDevice(id) = a { Some(id) } else { None }).collect()
+    }
+
+    #[test]
+    fn output_picker_only_routes_the_selected_app() {
+        let mut data = crate::widgets::Data::default();
+        data.apply("audio:state", serde_json::json!({"available": true, "devices": [{"id":"speakers","name":"Speakers"}]}));
+        data.apply("mixer", serde_json::json!([{"pid":42,"name":"Player","volume":60,"output":""}]));
+        let (mut input, mut acts, mut volume) = (Input::default(), Vec::new(), Volume::default());
+        let mut frame = |input: &mut Input| pointer::with_data(input, Lang::En, &data, &mut acts, |ui| volume.flyout(ui, [0.0, 0.0, 300.0, 600.0]));
+        for p in [(283.0, 136.0), (100.0, 89.0), (283.0, 136.0), (100.0, 55.0)] {
+            frame(&mut input);
+            input.pointer_down(Button::Left, p);
+            frame(&mut input);
+            input.pointer_up(Button::Left, p);
+            frame(&mut input);
+        }
+        assert_eq!(acts, [Act::AppOutput(42, "speakers".into()), Act::AppOutput(42, String::new())]);
     }
 
     #[test]

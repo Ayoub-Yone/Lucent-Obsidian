@@ -901,7 +901,7 @@ mod tests {
 
     #[test]
     fn the_volume_is_the_playing_apps() {
-        let app = |pid, exe: &str, is_system| AppAudio { pid, pids: vec![pid], exe: exe.into(), name: String::new(), icon_key: String::new(), is_system, active: true, volume: 40, muted: false };
+        let app = |pid, exe: &str, is_system| AppAudio { pid, output: None, pids: vec![pid], exe: exe.into(), name: String::new(), icon_key: String::new(), is_system, active: true, volume: 40, muted: false };
         let apps = [app(1, "", true), app(2, "chrome.exe", false), app(3, r"C:\Apps\liner.exe", false)];
         assert_eq!(in_mixer(&apps, "com.hkamori.liner").map(|a| a.pid), Some(3));
         assert_eq!(in_mixer(&apps, "Spotify.exe").map(|a| a.pid), None);

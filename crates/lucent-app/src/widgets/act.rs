@@ -44,6 +44,7 @@ pub enum Act {
     Mute(bool),
     AudioDevice(String),
     AppVolume(u32, u32),
+    AppOutput(u32, String),
     AppMute(u32, bool),
     Media(MediaCommand),
     /// The playing song in or out of its player's likes.
@@ -743,6 +744,10 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
         Act::AppVolume(pid, v) => match audio::set_app_volume(pid, v) {
             Ok(l) => emit("mixer", value(&l)),
             Err(e) => report("app volume", Err(e)),
+        },
+        Act::AppOutput(pid, id) => match audio::set_app_output(pid, id) {
+            Ok(l) => emit("mixer", value(&l)),
+            Err(e) => report("app output", Err(e)),
         },
         Act::AppMute(pid, m) => match audio::set_app_mute(pid, m) {
             Ok(l) => emit("mixer", value(&l)),
