@@ -1540,6 +1540,8 @@ struct App {
     /// The toast overlay; when its next timer runs out.
     toasts: toast::Toasts,
     reset_toasts: toast::Toasts,
+    /// System/update toasts deferred while bars are unavailable, fullscreen, or gaming.
+    pending_toasts: Vec<toast::Toast>,
     toast_due: Option<Instant>,
     /// The Alt+Tab switcher, built once the dock shows and kept hidden.
     switcher: Option<switcher::Switcher>,
@@ -2300,6 +2302,7 @@ impl App {
         self.sync_keys();
         self.sync_media_monitor();
         self.bars_failed = 0;
+        self.flush_pending_toasts(event_loop);
         Ok(())
     }
 
@@ -2874,6 +2877,8 @@ impl App {
                 if i == 0 && full {
                     self.toasts.dismiss_all();
                     self.reset_toasts.dismiss_all();
+                } else if i == 0 && !full {
+                    self.flush_pending_toasts(event_loop);
                 }
             }
             watch::Event::AutoHide(i, effect) => {
@@ -3043,6 +3048,9 @@ impl App {
                 // Once per game, and not again for one just started from the launcher.
                 if on && self.boosted.insert(pid) && self.boosted_at.is_none_or(|t| t.elapsed() > Duration::from_secs(180)) {
                     self.runner.send(Act::GameBoost);
+                }
+                if !on {
+                    self.flush_pending_toasts(event_loop);
                 }
             }
             watch::Event::Video(i, on) => {
@@ -4545,6 +4553,9 @@ impl App {
         let bar = self.bars.first()?;
         // At rest: following a bar that slides in redraws both windows each frame, which halves its frame rate (#207).
         let p = bar.to_screen(bar.dock.target_pill());
+        if p[2] <= 0.0 || p[3] <= 0.0 {
+            return None;
+        }
         let mid = (bar.monitor_rect.top + bar.monitor_rect.bottom) as f32 / 2.0;
         let up = p[1] + p[3] / 2.0 > mid;
         Some(toast::Anchor { center_x: (p[0] + p[2] / 2.0) as i32, edge_y: if up { p[1] } else { p[1] + p[3] } as i32, up, scale: bar.scale })
@@ -4567,14 +4578,40 @@ impl App {
         }
     }
 
-    fn toast(&mut self, event_loop: &ActiveEventLoop, t: toast::Toast) {
-        let Some(bar) = self.bars.first() else { return };
-        // The PC is about to go down: said over a game too.
-        let must = t.id == "power";
-        if !must && (self.gaming.is_some() || bar.full || (bar.dock.settings.do_not_disturb && !t.is_system())) {
+    fn flush_pending_toasts(&mut self, event_loop: &ActiveEventLoop) {
+        if self.gaming.is_some() || self.bars.first().is_none_or(|b| b.full) || self.toast_anchor().is_none() {
             return;
         }
-        let Some(anchor) = self.toast_anchor() else { return };
+        let queued = std::mem::take(&mut self.pending_toasts);
+        for t in queued {
+            self.toast(event_loop, t);
+        }
+    }
+
+    fn toast(&mut self, event_loop: &ActiveEventLoop, t: toast::Toast) {
+        let Some(bar) = self.bars.first() else {
+            if t.is_system() {
+                queue_toast(&mut self.pending_toasts, t);
+            }
+            return;
+        };
+        // The PC is about to go down: said over a game too.
+        let must = t.id == "power";
+        if !must && (self.gaming.is_some() || bar.full) {
+            if t.is_system() {
+                queue_toast(&mut self.pending_toasts, t);
+            }
+            return;
+        }
+        if !must && bar.dock.settings.do_not_disturb && !t.is_system() {
+            return;
+        }
+        let Some(anchor) = self.toast_anchor() else {
+            if t.is_system() {
+                queue_toast(&mut self.pending_toasts, t);
+            }
+            return;
+        };
         let exclude = self.panels_excluded();
         if let Err(e) = self.toasts.push(event_loop, &mut self.gpus, t, anchor, self.lang, exclude) {
             eprintln!("lucent-obsidian: toast: {e}");
@@ -4775,20 +4812,20 @@ impl App {
 
 impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.bars.is_empty() {
+            self.sync_lights(false);
+            if let Err(err) = self.sync_bars(event_loop) {
+                self.error = Some(err);
+                self.quit(event_loop, concat!("main.rs:", line!()));
+                return;
+            }
+        }
         static UPDATES: std::sync::Once = std::sync::Once::new();
         UPDATES.call_once(|| {
             self.rt.spawn(update::watch(self.host.clone()));
             // Live notification-area icons; its window exists only while the taskbar is replaced.
             lucent_core::win32::tray_host::start(self.host.clone());
         });
-        if !self.bars.is_empty() {
-            return;
-        }
-        self.sync_lights(false);
-        if let Err(err) = self.sync_bars(event_loop) {
-            self.error = Some(err);
-            self.quit(event_loop, concat!("main.rs:", line!()));
-        }
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
@@ -5351,13 +5388,24 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 self.automate(event_loop, &topic, &v);
                 let mut changed = false;
+                if self.bars.is_empty() {
+                    if self.kept_data.get_or_insert_with(Default::default).apply(&topic, v.clone()) {
+                        changed = true;
+                    }
+                }
                 for bar in &mut self.bars {
                     if bar.dock.widgets.data.apply(&topic, v.clone()) {
                         changed = true;
                         if bar.visible() {
+                            if topic == "update" {
+                                bar.dirty = true;
+                            }
                             bar.redraw();
-                        } else if topic.starts_with("note:") {
-                            bar.wake_at = Some(Instant::now());
+                        } else {
+                            bar.dirty = true;
+                            if topic.starts_with("note:") {
+                                bar.wake_at = Some(Instant::now());
+                            }
                         }
                     }
                 }
@@ -6036,6 +6084,19 @@ impl SceneKey {
     }
 }
 
+/// Queue a system/update toast while bars are unavailable, fullscreen, or gaming (deduplicated by id, max 5).
+fn queue_toast(queue: &mut Vec<toast::Toast>, t: toast::Toast) {
+    const MAX_QUEUED: usize = 5;
+    if let Some(slot) = queue.iter_mut().find(|q| q.id == t.id) {
+        *slot = t;
+        return;
+    }
+    if queue.len() >= MAX_QUEUED {
+        queue.remove(0);
+    }
+    queue.push(t);
+}
+
 fn content_hash(quads: &[lucent_render::Quad], texts: &[lucent_render::TextDraw]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -6307,6 +6368,7 @@ fn main() {
         island_item: db_island,
         toasts: toast::Toasts::default(),
         reset_toasts: toast::Toasts::default(),
+        pending_toasts: Vec::new(),
         toast_due: None,
         switcher: None,
         win_opened: None,
@@ -6669,5 +6731,18 @@ mod body_tests {
         assert_ne!(shared_body(&s, &screens, false), Body::Live);
         s.bars_per_screen = false;
         assert_ne!(shared_body(&s, &screens, true), Body::Live);
+    }
+
+    #[test]
+    fn queued_toasts_deduplicate_and_stay_bounded() {
+        let mut q = Vec::new();
+        for i in 0..7 {
+            queue_toast(&mut q, toast::Toast::new(format!("t{i}"), "system", format!("Title {i}"), None));
+        }
+        assert_eq!(q.len(), 5);
+        assert_eq!(q.first().map(|t| t.id.as_str()), Some("t2"));
+        queue_toast(&mut q, toast::Toast::new("t4", "success", "Updated 4", None));
+        assert_eq!(q.len(), 5);
+        assert_eq!(q.iter().find(|t| t.id == "t4").map(|t| t.title.as_str()), Some("Updated 4"));
     }
 }
