@@ -86,6 +86,12 @@ fn squeeze(current: (u32, u32), native: (u32, u32), scaling: DISPLAYCONFIG_SCALI
     if (ratio - 1.0).abs() < 0.03 { 1.0 } else { ratio.clamp(0.5, 2.0) }
 }
 
+/// The panel's size: the mode it prefers, unless it is being sent more pixels than that. Some ultrawides name a wrong
+/// preferred mode, and Lucent came out squashed on them (#312).
+fn panel(preferred: (u32, u32), sent: Option<(u32, u32)>) -> (u32, u32) {
+    sent.filter(|s| s.0 > preferred.0 || s.1 > preferred.1).unwrap_or(preferred)
+}
+
 fn read_screens() -> Vec<Screen> {
     let (mut n_paths, mut n_modes) = (0u32, 0u32);
     if unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut n_paths, &mut n_modes) } != ERROR_SUCCESS {
@@ -99,6 +105,7 @@ fn read_screens() -> Vec<Screen> {
     let screen = |p: &DISPLAYCONFIG_PATH_INFO| {
         // Without QDC_VIRTUAL_MODE_AWARE the union holds the plain index, of a source mode.
         let source = unsafe { modes.get(p.sourceInfo.Anonymous.modeInfoIdx as usize)?.Anonymous.sourceMode };
+        let sent = unsafe { modes.get(p.targetInfo.Anonymous.modeInfoIdx as usize).map(|m| m.Anonymous.targetMode.targetVideoSignalInfo.activeSize) };
         let mut native = DISPLAYCONFIG_TARGET_PREFERRED_MODE {
             header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
                 r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE,
@@ -110,7 +117,7 @@ fn read_screens() -> Vec<Screen> {
         };
         (unsafe { DisplayConfigGetDeviceInfo(&mut native.header) } == 0).then_some(Screen {
             corner: (source.position.x, source.position.y),
-            native: (native.width, native.height),
+            native: panel((native.width, native.height), sent.map(|s| (s.cx, s.cy))),
             scaling: p.targetInfo.scaling,
         })
     };
@@ -144,6 +151,17 @@ mod tests {
         for black_bars in [DISPLAYCONFIG_SCALING_CENTERED, DISPLAYCONFIG_SCALING_ASPECTRATIOCENTEREDMAX] {
             assert_eq!(squeeze((1280, 960), (2560, 1440), black_bars), 1.0);
         }
+    }
+
+    #[test]
+    fn a_wrong_preferred_mode_gives_way_to_the_signal() {
+        for wrong in [(2560, 608), (1920, 1080)] {
+            let native = panel(wrong, Some((2560, 1080)));
+            assert_eq!(squeeze((2560, 1080), native, DISPLAYCONFIG_SCALING_IDENTITY), 1.0);
+        }
+        // The screen itself stretches a smaller signal; no signal known.
+        assert_eq!(panel((1920, 1080), Some((1440, 1080))), (1920, 1080));
+        assert_eq!(panel((1920, 1080), None), (1920, 1080));
     }
 
     /// Read-only: prints this PC's screens and how long the query takes.

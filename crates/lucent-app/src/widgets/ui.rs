@@ -561,6 +561,11 @@ impl<'a> Ui<'a> {
 
     // ------------------------------------------------------------------ paint
 
+    /// Width of the window drawn into, CSS px.
+    pub fn window_w(&self) -> f32 {
+        (self.p.window[2] - self.p.window[0]) / self.p.s
+    }
+
     pub fn quad(&mut self, q: Quad) {
         let a = q.shape[3] * self.alpha;
         self.p.quad(q.opacity(a));
@@ -672,7 +677,7 @@ impl<'a> Ui<'a> {
         }
     }
 
-    /// A tray icon: a picture the app drew (`data:`) keeps its own pixels, one read from a program fills `r`.
+    /// A tray icon: a picture the app drew (`data:`) keeps its own pixels when they about fill `r`, else it is scaled to it.
     pub fn tray_icon(&mut self, key: &str, r: [f32; 4]) -> bool {
         if key.is_empty() {
             return false;

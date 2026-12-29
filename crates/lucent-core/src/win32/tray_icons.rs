@@ -89,6 +89,9 @@ pub struct TrayIcon {
     /// NotifyIconSettings sub-key (stable across restarts), or `is:<exe>` from IconStreams (Windows 10).
     pub id: String,
     pub name: String,
+    /// The app's whole tooltip on one line, when it says more than `name` (sync state, battery, unread mail).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tip: Option<String>,
     pub exe: String,
     /// PNG data URL (drawn at its own size) or an icon key (`apps_enum::icon_png`); None = the dock draws its fallback glyph.
     pub icon_png: Option<String>,
@@ -544,6 +547,12 @@ fn candidates_for(exe: &str, tooltip: &str) -> Vec<String> {
     names
 }
 
+/// A live tooltip as one line (« OneDrive · Up to date »), or None when it says nothing more than `name`.
+fn full_tip(tip: &str, name: &str) -> Option<String> {
+    let line = tip.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" · ");
+    (!line.is_empty() && line != name).then_some(line)
+}
+
 /// Names seen on real tray items (exe -> tray name), so the list shows them.
 static SEEN_NAMES: Lazy<Mutex<Vec<(String, String)>>> = Lazy::new(|| Mutex::new(Vec::new()));
 
@@ -639,16 +648,41 @@ fn same_picture((mean, worst): (f32, f32), repainted: bool) -> bool {
     if repainted { mean <= 10.0 && worst <= 20.0 } else { mean <= 40.0 && worst <= 85.0 }
 }
 
-/// The icon an app gave the tray, or its executable when that holds the same picture in a larger size.
+/// Edge (px) under which a tray picture is too coarse to be drawn at the size of an icon on a scaled screen.
+const COARSE_PX: u32 = 32;
+
+/// A small picture without any colour: the plain glyph many apps give the tray (Discord, Claude, Wave Link). A badge or
+/// a state light has a colour.
+fn plain_glyph(small: &image::RgbaImage) -> bool {
+    let grey = |p: &image::Rgba<u8>| {
+        let (lo, hi) = (p[0].min(p[1]).min(p[2]), p[0].max(p[1]).max(p[2]));
+        (hi - lo) as u32 * p[3] as u32 <= 40 * 255
+    };
+    small.width().max(small.height()) < COARSE_PX && small.pixels().any(|p| p[3] > 128) && small.pixels().all(grey)
+}
+
+/// Has this app shown one plain glyph only (`glyph`: its hash)? One that shows several tells something with them (a
+/// meter's digits, a second icon): they stay as they are.
+fn only_glyph(shown: &mut LruCache<(u64, bool)>, exe: &str, glyph: u64) -> bool {
+    let only = shown.get(exe).is_none_or(|(first, only)| only && first == glyph);
+    let first = shown.get(exe).map_or(glyph, |(first, _)| first);
+    shown.insert(exe.to_string(), (first, only));
+    only
+}
+
+/// The icon an app gave the tray, or its executable when that holds the same picture in a larger size, or when the app
+/// gave a plain glyph too small to be sharp.
 pub(crate) fn sharpest(icon: String, exe: &str, repainted: bool) -> String {
     use std::hash::{Hash, Hasher};
-    static FAR: Lazy<Mutex<LruCache<(f32, f32)>>> = Lazy::new(|| Mutex::new(LruCache::new(apps_enum::ICON_CACHE_CAPACITY)));
+    static FAR: Lazy<Mutex<LruCache<((f32, f32), bool)>>> = Lazy::new(|| Mutex::new(LruCache::new(apps_enum::ICON_CACHE_CAPACITY)));
+    static GLYPHS: Lazy<Mutex<LruCache<(u64, bool)>>> = Lazy::new(|| Mutex::new(LruCache::new(apps_enum::ICON_CACHE_CAPACITY)));
     let Some(data) = icon.strip_prefix("data:image/png;base64,") else { return icon };
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     (data, exe).hash(&mut hash);
-    let key = format!("{:x}", hash.finish());
+    let hash = hash.finish();
+    let key = format!("{hash:x}");
     let known = FAR.lock().get(&key);
-    let far = known.unwrap_or_else(|| {
+    let (far, plain) = known.unwrap_or_else(|| {
         let decode = |png: Vec<u8>| image::load_from_memory(&png).ok().map(|i| i.to_rgba8());
         let small = STANDARD.decode(data).ok().and_then(decode);
         let large = apps_enum::icon_png(exe).and_then(decode);
@@ -656,10 +690,13 @@ pub(crate) fn sharpest(icon: String, exe: &str, repainted: bool) -> String {
             (Some(s), Some(l)) if s.width() < l.width() => difference(s, l),
             _ => (f32::MAX, f32::MAX),
         };
-        FAR.lock().insert(key, far);
-        far
+        let sharper = small.as_ref().zip(large.as_ref()).is_some_and(|(s, l)| s.width() < l.width());
+        let plain = sharper && has_own_icon(exe) && small.as_ref().is_some_and(plain_glyph);
+        FAR.lock().insert(key, (far, plain));
+        (far, plain)
     });
-    if same_picture(far, repainted) { exe.to_string() } else { icon }
+    let glyph = plain && only_glyph(&mut GLYPHS.lock(), exe, hash);
+    if glyph || same_picture(far, repainted) { exe.to_string() } else { icon }
 }
 
 pub fn list() -> Vec<TrayIcon> {
@@ -706,9 +743,11 @@ pub fn list() -> Vec<TrayIcon> {
         if !live.clickable && lower != own {
             tray_host::ask_again(&pids(&lower));
         }
+        let name = apps_enum::tidy_name(&clean_name(&name)).to_string();
         out.push(TrayIcon {
             id: live.id,
-            name: apps_enum::tidy_name(&clean_name(&name)).to_string(),
+            tip: tip.and_then(|t| full_tip(t, &name)),
+            name,
             is_self: lower == own,
             exe: live.exe,
             icon_png,
@@ -748,7 +787,8 @@ pub fn list() -> Vec<TrayIcon> {
                 IconSource::Snapshot => e.snapshot.as_ref().map(|png| format!("data:image/png;base64,{}", STANDARD.encode(png))),
             })
         });
-        out.push(TrayIcon { id: e.id, name: apps_enum::tidy_name(&clean_name(&name)).to_string(), is_self: lower == own, exe: e.exe, icon_png, is_hidden_overflow: !e.promoted, has_menu });
+        // No `tip`: the registry only keeps the first tooltip the app ever showed.
+        out.push(TrayIcon { id: e.id, name: apps_enum::tidy_name(&clean_name(&name)).to_string(), tip: None, is_self: lower == own, exe: e.exe, icon_png, is_hidden_overflow: !e.promoted, has_menu });
     }
     // Taskbar-promoted icons first, then alphabetical (stable while apps come and go).
     out.sort_by(|a, b| a.is_hidden_overflow.cmp(&b.is_hidden_overflow).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
@@ -1459,6 +1499,27 @@ mod tests {
     }
 
     #[test]
+    fn a_plain_glyph_gives_way_to_the_app_icon_but_a_state_never_does() {
+        let glyph = |edge: u32| image::RgbaImage::from_fn(edge, edge, |x, y| {
+            if (4..edge - 4).contains(&x) && (4..edge - 4).contains(&y) { image::Rgba([250, 250, 252, 255]) } else { image::Rgba([0; 4]) }
+        });
+        assert!(plain_glyph(&glyph(20)) && plain_glyph(&glyph(16)));
+        assert!(!plain_glyph(&glyph(32)), "sharp enough as it is");
+        assert!(!plain_glyph(&image::RgbaImage::new(20, 20)), "nothing drawn");
+        let mut unread = glyph(20);
+        for (x, y) in (14..19).flat_map(|x| (14..19).map(move |y| (x, y))) {
+            unread.put_pixel(x, y, image::Rgba([230, 30, 30, 255]));
+        }
+        assert!(!plain_glyph(&unread), "an unread badge stays");
+        // One glyph at rest, however often it comes back; a second one makes them all a state.
+        let mut shown = LruCache::new(8);
+        assert!(only_glyph(&mut shown, "chat.exe", 1) && only_glyph(&mut shown, "chat.exe", 1));
+        assert!(only_glyph(&mut shown, "meter.exe", 1));
+        assert!(!only_glyph(&mut shown, "meter.exe", 2) && !only_glyph(&mut shown, "meter.exe", 1));
+        assert!(only_glyph(&mut shown, "chat.exe", 1), "other apps are not concerned");
+    }
+
+    #[test]
     fn a_small_copy_of_the_app_icon_is_told_from_a_badge() {
         // A blue disc on a clear square, as an app icon.
         let large = image::RgbaImage::from_fn(128, 128, |x, y| {
@@ -1491,6 +1552,14 @@ mod tests {
     }
     use windows::Win32::Foundation::POINT;
     use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+    #[test]
+    fn a_tooltip_is_kept_whole_when_it_says_more_than_the_name() {
+        use super::full_tip;
+        assert_eq!(full_tip("OneDrive\r\n Up to date \r\n", "OneDrive").as_deref(), Some("OneDrive · Up to date"));
+        assert_eq!(full_tip(" Steam ", "Steam"), None);
+        assert_eq!(full_tip("\n", "Steam"), None);
+    }
 
     #[test]
     fn known_folder_prefixes_are_split() {

@@ -12,7 +12,7 @@ use super::ui::{AMBER, GREEN, PURPLE, RED, Ui, glyph, text_w};
 use super::{Act, Cx, DockWidget, Need, Span, option_choice, span_width};
 use crate::dock::Measure;
 use crate::ui::paint::Align;
-use crate::ui::theme::Size;
+use crate::ui::theme::{Size, with_alpha};
 
 pub fn make(id: &str) -> Option<Box<dyn DockWidget>> {
     let metric = |kind| Some(Box::new(Metric { kind, clear: ClearRam::default() }) as Box<dyn DockWidget>);
@@ -64,12 +64,13 @@ impl Kind {
         }
     }
 
-    fn color(self, cx: &Cx) -> Rgba {
+    fn color(self, cx: &Cx, s: Option<&Value>) -> Rgba {
         match self {
             Kind::Cpu | Kind::Storage => cx.theme.accent,
             Kind::Ram => PURPLE,
             Kind::Temp => AMBER,
-            Kind::Gpu | Kind::Network | Kind::Battery => GREEN,
+            Kind::Gpu | Kind::Network => GREEN,
+            Kind::Battery => battery_color(s),
         }
     }
 
@@ -172,6 +173,21 @@ pub fn battery_glyph(s: Option<&Value>) -> char {
     let p = num(s, "batteryPercent").unwrap_or(100.0);
     // Segoe Fluent Battery0..9 are E850..E859; a full battery is Battery10 (E83F).
     if p >= 95.0 { '\u{E83F}' } else { char::from_u32(glyph::BATTERY as u32 + (p / 10.0) as u32).unwrap_or(glyph::BATTERY) }
+}
+
+pub fn battery_color(s: Option<&Value>) -> Rgba {
+    let Some(s) = s else { return GREEN };
+    if flag(s, "charging") {
+        return GREEN;
+    }
+    let p = num(s, "batteryPercent").unwrap_or(100.0);
+    if p <= 20.0 {
+        RED
+    } else if p <= 50.0 {
+        AMBER
+    } else {
+        GREEN
+    }
 }
 
 /// Icon + value capsule width (`WidgetCard fit="value"`: 4 px 8 px padding, 16 px icon, 8 px gap).
@@ -378,7 +394,7 @@ impl DockWidget for Metric {
             ui.toggle_flyout = true;
         }
         let last = cx.data.sample();
-        let color = self.kind.color(cx);
+        let color = self.kind.color(cx, last);
         let (text_c, muted) = (cx.theme.text, cx.theme.muted);
         let (font, small) = (cx.size.font, cx.size.small);
         let cy = r[1] + r[3] / 2.0;
@@ -507,7 +523,7 @@ fn battery_flyout(ui: &mut Ui, r: [f32; 4]) -> f32 {
     let last = cx.data.sample();
     let value = last.map_or_else(|| "–".to_string(), |s| Kind::Battery.format(cx, s));
     let mut y = r[1] + 14.0;
-    ui.glyph(Kind::Battery.glyph(last), 18.0, ui.at(r, 0.0, 18.0) + 9.0, y, GREEN);
+    ui.glyph(Kind::Battery.glyph(last), 18.0, ui.at(r, 0.0, 18.0) + 9.0, y, battery_color(last));
     ui.label_ltr(&value, 20.0, 700, ui.at(r, 28.0, r[2] - 28.0), r[2] - 28.0, y, Align::Start, text_c);
     y += 30.0;
     let on = lucent_core::win32::power::battery_saver();
@@ -898,6 +914,61 @@ impl DockWidget for Toggles {
     }
 }
 
+/// The Wi-Fi networks as cards: signal bars, name, state (Connected / Saved / Secured / Open) and a Connect or
+/// Disconnect button; the connected network first, on its own tinted card. Returns the bottom y.
+fn wifi_rows(ui: &mut Ui, r: [f32; 4], start: f32, items: &[Value]) -> f32 {
+    const ROW: f32 = 44.0;
+    const SHOWN: f32 = 5.0;
+    let cx = ui.cx;
+    let (text_c, faint, accent) = (cx.theme.text, cx.theme.faint, cx.theme.accent);
+    let mut order: Vec<&Value> = items.iter().collect();
+    order.sort_by_key(|it| (!flag(it, "connected"), !flag(it, "saved"), std::cmp::Reverse(num(it, "signal").unwrap_or(0.0) as i64)));
+    let view_h = (order.len() as f32).min(SHOWN) * ROW;
+    let y = start + 4.0;
+    ui.scroll(1, [r[0], y, r[2], view_h], order.len() as f32 * ROW, |ui, off| {
+        for (k, it) in order.iter().enumerate() {
+            let ry = y + k as f32 * ROW - off;
+            if ry + ROW < y || ry > y + view_h {
+                continue;
+            }
+            let card = [r[0], ry + 2.0, r[2], ROW - 4.0];
+            let name = text(it, "ssid");
+            let connected = flag(it, "connected");
+            if connected {
+                ui.quad(lucent_render::Quad::new(card[0], card[1], card[2], card[3], with_alpha(accent, 0.16)).radius(10.0));
+            } else if ui.hovered(card) {
+                let c = cx.theme.card_hover;
+                ui.quad(lucent_render::Quad::new(card[0], card[1], card[2], card[3], c).radius(10.0));
+            }
+            let signal = num(it, "signal").unwrap_or(0.0);
+            // Segoe Fluent's Wi-Fi bars: 1, 2, 3 or 4 arcs.
+            let bars = if signal >= 75.0 { glyph::WIFI } else if signal >= 50.0 { '\u{E874}' } else if signal >= 25.0 { '\u{E873}' } else { '\u{E872}' };
+            let cy = card[1] + card[3] / 2.0;
+            ui.glyph(bars, 16.0, ui.at(card, 10.0, 18.0) + 9.0, cy, if connected { accent } else { text_c });
+            let sub = if connected {
+                cx.t("sysmenu.connected")
+            } else if flag(it, "saved") {
+                cx.t("net.saved")
+            } else if flag(it, "secured") {
+                cx.t("net.secured")
+            } else {
+                cx.t("net.open")
+            };
+            let label = cx.t(if connected { "net.disconnect" } else { "net.connect" });
+            let end = if cx.rtl { card[0] + 8.0 } else { card[0] + card[2] - 8.0 };
+            let (b, go) = ui.pill_button(end, cy, label, 11.0, !cx.rtl);
+            let tw = card[2] - 40.0 - b[2] - 16.0;
+            let tx = ui.at(card, 36.0, tw);
+            ui.label(name, T, 600, tx, tw, cy - 7.0, Align::Start, text_c);
+            ui.label(sub, TX, 400, tx, tw, cy + 8.0, Align::Start, if connected { accent } else { faint });
+            if go {
+                ui.act(if connected { Act::WifiDisconnect } else { Act::WifiConnect(name.to_string()) });
+            }
+        }
+    });
+    y + view_h + 2.0
+}
+
 // ---------------------------------------------------------------- Wi-Fi
 
 /// Wi-Fi on its own (#40): the network in use and its signal on the tile, the network list in the flyout.
@@ -997,6 +1068,25 @@ impl DockWidget for Wifi {
     }
 }
 
+fn battery_glyph_for(pct: u8) -> char {
+    if pct >= 95 { '\u{E83F}' } else { char::from_u32(glyph::BATTERY as u32 + (pct / 10) as u32).unwrap_or(glyph::BATTERY) }
+}
+
+fn bt_battery(it: &Value) -> Option<u8> {
+    let p = num(it, "battery")?;
+    (0.0..=100.0).contains(&p).then(|| p.round() as u8)
+}
+
+fn bt_battery_colors(pct: u8, text_c: Rgba) -> (Rgba, Rgba) {
+    if pct < 20 {
+        (RED, RED)
+    } else if pct < 50 {
+        (AMBER, text_c)
+    } else {
+        (GREEN, text_c)
+    }
+}
+
 /// The Wi-Fi networks (`i` 0) or Bluetooth devices (1) from `start` down, then « More settings »; the bottom y.
 /// Shared by Quick Toggles and the Start menu's radio pills.
 pub(super) fn radio_list(ui: &mut Ui, r: [f32; 4], start: f32, i: usize, on: Option<bool>) -> f32 {
@@ -1015,6 +1105,8 @@ pub(super) fn radio_list(ui: &mut Ui, r: [f32; 4], start: f32, i: usize, on: Opt
         } else if v.as_array().is_some_and(Vec::is_empty) {
             ui.label(cx.t(if i == 0 { "net.empty" } else { "bt.empty" }), 12.0, 400, r[0], r[2], y + 20.0, Align::Center, muted);
             y += 40.0;
+        } else if let (0, Some(items)) = (i, v.as_array()) {
+            y = wifi_rows(ui, r, y, items);
         } else if let Some(items) = v.as_array() {
             let rows = items.len().min(8);
             let list_h = rows as f32 * 36.0;
@@ -1022,32 +1114,31 @@ pub(super) fn radio_list(ui: &mut Ui, r: [f32; 4], start: f32, i: usize, on: Opt
                 for (k, it) in items.iter().enumerate() {
                     let ry = y + k as f32 * 36.0 - off;
                     let row = [r[0], ry, r[2], 34.0];
-                    let name = if i == 0 { text(it, "ssid") } else { text(it, "name") };
+                    let name = text(it, "name");
                     let connected = flag(it, "connected");
                     let row_hit = ui.row(row);
                     let inner = [r[0] + 8.0, ry, r[2] - 16.0, 34.0];
-                    // The network in use gets « Disconnect » at the row's end; the rest of the row still opens Settings.
                     let mut tw = inner[2] - 24.0;
-                    let mut leave = false;
-                    if i == 0 && connected {
-                        let end = if cx.rtl { inner[0] } else { inner[0] + inner[2] };
-                        let (b, go) = ui.pill_button(end, ry + 17.0, cx.t("net.disconnect"), 11.0, !cx.rtl);
-                        tw -= b[2] + 8.0;
-                        leave = go;
-                    }
-                    if leave {
-                        ui.act(Act::WifiDisconnect);
-                    } else if row_hit {
-                        if i == 0 && !connected {
-                            ui.act(Act::WifiConnect(name.to_string()));
-                        } else {
-                            ui.act(Act::Open(if i == 0 { "ms-settings:network-wifi" } else { "ms-settings:bluetooth" }.into()));
-                            ui.close_flyout = true;
+                    if connected {
+                        if let Some(pct) = bt_battery(it) {
+                            let pct_text = format!("{pct}%");
+                            let pw = text_w(ui.m, &pct_text, TS, 600).ceil();
+                            const GW: f32 = 14.0;
+                            const GAP: f32 = 4.0;
+                            let bw = GW + GAP + pw;
+                            tw = (tw - (bw + 8.0)).max(0.0);
+                            let bx = ui.at(inner, inner[2] - bw, bw);
+                            let (icon_c, label_c) = bt_battery_colors(pct, text_c);
+                            ui.glyph(battery_glyph_for(pct), 13.0, bx + GW / 2.0, ry + 17.0, icon_c);
+                            ui.label_ltr(&pct_text, TS, 600, bx + GW + GAP, pw + 2.0, ry + 17.0, Align::Start, label_c);
                         }
                     }
-                    let g = if i == 0 { glyph::WIFI } else { glyph::BLUETOOTH };
-                    ui.glyph(g, 14.0, ui.at(inner, 0.0, 14.0) + 7.0, ry + 17.0, if connected { cx.theme.accent } else { muted });
-                    let sub = if connected { cx.t("sysmenu.connected") } else if i == 0 && flag(it, "secured") { cx.t("net.secured") } else { "" };
+                    if row_hit {
+                        ui.act(Act::Open("ms-settings:bluetooth".into()));
+                        ui.close_flyout = true;
+                    }
+                    ui.glyph(glyph::BLUETOOTH, 14.0, ui.at(inner, 0.0, 14.0) + 7.0, ry + 17.0, if connected { cx.theme.accent } else { muted });
+                    let sub = if connected { cx.t("sysmenu.connected") } else { "" };
                     let tx = ui.at(inner, 24.0, tw);
                     if sub.is_empty() {
                         ui.label(name, T, 600, tx, tw, ry + 17.0, Align::Start, text_c);
@@ -1074,9 +1165,84 @@ pub(super) fn radio_list(ui: &mut Ui, r: [f32; 4], start: f32, i: usize, on: Opt
 }
 
 #[cfg(test)]
+mod wifi_rows_tests {
+    use super::*;
+    use crate::ui::paint::Painter;
+    use crate::widgets::ui::Input;
+    use crate::widgets::{CxParts, data::Data};
+    use serde_json::json;
+
+    struct Fixed;
+    impl Measure for Fixed {
+        fn measure(&mut self, s: &str, st: lucent_render::TextStyle) -> [f32; 2] {
+            [s.chars().count() as f32 * st.size * 0.5, st.size * 1.3]
+        }
+        fn has_icons(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn the_network_in_use_comes_first_and_every_row_has_its_button() {
+        let settings = lucent_core::storage::settings::Settings::default();
+        let (theme, size) = (crate::ui::theme::theme("dark", ""), crate::ui::theme::size("medium"));
+        let parts = CxParts { settings: &settings, theme: &theme, size: &size, lang: lucent_core::i18n::Lang::En, now: chrono::Local::now(), card_radius: 14.0, icons: &Default::default(), pictures: &Default::default() };
+        let data = Data::default();
+        let cx = parts.cx(&data, "w");
+        let items = json!([
+            { "ssid": "Cafe", "signal": 90, "secured": false },
+            { "ssid": "Office", "signal": 40, "secured": true, "saved": true },
+            { "ssid": "Home", "signal": 60, "secured": true, "saved": true, "connected": true },
+        ]);
+        let click = |at: Option<(f32, f32)>| {
+            let mut p = Painter::new(1.0, (400.0, 400.0));
+            let (mut input, mut acts) = (Input::default(), Vec::new());
+            if let Some(at) = at {
+                input.cursor = at;
+                input.pointer_down(crate::dock::Button::Left, at);
+                input.pointer_up(crate::dock::Button::Left, at);
+            }
+            let mut m = Fixed;
+            let mut ui = Ui::new(&mut p, &mut m, &mut input, &mut acts, &cx, 1.0);
+            wifi_rows(&mut ui, [0.0, 0.0, 300.0, 0.0], 0.0, items.as_array().unwrap());
+            (p.texts.iter().map(|t| (t.text.clone(), t.x, t.y)).collect::<Vec<_>>(), acts)
+        };
+        let (texts, _) = click(None);
+        let y = |name: &str| texts.iter().find(|t| t.0 == name).unwrap_or_else(|| panic!("no {name}")).2;
+        assert!(y("Home") < y("Office") && y("Office") < y("Cafe"));
+        for sub in ["Connected", "Saved", "Open network"] {
+            y(sub);
+        }
+        let press = |label: &str| {
+            let t = texts.iter().find(|t| t.0 == label).unwrap();
+            click(Some((t.1 + 2.0, t.2 + 2.0))).1
+        };
+        assert_eq!(press("Disconnect"), [Act::WifiDisconnect]);
+        assert_eq!(press("Connect"), [Act::WifiConnect("Office".into())]);
+        // The row itself does nothing: a stray click never drops the connection.
+        assert!(press("Home").is_empty());
+    }
+}
+
+#[cfg(test)]
 mod options_tests {
     use super::chosen_toggles;
     use lucent_core::storage::settings::Settings;
+
+    #[test]
+    fn battery_color_tracks_charge_level() {
+        use super::{AMBER, GREEN, RED, battery_color};
+        use serde_json::json;
+
+        assert_eq!(battery_color(None), GREEN);
+        assert_eq!(battery_color(Some(&json!({ "batteryPercent": 98, "charging": false }))), GREEN);
+        assert_eq!(battery_color(Some(&json!({ "batteryPercent": 51, "charging": false }))), GREEN);
+        assert_eq!(battery_color(Some(&json!({ "batteryPercent": 50, "charging": false }))), AMBER);
+        assert_eq!(battery_color(Some(&json!({ "batteryPercent": 21, "charging": false }))), AMBER);
+        assert_eq!(battery_color(Some(&json!({ "batteryPercent": 20, "charging": false }))), RED);
+        assert_eq!(battery_color(Some(&json!({ "batteryPercent": 0, "charging": false }))), RED);
+        assert_eq!(battery_color(Some(&json!({ "batteryPercent": 15, "charging": true }))), GREEN);
+    }
 
     #[test]
     fn each_quick_toggles_tile_keeps_its_own_switches() {
@@ -1090,5 +1256,40 @@ mod options_tests {
         assert_eq!(chosen_toggles(&s, "a"), ["mic", "dark"]);
         s.widget_options.get_mut("b").unwrap().insert("toggles".into(), String::new());
         assert_eq!(chosen_toggles(&s, "b"), ["wifi", "bluetooth", "hotspot", "focus"]);
+    }
+}
+
+#[cfg(test)]
+mod bt_battery_tests {
+    use super::{AMBER, GREEN, RED, battery_glyph_for, bt_battery, bt_battery_colors, glyph};
+    use serde_json::json;
+
+    #[test]
+    fn parses_valid_battery_percentages_only() {
+        assert_eq!(bt_battery(&json!({ "battery": 0 })), Some(0));
+        assert_eq!(bt_battery(&json!({ "battery": 19 })), Some(19));
+        assert_eq!(bt_battery(&json!({ "battery": 85.4 })), Some(85));
+        assert_eq!(bt_battery(&json!({ "battery": 100 })), Some(100));
+        assert_eq!(bt_battery(&json!({ "battery": 101 })), None);
+        assert_eq!(bt_battery(&json!({ "battery": -1 })), None);
+        assert_eq!(bt_battery(&json!({})), None);
+        assert_eq!(bt_battery(&json!({ "battery": null })), None);
+    }
+
+    #[test]
+    fn warns_below_twenty_and_picks_expected_glyphs() {
+        let text = [1.0, 1.0, 1.0, 1.0];
+        assert_eq!(bt_battery_colors(0, text), (RED, RED));
+        assert_eq!(bt_battery_colors(19, text), (RED, RED));
+        assert_eq!(bt_battery_colors(20, text), (AMBER, text));
+        assert_eq!(bt_battery_colors(49, text), (AMBER, text));
+        assert_eq!(bt_battery_colors(50, text), (GREEN, text));
+        assert_eq!(bt_battery_colors(100, text), (GREEN, text));
+
+        assert_eq!(battery_glyph_for(0), glyph::BATTERY);
+        assert_eq!(battery_glyph_for(19), char::from_u32(glyph::BATTERY as u32 + 1).unwrap());
+        assert_eq!(battery_glyph_for(85), char::from_u32(glyph::BATTERY as u32 + 8).unwrap());
+        assert_eq!(battery_glyph_for(95), '\u{E83F}');
+        assert_eq!(battery_glyph_for(100), '\u{E83F}');
     }
 }

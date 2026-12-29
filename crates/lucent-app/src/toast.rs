@@ -11,6 +11,7 @@ use lucent_core::win32::sfx::{self, Sfx};
 use std::time::{Duration, Instant};
 
 use lucent_core::i18n::Lang;
+use lucent_core::win32::power::PowerAction;
 use lucent_render::{Gpu, Quad, Rgba};
 use serde::Deserialize;
 use winit::event::WindowEvent;
@@ -66,6 +67,15 @@ pub enum ToastAction {
 impl Toast {
     pub fn new(id: impl Into<String>, kind: &str, title: impl Into<String>, subtitle: Option<String>) -> Toast {
         Toast { id: id.into(), kind: Some(kind.into()), title: title.into(), subtitle: subtitle.filter(|s| !s.is_empty()), ..Toast::default() }
+    }
+
+    /// A planned shut down, restart or sleep, with its « Cancel ».
+    pub fn power(lang: Lang, action: PowerAction, minutes: i64, hint: String) -> Toast {
+        Toast {
+            action_label: Some(lucent_core::i18n::ui(lang, "sysmenu.cancel").into()),
+            action: Some(ToastAction::Window { label: "power-cancel".into() }),
+            ..Toast::new("power", "system", crate::ui::menu::power_in(lang, action, minutes), Some(hint))
+        }
     }
 
     pub fn lasting(mut self, ms: u64) -> Toast {
@@ -393,6 +403,7 @@ impl Toasts {
             match acted {
                 Some(Some(ToastAction::Open { target })) => ui.act(Act::OpenTarget(target)),
                 Some(Some(ToastAction::Window { label })) if label == "settings" => ui.act(Act::LucentSettings),
+                Some(Some(ToastAction::Window { label })) if label == "power-cancel" => ui.act(Act::PowerCancel),
                 Some(Some(ToastAction::Window { label })) if label == "admin-keys" => ui.act(Act::UpdateAdminKeys),
                 _ => {}
             }

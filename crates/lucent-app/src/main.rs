@@ -993,9 +993,11 @@ impl Bar {
         let client = self.client_rect(self.window.inner_size());
         self.shared.set_window(client);
         let (w, h) = ((client.right - client.left) as u32, (client.bottom - client.top) as u32);
-        // Only the strip takes the pointer: a tap elsewhere right after one on the bar still reaches the app under it.
-        overlay::clip(self.hwnd, w as i32, self.strip_top(), h as i32);
-        self.renderer.resize_in(w, h, self.squeeze, (self.base.bottom - self.base.top) as u32, self.strip_top());
+        let strip_top = self.strip_top();
+        // Only the strip takes the pointer, and never past this dock's monitor (stacked screens' PAD overhang).
+        let [cl, ct, cr, cb] = overlay::clip_rect_to_monitor((client.left, self.native_rect().top), w as i32, strip_top, h as i32, self.monitor_rect);
+        overlay::clip(self.hwnd, cl, ct, cr, cb);
+        self.renderer.resize_in(w, h, self.squeeze, (self.base.bottom - self.base.top) as u32, strip_top);
         self.dock.set_window(w as f32 / self.sx() as f32, h as f32 / self.scale as f32);
     }
 
@@ -1118,6 +1120,10 @@ impl Bar {
             (self.origin, self.frame_size, self.lum_target, self.rel_lum_target) = (Some(origin), size, lum, rel_lum);
             self.card_lum = card_lum.unwrap_or(self.card_lum);
             self.new_backdrop = true;
+            // A solid bar shows none of it: kept for when it turns back to glass, nothing is drawn.
+            if self.dock.solid == 1.0 && self.card_area.is_none() {
+                return;
+            }
             // The sound wave redraws within a 60th of a second anyway: that draw shows it, one more would not be seen.
             if self.wake_at.is_none_or(|w| w > Instant::now() + Duration::from_millis(17)) {
                 self.redraw();
@@ -1140,6 +1146,9 @@ impl Bar {
             frost.pure = 1.0;
             body = [t.surface[0], t.surface[1], t.surface[2]];
             body_end = t.surface_end.map(|c| [c[0], c[1], c[2]]);
+        } else if d.solid > 0.0 {
+            frost.pure = d.solid;
+            body = [t.surface[0], t.surface[1], t.surface[2]];
         }
         // The cover backdrop (« Ambiance Musique » on a solid theme): the glass refracts the cover itself (`upload_flat`),
         // bulge included, with no white veil / rim lifting it (Frost White's glass did).
@@ -1264,7 +1273,7 @@ impl Bar {
         let painted = self.live() && self.origin.is_some();
         self.dock.widgets.glass.painted = painted;
         // The bar's writing eases to dark ink over a bright desktop (the first frame jumps straight to it).
-        let ink_goal = if self.live() { ink_target(self.rel_lum_target, self.ink) } else { 0.0 };
+        let ink_goal = if self.live() && self.dock.solid_target() == 0.0 { ink_target(self.rel_lum_target, self.ink) } else { 0.0 };
         self.ink = if self.ink < 0.0 { ink_goal } else { self.ink + (ink_goal - self.ink) * (1.0 - (-dt / LUM_TAU).exp()) };
         self.dock.glass_ink = if self.live() { self.ink } else { 0.0 };
         let frame = self.dock.frame(dt, self.renderer.text(), s);
@@ -1558,6 +1567,8 @@ struct App {
     automations: automations::Automations,
     prayer_due: Option<Instant>,
     calendar_due: Option<Instant>,
+    /// The next look at a planned shut down (`power::next_step`).
+    power_due: Option<Instant>,
     /// Settings › About « Install and restart »: the verified installer, started once the loop has ended.
     install: Option<std::path::PathBuf>,
     /// Lucent's own Start menu pins (`kv.start_pins`); None until the user pins or unpins one there.
@@ -4287,6 +4298,9 @@ impl App {
         if new.search_hotkey != old.search_hotkey {
             lucent_core::win32::sentinel::set_search_hotkey(new.search_hotkey);
         }
+        if new.bar_hotkey != old.bar_hotkey {
+            lucent_core::win32::sentinel::set_bar_hotkey(&new.bar_hotkey);
+        }
         if new.dictation != old.dictation {
             lucent_core::win32::sentinel::set_dictation_hotkey(new.dictation.enabled.then_some(&new.dictation.hotkey));
             if !new.dictation.enabled {
@@ -4542,13 +4556,35 @@ impl App {
 
     fn toast(&mut self, event_loop: &ActiveEventLoop, t: toast::Toast) {
         let Some(bar) = self.bars.first() else { return };
-        if self.gaming.is_some() || bar.full || (bar.dock.settings.do_not_disturb && !t.is_system()) {
+        // The PC is about to go down: said over a game too.
+        let must = t.id == "power";
+        if !must && (self.gaming.is_some() || bar.full || (bar.dock.settings.do_not_disturb && !t.is_system())) {
             return;
         }
         let Some(anchor) = self.toast_anchor() else { return };
         let exclude = self.panels_excluded();
         if let Err(e) = self.toasts.push(event_loop, &mut self.gpus, t, anchor, self.lang, exclude) {
             eprintln!("lucent-obsidian: toast: {e}");
+        }
+    }
+
+    /// A planned shut down, restart or sleep: a warning a minute before, then the action.
+    fn power_steps(&mut self, event_loop: &ActiveEventLoop, now: Instant) {
+        use lucent_core::win32::power::Step;
+        self.power_due = None;
+        loop {
+            match lucent_core::win32::power::next_step() {
+                Step::None => return,
+                Step::Wait(d) => {
+                    self.power_due = Some(now + d);
+                    return;
+                }
+                Step::Warn(action) => {
+                    let hint = lucent_core::i18n::ui(self.lang, "power.soon").to_string();
+                    self.toast(event_loop, toast::Toast::power(self.lang, action, 1, hint).lasting(60_000));
+                }
+                Step::Run(action) => return self.runner.send(Act::Power(action)),
+            }
         }
     }
 
@@ -4766,6 +4802,9 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Cursor(i, x, y) => {
                 let Some(bar) = self.bars.get_mut(i) else { return };
+                if bar.dock.grabbing() && !left_held() {
+                    return;
+                }
                 bar.cursor = (x, y);
                 let p = bar.cursor_local();
                 bar.dock.pointer_move(p);
@@ -4936,6 +4975,11 @@ impl ApplicationHandler<UserEvent> for App {
                 self.watch.poke();
             }
             UserEvent::Shell(shell::Event::SearchHotkey) => self.on_search_hotkey(),
+            UserEvent::Shell(shell::Event::BarHotkey) => {
+                let mut s = self.settings.clone();
+                s.toggle_bar();
+                self.apply_settings(event_loop, s, true);
+            }
             UserEvent::Shell(shell::Event::DictationHotkey) => lucent_core::dictation::press(self.host.clone(), self.rt.clone(), overlay::can_show),
             UserEvent::Shell(shell::Event::DevicesChanged) => self.poller.refresh_if_wanted(widgets::Need::Usb),
             UserEvent::Shell(shell::Event::BrightnessChanged) => self.poller.refresh_if_wanted(widgets::Need::Brightness),
@@ -4978,6 +5022,7 @@ impl ApplicationHandler<UserEvent> for App {
                     s.sound_wave = w.sound_wave;
                     s.show_lyrics = w.show_lyrics;
                     s.app_icons = w.app_icons;
+                    s.hidden_apps = w.hidden_apps;
                     s.game_mode = w.game_mode;
                     s.tray_pinned = w.tray_pinned;
                     s.widget_options = w.widget_options;
@@ -4989,6 +5034,16 @@ impl ApplicationHandler<UserEvent> for App {
                 Ok(t) => self.toast(event_loop, t),
                 Err(e) => eprintln!("lucent-obsidian: toast: {e}"),
             },
+            UserEvent::Data(topic, v) if topic == "power:plan" => {
+                let t = match lucent_core::win32::power::planned().filter(|_| v == true) {
+                    Some((action, left)) => {
+                        let at = widgets::format::time(self.lang, &self.settings.time_format, &(chrono::Local::now() + left));
+                        toast::Toast::power(self.lang, action, left.as_secs().div_ceil(60) as i64, lucent_core::i18n::ui_fill(self.lang, "power.at", &[("time", &at)]))
+                    }
+                    None => toast::Toast::new("power", "success", lucent_core::i18n::ui(self.lang, "power.cancelled"), None),
+                };
+                self.toast(event_loop, t);
+            }
             UserEvent::Data(topic, v) if topic == "update:install" => {
                 if let Some(path) = v.as_str() {
                     lucent_core::win32::exit_log(&format!("lucent-obsidian: update, installing {path}"));
@@ -5573,7 +5628,10 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let bar = &mut self.bars[i];
-                bar.cursor = (bar.window_rect.left + position.x as i32, bar.native_rect().top + position.y as i32);
+                // Windows delivers posted messages before input: this move can be older than the one that left the bar
+                // (`UserEvent::Cursor`), and would leave a preview open with the pointer far away (#287).
+                let left = overlay::cursor().filter(|&p| !bar.shared.shape.lock().near(p, NEAR_PX));
+                bar.cursor = left.unwrap_or((bar.window_rect.left + position.x as i32, bar.native_rect().top + position.y as i32));
                 let p = bar.cursor_local();
                 bar.dock.pointer_move(p);
                 if let Some(cmd) = bar.dock.tear_off() {
@@ -5827,6 +5885,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.calendar_due = None;
             self.calendar_alerts(event_loop, None);
         }
+        self.power_steps(event_loop, now);
         for (key, json) in self.automations.take_saves() {
             if let Err(e) = self.host.db().kv_set(key, &json) {
                 eprintln!("lucent-obsidian: {key}: {e}");
@@ -5858,7 +5917,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.windows_open = windows;
         }
         let save = self.island.as_ref().and_then(|is| is.save_at);
-        let next = self.bars.iter().filter_map(|b| b.wake_at).chain(self.media_due).chain(self.anims.values().map(|a| a.2)).chain(self.floaters.iter().filter_map(|f| f.due)).chain(self.pinned.iter().flat_map(|p| [p.wake, p.save_at]).flatten()).chain(self.island_wake).chain(self.dictation_pill.as_ref().and_then(|p| p.wake)).chain(save).chain(self.toast_due).chain(self.prayer_due).chain(self.calendar_due).chain(self.picker.as_ref().and_then(|p| p.wake)).chain(self.settings_panel.as_ref().and_then(|p| p.wake)).chain(self.settings_save).chain(self.look_due.filter(|_| self.settings.auto_theme != "off" || self.settings.accent_windows)).chain(self.switcher.as_ref().and_then(|s| s.due)).min();
+        let next = self.bars.iter().filter_map(|b| b.wake_at).chain(self.media_due).chain(self.anims.values().map(|a| a.2)).chain(self.floaters.iter().filter_map(|f| f.due)).chain(self.pinned.iter().flat_map(|p| [p.wake, p.save_at]).flatten()).chain(self.island_wake).chain(self.dictation_pill.as_ref().and_then(|p| p.wake)).chain(save).chain(self.toast_due).chain(self.prayer_due).chain(self.calendar_due).chain(self.power_due).chain(self.picker.as_ref().and_then(|p| p.wake)).chain(self.settings_panel.as_ref().and_then(|p| p.wake)).chain(self.settings_save).chain(self.look_due.filter(|_| self.settings.auto_theme != "off" || self.settings.accent_windows)).chain(self.switcher.as_ref().and_then(|s| s.due)).min();
         let next = next.into_iter().chain(self.ambiance.due()).chain(self.ambient_cover_due).min();
         // A card carried by hand is moved here, not by Windows: the loop has to come back for it even when nothing
         // else is due.
@@ -6027,7 +6086,6 @@ fn main() {
     }
     // Own settings / layout / db, apart from the Tauri Lucent's.
     lucent_core::storage::db::set_data_folder("lucent-obsidian");
-    overlay::start_float_keeper();
     // Every panic reaches exit.log, also when Lucent (Tauri) owns the taskbar and the crash guards are not armed.
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -6064,6 +6122,8 @@ fn main() {
         eprintln!("lucent-obsidian: already running");
         return;
     };
+    // Only the dock has floating windows to keep on top: the guardian copy has none and stays asleep.
+    overlay::start_float_keeper();
     // A start that never shows a bar must still leave a trace (#190: only the guardian's line was written).
     lucent_core::win32::exit_log(concat!("lucent-obsidian: started ", env!("CARGO_PKG_VERSION")));
     // WinGloss / WinGlass -> Lucent: copies the old data folder when %APPDATA%\lucent does not exist yet (Tauri parity,
@@ -6117,6 +6177,7 @@ fn main() {
     let proxy = event_loop.create_proxy();
     lucent_core::win32::os::set_eco_setting(settings.eco_mode);
     lucent_core::win32::sentinel::set_search_hotkey(settings.search_hotkey);
+    lucent_core::win32::sentinel::set_bar_hotkey(&settings.bar_hotkey);
     lucent_core::win32::sentinel::set_dictation_hotkey(settings.dictation.enabled.then_some(&settings.dictation.hotkey));
     shell::start_sentinel(proxy.clone());
     let watch = watch::start(proxy.clone());
@@ -6249,6 +6310,7 @@ fn main() {
         automations,
         prayer_due: None,
         calendar_due: None,
+        power_due: None,
         install: None,
         start_list: db_start_pins.clone(),
         history: Vec::new(),

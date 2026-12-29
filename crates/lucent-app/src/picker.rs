@@ -59,6 +59,7 @@ pub const CATALOG: &[Def] = &[
     Def { id: "deepseek", name: "DeepSeek", desc: "API balance against your budget", category: "AI", sizes: &["1x1", "2x1", "3x1"], keywords: "balance credits" },
     Def { id: "glm", name: "GLM", desc: "Z.ai coding plan 5-hour & MCP quota", category: "AI", sizes: &["1x1", "2x1", "3x1"], keywords: "zhipu z.ai quota" },
     Def { id: "minimax", name: "MiniMax", desc: "MiniMax M Plan 5-hour & weekly quota", category: "AI", sizes: &["1x1", "2x1", "3x1"], keywords: "minimax m plan token plan quota 5-hour weekly subscription coding" },
+    Def { id: "kimi", name: "Kimi", desc: "Kimi Code quota or Moonshot API balance", category: "AI", sizes: &["1x1", "2x1", "3x1"], keywords: "kimi moonshot coding quota balance credits 5-hour weekly" },
     Def { id: "media-frame", name: "Image Frame", desc: "Your GIF, WebP or picture in a glass frame, like an AIO cooler screen", category: "Media", sizes: &["auto"], keywords: "gif image photo webp aio cadre picture loop" },
     Def { id: "media", name: "Now Playing", desc: "Album art and playback controls for any app", category: "Media", sizes: &["1x1", "2x1", "3x1"], keywords: "music spotify smtc player" },
     Def { id: "screen-time", name: "Screen Time", desc: "Foreground time today with hourly bars", category: "Productivity", sizes: &["1x1", "2x1", "3x1"], keywords: "usage focus apps domains" },
@@ -115,6 +116,7 @@ pub const CATALOG: &[Def] = &[
     Def { id: "trends", name: "Trending", desc: "What people search for right now in your country (Google Trends), one click to read about it", category: "Utilities", sizes: &["1x1", "2x1", "3x1"], keywords: "tendances trends trending google news actu actualité buzz viral" },
     Def { id: "links", name: "Lucent links", desc: "The Lucent Discord server and GitHub page, one click away", category: "Utilities", sizes: &["1x1", "2x1"], keywords: "discord github website site lien links lucent support community communauté" },
     Def { id: "desk-widgets", name: "Desktop widgets", desc: "Large weather, calendar, clock and photo cards on your desktop, under every app", category: "Utilities", sizes: &["1x1", "2x1"], keywords: "desktop bureau widgets cartes cards météo calendrier photo" },
+    Def { id: "divider", name: "Divider", desc: "A thin line between two groups of widgets, as many as you like", category: "Utilities", sizes: &["auto"], keywords: "separator line spacer group séparateur ligne trait espace séparer separador línea trennlinie" },
     Def { id: "shelf", name: "File Shelf", desc: "Drop files on it to keep them at hand, copy them out to paste anywhere", category: "Productivity", sizes: &["1x1", "2x1"], keywords: "étagère drop glisser files fichiers yoink dropover" },
 ];
 
@@ -693,7 +695,7 @@ mod tests {
 
     #[test]
     fn the_catalog_matches_the_dock() {
-        assert_eq!(CATALOG.len(), 68);
+        assert_eq!(CATALOG.len(), 70);
         for d in CATALOG {
             assert!(CATEGORIES.contains(&d.category));
             assert!(crate::widgets::KNOWN.iter().any(|(id, _)| *id == d.id), "{} unknown to the dock", d.id);
@@ -752,7 +754,7 @@ mod tests {
         assert!(search("MÉTÉO", None, Lang::Fr, &none).iter().any(|d| d.id == "weather"));
         assert!(search("usage opus", None, Lang::En, &none).iter().all(|d| d.id == "claude"));
         assert!(search("", Some("AI"), Lang::En, &none).iter().all(|d| d.category == "AI"));
-        assert_eq!(search("", None, Lang::En, &none).len(), 68);
+        assert_eq!(search("", None, Lang::En, &none).len(), 70);
         assert!(!search("", None, Lang::En, &["weather".to_string()]).iter().any(|d| d.id == "weather"));
         // smartFilter: typos and synonyms, best first.
         assert_eq!(search("wether", None, Lang::En, &none).first().map(|d| d.id), Some("weather"));

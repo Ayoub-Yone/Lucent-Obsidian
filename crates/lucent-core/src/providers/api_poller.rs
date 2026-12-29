@@ -22,7 +22,7 @@ use crate::storage::secrets;
 use crate::storage::settings::Settings;
 
 pub const PROVIDERS: &[&str] = &[
-    "claude", "chatgpt", "gemini", "antigravity", "grok", "deepseek", "glm", "minimax", "stripe", "polar", "dodo", "datafast", "gmail", "x",
+    "claude", "chatgpt", "gemini", "antigravity", "grok", "deepseek", "glm", "minimax", "kimi", "stripe", "polar", "dodo", "datafast", "gmail", "x",
     "youtube", "instagram", "tiktok", "github", "leetcode", "api_counter", "weather", "calendar", "prayer",
 ];
 
@@ -536,6 +536,174 @@ async fn fetch_minimax(ctx: &Ctx) -> R<Outcome> {
         Ok(_) => Err(format!("HTTP {status}")),
         Err(e) => Err(e),
     }
+}
+
+fn kimi_num(v: Option<&Value>) -> Option<f64> {
+    match v? {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+    .filter(|n| n.is_finite())
+}
+
+fn kimi_reset_iso(v: Option<&Value>) -> Option<String> {
+    match v? {
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Value::Number(n) => {
+            let n = n.as_f64().filter(|x| x.is_finite() && *x > 0.0)?;
+            if n > 1e12 { epoch_ms_to_iso(Some(n)) } else { epoch_to_iso(n) }
+        }
+        _ => None,
+    }
+}
+
+fn kimi_window_secs(window: &Value) -> Option<f64> {
+    let dur = kimi_num(window.get("duration")).filter(|d| *d > 0.0)?;
+    let mult = match window.get("timeUnit").and_then(Value::as_str).unwrap_or("") {
+        "TIME_UNIT_MINUTE" => 60.0,
+        "TIME_UNIT_HOUR" => 3600.0,
+        "TIME_UNIT_DAY" => 86400.0,
+        _ => return None,
+    };
+    Some(dur * mult)
+}
+
+fn kimi_detail_percent(detail: &Value) -> Option<f64> {
+    let limit = kimi_num(detail.get("limit")).filter(|l| *l > 0.0)?;
+    let used = kimi_num(detail.get("used")).or_else(|| kimi_num(detail.get("remaining")).map(|r| limit - r))?;
+    Some((used / limit * 100.0).clamp(0.0, 100.0))
+}
+
+fn kimi_plan_name(v: &Value) -> Option<String> {
+    let raw = path(v, "user.membership.level").and_then(Value::as_str)?.trim();
+    let trimmed = raw.strip_prefix("LEVEL_").unwrap_or(raw).to_lowercase();
+    let mut chars = trimmed.chars();
+    let first = chars.next()?;
+    Some(format!("{}{}", first.to_uppercase(), chars.as_str()))
+}
+
+/// Parses Kimi Code `/coding/v1/usages` responses: current `usages.{limit_5h, limit_7d, ...}` schema first,
+/// falling back to the legacy `{ usage, limits: [{ window, detail }] }` shape. Pure.
+fn parse_kimi_usage(v: &Value) -> R<Value> {
+    let mut tiers = Vec::new();
+    if let Some(u) = v.get("usages").and_then(Value::as_object) {
+        for (field, key, label, window) in [
+            ("limit_5h", "tokens", "5h", Some(5.0 * 3600.0)),
+            ("limit_7d", "weekly", "Weekly", Some(7.0 * 86400.0)),
+            ("limit_month_code", "month_code", "Monthly Code", None),
+            ("limit_month_total", "monthly", "Monthly", None),
+        ] {
+            if let Some(entry) = u.get(field) {
+                if let Some(ratio) = kimi_num(entry.get("used_ratio")) {
+                    let pct = if ratio <= 1.0 { ratio * 100.0 } else { ratio }.clamp(0.0, 100.0);
+                    tiers.push(usage_tier(key, label, Some(pct), kimi_reset_iso(entry.get("reset_time")), window));
+                }
+            }
+        }
+    }
+    if tiers.is_empty() {
+        for (idx, item) in v.get("limits").and_then(Value::as_array).into_iter().flatten().enumerate() {
+            let Some(detail) = item.get("detail") else { continue };
+            let Some(pct) = kimi_detail_percent(detail) else { continue };
+            let window = item.get("window").and_then(kimi_window_secs);
+            let (key, label) = match window.map(|w| w.round() as i64) {
+                Some(18000) => ("tokens".to_string(), "5h".to_string()),
+                Some(604800) => ("weekly".to_string(), "Weekly".to_string()),
+                Some(s) if s >= 86400 => (format!("limit_{idx}"), format!("{}d", s / 86400)),
+                Some(s) if s >= 3600 => (format!("limit_{idx}"), format!("{}h", s / 3600)),
+                _ => (format!("limit_{idx}"), "Limit".to_string()),
+            };
+            tiers.push(usage_tier(&key, &label, Some(pct), kimi_reset_iso(detail.get("resetTime")), window));
+        }
+        if let Some(usage) = v.get("usage") {
+            if let Some(pct) = kimi_detail_percent(usage) {
+                tiers.push(usage_tier("monthly", "Monthly", Some(pct), kimi_reset_iso(usage.get("resetTime")), None));
+            }
+        }
+    }
+    if tiers.is_empty() {
+        return Err("Kimi response has no active quota window".into());
+    }
+    Ok(json!({ "provider": "Kimi", "plan": kimi_plan_name(v), "tiers": tiers }))
+}
+
+fn parse_kimi_balance(v: &Value, budget: f64, currency: &str) -> R<Value> {
+    if v.get("status").and_then(Value::as_bool) == Some(false) {
+        return Err(v.get("scode").or_else(|| v.get("error")).and_then(Value::as_str).unwrap_or("Moonshot balance request failed").to_string());
+    }
+    if let Some(code) = v.get("code").and_then(num) {
+        if code as i64 != 0 {
+            return Err(format!("Moonshot API error ({})", code as i64));
+        }
+    }
+    let remaining = kimi_num(path(v, "data.available_balance")).ok_or("no balance in Moonshot response")?;
+    Ok(balance_tiers("Kimi", remaining, budget, currency))
+}
+
+fn kimi_cli_token() -> Option<String> {
+    let mut dirs = Vec::new();
+    if let Some(custom) = std::env::var_os("KIMI_CODE_HOME") {
+        dirs.push(std::path::PathBuf::from(custom).join("credentials"));
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        let h = std::path::PathBuf::from(home);
+        dirs.push(h.join(".kimi-code").join("credentials"));
+        dirs.push(h.join(".kimi").join("credentials"));
+    }
+    let now_s = Utc::now().timestamp() as f64;
+    let now_ms = Utc::now().timestamp_millis() as f64;
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        for entry in entries.flatten() {
+            if entry.path().extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
+            let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
+            if let Some(exp) = kimi_num(v.get("expires_at")) {
+                let expired = if exp > 1e12 { exp < now_ms } else { exp < now_s };
+                if expired {
+                    continue;
+                }
+            }
+            if let Some(tok) = v.get("access_token").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()) {
+                return Some(tok.to_string());
+            }
+        }
+    }
+    None
+}
+
+async fn fetch_kimi(ctx: &Ctx) -> R<Outcome> {
+    let mut key = ctx.secret("kimi_api_key");
+    if key.is_none() && ctx.settings.providers.use_local_cli_credentials {
+        key = kimi_cli_token();
+    }
+    let Some(key) = key else {
+        return Ok(Outcome::Unconfigured("Add a Kimi (Moonshot) API key in Settings › Accounts".into()));
+    };
+    let mut last_err = "Kimi quota unavailable".to_string();
+    for url in ["https://api.kimi.com/coding/v1/usages", "https://api.kimi.ai/coding/v1/usages"] {
+        match send_json(CLIENT.get(url).bearer_auth(&key).header("Accept", "application/json")).await {
+            Ok(v) => match parse_kimi_usage(&v) {
+                Ok(data) => return Ok(Outcome::Data(data)),
+                Err(e) => last_err = e,
+            },
+            Err(e) => last_err = e,
+        }
+    }
+    let budget = ctx.settings.providers.kimi_budget;
+    for (url, currency) in [("https://api.moonshot.ai/v1/users/me/balance", "USD"), ("https://api.moonshot.cn/v1/users/me/balance", "CNY")] {
+        match send_json(CLIENT.get(url).bearer_auth(&key).header("Accept", "application/json")).await {
+            Ok(v) => match parse_kimi_balance(&v, budget, currency) {
+                Ok(data) => return Ok(Outcome::Data(data)),
+                Err(e) => last_err = e,
+            },
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
 }
 
 /// A CLI that prints its own quota (`Usage::CliJson`): run it signed in as the user, parse stdout. No token is read.
@@ -1331,6 +1499,10 @@ fn simulate(id: &str, settings: &Settings) -> Option<Value> {
             tier("tokens", "5h", 28.0 + 11.0 * wave(2200.0, 0.0), sim_reset(3), Some(18000.0)),
             tier("weekly", "Weekly", 44.0, Some((Utc::now() + ChronoDuration::days(4)).to_rfc3339()), Some(604800.0)),
         ]}),
+        "kimi" => json!({ "provider": "Kimi", "plan": Value::Null, "tiers": [
+            tier("tokens", "5h", 26.0 + 10.0 * wave(2100.0, 0.0), sim_reset(4), Some(18000.0)),
+            tier("weekly", "Weekly", 41.0, Some((Utc::now() + ChronoDuration::days(4)).to_rfc3339()), Some(604800.0)),
+        ]}),
         "stripe" => sim_revenue("Stripe", 3012.0, goal),
         "polar" => sim_revenue("Polar", 8551.0, goal),
         "dodo" => sim_revenue("Dodo Payments", 1180.0, goal),
@@ -1401,6 +1573,7 @@ async fn fetch_one(ctx: &Ctx, id: &str) -> R<Outcome> {
                 "deepseek" => fetch_deepseek(ctx).await,
                 "glm" => fetch_glm(ctx).await,
                 "minimax" => fetch_minimax(ctx).await,
+                "kimi" => fetch_kimi(ctx).await,
                 other => Err(format!("no usage flow for '{other}'")),
             },
         };
@@ -1834,5 +2007,61 @@ mod claude_plan_tests {
         assert_eq!(claude_plan(&c("max", "default_claude_max_20x")).as_deref(), Some("Max 20x"));
         assert_eq!(claude_plan(&c("max", "default_claude_max_5x")).as_deref(), Some("Max 5x"));
         assert_eq!(claude_plan(&json!({})), None);
+    }
+}
+
+#[cfg(test)]
+mod kimi_tests {
+    use super::*;
+
+    #[test]
+    fn parses_current_kimi_code_usages_payload() {
+        let v = json!({
+            "usages": {
+                "limit_5h": { "used_ratio": 0.27, "reset_time": "2026-12-28T09:00:00Z" },
+                "limit_7d": { "used_ratio": 0.41, "reset_time": "2027-01-01T00:00:00Z" }
+            }
+        });
+        let data = parse_kimi_usage(&v).unwrap();
+        assert_eq!(data["provider"], "Kimi");
+        let tiers = data["tiers"].as_array().unwrap();
+        assert_eq!(tiers.len(), 2);
+        assert_eq!((tiers[0]["key"].as_str(), tiers[0]["label"].as_str(), tiers[0]["percent"].as_f64()), (Some("tokens"), Some("5h"), Some(27.0)));
+        assert_eq!(tiers[0]["resetsAt"].as_str(), Some("2026-12-28T09:00:00Z"));
+        assert_eq!((tiers[1]["key"].as_str(), tiers[1]["percent"].as_f64()), (Some("weekly"), Some(41.0)));
+    }
+
+    #[test]
+    fn parses_legacy_limits_and_membership_plan() {
+        let v = json!({
+            "usage": { "limit": "100", "used": "26", "remaining": "74", "resetTime": "2026-12-28T07:15:12Z" },
+            "limits": [{
+                "window": { "duration": 300, "timeUnit": "TIME_UNIT_MINUTE" },
+                "detail": { "limit": "100", "used": "30", "remaining": "70", "resetTime": "2026-12-28T09:00:00Z" }
+            }],
+            "user": { "membership": { "level": "LEVEL_ADVANCED" } }
+        });
+        let data = parse_kimi_usage(&v).unwrap();
+        assert_eq!(data["plan"].as_str(), Some("Advanced"));
+        let tiers = data["tiers"].as_array().unwrap();
+        assert_eq!(tiers.len(), 2);
+        assert_eq!((tiers[0]["key"].as_str(), tiers[0]["percent"].as_f64(), tiers[0]["windowSeconds"].as_f64()), (Some("tokens"), Some(30.0), Some(18000.0)));
+        assert_eq!((tiers[1]["key"].as_str(), tiers[1]["percent"].as_f64()), (Some("monthly"), Some(26.0)));
+    }
+
+    #[test]
+    fn parses_moonshot_balance_and_rejects_errors() {
+        let ok = json!({ "code": 0, "status": true, "data": { "available_balance": 37.5 } });
+        let data = parse_kimi_balance(&ok, 50.0, "USD").unwrap();
+        assert_eq!(data["provider"], "Kimi");
+        assert_eq!(data["currency"], "USD");
+        assert_eq!(data["balance"], 37.5);
+        assert_eq!(data["tiers"][0]["percent"], 25.0);
+
+        let cn = json!({ "code": 0, "status": true, "data": { "available_balance": "40.0" } });
+        assert_eq!(parse_kimi_balance(&cn, 50.0, "CNY").unwrap()["currency"], "CNY");
+
+        assert!(parse_kimi_balance(&json!({ "code": 401, "status": false }), 50.0, "USD").is_err());
+        assert!(parse_kimi_usage(&json!({})).is_err());
     }
 }

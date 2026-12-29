@@ -88,6 +88,128 @@ pub struct RawWindow {
     pub app_id: Option<String>,
     /// The `.pyw` a Python process runs (`script_of`): its own dock entry, `exe` is only the interpreter.
     pub script: Option<String>,
+    /// Chromium browser profile metadata read from the window's Relaunch* properties (never set for PWAs).
+    pub profile: Option<WindowProfile>,
+}
+
+/// Chromium browser profile identity from a window's `PKEY_AppUserModel_Relaunch*` properties.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowProfile {
+    pub dir: String,
+    pub icon: Option<String>,
+    pub name: Option<String>,
+}
+
+const BROWSER_PROFILE_PREFIX: &str = "profile:";
+
+fn parse_profile_target(target: &str) -> Option<(&str, &str)> {
+    let rest = target.strip_prefix(BROWSER_PROFILE_PREFIX)?;
+    let (dir, exe) = rest.split_once('|')?;
+    (!dir.is_empty() && !exe.is_empty() && !dir.contains('"')).then_some((dir, exe))
+}
+
+/// Extract `--profile-directory` value from a command line or shortcut arguments string.
+pub fn parse_profile_dir(cmd: &str) -> Option<String> {
+    const FLAG: &str = "--profile-directory";
+    let lower = cmd.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(rel) = lower[from..].find(FLAG) {
+        let start = from + rel;
+        let boundary_before = start == 0 || cmd.as_bytes()[start - 1].is_ascii_whitespace();
+        let after = start + FLAG.len();
+        from = after;
+        if !boundary_before {
+            continue;
+        }
+        let rest = &cmd[after..];
+        let val = if let Some(v) = rest.strip_prefix('=') {
+            v
+        } else if let Some(first) = rest.chars().next().filter(|c| c.is_ascii_whitespace()) {
+            rest[first.len_utf8()..].trim_start()
+        } else {
+            continue;
+        };
+        if let Some(quoted) = val.strip_prefix('"') {
+            let end = quoted.find('"')?;
+            let dir = &quoted[..end];
+            let tail = &quoted[end + 1..];
+            if !dir.is_empty() && (tail.is_empty() || tail.as_bytes()[0].is_ascii_whitespace()) {
+                return Some(dir.to_string());
+            }
+            return None;
+        }
+        let dir = val.split_whitespace().next().unwrap_or("");
+        return (!dir.is_empty() && !dir.contains('"')).then(|| dir.to_string());
+    }
+    None
+}
+
+/// Parse a local `.ico` file path from `PKEY_AppUserModel_RelaunchIconResource` (e.g. `...\Google Profile.ico,0`).
+pub fn parse_icon_resource(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    if let Some(idx) = s.rfind(',') {
+        let suffix = s[idx + 1..].trim();
+        let suffix = suffix.strip_prefix('-').unwrap_or(suffix);
+        if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+            s = s[..idx].trim();
+        }
+    }
+    let s = s.trim_matches('"').trim();
+    let bytes = s.as_bytes();
+    let local = bytes.len() >= 4 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/');
+    (local && s.to_ascii_lowercase().ends_with(".ico")).then(|| s.to_string())
+}
+
+fn parse_relaunch_name(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    (!s.is_empty() && !s.starts_with('@')).then(|| s.to_string())
+}
+
+fn profiles_same(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Whether a pinned shortcut's profile (`None` for a generic browser exe/shortcut) matches a window's profile.
+/// Generic pins continue to match `Default` (single-profile users) without swallowing other profiles.
+pub fn profile_matches(pin_profile: Option<&str>, win_profile: Option<&str>) -> bool {
+    match (pin_profile, win_profile) {
+        (Some(p), Some(w)) => p.eq_ignore_ascii_case(w),
+        (Some(_), None) => false,
+        (None, None) => true,
+        (None, Some(w)) => w.eq_ignore_ascii_case("default"),
+    }
+}
+
+static PIN_PROFILE_CACHE: Lazy<Mutex<std::collections::HashMap<String, (u64, Option<String>)>>> =
+    Lazy::new(|| Mutex::new(std::collections::HashMap::new()));
+
+fn shortcut_profile(target: &str) -> Option<String> {
+    if let Some((dir, _)) = parse_profile_target(target) {
+        return Some(dir.to_string());
+    }
+    if !is_shortcut(target) {
+        return None;
+    }
+    let key = target.to_ascii_lowercase();
+    let mtime = std::fs::metadata(target)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Some((cached_mtime, cached)) = PIN_PROFILE_CACHE.lock().get(&key).cloned() {
+        if cached_mtime == mtime {
+            return cached;
+        }
+    }
+    let path = PathBuf::from(target);
+    let profile = with_com(move || shortcut_target_and_args(&path).and_then(|(_, args)| parse_profile_dir(&args))).flatten();
+    PIN_PROFILE_CACHE.lock().insert(key, (mtime, profile.clone()));
+    profile
 }
 
 impl RawWindow {
@@ -121,7 +243,11 @@ pub fn set_pins(pins: Vec<Pin>) {
 /// `pins` plus `target` at the end (dock order = list order); unchanged if that target or its executable is already
 /// pinned. `exe`: `target_exe(target)`, looked up by the caller (it may resolve a shortcut).
 pub fn with_pin(mut pins: Vec<Pin>, target: String, name: String, icon_key: String, exe: Option<String>) -> Vec<Pin> {
-    let same = |p: &Pin| p.target.eq_ignore_ascii_case(&target) || matches!((&p.exe, &exe), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b));
+    let target_profile = shortcut_profile(&target);
+    let same = |p: &Pin| {
+        p.target.eq_ignore_ascii_case(&target)
+            || matches!((&p.exe, &exe), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b) && profiles_same(shortcut_profile(&p.target).as_deref(), target_profile.as_deref()))
+    };
     if !pins.iter().any(same) {
         pins.push(Pin { target, name, icon_key, exe });
     }
@@ -190,6 +316,9 @@ pub fn load_pins(db: &crate::storage::db::Db) {
 /// the launcher above it, which starts the newest one. A pin on the versioned file went away with that version.
 /// A file inside a Store package cannot be started by its path (and moves with every update): its Start entry.
 pub fn stable_target(target: &str) -> String {
+    if target.starts_with(BROWSER_PROFILE_PREFIX) {
+        return target.to_string();
+    }
     if let Some(aumid) = package_family(target).and_then(store_aumid) {
         return format!("{APPS_FOLDER_PREFIX}{aumid}");
     }
@@ -264,6 +393,9 @@ pub fn file_gone(target: &str) -> bool {
 /// Is a pin's target still there? Uninstalling an app takes its shortcut with it, and Windows drops such a pin too;
 /// a packaged app is asked through its AUMID, which ends up in no folder once the package is gone.
 pub fn target_alive(target: &str) -> bool {
+    if let Some((_, exe)) = parse_profile_target(target) {
+        return !file_gone(exe);
+    }
     let Some(aumid) = target.strip_prefix(APPS_FOLDER_PREFIX) else {
         return !file_gone(target);
     };
@@ -292,6 +424,9 @@ pub fn target_alive(target: &str) -> bool {
 
 /// Executable behind a launch target, for matching its windows.
 pub fn target_exe(target: &str) -> Option<String> {
+    if let Some((_, exe)) = parse_profile_target(target) {
+        return Some(exe.to_string());
+    }
     let target = target.to_string();
     with_com(move || {
         if let Some(aumid) = target.strip_prefix(APPS_FOLDER_PREFIX) {
@@ -550,23 +685,53 @@ fn process_aumid(pid: u32) -> Option<String> {
     }
 }
 
-/// PKEY_AppUserModel_ID, the AUMID a window may set for itself (Windows' taskbar groups by it first).
+/// PKEY_AppUserModel_RelaunchCommand / RelaunchIconResource / RelaunchDisplayNameResource / ID.
+const PKEY_APP_USER_MODEL_RELAUNCH_COMMAND: windows::Win32::Foundation::PROPERTYKEY =
+    windows::Win32::Foundation::PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3), pid: 2 };
+const PKEY_APP_USER_MODEL_RELAUNCH_ICON_RESOURCE: windows::Win32::Foundation::PROPERTYKEY =
+    windows::Win32::Foundation::PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3), pid: 3 };
+const PKEY_APP_USER_MODEL_RELAUNCH_DISPLAY_NAME_RESOURCE: windows::Win32::Foundation::PROPERTYKEY =
+    windows::Win32::Foundation::PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3), pid: 4 };
 const PKEY_APP_USER_MODEL_ID: windows::Win32::Foundation::PROPERTYKEY =
     windows::Win32::Foundation::PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3), pid: 5 };
 
-/// The AUMID a window set for itself, e.g. `Chrome._crx_<id>` for a Chromium web app. Needs COM on this thread.
-pub fn window_aumid(hwnd: HWND) -> Option<String> {
+fn prop_string(store: &windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore, key: &windows::Win32::Foundation::PROPERTYKEY) -> Option<String> {
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
-    use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
     unsafe {
-        let store: IPropertyStore = SHGetPropertyStoreForWindow(hwnd).ok()?;
-        let value = store.GetValue(&PKEY_APP_USER_MODEL_ID).ok()?;
+        let value = store.GetValue(key).ok()?;
         let text = PropVariantToStringAlloc(&value).ok()?;
         let id = text.to_string().unwrap_or_default();
         CoTaskMemFree(Some(text.0 as *const core::ffi::c_void));
         Some(id).filter(|s| !s.is_empty())
     }
+}
+
+/// Reads the window's AUMID and Chromium profile metadata from `SHGetPropertyStoreForWindow` in one call.
+fn window_identity(hwnd: HWND) -> (Option<String>, Option<WindowProfile>) {
+    use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
+    let Ok(store): Result<IPropertyStore, _> = (unsafe { SHGetPropertyStoreForWindow(hwnd) }) else {
+        return (None, None);
+    };
+    let aumid = prop_string(&store, &PKEY_APP_USER_MODEL_ID);
+    let profile = prop_string(&store, &PKEY_APP_USER_MODEL_RELAUNCH_COMMAND)
+        .and_then(|cmd| parse_profile_dir(&cmd))
+        .map(|dir| {
+            let icon = prop_string(&store, &PKEY_APP_USER_MODEL_RELAUNCH_ICON_RESOURCE)
+                .and_then(|raw| parse_icon_resource(&raw))
+                .filter(|p| Path::new(p).exists());
+            let name = prop_string(&store, &PKEY_APP_USER_MODEL_RELAUNCH_DISPLAY_NAME_RESOURCE)
+                .and_then(|raw| parse_relaunch_name(&raw));
+            WindowProfile { dir, icon, name }
+        });
+    (aumid, profile)
+}
+
+/// The AUMID a window set for itself, e.g. `Chrome._crx_<id>` for a Chromium web app. Needs COM on this thread.
+pub fn window_aumid(hwnd: HWND) -> Option<String> {
+    use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
+    let store: IPropertyStore = unsafe { SHGetPropertyStoreForWindow(hwnd) }.ok()?;
+    prop_string(&store, &PKEY_APP_USER_MODEL_ID)
 }
 
 /// A window's own app identity when it is not its process's: a web app (PWA) drawn by a browser process, as
@@ -602,9 +767,11 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
         }
     }
     let aumid = process_aumid(pid);
-    let app_id = own_app_id(window_aumid(hwnd), aumid.as_deref());
+    let (win_aumid, win_profile) = window_identity(hwnd);
+    let app_id = own_app_id(win_aumid, aumid.as_deref());
+    let profile = if app_id.is_none() { win_profile } else { None };
     let script = is_python(&exe).then(|| script_of(&exe, &process_command_line(pid)?)).flatten();
-    out.push(RawWindow { hwnd, title: window_title(hwnd), exe, aumid, app_id, script });
+    out.push(RawWindow { hwnd, title: window_title(hwnd), exe, aumid, app_id, script, profile });
     BOOL(1)
 }
 
@@ -869,11 +1036,12 @@ pub fn list_apps() -> Vec<AppEntry> {
             continue;
         }
         let pin_aumid = pin.target.strip_prefix(APPS_FOLDER_PREFIX);
+        let pin_prof = shortcut_profile(&pin.target);
         let mut windows = Vec::new();
         // The mixer and the media controls know a script by its interpreter.
         let mut interpreter = None;
         for (i, w) in raw.iter().enumerate() {
-            if !used[i] && (pin_claims(pin_exe(&pin).as_deref(), pin_aumid, w) || pin_named_like(&pin, w)) {
+            if !used[i] && (pin_claims(pin_exe(&pin).as_deref(), pin_aumid, pin_prof.as_deref(), w) || pin_named_like(&pin, w)) {
                 used[i] = true;
                 if w.script.is_some() {
                     interpreter = Some(w.exe.clone());
@@ -904,7 +1072,10 @@ pub fn list_apps() -> Vec<AppEntry> {
             // As written: the id its pin will have, so its place and its custom icon stay when it is pinned.
             (None, Some(script), _) => script.clone(),
             (None, None, true) => format!("hwnd:{}", w.hwnd.0 as i64),
-            (None, None, false) => w.exe.to_ascii_lowercase(),
+            (None, None, false) => match &w.profile {
+                Some(prof) => format!("{}|{}{}", w.exe.to_ascii_lowercase(), BROWSER_PROFILE_PREFIX, prof.dir.to_ascii_lowercase()),
+                None => w.exe.to_ascii_lowercase(),
+            },
         };
         match groups.iter_mut().find(|(k, _)| *k == key) {
             Some((_, idx)) => idx.push(i),
@@ -933,19 +1104,26 @@ pub fn list_apps() -> Vec<AppEntry> {
                     None => (first.title.clone(), format!("hwnd:{}", first.hwnd.0 as i64), None),
                 }
             }
-            (None, None) => (
-                display_name(&first.exe, &first.title),
-                match (&first.aumid, first.exe.is_empty()) {
-                    (Some(aumid), _) => format!("{}{aumid}", APPS_FOLDER_PREFIX),
-                    (None, true) => format!("hwnd:{}", first.hwnd.0 as i64),
-                    (None, false) => first.exe.clone(),
-                },
-                match &first.aumid {
-                    // A packaged exe does not start from its path: pinned that way, the click did nothing (#181).
-                    Some(aumid) if is_packaged_exe(&first.exe) => Some(format!("{}{aumid}", APPS_FOLDER_PREFIX)),
-                    _ => exe_path.clone(),
-                },
-            ),
+            (None, None) => match &first.profile {
+                Some(prof) => (
+                    prof.name.clone().unwrap_or_else(|| display_name(&first.exe, &first.title)),
+                    prof.icon.clone().unwrap_or_else(|| format!("hwnd:{}", first.hwnd.0 as i64)),
+                    Some(format!("{BROWSER_PROFILE_PREFIX}{}|{}", prof.dir, first.exe)),
+                ),
+                None => (
+                    display_name(&first.exe, &first.title),
+                    match (&first.aumid, first.exe.is_empty()) {
+                        (Some(aumid), _) => format!("{}{aumid}", APPS_FOLDER_PREFIX),
+                        (None, true) => format!("hwnd:{}", first.hwnd.0 as i64),
+                        (None, false) => first.exe.clone(),
+                    },
+                    match &first.aumid {
+                        // A packaged exe does not start from its path: pinned that way, the click did nothing (#181).
+                        Some(aumid) if is_packaged_exe(&first.exe) => Some(format!("{}{aumid}", APPS_FOLDER_PREFIX)),
+                        _ => exe_path.clone(),
+                    },
+                ),
+            },
         };
         out.push(AppEntry { id: key, name, exe_path, icon_key, pinned_path: None, launch_path, windows, is_active });
     }
@@ -961,14 +1139,17 @@ fn is_packaged_exe(exe: &str) -> bool {
 
 /// A pin collects the windows of its executable, or of its AUMID for a `shell:AppsFolder` pin (Store apps, web apps).
 /// A web app window belongs to its own pin only, never to its browser's.
-fn pin_claims(pin_exe: Option<&str>, pin_aumid: Option<&str>, w: &RawWindow) -> bool {
+fn pin_claims(pin_exe: Option<&str>, pin_aumid: Option<&str>, pin_profile: Option<&str>, w: &RawWindow) -> bool {
     let aumid_is = |id: Option<&str>| matches!((pin_aumid, id), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b));
     match w.app_id.as_deref() {
         Some(id) => aumid_is(Some(id)),
         None => match &w.script {
             // Two scripts share the interpreter (and a Store Python's AUMID), never the window.
             Some(script) => pin_exe.is_some_and(|e| e.eq_ignore_ascii_case(script)),
-            None => pin_exe.is_some_and(|e| exe_matches(e, &w.exe)) || aumid_is(w.aumid.as_deref()),
+            None => {
+                let win_prof = w.profile.as_ref().map(|p| p.dir.as_str());
+                pin_exe.is_some_and(|e| exe_matches(e, &w.exe) && profile_matches(pin_profile, win_prof)) || aumid_is(w.aumid.as_deref())
+            }
         },
     }
 }
@@ -976,7 +1157,12 @@ fn pin_claims(pin_exe: Option<&str>, pin_aumid: Option<&str>, w: &RawWindow) -> 
 /// A shortcut whose program could not be read (the taskbar's `Claude.lnk` points at a package, not at a file) takes the
 /// windows of the program that has its name: else the open app got a second icon next to its pin.
 fn pin_named_like(pin: &Pin, w: &RawWindow) -> bool {
-    if w.app_id.is_some() || w.script.is_some() || !pin.target.to_ascii_lowercase().ends_with(".lnk") || pin_exe(pin).is_some() {
+    if w.app_id.is_some()
+        || w.script.is_some()
+        || w.profile.as_ref().is_some_and(|p| !p.dir.eq_ignore_ascii_case("default"))
+        || !pin.target.to_ascii_lowercase().ends_with(".lnk")
+        || pin_exe(pin).is_some()
+    {
         return false;
     }
     let file = w.exe.rsplit(['\\', '/']).next().unwrap_or("");
@@ -1689,6 +1875,9 @@ pub fn launch_new_window(target: &str) -> Result<(), String> {
         unsafe {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
         }
+        if let Some((dir, exe)) = parse_profile_target(&target) {
+            return shell_open(exe, Some(&format!("--profile-directory=\"{dir}\" --new-window")));
+        }
         if let Some(aumid) = target.strip_prefix(APPS_FOLDER_PREFIX) {
             if let Some(exe) = known_folder_exe(aumid) {
                 return shell_open(&exe, new_window_flag(&exe));
@@ -1729,7 +1918,9 @@ pub fn launch_elevated(target: &str) -> Result<(), String> {
         unsafe {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
         }
-        let file = if target.starts_with(APPS_FOLDER_PREFIX) {
+        let file = if let Some((_, exe)) = parse_profile_target(&target) {
+            exe.to_string()
+        } else if target.starts_with(APPS_FOLDER_PREFIX) {
             // A packaged desktop app (Terminal, Notepad) has Windows' own « runas » verb; a UWP app answers with an error.
             desktop_exe(&target).unwrap_or(target)
         } else {
@@ -1757,6 +1948,9 @@ const PKEY_LINK_TARGET_PARSING_PATH: windows::Win32::Foundation::PROPERTYKEY =
 /// The desktop executable behind a launch target: a `.lnk`'s target, an `.exe`, or the program a Start entry
 /// (`shell:AppsFolder\Chrome`) runs. None for Store apps (WindowsApps) and web apps. Needs COM on this thread.
 fn desktop_exe(target: &str) -> Option<String> {
+    if let Some((_, exe)) = parse_profile_target(target) {
+        return Path::new(exe).exists().then(|| exe.to_string());
+    }
     let Some(aumid) = target.strip_prefix(APPS_FOLDER_PREFIX) else {
         return if is_shortcut(target) {
             resolve_shortcut(Path::new(target))
@@ -1868,6 +2062,9 @@ pub fn open_files_with(target: &str, files: Vec<String>) -> Result<(), String> {
         unsafe {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
         }
+        if let Some((dir, exe)) = parse_profile_target(&target) {
+            return shell_open(exe, Some(&format!("--profile-directory=\"{dir}\" {}", quote_args(&files))));
+        }
         if let Some(aumid) = target.strip_prefix(APPS_FOLDER_PREFIX) {
             if let Some(exe) = known_folder_exe(aumid) {
                 return shell_open(&exe, Some(&quote_args(&files)));
@@ -1963,7 +2160,7 @@ pub fn launch_sound(target: &str) {
 // shortcut: a `steam://` game, or a web app started from its `.lnk`, names no program and counts as closed; match them by
 // their window if a click on an open one is ever reported.
 fn is_open(exe: Option<&str>, aumid: Option<&str>, windows: &[RawWindow], processes: &[String]) -> bool {
-    if windows.iter().any(|w| pin_claims(exe, aumid, w)) {
+    if windows.iter().any(|w| pin_claims(exe, aumid, None, w)) {
         return true;
     }
     // Explorer always runs, as the desktop: only its folder windows count.
@@ -1983,6 +2180,12 @@ fn launch_on_sta(target: &str, focus_existing: bool) -> Result<(), String> {
     unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
     }
+    if let Some((dir, exe)) = parse_profile_target(target) {
+        if focus_existing && surface_existing_profile(exe, Some(dir)) {
+            return Ok(());
+        }
+        return shell_open(exe, Some(&format!("--profile-directory=\"{dir}\"")));
+    }
     if let Some(aumid) = target.strip_prefix(APPS_FOLDER_PREFIX) {
         // Desktop apps listed by path (`{FOLDERID}\Taskmgr.exe`) are plain executables.
         if let Some(exe) = known_folder_exe(aumid) {
@@ -1994,14 +2197,21 @@ fn launch_on_sta(target: &str, focus_existing: bool) -> Result<(), String> {
         return shell_open("explorer.exe", Some(target));
     }
     if focus_existing {
-        let exe = if is_shortcut(target) {
-            resolve_shortcut(Path::new(target))
+        let (exe, profile) = if is_shortcut(target) {
+            match shortcut_target_and_args(Path::new(target)) {
+                Some((t, args)) => {
+                    let exe = script_of(&t, &format!("python {args}")).unwrap_or(t);
+                    let prof = parse_profile_dir(&args);
+                    (Some(exe), prof)
+                }
+                None => (None, None),
+            }
         } else if is_program(target) {
-            Some(target.to_string())
+            (Some(target.to_string()), None)
         } else {
-            None
+            (None, None)
         };
-        if exe.as_deref().is_some_and(surface_existing) {
+        if exe.as_deref().is_some_and(|e| surface_existing_profile(e, profile.as_deref())) {
             return Ok(());
         }
     }
@@ -2069,12 +2279,20 @@ pub fn show_player(source: &str) -> Result<(), String> {
 }
 
 fn surface_existing(exe: &str) -> bool {
+    surface_existing_profile(exe, None)
+}
+
+fn surface_existing_profile(exe: &str, profile: Option<&str>) -> bool {
     // Every folder window is explorer.exe: "open File Explorer" must not just focus one of them.
     if Path::new(exe).file_name().is_some_and(|n| n.eq_ignore_ascii_case("explorer.exe")) {
         return false;
     }
-    // A web app's window is not its browser's: opening the browser must not just focus the PWA.
-    let Some(window) = enumerate_windows().into_iter().find(|w| w.app_id.is_none() && w.program().eq_ignore_ascii_case(exe)) else {
+    // A web app's window is not its browser's, and another browser profile is not this profile's.
+    let Some(window) = enumerate_windows().into_iter().find(|w| {
+        w.app_id.is_none()
+            && w.program().eq_ignore_ascii_case(exe)
+            && profile_matches(profile, w.profile.as_ref().map(|p| p.dir.as_str()))
+    }) else {
         return false;
     };
     unsafe {
@@ -2371,14 +2589,15 @@ mod aumid_tests {
             aumid: aumid.map(Into::into),
             app_id: app_id.map(Into::into),
             script: None,
+            profile: None,
         };
         let tiktok = window(edge, None, Some(tiktok_id));
-        assert!(!pin_claims(Some(edge), None, &tiktok), "the Edge pin must not take the web app");
-        assert!(pin_claims(None, Some(&tiktok_id.to_ascii_lowercase()), &tiktok));
-        assert!(pin_claims(Some(&edge.to_ascii_uppercase()), None, &window(edge, None, None)));
-        assert!(!pin_claims(None, Some(tiktok_id), &window(edge, None, None)));
+        assert!(!pin_claims(Some(edge), None, None, &tiktok), "the Edge pin must not take the web app");
+        assert!(pin_claims(None, Some(&tiktok_id.to_ascii_lowercase()), None, &tiktok));
+        assert!(pin_claims(Some(&edge.to_ascii_uppercase()), None, None, &window(edge, None, None)));
+        assert!(!pin_claims(None, Some(tiktok_id), None, &window(edge, None, None)));
         let calc = window(r"C:\Program Files\WindowsApps\Calc\CalculatorApp.exe", Some(calc_id), None);
-        assert!(pin_claims(None, Some(calc_id), &calc), "a Store pin takes its app's windows");
+        assert!(pin_claims(None, Some(calc_id), None, &calc), "a Store pin takes its app's windows");
 
         // A shortcut Lucent could not resolve: by its name, and only then.
         let claude = window(r"C:\Program Files\WindowsApps\Claude\app\claude.exe", None, None);
@@ -2392,7 +2611,7 @@ mod aumid_tests {
 
     #[test]
     fn only_a_closed_app_clicks_as_it_opens() {
-        let window = |exe: &str, app_id: Option<&str>| RawWindow { hwnd: HWND::default(), title: String::new(), exe: exe.into(), aumid: None, app_id: app_id.map(Into::into), script: None };
+        let window = |exe: &str, app_id: Option<&str>| RawWindow { hwnd: HWND::default(), title: String::new(), exe: exe.into(), aumid: None, app_id: app_id.map(Into::into), script: None, profile: None };
         // As `processes` gives them: lower case, a bare name when the path is hidden.
         let running = |paths: &[&str]| paths.iter().map(|p| p.to_ascii_lowercase()).collect::<Vec<_>>();
         let (discord, update) = (r"C:\Users\me\AppData\Local\Discord\app-1.0.9\Discord.exe", r"C:\Users\me\AppData\Local\Discord\Update.exe");
@@ -2430,11 +2649,87 @@ mod aumid_tests {
         assert_eq!(run(python, "pythonw.exe Tube.pyw"), None, "relative to a folder we do not know");
         assert_eq!(run(r"C:\Code\Code.exe", r"Code.exe C:\a.pyw"), None, "an editor");
 
-        let window = |script: Option<&str>| RawWindow { hwnd: HWND::default(), title: String::new(), exe: python.into(), aumid: None, app_id: None, script: script.map(Into::into) };
-        assert!(pin_claims(Some(&tube.to_ascii_uppercase()), None, &window(Some(tube))));
-        assert!(!pin_claims(Some(r"C:\My Apps\Other.pyw"), None, &window(Some(tube))), "another script");
-        assert!(!pin_claims(Some(python), None, &window(Some(tube))), "the interpreter alone");
-        assert!(pin_claims(Some(python), None, &window(None)));
+        let window = |script: Option<&str>| RawWindow { hwnd: HWND::default(), title: String::new(), exe: python.into(), aumid: None, app_id: None, script: script.map(Into::into), profile: None };
+        assert!(pin_claims(Some(&tube.to_ascii_uppercase()), None, None, &window(Some(tube))));
+        assert!(!pin_claims(Some(r"C:\My Apps\Other.pyw"), None, None, &window(Some(tube))), "another script");
+        assert!(!pin_claims(Some(python), None, None, &window(Some(tube))), "the interpreter alone");
+        assert!(pin_claims(Some(python), None, None, &window(None)));
+    }
+
+    #[test]
+    fn browser_profile_parsers_handle_quoted_and_unquoted_args() {
+        use super::{parse_icon_resource, parse_profile_dir, parse_profile_target, parse_relaunch_name};
+
+        assert_eq!(parse_profile_dir(r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --profile-directory=Default --source-shortcut-location=taskbar"#).as_deref(), Some("Default"));
+        assert_eq!(parse_profile_dir(r#"--profile-directory="Profile 1" --new-window"#).as_deref(), Some("Profile 1"));
+        assert_eq!(parse_profile_dir(r#"--PROFILE-DIRECTORY="Profile 2""#).as_deref(), Some("Profile 2"));
+        assert_eq!(parse_profile_dir(r#"--profile-directory "Profile 3""#).as_deref(), Some("Profile 3"));
+        assert_eq!(parse_profile_dir(r#"--foo-profile-directory=Default"#), None);
+        assert_eq!(parse_profile_dir(r#"--profile-directory="""#), None);
+        assert_eq!(parse_profile_dir(r#"--profile-directory="#), None);
+
+        assert_eq!(
+            parse_icon_resource(r"C:\Users\me\AppData\Local\Google\Chrome\User Data\Default\Google Profile.ico,0").as_deref(),
+            Some(r"C:\Users\me\AppData\Local\Google\Chrome\User Data\Default\Google Profile.ico")
+        );
+        assert_eq!(
+            parse_icon_resource(r#""C:\Users\me\Google Profile.ico",-1"#).as_deref(),
+            Some(r"C:\Users\me\Google Profile.ico")
+        );
+        assert_eq!(parse_icon_resource(r"C:\Program Files\Google\Chrome\Application\chrome.exe,0"), None);
+        assert_eq!(parse_icon_resource(r"\\server\share\Google Profile.ico,0"), None);
+
+        assert_eq!(parse_relaunch_name("  Work - Chrome ").as_deref(), Some("Work - Chrome"));
+        assert_eq!(parse_relaunch_name("@C:\\foo\\bar.dll,-101"), None);
+        assert_eq!(parse_relaunch_name("   "), None);
+
+        assert_eq!(parse_profile_target(r"profile:Profile 1|C:\Chrome\chrome.exe"), Some(("Profile 1", r"C:\Chrome\chrome.exe")));
+        assert_eq!(parse_profile_target("profile:|C:\\Chrome\\chrome.exe"), None);
+        assert_eq!(parse_profile_target("C:\\Chrome\\chrome.exe"), None);
+    }
+
+    #[test]
+    fn browser_profiles_claim_only_their_own_windows_and_allow_multiple_pins() {
+        use super::{WindowProfile, profile_matches, with_pin};
+
+        let chrome = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
+        let win = |prof: Option<&str>, app_id: Option<&str>| RawWindow {
+            hwnd: HWND::default(),
+            title: String::new(),
+            exe: chrome.into(),
+            aumid: None,
+            app_id: app_id.map(Into::into),
+            script: None,
+            profile: prof.map(|d| WindowProfile { dir: d.into(), icon: None, name: None }),
+        };
+
+        assert!(profile_matches(None, None));
+        assert!(profile_matches(None, Some("Default")));
+        assert!(!profile_matches(None, Some("Profile 1")));
+        assert!(profile_matches(Some("Profile 1"), Some("profile 1")));
+        assert!(!profile_matches(Some("Default"), Some("Profile 1")));
+        assert!(!profile_matches(Some("Profile 1"), None));
+
+        // Generic Chrome pin keeps Default windows, never swallows Profile 1.
+        assert!(pin_claims(Some(chrome), None, None, &win(Some("Default"), None)));
+        assert!(!pin_claims(Some(chrome), None, None, &win(Some("Profile 1"), None)));
+        // Dedicated profile pins only claim their own profile.
+        assert!(pin_claims(Some(chrome), None, Some("Default"), &win(Some("Default"), None)));
+        assert!(!pin_claims(Some(chrome), None, Some("Default"), &win(Some("Profile 1"), None)));
+        assert!(pin_claims(Some(chrome), None, Some("Profile 1"), &win(Some("Profile 1"), None)));
+        assert!(!pin_claims(Some(chrome), None, Some("Profile 1"), &win(Some("Default"), None)));
+        // Web app (PWA) windows remain isolated.
+        assert!(!pin_claims(Some(chrome), None, Some("Profile 1"), &win(Some("Profile 1"), Some("Chrome._crx_abc"))));
+
+        // Pinning two distinct profiles of the same browser exe keeps both; same profile deduplicates.
+        let p_default = format!("profile:Default|{chrome}");
+        let p_one = format!("profile:Profile 1|{chrome}");
+        let pins = with_pin(Vec::new(), p_default.clone(), "Default - Chrome".into(), "k1".into(), Some(chrome.into()));
+        assert_eq!(pins.len(), 1);
+        let pins = with_pin(pins, p_one.clone(), "Work - Chrome".into(), "k2".into(), Some(chrome.into()));
+        assert_eq!(pins.len(), 2);
+        let pins = with_pin(pins, p_one, "Work - Chrome".into(), "k2".into(), Some(chrome.into()));
+        assert_eq!(pins.len(), 2);
     }
 
     #[test]

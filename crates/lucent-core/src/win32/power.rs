@@ -4,6 +4,9 @@
 
 use std::os::windows::process::CommandExt;
 use std::process::Command;
+use std::time::{Duration, SystemTime};
+
+use parking_lot::Mutex;
 
 use windows::Win32::System::Power::SetSuspendState;
 use windows::Win32::System::Shutdown::LockWorkStation;
@@ -71,9 +74,89 @@ pub fn run(action: PowerAction) -> Result<(), String> {
     }
 }
 
+/// A shut down, restart or sleep asked for later. It lives in this process: closing Lucent drops it.
+#[derive(Debug, Clone, Copy)]
+struct Plan {
+    action: PowerAction,
+    at: SystemTime,
+    warned: bool,
+}
+
+/// What a plan asks for now.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Step {
+    None,
+    /// Look again in this long.
+    Wait(Duration),
+    /// A minute is left: say so (once).
+    Warn(PowerAction),
+    Run(PowerAction),
+}
+
+static PLAN: Mutex<Option<Plan>> = Mutex::new(None);
+const WARNING: Duration = Duration::from_secs(60);
+/// Past due by more than this, the PC slept through it: the plan is dropped, never run on waking up.
+const LATE: Duration = Duration::from_secs(60);
+
+/// Plan `action` in `minutes` (it replaces the plan there was).
+pub fn plan(action: PowerAction, minutes: u32) {
+    *PLAN.lock() = Some(Plan { action, at: SystemTime::now() + Duration::from_secs(u64::from(minutes) * 60), warned: minutes < 2 });
+}
+
+pub fn cancel_plan() {
+    *PLAN.lock() = None;
+}
+
+/// The planned action and the time left.
+pub fn planned() -> Option<(PowerAction, Duration)> {
+    PLAN.lock().map(|p| (p.action, p.at.duration_since(SystemTime::now()).unwrap_or_default()))
+}
+
+pub fn next_step() -> Step {
+    advance(&mut PLAN.lock(), SystemTime::now())
+}
+
+fn advance(plan: &mut Option<Plan>, now: SystemTime) -> Step {
+    let Some(p) = plan else { return Step::None };
+    let action = p.action;
+    match p.at.duration_since(now) {
+        Ok(left) if left > Duration::ZERO => {
+            if p.warned {
+                Step::Wait(left)
+            } else if left > WARNING {
+                Step::Wait(left - WARNING)
+            } else {
+                p.warned = true;
+                Step::Warn(action)
+            }
+        }
+        late => {
+            *plan = None;
+            if late.is_err_and(|e| e.duration() > LATE) { Step::None } else { Step::Run(action) }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::PowerAction;
+    use super::*;
+
+    #[test]
+    fn a_planned_shutdown_warns_once_then_runs_and_never_on_waking_up() {
+        let t0 = SystemTime::now();
+        let s = Duration::from_secs;
+        let new = || Some(Plan { action: PowerAction::Shutdown, at: t0 + s(600), warned: false });
+        let mut p = new();
+        assert_eq!(advance(&mut p, t0), Step::Wait(s(540)));
+        assert_eq!(advance(&mut p, t0 + s(540)), Step::Warn(PowerAction::Shutdown));
+        assert_eq!(advance(&mut p, t0 + s(540)), Step::Wait(s(60)));
+        assert_eq!(advance(&mut p, t0 + s(600)), Step::Run(PowerAction::Shutdown));
+        assert_eq!(advance(&mut p, t0 + s(601)), Step::None);
+        // The PC slept through it.
+        let mut p = new();
+        assert_eq!(advance(&mut p, t0 + s(3600)), Step::None);
+        assert!(p.is_none());
+    }
 
     #[test]
     fn only_known_actions_parse_and_only_restart_shutdown_use_shutdown_exe() {

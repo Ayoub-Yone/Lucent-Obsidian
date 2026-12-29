@@ -565,6 +565,8 @@ pub struct Dock {
     /// Eased width of the auto-balanced Search widget (0 = inactive / uninitialized).
     search_w: f32,
     pub wide: bool,
+    /// Eased 0..1: the glass turned solid under a maximized window (`solid_target`).
+    pub solid: f32,
     grab: Option<Grab>,
     resize: Option<Resize>,
     pull: Option<Pull>,
@@ -764,6 +766,7 @@ impl Dock {
             max_room: f32::MAX,
             full: 0.0,
             wide: false,
+            solid: 0.0,
             grab: None,
             resize: None,
             pull: None,
@@ -892,6 +895,13 @@ impl Dock {
             .collect();
         let popups: Vec<[f32; 4]> = self.menu.as_ref().map(|m| m.rect).into_iter().chain(self.widgets.flyout_rect()).chain(self.preview.as_ref().map(|pv| pv.rect)).collect();
         Some(Fold::new(self.top(), pill, &slots, &popups, self.screen, self.window.1, self.size.padding + 2.0, self.size.gap.max(4.0)))
+    }
+
+    /// 1 while the live glass should be solid: « Barre opaque » is on and a maximized window shares the screen.
+    pub fn solid_target(&self) -> f32 {
+        let s = &self.settings;
+        let glass = self.theme.body == Body::Live && self.theme.id != "transparent" && !s.clear_mode;
+        if s.solid_maximized && glass && self.wide { 1.0 } else { 0.0 }
     }
 
     /// 1 while the bar should span its whole edge (Â« Pleine largeur Â», or adaptive with a maximized app in front).
@@ -2034,6 +2044,10 @@ impl Dock {
         }
         for it in &self.layout.items {
             if let Node::Widget(k) = it.node {
+                // A divider is only its line.
+                if self.widgets.items.get(k).is_some_and(|w| w.widget == "divider") {
+                    continue;
+                }
                 let w = if self.settings.auto_balance_search && self.search_w > 0.0 && self.widgets.items.get(k).is_some_and(|w| w.widget == "search") {
                     self.search_w
                 } else {
@@ -2119,8 +2133,11 @@ impl Dock {
         let full = self.full_target();
         if first {
             self.full = full;
+            self.solid = self.solid_target();
         }
         moving |= approach(&mut self.full, full, 1.0 - (-dt * 18.0).exp(), 0.002);
+        let solid = self.solid_target();
+        moving |= approach(&mut self.solid, solid, 1.0 - (-dt * 14.0).exp(), 0.004);
         if let Some(d) = &mut self.melt {
             if let Some(x) = d.key.and_then(|k| self.pos.get(&Key::Widget(k))) {
                 d.x = *x;
@@ -3289,22 +3306,25 @@ impl Dock {
         }
         self.widgets.input.pointer_down(button, p);
         if in_capsule(self.pill(), self.radius(), p) {
-            let mut key = self.key_at(p).or_else(|| self.separator_at(p).then_some(Key::Separator));
+            let key = self.key_at(p).or_else(|| self.separator_at(p).then_some(Key::Separator));
             if button == Button::Left {
                 // Its top and bottom rims grab the bar too: icons and widgets fill the whole height otherwise.
+                // Keep `key` on `self.press` so a plain click still opens the icon; dragging the rim moves the dock.
                 let pill = self.pill();
-                if !self.settings.full_bar() && !self.settings.side() && (p.1 < pill[1] + GRAB_RIM || p.1 > pill[1] + pill[3] - GRAB_RIM) {
-                    key = None;
+                let rim = !self.settings.full_bar() && !self.settings.side() && (p.1 < pill[1] + GRAB_RIM || p.1 > pill[1] + pill[3] - GRAB_RIM);
+                if rim {
                     // The widget under the rim must not read this press as its own click.
                     self.widgets.input.press_at = None;
                     self.widgets.input.press = None;
                 }
-                if let Some(rz) = self.edge_at(p).filter(|rz| (key.is_some() || rz.bar.is_some()) && !self.settings.side()) {
-                    self.resize = Some(rz);
-                    return;
+                if !rim {
+                    if let Some(rz) = self.edge_at(p).filter(|rz| (key.is_some() || rz.bar.is_some()) && !self.settings.side()) {
+                        self.resize = Some(rz);
+                        return;
+                    }
                 }
                 // The bar's own background (not a full-width taskbar): grab it to move the dock.
-                if key.is_none() && !self.settings.full_bar() {
+                if (key.is_none() || rim) && !self.settings.full_bar() {
                     let free = self.free_position().then(|| FreeGrab {
                         left: pill[0],
                         top: pill[1] + self.window_y,
@@ -3388,6 +3408,11 @@ impl Dock {
     /// The pointer shows a resize cursor: over a handle, or while one is dragged.
     pub fn resize_cursor(&self) -> bool {
         self.resize.is_some() || (self.press.is_none() && self.menu.is_none() && (self.bar_handle(self.cursor).is_some() || self.edge_at(self.cursor).is_some()))
+    }
+
+    /// Whether a dock-move grab (background or rim) is armed.
+    pub fn grabbing(&self) -> bool {
+        self.grab.is_some()
     }
 
     /// A pulled widget past `PULL_OUT` leaves the bar at once: its floating window takes over and follows the pointer
@@ -3547,8 +3572,8 @@ impl Dock {
                     }
                     return None;
                 }
-                if action == Action::Tools {
-                    let entries = menu::tool_entries(self.lang);
+                if matches!(action, Action::Tools | Action::PowerLater) {
+                    let entries = if action == Action::Tools { menu::tool_entries(self.lang) } else { menu::later_entries(self.lang) };
                     let style = TextStyle { size: MENU_FONT * s, weight: 400, icons: false };
                     let label_w = entries.iter().map(|e| m.measure(&e.label, style)[0] / s).fold(0.0, f32::max);
                     let at = menu.anchor();
@@ -3747,6 +3772,9 @@ impl Dock {
                 }
                 v.push(e(Action::Open, ui("tray.open"), !has_menu));
                 v.push(e(Action::Settings, ui("tray.settings"), false));
+                if !pinned {
+                    v.push(e(Action::Hide, ui("apps.hide"), false));
+                }
                 v.push(e(Action::Quit, ui("tray.quit"), true));
                 (Target::Tray { id, pin }, v, Vec::new())
             }
@@ -3756,6 +3784,10 @@ impl Dock {
                     e(Action::Sleep, ui("sysmenu.sleep"), false),
                     e(Action::Restart, ui("sysmenu.restart"), true),
                     e(Action::Shutdown, ui("sysmenu.shutdown"), false),
+                    match menu::power_cancel(self.lang) {
+                        Some(label) => menu::Entry { label: label.into(), ..e(Action::PowerCancel, "", true) },
+                        None => e(Action::PowerLater, ui("power.later"), true),
+                    },
                 ];
                 (Target::Power, v, vec![Self::confirm_label(self.lang, Action::Restart), Self::confirm_label(self.lang, Action::Shutdown)])
             }
@@ -3999,6 +4031,10 @@ impl Dock {
                 Action::Unpin if self.tray_on_strip(id) => return Some(self.unpin_tray(id, pin)),
                 Action::Unpin => Act::TrayPin(pin.clone(), false),
                 Action::AppMenu => Act::Tray(id.clone(), T::Menu),
+                Action::Hide => {
+                    let name = widgets::tray::icons(&self.widgets.data, &self.settings).find(|i| widgets::data::text(i, "id") == id).map_or(pin.as_str(), |i| widgets::data::text(i, "name"));
+                    Act::HideApp(format!("tray:{pin}"), name.into())
+                }
                 Action::Open => Act::Tray(id.clone(), T::Open),
                 Action::Settings => Act::Tray(id.clone(), T::Settings),
                 Action::Quit => Act::Tray(id.clone(), T::Quit),
@@ -4014,15 +4050,17 @@ impl Dock {
         }
         if target == Target::Power {
             use lucent_core::win32::power::PowerAction as P;
-            let a = match action {
-                Action::Lock => P::Lock,
-                Action::Sleep => P::Sleep,
-                Action::RestartConfirm => P::Restart,
-                Action::ShutdownConfirm => P::Shutdown,
+            let act = match action {
+                Action::Lock => Act::Power(P::Lock),
+                Action::Sleep => Act::Power(P::Sleep),
+                Action::RestartConfirm => Act::Power(P::Restart),
+                Action::ShutdownConfirm => Act::Power(P::Shutdown),
+                Action::PowerIn(a, minutes) => Act::PowerIn(a, minutes),
+                Action::PowerCancel => Act::PowerCancel,
                 _ => return None,
             };
             self.widgets.close();
-            self.pending_acts.push(Act::Power(a));
+            self.pending_acts.push(act);
             return None;
         }
         if let Target::Widget(k) = &target {
@@ -4271,6 +4309,24 @@ mod tests {
         d.pointer_move(p);
         d.pointer_down(b, p, None);
         d.pointer_up(b, p, &mut Fixed, 1.0)
+    }
+
+    #[test]
+    fn the_power_menu_plans_a_shutdown() {
+        use lucent_core::win32::power::PowerAction as P;
+        let mut d = dock(Lang::En);
+        for _ in 0..5 { d.frame(1.0, &mut Fixed, 1.0); }
+        d.cursor = (400.0, 400.0);
+        d.open_popup(Act::PowerMenu, &mut Fixed, 1.0);
+        let row_of = |d: &Dock, a: Action| { let m = d.menu.as_ref().expect("a menu"); m.rows[m.entries.iter().position(|e| e.action == a).expect("entry")] };
+        let later = row_of(&d, Action::PowerLater);
+        assert_eq!(click(&mut d, Button::Left, (later[0] + 10.0, later[1] + 10.0)), None);
+        // The delays took the menu's place: one click plans it, nothing else to answer.
+        let half = row_of(&d, Action::PowerIn(P::Shutdown, 30));
+        assert!(d.menu.as_ref().unwrap().entries.iter().any(|e| e.label == "Shut down in 30 min"));
+        click(&mut d, Button::Left, (half[0] + 10.0, half[1] + 10.0));
+        assert!(d.menu.is_none());
+        assert_eq!(d.pending_acts, [Act::PowerIn(P::Shutdown, 30)]);
     }
 
     #[test]
@@ -4530,6 +4586,22 @@ mod tests {
     }
 
     #[test]
+    fn clicking_in_the_grab_rim_opens_the_app_while_dragging_moves_the_dock() {
+        let mut d = dock(Lang::En);
+        let pill = d.pill();
+        let (x, _) = centre(&d, "a");
+        let p = (x, pill[1] + pill[3] - 2.0);
+        // Stationary click inside the bottom grab rim still launches the app.
+        assert!(matches!(click(&mut d, Button::Left, p), Some(Command::Launch(ref path)) if path == "a.lnk"));
+        // Pressing in the rim and dragging vertically still moves the dock without launching the app.
+        d.pointer_move(p);
+        d.pointer_down(Button::Left, p, None);
+        let moved = (p.0, p.1 - 12.0);
+        d.pointer_move(moved);
+        assert!(matches!(d.pointer_up(Button::Left, moved, &mut Fixed, 1.0), Some(Command::Apply(_))));
+    }
+
+    #[test]
     fn modified_app_clicks_launch_the_original_shortcut_once() {
         let mut d = dock(Lang::En);
         let p = centre(&d, "b");
@@ -4584,6 +4656,43 @@ mod tests {
                 let launches: Vec<_> = f.acts.into_iter().filter(|a| matches!(a, Act::Launch(_) | Act::RunAsAdmin(_))).collect();
                 let expected = if elevated { Act::RunAsAdmin(target.into()) } else { Act::Launch(target.into()) };
                 assert_eq!(launches, [expected], "start={start}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_action_of_a_right_clicked_app_launches_nothing_under_it() {
+        let hits: Vec<_> = (0..6).map(|i| serde_json::json!({ "name": format!("cmd {i}"), "path": format!(r"C:\Apps\cmd{i}.exe"), "kind": "app" })).collect();
+        for start in [true, false] {
+            for label in ["menu.pinStart", "menu.runAsAdmin", "apps.openLocation", "close"] {
+                let mut d = dock(Lang::En);
+                d.set_window(1920.0, 1080.0);
+                if start {
+                    assert!(d.toggle_start());
+                } else {
+                    d.reload_layout(vec![Item { instance: "search-test".into(), widget: "search".into(), span: Span::One }]);
+                    d.frame(0.05, &mut Fixed, 1.0);
+                    d.widgets.open_widget("search");
+                }
+                for _ in 0..10 {
+                    d.frame(0.05, &mut Fixed, 1.0);
+                }
+                d.key_input(KeyIn::Text("cmd".into()));
+                d.frame(0.05, &mut Fixed, 1.0);
+                d.widgets.data.apply("search", serde_json::json!({ "query": "cmd", "hits": hits, "files": [] }));
+                let f = d.frame(0.05, &mut Fixed, 1.0);
+                let t = f.texts.iter().find(|t| t.text == "cmd 0").unwrap();
+                let p = (t.x + 3.0, t.y + 3.0);
+                d.pointer_move(p);
+                d.pointer_down(Button::Right, p, None);
+                d.frame(0.05, &mut Fixed, 1.0);
+                d.pointer_up(Button::Right, p, &mut Fixed, 1.0);
+                for _ in 0..10 {
+                    d.frame(0.05, &mut Fixed, 1.0);
+                }
+                let label = if label == "close" { crate::widgets::ui::glyph::CLOSE.to_string() } else { i18n::ui(Lang::En, label).to_string() };
+                let acts = click_text(&mut d, &label);
+                assert!(!acts.iter().any(|a| matches!(a, Act::Launch(_))), "« {label} » (start={start}) also launched: {acts:?}");
             }
         }
     }
@@ -5045,6 +5154,29 @@ mod tests {
         assert_eq!(d.kept_start(1.5, 54.0), 1.5);
         d.size = theme::size("96");
         assert!((d.kept_start(3.0, 60.0) * d.tile() - ((d.tile() - 2.0) * 2.0 + 2.0)).abs() < 0.1);
+    }
+
+    #[test]
+    fn the_glass_turns_solid_under_a_maximized_window_only_when_asked() {
+        let mut d = dock(Lang::En);
+        d.theme = theme::theme("liquid-glass", "#0A84FF");
+        d.wide = true;
+        d.frame(1.0 / 60.0, &mut Fixed, 1.0);
+        assert_eq!(d.solid, 0.0, "off by default");
+        d.settings.solid_maximized = true;
+        assert!(d.frame(1.0 / 60.0, &mut Fixed, 1.0).moving && d.solid > 0.0 && d.solid < 1.0, "it eases in");
+        for _ in 0..120 {
+            d.frame(1.0 / 60.0, &mut Fixed, 1.0);
+        }
+        assert_eq!(d.solid, 1.0);
+        d.wide = false;
+        assert_eq!(d.solid_target(), 0.0);
+        d.wide = true;
+        d.settings.clear_mode = true;
+        assert_eq!(d.solid_target(), 0.0, "no bar body to fill");
+        d.settings.clear_mode = false;
+        d.theme = theme::theme("obsidian", "#0A84FF");
+        assert_eq!(d.solid_target(), 0.0, "already solid");
     }
 
     #[test]

@@ -350,6 +350,8 @@ enum Custom {
     Launcher,
     /// « All bars · Screen 1 · Screen 2 »: which bar Appearance edits.
     Screens,
+    /// The apps and icons the user hid, each with « Show again ».
+    Hidden,
     /// Continuous pixel slider for Hidden Icons size (opens the live flyout on the dock).
     TraySize,
     /// Settings › AI Chat: each AI of the chat, its state and its one action.
@@ -442,6 +444,7 @@ pub fn setup_row(provider: &str) -> Option<usize> {
         "deepseek" => ("deepseek_api_key", ""),
         "glm" => ("glm_api_key", ""),
         "minimax" => ("minimax_api_key", ""),
+        "kimi" => ("kimi_api_key", ""),
         "stripe" => ("stripe_api_key", ""),
         "polar" => ("polar_access_token", ""),
         "dodo" => ("dodo_api_key", ""),
@@ -973,7 +976,7 @@ fn set_clock_zone<const N: usize>(s: &mut Settings, v: &str) {
 type Account = (&'static str, &'static [(&'static str, &'static str)], Option<&'static str>);
 
 /// `AI_ACCOUNTS` / `OTHER_ACCOUNTS`: name, (secret, label) fields, note.
-const AI_ACCOUNTS: [Account; 8] = [
+const AI_ACCOUNTS: [Account; 9] = [
     ("Claude", &[("claude_session_key", "account.claude.session"), ("claude_oauth_token", "account.claude.oauth")], Some("account.claude.note")),
     ("ChatGPT", &[("chatgpt_access_token", "account.chatgpt.token"), ("chatgpt_account_id", "account.chatgpt.account")], Some("account.chatgpt.note")),
     ("Gemini", &[("gemini_api_key", "account.gemini.chatKey"), ("gemini_oauth_token", "account.gemini.token"), ("gemini_project_id", "account.gemini.project")], None),
@@ -982,6 +985,7 @@ const AI_ACCOUNTS: [Account; 8] = [
     ("DeepSeek", &[("openrouter_api_key", "account.deepseek.openrouter"), ("deepseek_api_key", "account.apiKey")], None),
     ("GLM (Z.ai)", &[("glm_api_key", "account.glm.key")], None),
     ("MiniMax", &[("minimax_api_key", "account.minimax.key")], None),
+    ("Kimi (Moonshot)", &[("kimi_api_key", "account.kimi.key")], None),
 ];
 /// « Sign in with … » for the AI accounts whose official CLI can sign in (`accounts::AI_PROVIDERS`).
 fn sign_in_button(section: &str) -> Option<&'static [(Label, Cmd)]> {
@@ -1215,6 +1219,16 @@ fn build() -> Table {
         }),
     )
     .show = |s| s.auto_hide_dock || s.desktop_only;
+    b.row(
+        K("settings.barHotkey"),
+        Some("settings.barHotkeyHint"),
+        seg(&["off", "ctrl-alt-h", "ctrl-alt-b", "f9"], |s| s.bar_hotkey.clone(), |s, v| s.bar_hotkey = v.into(), |l, v| match v {
+            "ctrl-alt-h" => "Ctrl + Alt + H".into(),
+            "ctrl-alt-b" => "Ctrl + Alt + B".into(),
+            "f9" => "F9".into(),
+            _ => tr(l, "sysmenu.off").into(),
+        }),
+    );
     b.row(K("settings.desktopDoubleClickIcons"), None, toggle!(desktop_double_click_icons));
     b.row(K("settings.dockSnap"), None, toggle!(dock_snap));
     b.row(K("settings.appAttentionFlash"), None, toggle!(app_attention_flash));
@@ -1258,6 +1272,7 @@ fn build() -> Table {
     b.row(K("settings.hideIdleMedia"), Some("settings.hideIdleMediaHint"), toggle!(hide_idle_media));
     b.row(K("settings.autoBalanceSearch"), Some("settings.autoBalanceSearchHint"), toggle!(auto_balance_search));
     b.row(K("settings.adaptiveSplitStretch"), Some("settings.adaptiveSplitStretchHint"), toggle!(adaptive_split_stretch)).show = |s| s.adaptive_bar;
+    b.row(K("settings.solidMaximized"), Some("settings.solidMaximizedHint"), toggle!(solid_maximized)).show = |s| !s.clear_mode && theme::theme(&s.theme, &s.accent).body == theme::Body::Live && s.theme != "transparent";
     b.row(K("settings.dockOffset"), Some("settings.dockOffsetHint"), Ctl::Slider { get: |s| s.dock_offset.min(48.0), set: |s, v| s.dock_offset = v, min: 0.0, max: 48.0, step: 1.0, fmt: px });
     b.row(K("settings.windowGap"), Some("settings.windowGapHint"), Ctl::Slider { get: |s| s.window_gap, set: |s, v| s.window_gap = v, min: 0.0, max: 48.0, step: 1.0, fmt: px }).show =
         |s| s.reserves_space() && s.taskbar_mode != "native";
@@ -1591,6 +1606,8 @@ fn build() -> Table {
         ),
     );
     b.row(Label::None, None, Ctl::Custom(Custom::TraySize));
+    b.sec(K("settings.hidden"), Some("settings.hiddenDesc"));
+    b.row(Label::None, None, Ctl::Custom(Custom::Hidden)).show = |s| !s.hidden_apps.is_empty();
     b.sec(K("settings.weather"), Some("settings.weatherDesc"));
     b.row(K("weather.searchCity"), None, Ctl::Custom(Custom::Weather));
     b.row(K("settings.cityLabel"), None, text!("Paris", providers.weather_city));
@@ -1777,6 +1794,7 @@ fn build() -> Table {
     b.row(K("settings.revenueGoal"), Some("settings.revenueGoalHint"), Ctl::Text(number!("0", 0, 1.0e12, f64, providers.revenue_goal)));
     b.row(K("settings.deepseekBudget"), Some("settings.deepseekBudgetHint"), Ctl::Text(number!("0", 0, 1.0e9, f64, providers.deepseek_budget)));
     b.row(K("settings.grokBudget"), None, Ctl::Text(number!("0", 0, 1.0e9, f64, providers.grok_budget)));
+    b.row(K("settings.kimiBudget"), None, Ctl::Text(number!("0", 0, 1.0e9, f64, providers.kimi_budget)));
 
     // ------------------------------------------------ Automations & shortcuts
     b.tab = Tab::Automations;
@@ -1794,6 +1812,7 @@ fn build() -> Table {
     b.row(Raw("Antigravity"), None, toggle!(automations.ai_reset.antigravity));
     b.row(Raw("GLM (Z.ai)"), None, toggle!(automations.ai_reset.glm));
     b.row(Raw("MiniMax"), None, toggle!(automations.ai_reset.minimax));
+    b.row(Raw("Kimi (Moonshot)"), None, toggle!(automations.ai_reset.kimi));
     b.sec(K("settings.rule2"), Some("settings.rule2Desc"));
     b.row(K("common.enabled"), None, Ctl::Rule("aiLimitWarning", |s| s.automations.ai_limit_warning.enabled, |s, v| s.automations.ai_limit_warning.enabled = v));
     b.row(
@@ -2679,6 +2698,9 @@ impl State {
         if matches!(row.label, Label::Key("settings.searchHotkey")) && lucent_core::win32::sentinel::search_hotkey_status() == "taken" {
             return Some((tr(lang, "settings.searchHotkeyTaken").to_string(), true));
         }
+        if matches!(row.label, Label::Key("settings.barHotkey")) && lucent_core::win32::sentinel::bar_hotkey_taken() {
+            return Some((tr(lang, "dictation.hotkeyTaken").to_string(), true));
+        }
         if matches!(row.label, Label::Key("dictation.hotkey")) && lucent_core::win32::sentinel::dictation_hotkey_taken() {
             return Some((tr(lang, "dictation.hotkeyTaken").to_string(), true));
         }
@@ -2808,6 +2830,7 @@ impl State {
             Custom::Diagnostics => crate::diag::summary(s, c.lang).len() as f32 * 22.0 + 10.0 + PILL_H,
             Custom::Screens => if s.bars_per_screen && self.screens > 1 { PILL_H } else { 0.0 },
             Custom::TraySize => 28.0,
+            Custom::Hidden => s.hidden_apps.len() as f32 * 34.0,
             Custom::BarColor => looks::PICKER_H,
             Custom::WallScreens => pills_h(usize::from(self.screens > 1) + usize::from(looks::wall_changed(c.data))),
             Custom::Walls(g) => looks::walls_h(g, self.inner_w, s, c.data),
@@ -3591,6 +3614,25 @@ impl State {
             Custom::Update => self.update_block(ui, r, c, p),
             Custom::Launcher => self.launcher_block(ui, r, s, c, p),
             Custom::TraySize => self.tray_size_block(ui, r, s, p),
+            Custom::Hidden => {
+                let again = lucent_core::i18n::ui(lang, "settings.hiddenShow");
+                let mut back = None;
+                for (n, (key, name)) in s.hidden_apps.iter().enumerate() {
+                    let cy = r[1] + n as f32 * 34.0 + 17.0;
+                    let rtl = ui.rtl();
+                    let end = if rtl { r[0] } else { r[0] + r[2] };
+                    let (b, go) = ui.pill_button(end, cy, again, 12.0, !rtl);
+                    let w = r[2] - b[2] - 12.0;
+                    ui.label(name, 12.5, 500, ui.at(r, 0.0, w), w, cy, Align::Start, t.text);
+                    if go {
+                        back = Some(key.clone());
+                    }
+                }
+                if let Some(key) = back {
+                    s.hidden_apps.remove(&key);
+                    p.changed = true;
+                }
+            }
             Custom::BarColor => self.color_block(ui, r, s, lang, p),
             Custom::WallScreens => self.wall_screens(ui, r, lang, p),
             Custom::Walls(g) => self.walls_block(ui, g, r, s, lang, p),

@@ -242,7 +242,8 @@ impl Search {
         let answers = answer::answers(q, cx.lang, chrono::Utc::now(), rates.as_ref());
         // A setting both understood is listed once.
         let says: Vec<Say> = say::rows(q, cx.lang).into_iter().filter(|s| !answers.iter().any(|a| matches!(a, Answer::Tweak { tweak, .. } if s.act == Act::Tweak(tweak.clone())))).collect();
-        let said = |c: Cmd| says.iter().any(|s| s.act == c.act());
+        // « Shut down in 30 min » is not offered next to shutting down now.
+        let said = |c: Cmd| says.iter().any(|s| s.act == c.act() || matches!((&s.act, c), (Act::PowerIn(a, _), Cmd::Power(b)) if *a == b));
         let actions: Vec<Item> = ACTIONS.iter().enumerate().filter(|(_, a)| matches_word(q, a.3) && !said(a.0)).map(|(i, _)| Item::Action(i)).collect();
         let mut out: Vec<Item> = says.into_iter().map(Item::Say).collect();
         let mut pages: Vec<Item> = Vec::new();
@@ -433,6 +434,7 @@ impl Search {
         ui.label(&p.name, 13.0, 600, ui.at(r, 0.0, nw), nw, cy, Align::Start, text_c);
         if ui.icon_button([ui.at(r, r[2] - 24.0, 24.0), cy - crate::widgets::ls(12.0), 24.0, 24.0], glyph::CLOSE, 10.0, muted, None) {
             self.picked = None;
+            ui.input.release = None;
             return 28.0;
         }
         #[derive(PartialEq)]
@@ -507,6 +509,8 @@ impl Search {
             _ => {}
         }
         if self.picked.is_none() {
+            // The list moves up under the pointer in this same frame: it must not take the click too (#290).
+            ui.input.release = None;
             return 28.0;
         }
         bottom - r[1]

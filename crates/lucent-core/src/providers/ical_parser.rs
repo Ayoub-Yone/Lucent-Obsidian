@@ -526,11 +526,22 @@ pub fn parse_ics(text: &str, days_ahead: i64) -> Result<Vec<CalendarEvent>, Stri
     Ok(out)
 }
 
-/// The feeds in the saved text: one per line, or comma separated. A comma splits only when a new link follows it:
+/// `saved` with the feeds of `added` it does not hold yet, one per line: a second calendar joins the first (#322).
+pub fn add_feeds(saved: &str, added: &str) -> String {
+    let mut all = feed_urls(saved);
+    for url in feed_urls(added) {
+        if !all.contains(&url) {
+            all.push(url);
+        }
+    }
+    all.join("\n")
+}
+
+/// The feeds in the saved text: separated by spaces, lines or commas. A comma splits only when a new link follows it:
 /// some feeds carry commas in their own URL (`anonymous_cal.jsp?data=…,1`).
 pub fn feed_urls(urls: &str) -> Vec<&str> {
     let mut out = Vec::new();
-    for line in urls.lines() {
+    for line in urls.split_whitespace() {
         let mut start = 0;
         for (i, _) in line.match_indices(',') {
             let next = line[i + 1..].trim_start().to_ascii_lowercase();
@@ -539,7 +550,7 @@ pub fn feed_urls(urls: &str) -> Vec<&str> {
                 start = i + 1;
             }
         }
-        out.push(line[start..].trim());
+        out.push(line[start..].trim_end_matches(','));
     }
     out.retain(|s| !s.is_empty());
     out
@@ -582,6 +593,14 @@ pub async fn fetch_all(client: &reqwest::Client, urls: &str) -> Result<Vec<Calen
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_feed_joins_the_saved_ones() {
+        let (a, b, c) = ("https://a.test/1.ics", "webcal://b.test/2.ics", "https://c.test/3.ics?data=x,1");
+        assert_eq!(add_feeds("", a), a);
+        assert_eq!(add_feeds(a, &format!("{b} {c}")), format!("{a}\n{b}\n{c}"));
+        assert_eq!(add_feeds(&format!("{a}\n{b}"), &format!(" {b}, {a}")), format!("{a}\n{b}"));
+    }
 
     #[test]
     fn weekly_rrule_expands() {

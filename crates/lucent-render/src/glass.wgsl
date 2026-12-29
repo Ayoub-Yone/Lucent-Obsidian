@@ -288,8 +288,8 @@ fn share(own: f32, mate: f32, d: f32) -> f32 {
     return mix(mix(1.0, mine, held()), inside, 1.0 - smoothstep(-px, px, d));
 }
 
-// Two-layer drop shadow from the same deformed capsule (light from above), under the music glow: alpha outside it.
-fn outside(p: vec2f, hp: vec2f, r: f32, d: f32, steep: f32) -> f32 {
+// Two-layer drop shadow from the same deformed capsule (light from above): alpha outside it.
+fn dropShadow(p: vec2f, hp: vec2f, r: f32, steep: f32) -> f32 {
     let dpr = u_dpr();
     // A loop, like the gradient in `fs_composite`: FXC inlines every call of `sdOwn`.
     var far = array<f32, 2>();
@@ -300,10 +300,11 @@ fn outside(p: vec2f, hp: vec2f, r: f32, d: f32, steep: f32) -> f32 {
     let dsw = far[1];
     let contact = 0.13 * (1.0 - smoothstep(-1.0 * dpr, 5.0 * dpr, ds));
     let penumbra = 1.0 - smoothstep(-4.0 * dpr, 16.0 * dpr, dsw);
-    let shadow = contact + 0.1 * penumbra * penumbra - contact * 0.1 * penumbra * penumbra;
-    let glow = musicGlow(d);
-    return shadow + glow - shadow * glow;
+    return contact + 0.1 * penumbra * penumbra - contact * 0.1 * penumbra * penumbra;
 }
+
+// The shadow under the music glow.
+fn withGlow(shadow: f32, glow: f32) -> f32 { return shadow + glow - shadow * glow; }
 
 fn musicGlow(d: f32) -> f32 { return 0.55 * u_ambientMix() * (1.0 - smoothstep(-6.0 * u_dpr(), 20.0 * u_dpr(), d)); }
 
@@ -317,11 +318,11 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
     let p = uv_gl * cu.size - half_size - cu.geo.zw;
     let r = min(u_radius(), min(hp.x, hp.y));
     var d0 = sdOwn(p, hp, r);
+    let own = d0;
     var mine = 1.0;
     var both = false;
     var mate = 0.0;
     if (cu.join.y != 0.0) {
-        let own = d0;
         let k = neck(p);
         mate = sdMate(p);
         d0 = smin(own, mate, k);
@@ -355,9 +356,11 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
     // Where the other shape is on its own already, this one still drops its shadow.
     let under = select(0.0, cu.fx.x * (1.0 - mine) * (1.0 - held()), cu.join.y > 0.0);
     // Strictly inside the opaque capsule (alpha == 1), or hollow: no other shadow to evaluate.
+    var shadow = 0.0;
     var shade = 0.0;
     if ((d > -1.0 * dpr || under > 0.0) && cu.fx.y <= 0.5) {
-        shade = outside(p, hp, r, d, steep);
+        shadow = dropShadow(p, hp, r, steep);
+        shade = withGlow(shadow, musicGlow(d));
     }
 
     // Outside the anti-aliased capsule edge (alpha == 0): only the drop shadow and the music glow, no glass at all.
@@ -464,7 +467,10 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
     }
     let bodyCol = clamp(col, vec3f(0.0), vec3f(1.0));
     if (d <= -1.0 * dpr) {
-        return op * vec4f(bodyCol, 1.0) + vec4f(vec3f(0.0), under * shade);
+        // Over the other shape the glow is this one's own, in its colour: the joined distance is negative there and gave
+        // it all, as black.
+        let glow = musicGlow(own);
+        return op * vec4f(bodyCol, 1.0) + under * vec4f(glow * amb, withGlow(shadow, glow));
     }
     return op * vec4f(bodyCol * alpha + (1.0 - alpha) * musicGlow(d) * amb, alpha + (1.0 - alpha) * shade);
 }

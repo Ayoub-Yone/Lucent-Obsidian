@@ -1124,6 +1124,16 @@ mod tests {
             let whole = r.snapshot(&glass(wave, phase), &[], &quads, &texts, over).unwrap();
             assert!(light == whole && light != first, "wave {wave}");
         }
+        // An open card letting go of a bar lit by the music: its shadow on the bar, never a dark block (#314).
+        let lit = super::Look { ambient: [[0.4, 0.3, 1.0]; 3], ambient_mix: 1.0, reach: 0.0, ..look };
+        let mut bar = super::GlassDraw { look: lit, viewport: [28.0, 158.0, 844.0, 94.0], inner: [50.0, 180.0, 800.0, 50.0], ..glass(0.0, 0.0) };
+        let mut card = super::GlassDraw { look: lit, viewport: [300.0, 20.0, 300.0, 180.0], inner: [322.0, 42.0, 256.0, 136.0], ..bar };
+        let alone = r.snapshot(&bar, &[], &[], &[], (0, 0)).unwrap();
+        super::join(&mut bar, &mut card, [450.0, 179.0], 0.5);
+        let both = r.snapshot(&bar, &[card], &[], &[], (0, 0)).unwrap();
+        // On the bar, below the card and inside its viewport.
+        let light = |(_, _, p): &(u32, u32, Vec<u8>)| (190..198).map(|y| p[(y * 900 + 450) * 4..][..3].iter().map(|&v| v as u32).sum::<u32>()).sum::<u32>();
+        assert!(light(&both) * 10 > light(&alone) * 7, "{} of {}", light(&both), light(&alone));
         r.release_transient();
         assert!(!r.holds_items());
         drop(r);

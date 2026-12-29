@@ -27,12 +27,13 @@ pub struct AiResetRule {
     pub gemini: bool,
     pub glm: bool,
     pub minimax: bool,
+    pub kimi: bool,
     pub antigravity: bool,
 }
 
 impl Default for AiResetRule {
     fn default() -> Self {
-        Self { enabled: true, sound: false, claude: true, chatgpt: true, gemini: true, antigravity: true, glm: true, minimax: true }
+        Self { enabled: true, sound: false, claude: true, chatgpt: true, gemini: true, antigravity: true, glm: true, minimax: true, kimi: true }
     }
 }
 
@@ -44,6 +45,7 @@ impl AiResetRule {
             "gemini" => self.gemini,
             "glm" => self.glm,
             "minimax" => self.minimax,
+            "kimi" => self.kimi,
             "antigravity" => self.antigravity,
             _ => false,
         }
@@ -162,6 +164,7 @@ pub struct ProviderConfig {
     pub revenue_goal: f64,
     pub deepseek_budget: f64,
     pub grok_budget: f64,
+    pub kimi_budget: f64,
     /// MiniMax API site: `cn` (api.minimaxi.com) or `global` (api.minimax.io).
     pub minimax_region: String,
     /// Read Gemini CLI / Codex CLI credentials from the user's profile when no token is set.
@@ -188,6 +191,7 @@ impl Default for ProviderConfig {
             revenue_goal: 15000.0,
             deepseek_budget: 50.0,
             grok_budget: 50.0,
+            kimi_budget: 50.0,
             minimax_region: "cn".into(),
             use_local_cli_credentials: false,
             poll_minutes: 5,
@@ -453,6 +457,9 @@ pub struct Settings {
     pub game_mode: bool,
     /// « Changer l'icône… »: dock apps drawn with the user's own picture (app id -> `widget_media` file name).
     pub app_icons: std::collections::BTreeMap<String, String>,
+    /// Kept out of the launcher, search and the hidden icons: an app's path, or `tray:` and its `tray_pinned` name -> the
+    /// name shown in Settings.
+    pub hidden_apps: std::collections::BTreeMap<String, String>,
     /// « Pack d'icônes »: every app icon redrawn in one style (`ui::iconpack::PACKS`); « original » leaves them alone.
     pub icon_pack: String,
     /// Where a bar's own colour comes from: « off » (picked by hand), « wallpaper », « accent » (Windows), « lights ».
@@ -535,6 +542,8 @@ pub struct Settings {
     pub tray_icon_size: String,
     /// Alt+Space opens Lucent search (off by default: it is Windows' window menu and PowerToys Run's shortcut).
     pub search_hotkey: bool,
+    /// The shortcut that hides or shows the bar: "off" (default) or one of `BAR_HOTKEYS`.
+    pub bar_hotkey: String,
     /// "float": windows go under the dock (full-height work area); "reserve": the dock's band is taken off the
     /// work area so maximized windows stop above it (only while the dock does not auto-hide).
     pub window_overlap: String,
@@ -558,6 +567,8 @@ pub struct Settings {
     pub auto_balance_search: bool,
     /// Keep the adaptive bar stretched when snapped split-screen windows fill the monitor.
     pub adaptive_split_stretch: bool,
+    /// The live glass turns solid while a maximized window shares its screen (white type over a bright page).
+    pub solid_maximized: bool,
     /// Only show sound wave and music ambiance on the monitor hosting the media app window.
     pub per_monitor_media: bool,
     /// Auto-hide motion: "slide" | "fade" | "scale" (« Moderne »: sinks while it shrinks and fades).
@@ -675,6 +686,7 @@ impl Default for Settings {
             legacy_mode: false,
             legacy_backup: String::new(),
             app_icons: std::collections::BTreeMap::new(),
+            hidden_apps: std::collections::BTreeMap::new(),
             icon_pack: "original".into(),
             bar_follow: "off".into(),
             lights_out: false,
@@ -719,6 +731,7 @@ impl Default for Settings {
             tray_icon_size: "medium".into(),
             win_key_menu: true, // on by default (also for WinGlass users, whose settings never had the key)
             search_hotkey: false,
+            bar_hotkey: "off".into(),
             window_overlap: "float".into(),
             dock_offset: DEFAULT_DOCK_OFFSET,
             window_gap: 0.0,
@@ -729,6 +742,7 @@ impl Default for Settings {
             win_key_opens_search: false,
             auto_balance_search: false,
             adaptive_split_stretch: false,
+            solid_maximized: false,
             per_monitor_media: false,
             auto_hide_style: "slide".into(),
             bar_outline: true,
@@ -997,6 +1011,12 @@ impl Settings {
         matches!(self.theme.as_str(), "liquid-glass" | "matte-glass") && !self.clear_mode
     }
 
+    /// The bar's shortcut: a bar that stays starts to auto-hide (the screen's edge still brings it back), any other stays.
+    pub fn toggle_bar(&mut self) {
+        self.auto_hide_dock = !self.auto_hide_dock && !self.desktop_only;
+        self.desktop_only = false;
+    }
+
     /// The dock's band comes off the work area: « Réserver l'espace » with a dock that stays on screen.
     pub fn reserves_space(&self) -> bool {
         self.window_overlap == "reserve" && !self.auto_hide_dock
@@ -1172,6 +1192,19 @@ mod tests {
         assert_eq!(s.reserved_thickness(), 75.0);
         assert_eq!(Settings::parse(r#"{"windowGap":-2}"#).0.window_gap, 0.0);
         assert_eq!(Settings::parse(r#"{"windowGap":90}"#).0.window_gap, MAX_DOCK_OFFSET);
+    }
+
+    #[test]
+    fn the_bar_shortcut_always_leaves_a_way_back() {
+        let mut s = Settings { auto_hide_dock: false, window_overlap: "reserve".into(), ..Settings::default() };
+        assert_eq!(s.bar_hotkey, "off");
+        s.toggle_bar();
+        assert!(s.auto_hide_dock && !s.reserves_space(), "auto-hide: the screen edge still brings it back");
+        s.toggle_bar();
+        assert!(!s.auto_hide_dock && s.reserves_space(), "the band it kept is back too");
+        let mut s = Settings { auto_hide_dock: false, desktop_only: true, ..Settings::default() };
+        s.toggle_bar();
+        assert!(!s.auto_hide_dock && !s.desktop_only);
     }
 
     #[test]
