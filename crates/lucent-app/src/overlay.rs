@@ -239,6 +239,52 @@ pub fn clip(hwnd: HWND, left: i32, top: i32, right: i32, bottom: i32) {
     }
 }
 
+/// True when Windows reports an integrated or external touch digitizer.
+/// Non-touch desktop PCs return false so their hover/click-through behavior stays completely unchanged (#238).
+pub fn has_touch_digitizer() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_DIGITIZER};
+    const NID_INTEGRATED_TOUCH: i32 = 0x01;
+    const NID_EXTERNAL_TOUCH: i32 = 0x02;
+    let bits = unsafe { GetSystemMetrics(SM_DIGITIZER) };
+    bits & (NID_INTEGRATED_TOUCH | NID_EXTERNAL_TOUCH) != 0
+}
+
+/// Cut the window to the union of `rects` (native-window client px, with the first rect rounded by `radius`),
+/// so touch taps land directly on the dock pill and open popups on the first tap while areas outside them
+/// pass clicks and taps straight through to windows behind the dock (#238).
+pub fn clip_shapes(hwnd: HWND, rects: &[RECT], radius: i32) {
+    use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, RGN_OR, SetWindowRgn};
+    unsafe {
+        let mut total = None;
+        let d = (radius * 2).max(0);
+        for (i, r) in rects.iter().enumerate() {
+            if r.right <= r.left || r.bottom <= r.top {
+                continue;
+            }
+            let part = if i == 0 && d > 0 {
+                CreateRoundRectRgn(r.left, r.top, r.right, r.bottom, d, d)
+            } else {
+                CreateRectRgn(r.left, r.top, r.right, r.bottom)
+            };
+            if part.is_invalid() {
+                continue;
+            }
+            match total {
+                None => total = Some(part),
+                Some(acc) => {
+                    let _ = CombineRgn(Some(acc), Some(acc), Some(part), RGN_OR);
+                    let _ = DeleteObject(part.into());
+                }
+            }
+        }
+        if let Some(rgn) = total {
+            if SetWindowRgn(hwnd, Some(rgn), false) == 0 {
+                let _ = DeleteObject(rgn.into());
+            }
+        }
+    }
+}
+
 /// Where the window really is (physical px): Windows moves top-level windows by itself on a resolution change.
 pub fn actual_rect(hwnd: HWND) -> Option<RECT> {
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic};
