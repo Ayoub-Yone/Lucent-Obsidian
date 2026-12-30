@@ -20,8 +20,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, EVENT_OBJECT_LOCATIONCHANGE,
-    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
-    EVENT_SYSTEM_MOVESIZEEND, GetForegroundWindow, GetMessageW, IsZoomed, MSG, RegisterClassW,
+    EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, GetForegroundWindow, GetMessageW,
+    IsZoomed, MSG, RegisterClassW,
     RegisterWindowMessageW, TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
     WM_ENDSESSION, WM_HOTKEY, WM_QUERYENDSESSION, WNDCLASSW, WM_CLOSE, WS_EX_TOOLWINDOW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT, WS_POPUP, LWA_ALPHA,
@@ -321,6 +322,24 @@ unsafe extern "system" fn foreground_hook(
     }
 }
 
+/// Immediately cloaks and hides Explorer's taskbars on the same tick Windows tries to show them (zero-flash guard).
+unsafe extern "system" fn taskbar_show_hook(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if id_object != 0 || id_child != 0 || hwnd.is_invalid() || !taskbar::enforcing_hidden() || super::dock::gaming() {
+        return;
+    }
+    if taskbar::hide_if_explorer_taskbar(hwnd) {
+        crate::graphics::dxgi_capture::retake_snapshot_soon();
+    }
+}
+
 /// Wakes the dock watcher right away on maximize / restore / minimize / snap without polling lag.
 unsafe extern "system" fn window_state_hook(
     _hook: HWINEVENTHOOK,
@@ -464,6 +483,15 @@ pub fn start(callback: Callback) {
                     EVENT_OBJECT_LOCATIONCHANGE,
                     None,
                     Some(window_state_hook),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                ),
+                SetWinEventHook(
+                    EVENT_OBJECT_SHOW,
+                    EVENT_OBJECT_SHOW,
+                    None,
+                    Some(taskbar_show_hook),
                     0,
                     0,
                     WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
