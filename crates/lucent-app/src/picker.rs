@@ -65,6 +65,7 @@ pub const CATALOG: &[Def] = &[
     Def { id: "screen-time", name: "Screen Time", desc: "Foreground time today with hourly bars", category: "Productivity", sizes: &["1x1", "2x1", "3x1"], keywords: "usage focus apps domains" },
     Def { id: "calendar", name: "Calendar", desc: "Next event and live countdown from ICS feeds", category: "Productivity", sizes: &["1x1", "2x1", "3x1"], keywords: "agenda ics meetings google outlook" },
     Def { id: "pomodoro", name: "Pomodoro", desc: "25-minute focus rounds with breaks", category: "Productivity", sizes: &["1x1", "2x1"], keywords: "focus timer" },
+    Def { id: "study", name: "Study", desc: "Focus timer, tasks, next event and your last seven days in one card", category: "Productivity", sizes: &["1x1", "2x1"], keywords: "focus pomodoro school university exam homework étude révision estudio deberes" },
     Def { id: "todos", name: "Todos", desc: "Checkable tasks saved locally", category: "Productivity", sizes: &["1x1", "2x1", "3x1"], keywords: "tasks checklist" },
     Def { id: "day-timeline", name: "Day Timeline", desc: "Today's events on a line, with a marker for now", category: "Productivity", sizes: &["2x1", "3x1"], keywords: "agenda schedule today journée fil planning" },
     Def { id: "notifications", name: "Notifications", desc: "Windows' notification center: read, open or clear what apps sent you", category: "Productivity", sizes: &["1x1", "2x1"], keywords: "notification center centre action alerts messages cloche bell toast" },
@@ -695,7 +696,7 @@ mod tests {
 
     #[test]
     fn the_catalog_matches_the_dock() {
-        assert_eq!(CATALOG.len(), 70);
+        assert_eq!(CATALOG.len(), 71);
         for d in CATALOG {
             assert!(CATEGORIES.contains(&d.category));
             assert!(crate::widgets::KNOWN.iter().any(|(id, _)| *id == d.id), "{} unknown to the dock", d.id);
@@ -754,7 +755,7 @@ mod tests {
         assert!(search("MÉTÉO", None, Lang::Fr, &none).iter().any(|d| d.id == "weather"));
         assert!(search("usage opus", None, Lang::En, &none).iter().all(|d| d.id == "claude"));
         assert!(search("", Some("AI"), Lang::En, &none).iter().all(|d| d.category == "AI"));
-        assert_eq!(search("", None, Lang::En, &none).len(), 70);
+        assert_eq!(search("", None, Lang::En, &none).len(), 71);
         assert!(!search("", None, Lang::En, &["weather".to_string()]).iter().any(|d| d.id == "weather"));
         // smartFilter: typos and synonyms, best first.
         assert_eq!(search("wether", None, Lang::En, &none).first().map(|d| d.id), Some("weather"));

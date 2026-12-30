@@ -6,10 +6,12 @@ use std::time::{Duration, Instant};
 
 use lucent_core::host::HostRef;
 use lucent_core::i18n::{Lang, bi, ui};
-use lucent_core::storage::modes::{self, Device, Mode};
+use lucent_core::storage::modes::{self, Device, Mode, Now, Triggers, When};
 use lucent_core::storage::profiles::Profiles;
 use lucent_core::win32::media_smtc::{self, MediaCommand};
-use lucent_core::win32::{apps_enum, audio, brightness, color_mode, microphone, os};
+use lucent_core::win32::apps_enum::AppEntry;
+use lucent_core::win32::{apps_enum, audio, brightness, color_mode, microphone, os, wifi};
+use parking_lot::{Condvar, Mutex};
 
 use crate::widgets::act::edit_settings;
 
@@ -63,6 +65,79 @@ pub fn run_startup(host: &HostRef) {
     if let Some(m) = modes::parse(&host.db().get_note(modes::NOTE)).into_iter().find(|m| m.at_startup) {
         run(host, m.id);
     }
+}
+
+/// The bar's apps as last listed (None until the first list).
+static APPS: Mutex<Option<Vec<AppEntry>>> = Mutex::new(None);
+/// The modes' note changed: the watcher reads it again.
+static CHANGED: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+const LOOK: Duration = Duration::from_secs(5);
+/// The Wi-Fi network is read every third look: it asks the driver.
+const WIFI_EVERY: u32 = 3;
+
+pub fn apps(list: &[AppEntry]) {
+    *APPS.lock() = Some(list.to_vec());
+}
+
+pub fn changed() {
+    *CHANGED.0.lock() = true;
+    CHANGED.1.notify_one();
+}
+
+/// Starts the modes whose trigger appears. Sleeps for good while no mode has one.
+pub fn watch(host: HostRef) {
+    let _ = std::thread::Builder::new().name("lucent-modes".into()).spawn(move || {
+        let start = Instant::now();
+        let mut list = modes::parse(&host.db().get_note(modes::NOTE));
+        let mut triggers = Triggers::default();
+        let mut exes: std::collections::HashMap<String, Option<String>> = Default::default();
+        let (mut network, mut looks) = (None, 0u32);
+        loop {
+            let has = |f: fn(&When) -> bool| list.iter().filter_map(|m| m.when.as_ref()).any(f);
+            let any = has(|_| true);
+            if any {
+                let sound = has(|w| matches!(w, When::Device(_)));
+                if sound {
+                    audio::start(host.clone());
+                }
+                if has(|w| matches!(w, When::Wifi(s) if !s.is_empty())) && looks % WIFI_EVERY == 0 {
+                    network = wifi::connected().ok();
+                }
+                looks = looks.wrapping_add(1);
+                let state = audio::latest();
+                let devices = (sound && state.available).then(|| state.devices.iter().chain(&state.inputs).map(|d| d.id.clone()).collect::<Vec<_>>());
+                for a in list.iter().filter_map(|m| match &m.when { Some(When::App(a)) => Some(a), _ => None }) {
+                    exes.entry(a.path.clone()).or_insert_with(|| apps_enum::target_exe(&a.path));
+                }
+                let open = |a: &modes::App| APPS.lock().as_ref().map(|l| l.iter().any(|e| is_open(e, &a.path, exes.get(&a.path).and_then(|x| x.as_deref()))));
+                let t = chrono::Local::now();
+                let minute = chrono::Timelike::hour(&t) * 60 + chrono::Timelike::minute(&t);
+                let now = Now { minute, wifi: network.as_deref(), devices: devices.as_deref(), open: &open };
+                for id in triggers.due(&list, &now, start.elapsed().as_millis() as i64) {
+                    run(&host, id);
+                }
+            }
+            let mut changed = CHANGED.0.lock();
+            if !*changed {
+                if any {
+                    CHANGED.1.wait_for(&mut changed, LOOK);
+                } else {
+                    CHANGED.1.wait(&mut changed);
+                }
+            }
+            if std::mem::take(&mut *changed) {
+                drop(changed);
+                list = modes::parse(&host.db().get_note(modes::NOTE));
+                looks = 0;
+            }
+        }
+    });
+}
+
+/// `path`: as the mode keeps it (a shortcut, a program or a Store app), `exe` what it runs.
+fn is_open(e: &AppEntry, path: &str, exe: Option<&str>) -> bool {
+    let same = |p: &Option<String>| p.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(path));
+    !e.windows.is_empty() && (same(&e.pinned_path) || same(&e.launch_path) || exe.zip(e.exe_path.as_deref()).is_some_and(|(a, b)| apps_enum::exe_matches(a, b)))
 }
 
 fn use_device(d: &Device, inputs: bool, lang: Lang) -> Result<(), String> {
@@ -176,4 +251,20 @@ fn play(linked: bool, opened: bool) -> Result<(), String> {
     }
     // A player that tells Windows nothing before its first song (Spotify just opened) still hears the keyboard's key.
     media_smtc::press_play_key()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lucent_core::win32::apps_enum::AppWindow;
+
+    #[test]
+    fn an_app_is_open_once_it_has_a_window() {
+        let window = AppWindow { hwnd: 1, title: String::new(), is_minimized: true, is_active: false };
+        let e = |windows: Vec<AppWindow>| AppEntry { id: "w".into(), name: "Word".into(), exe_path: Some(r"C:\Office\WINWORD.EXE".into()), icon_key: String::new(), pinned_path: Some(r"C:\pins\Word.lnk".into()), launch_path: None, windows, is_active: false };
+        assert!(!is_open(&e(Vec::new()), r"C:\pins\Word.lnk", None), "only pinned");
+        assert!(is_open(&e(vec![window.clone()]), r"c:\pins\word.lnk", None));
+        assert!(is_open(&e(vec![window.clone()]), r"C:\Start\Word.lnk", Some(r"C:\Office\winword.exe")), "another shortcut to it");
+        assert!(!is_open(&e(vec![window]), r"C:\Start\Excel.lnk", Some(r"C:\Office\excel.exe")));
+    }
 }

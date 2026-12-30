@@ -3,7 +3,7 @@
 //! already as tall as a flyout gets. Every change is saved at once in the note `lucent_core::storage::modes::NOTE`;
 //! `crate::modes` runs them.
 
-use lucent_core::storage::modes::{self as store, App, Device, Mode};
+use lucent_core::storage::modes::{self as store, App, Device, Mode, When};
 use lucent_render::Quad;
 use serde_json::Value;
 
@@ -11,7 +11,7 @@ use super::caret::Caret;
 use super::data::{list, text};
 use super::folder::{self, s};
 use super::ui::{KeyIn, RED, Ui, glyph, inside};
-use super::{Act, FLYOUT_MAX_H, FLYOUT_PAD};
+use super::{Act, Cx, FLYOUT_MAX_H, FLYOUT_PAD};
 use crate::dock::Button;
 use crate::ui::paint::Align;
 use crate::ui::theme::with_alpha;
@@ -34,6 +34,8 @@ enum Page {
     List,
     Edit(u64),
     Apps(u64),
+    /// The app that starts the mode.
+    Trigger(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -87,6 +89,11 @@ impl Modes {
         self.page != Page::Closed
     }
 
+    /// The open page lists Wi-Fi networks.
+    pub fn wants_wifi(&self) -> bool {
+        matches!(self.page, Page::Edit(id) if self.list.iter().any(|m| m.id == id && matches!(m.when, Some(When::Wifi(_)))))
+    }
+
     pub fn sync(&mut self, ui: &Ui) {
         if let Some(raw) = ui.cx.data.get(&format!("note:{}", store::NOTE)).as_str() {
             if self.raw.as_deref() != Some(raw) {
@@ -119,7 +126,7 @@ impl Modes {
 
     fn back(&mut self, ui: &mut Ui) {
         let to = match self.page {
-            Page::Apps(id) => Page::Edit(id),
+            Page::Apps(id) | Page::Trigger(id) => Page::Edit(id),
             Page::Edit(_) => Page::List,
             _ => Page::Closed,
         };
@@ -175,7 +182,7 @@ impl Modes {
 
     fn keys(&mut self, ui: &mut Ui) {
         for k in ui.keys() {
-            if let Page::Apps(_) = self.page {
+            if let Page::Apps(_) | Page::Trigger(_) = self.page {
                 let mut q = self.query.clone();
                 if self.caret.key(&mut q, &k) {
                     if q != self.query {
@@ -216,7 +223,7 @@ impl Modes {
         match self.page {
             Page::Closed => {}
             Page::List => self.list_page(ui, r),
-            Page::Edit(id) | Page::Apps(id) => match self.list.iter().find(|m| m.id == id).cloned() {
+            Page::Edit(id) | Page::Apps(id) | Page::Trigger(id) => match self.list.iter().find(|m| m.id == id).cloned() {
                 Some(m) if self.page == Page::Edit(id) => self.edit_page(ui, r, m),
                 Some(m) => self.apps_page(ui, r, m),
                 // Deleted from another bar's menu.
@@ -279,7 +286,7 @@ impl Modes {
                 let e = [ui.at(b, b[2] - 40.0, 30.0), cy - 15.0, 30.0, 30.0];
                 let tw = b[2] - 48.0 - 48.0;
                 ui.label(name(m), 13.5, 600, ui.at(b, 48.0, tw), tw, cy - 9.0, Align::Start, cx.theme.text);
-                ui.label(&summary(ui.cx.lang, m), 11.5, 400, ui.at(b, 48.0, tw), tw, cy + 10.0, Align::Start, cx.theme.muted);
+                ui.label(&summary(ui.cx, m), 11.5, 400, ui.at(b, 48.0, tw), tw, cy + 10.0, Align::Start, cx.theme.muted);
                 if ui.icon_button(e, '\u{E70F}', 14.0, cx.theme.muted, None) || ui.clicked_with(b, Button::Right) {
                     hit = Some((m.id, false));
                 } else if ui.clicked(b) && !inside(e, ui.input.cursor) {
@@ -297,13 +304,25 @@ impl Modes {
 
     fn apps_page(&mut self, ui: &mut Ui, r: [f32; 4], mut m: Mode) {
         let cx = ui.cx;
-        self.head(ui, r, Some(s(cx.lang, "Apps à ouvrir", "Apps to open")));
+        let trigger = self.page == Page::Trigger(m.id);
+        self.head(ui, r, Some(if trigger { s(cx.lang, "Quand cette app s'ouvre", "When this app opens") } else { s(cx.lang, "Apps à ouvrir", "Apps to open") }));
         let end = if cx.rtl { r[0] } else { r[0] + r[2] };
         if ui.pill_button(end, r[1] + 17.0, s(cx.lang, "Terminé", "Done"), 12.0, !cx.rtl).1 {
             return self.back(ui);
         }
         let y = r[1] + HEAD_H;
         ui.text_field([r[0], y, r[2], 34.0], &self.query, s(cx.lang, "Rechercher une app", "Search apps"), Some(&mut self.caret), 13.0);
+        if trigger {
+            let is = |p: &str| matches!(&m.when, Some(When::App(a)) if a.path.eq_ignore_ascii_case(p));
+            let (_, picked) = folder::pick_list(ui, r, y + 42.0, r[3] - HEAD_H - 42.0, &self.query, is);
+            if let Some(a) = picked {
+                m.when = Some(When::App(App { name: a.name, path: a.path }));
+                store::upsert(&mut self.list, m);
+                self.save(ui);
+                self.back(ui);
+            }
+            return;
+        }
         let has = |m: &Mode, p: &str| m.apps.iter().position(|a| a.path.eq_ignore_ascii_case(p));
         let (_, picked) = folder::pick_list(ui, r, y + 42.0, r[3] - HEAD_H - 42.0, &self.query, |p| has(&m, p).is_some());
         if let Some(a) = picked {
@@ -456,6 +475,7 @@ impl Modes {
                 m.profile = (i > 0).then(|| profiles[i].to_string());
             }
         }
+        self.trigger(ui, r, &mut y, m);
         let b = line(ui, r, y, s(lang, "Lancer à l'ouverture de Windows", "Start when Windows opens"));
         let click = ui.clicked(b);
         if ui.glass_toggle(ui.at(b, b[2] - 48.0, 36.0), b[1] + b[3] / 2.0, m.at_startup) || click {
@@ -466,6 +486,86 @@ impl Modes {
             y += ui.wrapped(s(lang, "Lucent ne démarre pas avec Windows : active-le dans Paramètres › Général.", "Lucent does not start with Windows: turn that on in Settings › General."), 11.5, 400, r[0] + 4.0, r[2] - 8.0, y, 16.0, RED) + 6.0;
         }
         y - r[1]
+    }
+
+    /// What starts the mode by itself: the kind, then the time, network, device or app.
+    fn trigger(&mut self, ui: &mut Ui, r: [f32; 4], y: &mut f32, m: &mut Mode) {
+        let cx = ui.cx;
+        let lang = cx.lang;
+        let audio = cx.data.get("audio:state");
+        let devices = || -> Vec<Device> { ["devices", "inputs"].iter().flat_map(|k| list(audio, k)).map(|d| Device { id: text(d, "id").into(), name: text(d, "name").into() }).collect() };
+        let kinds = [s(lang, "Non", "No"), s(lang, "À une heure fixe", "At a set time"), s(lang, "Sur un réseau Wi-Fi", "On a Wi-Fi network"), s(lang, "Quand un appareil audio se connecte", "When a sound device connects"), s(lang, "Quand une app s'ouvre", "When an app opens")];
+        let at = match m.when {
+            None => 0,
+            Some(When::Time(_)) => 1,
+            Some(When::Wifi(_)) => 2,
+            Some(When::Device(_)) => 3,
+            Some(When::App(_)) => 4,
+        };
+        if let Some(i) = self.choice(ui, r, y, "when", s(lang, "Lancer tout seul", "Start by itself"), &kinds, at).filter(|i| *i != at) {
+            m.when = match i {
+                1 => Some(When::Time(8 * 60)),
+                2 => Some(When::Wifi(String::new())),
+                3 => Some(When::Device(Device::default())),
+                4 => Some(When::App(App::default())),
+                _ => None,
+            };
+            // Straight to what is left to pick.
+            match i {
+                2 | 3 => self.unfolded = Some("when-what"),
+                4 => self.go(ui, Page::Trigger(m.id)),
+                _ => {}
+            }
+            return;
+        }
+        let pick = s(lang, "Choisir…", "Choose…");
+        match &mut m.when {
+            None => {}
+            Some(When::Time(t)) => {
+                let b = line(ui, r, *y, s(lang, "Heure", "Time"));
+                let cy = b[1] + b[3] / 2.0;
+                let sw = b[2] * 0.55 - 92.0;
+                if let Some(to) = ui.slider(44, [ui.at(b, b[2] * 0.45, sw), cy - 3.0, sw, 6.0], *t as f32 / DAY_LAST, cx.theme.accent, cx.rtl, 5.0 / DAY_LAST) {
+                    *t = (to * DAY_LAST / 5.0).round() as u32 * 5;
+                }
+                ui.label_ltr(&clock(cx, *t), 12.0, 600, ui.at(b, b[2] - 80.0, 70.0), 70.0, cy, Align::Center, cx.theme.text);
+                *y += ROW_H + 6.0;
+            }
+            Some(When::Wifi(net)) => {
+                let mut names: Vec<String> = cx.data.get("wifi").as_array().into_iter().flatten().filter(|n| super::data::flag(n, "saved") || super::data::flag(n, "connected")).map(|n| text(n, "ssid").to_string()).collect();
+                if !net.is_empty() && !names.contains(net) {
+                    names.push(net.clone());
+                }
+                let all: Vec<&str> = std::iter::once(pick).chain(names.iter().map(String::as_str)).collect();
+                let at = names.iter().position(|n| n == net).map_or(0, |i| i + 1);
+                if let Some(i) = self.choice(ui, r, y, "when-what", s(lang, "Réseau", "Network"), &all, at) {
+                    *net = if i > 0 { all[i].to_string() } else { String::new() };
+                }
+            }
+            Some(When::Device(d)) => {
+                let mut found = devices();
+                if !d.id.is_empty() && !found.iter().any(|f| f.id == d.id) {
+                    found.push(d.clone());
+                }
+                let all: Vec<&str> = std::iter::once(pick).chain(found.iter().map(|d| d.name.as_str())).collect();
+                let at = found.iter().position(|f| f.id == d.id).map_or(0, |i| i + 1);
+                if let Some(i) = self.choice(ui, r, y, "when-what", s(lang, "Appareil", "Device"), &all, at) {
+                    *d = i.checked_sub(1).map(|i| found[i].clone()).unwrap_or_default();
+                }
+            }
+            Some(When::App(a)) => {
+                let b = line(ui, r, *y, s(lang, "App", "App"));
+                let cy = b[1] + b[3] / 2.0;
+                let vw = b[2] * 0.55 - 34.0;
+                let shown = if a.name.is_empty() { pick } else { a.name.as_str() };
+                ui.label(shown, 12.0, 500, ui.at(b, b[2] - 30.0 - vw, vw), vw, cy, Align::End, if a.name.is_empty() { cx.theme.muted } else { cx.theme.accent });
+                ui.glyph(if cx.rtl { glyph::CHEVRON_LEFT } else { glyph::CHEVRON_RIGHT }, 10.0, ui.at(b, b[2] - 24.0, 14.0) + 7.0, cy, cx.theme.muted);
+                if ui.clicked(b) {
+                    self.go(ui, Page::Trigger(m.id));
+                }
+                *y += ROW_H + 6.0;
+            }
+        }
     }
 
     /// A line whose choices unfold under it. The place of a new one, if picked.
@@ -542,8 +642,18 @@ fn level(ui: &mut Ui, r: [f32; 4], y: &mut f32, n: u64, label: &str, v: &mut Opt
     *y += ROW_H + 6.0;
 }
 
-/// What a mode does, in one line: its apps, its output, whether it starts with Windows.
-fn summary(lang: crate::i18n::Lang, m: &Mode) -> String {
+/// The last time the slider reaches: 23:55.
+const DAY_LAST: f32 = (24 * 60 - 5) as f32;
+
+/// `minute` of the day as the clock shows it.
+fn clock(cx: &Cx, minute: u32) -> String {
+    let at = cx.now.date_naive().and_hms_opt(minute / 60 % 24, minute % 60, 0).unwrap_or_default();
+    super::format::time(cx.lang, &cx.settings.time_format, &at)
+}
+
+/// What a mode does, in one line: its apps, its output, what starts it.
+fn summary(cx: &Cx, m: &Mode) -> String {
+    let lang = cx.lang;
     let apps: Vec<&str> = m.apps.iter().map(|a| a.name.as_str()).collect();
     let mut parts = Vec::new();
     if !apps.is_empty() {
@@ -557,6 +667,13 @@ fn summary(lang: crate::i18n::Lang, m: &Mode) -> String {
     }
     if m.at_startup {
         parts.push("Windows".into());
+    }
+    match &m.when {
+        Some(When::Time(t)) => parts.push(clock(cx, *t)),
+        Some(When::Wifi(n)) if !n.is_empty() => parts.push(n.clone()),
+        Some(When::Device(d)) if !d.name.is_empty() => parts.push(d.name.clone()),
+        Some(When::App(a)) if !a.name.is_empty() => parts.push(a.name.clone()),
+        _ => {}
     }
     parts.join(" · ")
 }

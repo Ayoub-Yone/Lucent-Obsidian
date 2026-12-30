@@ -531,6 +531,7 @@ fn start_apps_thread(proxy: EventLoopProxy<UserEvent>, wake: Receiver<()>) {
             let now = (list, attention, badges);
             if last.as_ref() != Some(&now) {
                 last = Some(now.clone());
+                modes::apps(&now.0);
                 if proxy.send_event(UserEvent::Apps(now.0, now.1, now.2)).is_err() {
                     return;
                 }
@@ -4302,6 +4303,7 @@ impl App {
         if new.eco_mode != old.eco_mode {
             lucent_core::win32::os::set_eco_setting(new.eco_mode || self.software());
         }
+        lucent_core::win32::os::set_eco_on_battery(new.eco_on_battery);
         if new.search_hotkey != old.search_hotkey {
             lucent_core::win32::sentinel::set_search_hotkey(new.search_hotkey);
         }
@@ -6209,6 +6211,7 @@ fn main() {
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
     lucent_core::win32::os::set_eco_setting(settings.eco_mode);
+    lucent_core::win32::os::set_eco_on_battery(settings.eco_on_battery);
     lucent_core::win32::sentinel::set_search_hotkey(settings.search_hotkey);
     lucent_core::win32::sentinel::set_bar_hotkey(&settings.bar_hotkey);
     lucent_core::win32::sentinel::set_dictation_hotkey(settings.dictation.enabled.then_some(&settings.dictation.hotkey));
@@ -6259,6 +6262,7 @@ fn main() {
     let poller = Poller::start(host.clone());
     let runner = Runner::start(host.clone(), rt_handle.clone(), poller.clone());
     runner.send(Act::StartupMode);
+    modes::watch(host.clone());
     let media_due = media.as_ref().filter(|m| m.frames.len() > 1).map(|m| Instant::now() + m.frames[0].1);
     let automations = automations::Automations::load(host.db(), chrono::Utc::now().timestamp_millis());
     let db_pinned = host.db().kv_get(pinned::KV).map(|j| pinned::parse(&j)).unwrap_or_default();

@@ -2,6 +2,8 @@
 //! microphone, volumes, music, and a few switches. Kept as a JSON list in the note `start-modes`; a field left out
 //! (None) is something the mode does not touch. The app runs them (`lucent-app/src/modes.rs`).
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 /// The note the list is kept in.
@@ -18,6 +20,20 @@ pub struct App {
 pub struct Device {
     pub id: String,
     pub name: String,
+}
+
+/// What starts a mode by itself.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "camelCase")]
+pub enum When {
+    /// Every day, in minutes after midnight.
+    Time(u32),
+    /// The PC joins this Wi-Fi network ("" = none picked yet).
+    Wifi(String),
+    /// This output or microphone appears (a headset switched on).
+    Device(Device),
+    /// The app opens its first window.
+    App(App),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -43,6 +59,70 @@ pub struct Mode {
     pub profile: Option<String>,
     /// Runs when the Windows session opens. One mode at most.
     pub at_startup: bool,
+    pub when: Option<When>,
+}
+
+/// The PC as the triggers see it; None = not known (yet), which is no reason to start or to re-arm anything.
+pub struct Now<'a> {
+    pub minute: u32,
+    /// The connected network, "" = none.
+    pub wifi: Option<&'a str>,
+    pub devices: Option<&'a [String]>,
+    pub open: &'a dyn Fn(&App) -> Option<bool>,
+}
+
+impl When {
+    fn holds(&self, now: &Now) -> Option<bool> {
+        match self {
+            When::Time(m) => Some(*m == now.minute),
+            When::Wifi(s) => now.wifi.map(|w| !s.is_empty() && w == s),
+            When::Device(d) => now.devices.map(|l| l.iter().any(|id| *id == d.id)),
+            When::App(a) => (now.open)(a),
+        }
+    }
+}
+
+/// How long a trigger has to be gone before it counts again: a Wi-Fi drop or a headset that reconnects starts nothing.
+const REARM_MS: i64 = 60_000;
+
+/// Which triggers were already there. A mode starts when its trigger appears, never for what was already so when Lucent
+/// or the trigger itself was new.
+#[derive(Default)]
+pub struct Triggers {
+    seen: HashMap<u64, (When, Seen)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Seen {
+    There,
+    /// Gone since then (ms); None = never there, ready.
+    Gone(Option<i64>),
+}
+
+impl Triggers {
+    /// The modes to start now (`ms`: any steady clock).
+    pub fn due(&mut self, modes: &[Mode], now: &Now, ms: i64) -> Vec<u64> {
+        self.seen.retain(|id, (w, _)| modes.iter().any(|m| m.id == *id && m.when.as_ref() == Some(w)));
+        let mut out = Vec::new();
+        for m in modes {
+            let Some(w) = &m.when else { continue };
+            let Some(there) = w.holds(now) else { continue };
+            let next = match (self.seen.get(&m.id).map(|s| s.1), there) {
+                (Some(Seen::Gone(since)), true) => {
+                    if since.is_none_or(|t| ms - t >= REARM_MS) {
+                        out.push(m.id);
+                    }
+                    Seen::There
+                }
+                (_, true) => Seen::There,
+                (Some(Seen::There), false) => Seen::Gone(Some(ms)),
+                (Some(gone), false) => gone,
+                (None, false) => Seen::Gone(None),
+            };
+            self.seen.insert(m.id, (w.clone(), next));
+        }
+        out
+    }
 }
 
 pub fn parse(raw: &str) -> Vec<Mode> {
@@ -101,6 +181,33 @@ mod tests {
         assert_eq!(parse(&to_json(&[m.clone()])), [m]);
         assert_eq!(parse(r#"[{"id":1,"name":"A"}]"#), [Mode { id: 1, name: "A".into(), ..Mode::default() }], "missing fields are left alone");
         assert!(parse("").is_empty() && parse("{bad").is_empty());
+    }
+
+    #[test]
+    fn a_trigger_starts_its_mode_once_when_it_appears() {
+        let home = |w: &str| Mode { id: 1, when: Some(When::Wifi(w.into())), ..Mode::default() };
+        let mut t = Triggers::default();
+        let mut at = |m: &Mode, wifi: Option<&str>, ms: i64| t.due(std::slice::from_ref(m), &Now { minute: 0, wifi, devices: None, open: &|_| None }, ms).len();
+        assert_eq!(at(&home("Uni"), Some("Uni"), 0), 0, "already there when Lucent starts");
+        assert_eq!(at(&home("Uni"), Some(""), 5_000), 0);
+        assert_eq!(at(&home("Uni"), Some("Uni"), 10_000), 0, "a short drop");
+        assert_eq!(at(&home("Uni"), Some(""), 20_000), 0);
+        assert_eq!(at(&home("Uni"), None, 90_000), 0, "unknown");
+        assert_eq!(at(&home("Uni"), Some("Uni"), 95_000), 1);
+        assert_eq!(at(&home("Uni"), Some("Uni"), 99_000), 0, "once");
+        assert_eq!(at(&home("Home"), Some("Home"), 100_000), 0, "a trigger just changed to what is already so");
+        assert_eq!(at(&home(""), Some(""), 200_000), 0, "no network picked");
+        assert_eq!(at(&home(""), Some(""), 300_000), 0);
+    }
+
+    #[test]
+    fn every_kind_of_trigger_reads_the_pc_and_survives_the_note() {
+        let (dev, app) = (Device { id: "x".into(), name: "Casque".into() }, App { name: "Word".into(), path: r"C:\w.exe".into() });
+        let modes: Vec<Mode> = [When::Time(8 * 60), When::Wifi("Uni".into()), When::Device(dev), When::App(app)].into_iter().enumerate().map(|(i, w)| Mode { id: i as u64, when: Some(w), ..Mode::default() }).collect();
+        assert_eq!(parse(&to_json(&modes)), modes);
+        let mut t = Triggers::default();
+        assert!(t.due(&modes, &Now { minute: 479, wifi: Some(""), devices: Some(&[]), open: &|_| Some(false) }, 0).is_empty());
+        assert_eq!(t.due(&modes, &Now { minute: 480, wifi: Some("Uni"), devices: Some(&["x".into()]), open: &|a| Some(a.name == "Word") }, 1), [0, 1, 2, 3]);
     }
 
     #[test]

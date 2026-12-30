@@ -2518,7 +2518,11 @@ impl DockWidget for StartMenu {
 
     fn needs(&self, open: bool) -> Vec<Need> {
         if open && self.modes.is_open() {
-            return vec![Need::Telemetry, Need::AppIndex, Need::Audio];
+            let mut needs = vec![Need::Telemetry, Need::AppIndex, Need::Audio];
+            if self.modes.wants_wifi() {
+                needs.push(Need::Wifi);
+            }
+            return needs;
         }
         match (open, self.radio_list) {
             (false, _) => Vec::new(),

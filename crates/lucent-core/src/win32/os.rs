@@ -129,14 +129,28 @@ pub fn set_eco_setting(on: bool) {
     ECO_SETTING.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Eco paths on: the setting, or Windows' battery saver (re-read on every call, a cheap syscall).
-pub fn eco() -> bool {
-    ECO_SETTING.load(std::sync::atomic::Ordering::Relaxed) || battery_saver_on()
+/// « Mode économie sur batterie », mirrored the same way.
+static ECO_ON_BATTERY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_eco_on_battery(on: bool) {
+    ECO_ON_BATTERY.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-fn battery_saver_on() -> bool {
+/// Eco paths on: the setting, Windows' battery saver, or running on battery when asked to (re-read on every call, a
+/// cheap syscall: plugging the PC in is seen at once).
+pub fn eco() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if ECO_SETTING.load(Relaxed) {
+        return true;
+    }
     let mut status = windows::Win32::System::Power::SYSTEM_POWER_STATUS::default();
-    unsafe { windows::Win32::System::Power::GetSystemPowerStatus(&mut status) }.is_ok() && status.SystemStatusFlag == 1
+    unsafe { windows::Win32::System::Power::GetSystemPowerStatus(&mut status) }.is_ok()
+        && eco_power(status.SystemStatusFlag == 1, status.ACLineStatus, ECO_ON_BATTERY.load(Relaxed))
+}
+
+/// `line`: Windows' `ACLineStatus`, 0 on battery, 1 plugged in, 255 unknown (never taken for a battery).
+fn eco_power(saver: bool, line: u8, on_battery: bool) -> bool {
+    saver || (on_battery && line == 0)
 }
 
 /// A PC that gets « Mode économie » on by default: 8 GB of RAM or less, or 4 logical processors or fewer.
@@ -167,6 +181,14 @@ mod tests {
         assert!(is_low_end(16 * GIB, 4), "dual core with Hyper-Threading");
         assert!(!is_low_end(16 * GIB, 8));
         assert!(!is_low_end(12 * GIB, 6));
+    }
+
+    #[test]
+    fn eco_follows_the_battery_only_when_asked() {
+        assert!(eco_power(true, 1, false), "Windows' battery saver always counts");
+        assert!(eco_power(false, 0, true) && !eco_power(false, 0, false));
+        assert!(!eco_power(false, 1, true), "plugged in");
+        assert!(!eco_power(false, 255, true), "a PC that does not say");
     }
 
     #[test]
