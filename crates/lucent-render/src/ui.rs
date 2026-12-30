@@ -22,6 +22,23 @@ pub const NO_CLIP: [f32; 4] = [-1.0e6, -1.0e6, 1.0e6, 1.0e6];
 
 pub type Rgba = [f32; 4];
 
+/// The shape of a `Quad::liquid`, in the quad's own units, x from its left edge.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Liquid {
+    /// Centre and half width of each capsule.
+    pub capsules: [[f32; 2]; 3],
+    /// Head and tail of the travelling drop: x and radius.
+    pub drops: [[f32; 2]; 2],
+    /// Half thickness of the thread between them.
+    pub neck: f32,
+    /// How near two shapes start to merge.
+    pub merge: f32,
+    /// How far each capsule is switched on, 0..1.
+    pub active: [f32; 3],
+    /// Whether the drop is drawn.
+    pub flow: bool,
+}
+
 /// One rounded rectangle, px in the target. Colours are straight (not premultiplied) sRGB values with alpha.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
@@ -98,6 +115,26 @@ impl Quad {
         self.stops = [4.0, center[0], center[1], radius.max(0.001)];
         self.fill[1] = rim;
         self.fill[2] = shade;
+        self
+    }
+    /// Mode 5: the rect becomes one liquid surface, three capsules that neck into each other, plus a travelling
+    /// drop. The fill is the resting colour and `active` the colour of a switched-on capsule. Set any border first.
+    /// Untextured only: the shape rides in the unused gradient and texture fields, so the layout is unchanged.
+    pub fn liquid(mut self, l: Liquid, active: Rgba) -> Quad {
+        let (w, h) = (self.rect[2].max(1.0), self.rect[3].max(1.0));
+        let fin = |v: f32, lo: f32, hi: f32| if v.is_finite() { v.clamp(lo, hi) } else { 0.0 };
+        let x = |v: f32| fin(v / w, -1.0, 2.0);
+        let half = |v: f32| fin(v / w, 0.0, 1.0);
+        let rad = |v: f32| fin(v / h, 0.0, 0.5);
+        let [[c0, h0], [c1, h1], [c2, h2]] = l.capsules;
+        let [head, tail] = l.drops;
+        self.stops = [5.0, 0.0, 0.0, 0.0];
+        self.fill[1] = [x(c0), half(h0), x(c1), half(h1)];
+        self.fill[2] = [x(c2), half(h2), x(head[0]), rad(head[1])];
+        self.edge[1] = [x(tail[0]), rad(tail[1]), rad(l.neck), rad(l.merge)];
+        self.edge[2] = active;
+        let on = l.active.map(|a| fin(a, 0.0, 1.0));
+        self.uv = [on[0], on[1], on[2], if l.flow { 1.0 } else { 0.0 }];
         self
     }
     /// The icon in array `layer`, drawn over the fill.
@@ -533,6 +570,17 @@ mod tests {
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty()).validate(&module).expect("valid WGSL");
         // 12 vec4 attributes.
         assert_eq!(std::mem::size_of::<Quad>(), 12 * 16);
+    }
+
+    #[test]
+    fn a_liquid_quad_clamps_bad_input_and_keeps_fractions() {
+        let l = Liquid { capsules: [[22.0, 22.0], [f32::NAN, -5.0], [900.0, 900.0]], drops: [[50.0, 80.0], [0.0, 0.0]], neck: 6.0, merge: 9.0, active: [2.0, -1.0, f32::INFINITY], flow: true };
+        let q = Quad::new(0.0, 0.0, 200.0, 44.0, [1.0; 4]).liquid(l, [0.5; 4]);
+        assert_eq!(q.stops[0], 5.0);
+        assert_eq!(q.fill[1], [0.11, 0.11, 0.0, 0.0]);
+        assert_eq!(q.fill[2], [2.0, 1.0, 0.25, 0.5]);
+        assert_eq!(q.uv, [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(q.tex[0], 0.0, "never textured");
     }
 
     #[test]

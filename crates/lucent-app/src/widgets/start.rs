@@ -333,6 +333,9 @@ struct StartMenu {
     v2_kbd_cell: Option<usize>,
     /// v2's quick row: which custom shortcut is opened into « icon + label », and how far.
     v2_q: v2::QuickAnim,
+    /// v2's page shown and since when, and since when a popover is open: their entrances.
+    v2_page: Option<(u8, Option<Instant>)>,
+    v2_pop_since: Option<Instant>,
     /// v2's `Pinned | Modes` thumb: position (0..1), velocity and the last step's time.
     v2_tab: Option<(f32, f32, Instant)>,
     groups: Vec<Group>,

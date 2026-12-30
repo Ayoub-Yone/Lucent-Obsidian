@@ -256,6 +256,32 @@ pub(super) struct QuickAnim {
     /// Opening progress and speed of each shortcut.
     p: [(f32, f32); 3],
     at: Option<Instant>,
+    /// The travelling drop: head x, head speed, tail x, tail speed; `None` at rest.
+    flow: Option<[f32; 4]>,
+}
+
+/// One step of an under-damped spring, in small fixed substeps so 60 Hz and 120 Hz agree.
+fn spring(mut x: f32, mut v: f32, to: f32, stiffness: f32, damping: f32, dt: f32) -> (f32, f32) {
+    let n = (dt / 0.004).ceil().clamp(0.0, 16.0) as usize;
+    for _ in 0..n {
+        let h = dt / n as f32;
+        v += ((to - x) * stiffness - v * damping) * h;
+        x += v * h;
+    }
+    (x, v)
+}
+
+/// A shortcut's opening: springy going out, slower coming back so the two masses overlap on a switch.
+fn open_step(p: f32, v: f32, to: f32, dt: f32) -> (f32, f32) {
+    let (k, c) = if to > 0.5 { (270.0, 21.0) } else { (80.0, 16.0) };
+    spring(p, v, to, k, c, dt)
+}
+
+/// The drop flowing to `to`: a quick head, a lagging tail. `None` once both have arrived.
+fn flow_step([hx, hv, tx, tv]: [f32; 4], to: f32, dt: f32) -> Option<[f32; 4]> {
+    let (hx, hv) = spring(hx, hv, to, 210.0, 21.0, dt);
+    let (tx, tv) = spring(tx, tv, to, 34.0, 10.5, dt);
+    ((hx - to).abs() + (tx - to).abs() > 1.5 || tv.abs() > 4.0).then_some([hx, hv, tx, tv])
 }
 
 /// The pointer (or focus) is on `over`: it becomes the open one once it has stayed for the delay. True while waiting.
@@ -310,6 +336,26 @@ fn top_light(ui: &mut Ui, b: [f32; 4], radius: f32) {
     let a = if theme::is_dark(&ui.cx.theme) { 0.08 } else { 0.6 };
     let inset = radius.min(b[2] / 2.0) * 0.7;
     ui.quad(Quad::new(b[0] + inset, b[1] + 1.0, b[2] - 2.0 * inset, 1.0, [1.0, 1.0, 1.0, a]));
+}
+
+/// A switch tile's flag name and whether it is on.
+fn tile_state(cx: &Cx, id: &str) -> (&'static str, bool) {
+    let st = &cx.settings;
+    match id {
+        "clear" => ("clear", st.clear_mode),
+        "ambiance" => ("ambiance", st.music_ambiance),
+        "bulge" => ("bulge", st.glass_bulge),
+        "capture" => ("capture", st.capture_visible),
+        "autohide" => ("autohide", st.auto_hide_dock),
+        "eco" => ("eco", st.eco_mode),
+        _ => ("dnd", st.do_not_disturb),
+    }
+}
+
+/// A page or popover that just changed: how far in it is (0..1, eased), `None` once settled.
+fn entering(since: Option<Instant>, now: Instant, ms: f32) -> Option<f32> {
+    let t = now.duration_since(since?).as_secs_f32() * 1000.0 / ms;
+    (t < 1.0 && !crate::motion::reduced()).then(|| 1.0 - (1.0 - t.max(0.0)).powi(3))
 }
 
 /// The round frame behind a footer button.
@@ -943,7 +989,7 @@ impl StartMenu {
         // A radio keeps room for its whole name and its chevron.
         let name_w = ["sysmenu.wifi", "sysmenu.bluetooth"].iter().map(|k| ui.measure(cx.t(k), 13.0, 500)).fold(0.0, f32::max);
         let radio_min = (38.0 + name_w + 8.0 + 36.0).min((r[2] - 4.0 * Q_GAP - 3.0 * Q_ROUND) / 2.0);
-        let want = |q: &QuickAnim| std::array::from_fn::<f32, 3, _>(|k| q.p[k].0.clamp(0.0, 1.0) * (full[k] + 8.0));
+        let want = |q: &QuickAnim| std::array::from_fn::<f32, 3, _>(|k| q.p[k].0.clamp(0.0, 1.035) * (full[k] + 8.0));
         let slot_rects = |ui: &Ui, q: &QuickAnim| {
             let (radio_w, slots) = quick_widths(r[2], radio_min, want(q));
             let mut x = 2.0 * (radio_w + Q_GAP);
@@ -962,11 +1008,12 @@ impl StartMenu {
         } else if !frozen {
             let (_, now_rects) = slot_rects(ui, &self.v2_q);
             let over = (0..customs.len()).find(|&k| ui.hovered(now_rects[k])).or(self.v2_q.focus);
+            let before = self.v2_q.target;
             let mut moving = quick_hover(&mut self.v2_q, over, now);
             let dt = self.v2_q.at.map_or(0.0, |at| now.duration_since(at).as_secs_f32().min(0.05));
             for k in 0..3 {
                 let to = if self.v2_q.target == Some(k) { 1.0 } else { 0.0 };
-                let (mut p, mut speed) = if crate::motion::reduced() { (to, 0.0) } else { crate::hover::spring_step(self.v2_q.p[k].0, self.v2_q.p[k].1, to, 24.0, dt) };
+                let (mut p, mut speed) = if crate::motion::reduced() { (to, 0.0) } else { open_step(self.v2_q.p[k].0, self.v2_q.p[k].1, to, dt) };
                 if (p - to).abs() < 0.004 && speed.abs() < 0.05 {
                     (p, speed) = (to, 0.0);
                 } else {
@@ -974,6 +1021,22 @@ impl StartMenu {
                 }
                 self.v2_q.p[k] = (p, speed);
             }
+            // The drop leaves the shortcut that was open (or still closing) for the new one.
+            let (_, rects) = slot_rects(ui, &self.v2_q);
+            let centre = |b: [f32; 4]| b[0] + b[2] / 2.0;
+            match self.v2_q.target {
+                Some(k) if !crate::motion::reduced() && customs.len() == 3 => {
+                    if before != self.v2_q.target && self.v2_q.flow.is_none() {
+                        if let Some(j) = (0..3).filter(|&j| j != k && self.v2_q.p[j].0 > 0.15).max_by(|&a, &b| self.v2_q.p[a].0.total_cmp(&self.v2_q.p[b].0)) {
+                            let from = centre(rects[j]);
+                            self.v2_q.flow = Some([from, 0.0, from, 0.0]);
+                        }
+                    }
+                    self.v2_q.flow = self.v2_q.flow.and_then(|f| flow_step(f, centre(rects[k]), dt));
+                }
+                _ => self.v2_q.flow = None,
+            }
+            moving |= self.v2_q.flow.is_some();
             self.v2_q.at = Some(now);
             ui.moving |= moving;
         }
@@ -986,11 +1049,16 @@ impl StartMenu {
             self.v2_radio_tile(ui, b, if id == "wifi" { 0 } else { 1 }, &network);
         }
         let mut custom_rects: Vec<(&'static str, [f32; 4])> = Vec::with_capacity(3);
+        // At rest and in motion the three shortcuts are one liquid surface; editing keeps the plain tiles.
+        let liquid = customs.len() == 3 && !self.editing && self.picking.is_none();
+        if liquid {
+            self.v2_liquid(ui, open_rects, &customs);
+        }
         let mut focus = None;
         for (k, &(id, slot)) in customs.iter().enumerate() {
             let b = open_rects[k];
             custom_rects.push((id, b));
-            if self.v2_quick_slot(ui, b, slot, &labels[k], full[k], self.v2_q.p[k].0) {
+            if self.v2_quick_slot(ui, b, slot, &labels[k], full[k], self.v2_q.p[k].0, !liquid) {
                 focus = Some(k);
             }
         }
@@ -1084,9 +1152,43 @@ impl StartMenu {
         }
     }
 
+    /// The shared liquid skin under the three shortcuts: its shadow, then the surface.
+    fn v2_liquid(&mut self, ui: &mut Ui, rects: [[f32; 4]; 3], customs: &[(&'static str, usize)]) {
+        let cx = ui.cx;
+        let p = palette(&cx.theme);
+        let dark = theme::is_dark(&cx.theme);
+        let left = rects.iter().map(|b| b[0]).fold(f32::MAX, f32::min);
+        let right = rects.iter().map(|b| b[0] + b[2]).fold(f32::MIN, f32::max);
+        let [_, y, _, h] = rects[0];
+        let mut shape = lucent_render::Liquid {
+            capsules: rects.map(|b| [b[0] + b[2] / 2.0 - left, b[2] / 2.0]),
+            neck: 0.0,
+            merge: 9.0,
+            active: std::array::from_fn(|k| {
+                let id = cx.settings.start_tile(customs[k].1);
+                if !id.is_empty() && custom_start_tile(&id).is_none() && tile_state(cx, &id).1 { 1.0 } else { 0.0 }
+            }),
+            ..Default::default()
+        };
+        if let Some([head, _, tail, _]) = self.v2_q.flow {
+            // Longer threads are thinner, and both ends swell while they are apart.
+            let gap = (head - tail).abs();
+            let apart = ((gap - 4.0) / 30.0).clamp(0.0, 1.0);
+            // Nothing shows while they sit together, so the outline never bulges at the start.
+            shape.drops = [[head - left, 8.0 + 9.0 * apart], [tail - left, 6.0 + 10.0 * apart]];
+            shape.neck = (14.0 - gap * 0.05).max(5.0) * apart;
+            shape.flow = true;
+        }
+        let on = p.accent_soft;
+        let shadow = [0.0, 0.0, 0.0, if dark { 0.3 } else { 0.13 }];
+        ui.quad(Quad::new(left, y + 2.0, right - left, h, shadow).soft(6.0).liquid(shape, shadow));
+        ui.quad(Quad::new(left, y, right - left, h, p.panel).border(1.0, p.border).liquid(shape, on));
+    }
+
     /// A custom shortcut: the icon alone, or « icon + label » as `open` goes to 1. All click, picker and edit
     /// behaviour stays. True when it has the keyboard focus.
-    fn v2_quick_slot(&mut self, ui: &mut Ui, b: [f32; 4], slot: usize, label: &str, full: f32, open: f32) -> bool {
+    #[allow(clippy::too_many_arguments)]
+    fn v2_quick_slot(&mut self, ui: &mut Ui, b: [f32; 4], slot: usize, label: &str, full: f32, open: f32, skin: bool) -> bool {
         let cx = ui.cx;
         let st = cx.settings;
         let id = st.start_tile(slot);
@@ -1116,7 +1218,9 @@ impl StartMenu {
         if id.is_empty() {
             let p = palette(&cx.theme);
             let fill = if ui.hovered(b) { p.hover } else { p.panel };
-            surface(ui, b, 12.0, fill, p.border, 2.0);
+            if skin {
+                surface(ui, b, 12.0, fill, p.border, 2.0);
+            }
             ui.glyph(glyph::ADD, 14.0, icon_x, cy, p.muted);
             words(ui, p.muted);
             if click || ui.clicked_with(b, Button::Right) {
@@ -1127,21 +1231,17 @@ impl StartMenu {
             }
             return focused;
         }
-        let (flag, on) = match id.as_str() {
-            "clear" => ("clear", st.clear_mode),
-            "ambiance" => ("ambiance", st.music_ambiance),
-            "bulge" => ("bulge", st.glass_bulge),
-            "capture" => ("capture", st.capture_visible),
-            "autohide" => ("autohide", st.auto_hide_dock),
-            "eco" => ("eco", st.eco_mode),
-            _ => ("dnd", st.do_not_disturb),
-        };
+        let (flag, on) = tile_state(cx, &id);
         let p = palette(&cx.theme);
         let active = custom.is_none() && on && !self.editing;
         let hover = ui.hovered(b);
         let fill = if hover { p.hover } else if active { p.accent_soft } else { p.panel };
         let border = if active || focused { with_alpha(p.accent, if focused { 0.9 } else { 0.45 }) } else { p.border };
-        surface(ui, b, 12.0, fill, border, 2.0);
+        if skin {
+            surface(ui, b, 12.0, fill, border, 2.0);
+        } else if focused {
+            ui.quad(Quad::new(b[0], b[1], b[2], b[3], [0.0; 4]).radius(b[3] / 2.0).border(1.5, with_alpha(p.accent, 0.9)));
+        }
         let glyph = if custom.is_some() { tile_glyph(&id) } else { g };
         let ink = if active { p.accent } else { p.muted };
         if let Some(k) = &picture {
@@ -1710,6 +1810,30 @@ impl StartMenu {
         };
         debug_assert!((y - r[1] - m.body_y).abs() < 0.01);
         let grid_top = y;
+        // A page fades in when it replaces another (not on opening the menu, nor while typing).
+        let page: u8 = if self.modes.is_open() {
+            1
+        } else if self.v2_scenes.open {
+            2
+        } else if self.picking.is_some() {
+            3
+        } else if let Some(i) = self.radio_list {
+            4 + i as u8
+        } else if searching {
+            6
+        } else if self.all_apps {
+            7
+        } else {
+            0
+        };
+        let now = Instant::now();
+        let since = match self.v2_page {
+            Some((shown, since)) if shown == page => since,
+            Some(_) => Some(now),
+            None => None,
+        };
+        self.v2_page = Some((page, since));
+        let body = ui.mark();
         if self.modes.is_open() {
             self.modes.v2_page(ui, r, y, m.body_h);
         } else if self.v2_scenes.open {
@@ -1728,11 +1852,18 @@ impl StartMenu {
             y = r[1] + m.quick_y;
             self.v2_quick_row(ui, r, y);
         }
+        if let Some(p) = entering(since, now, 215.0) {
+            ui.reveal(body, [r[0] - 12.0, grid_top, r[2] + 24.0, m.footer_y - (grid_top - r[1])], p);
+            ui.moving = true;
+        }
         let footer_y = r[1] + m.footer_y;
         self.v2_footer_band(ui, r, footer_y, &p);
         // Restore the exact original permission, never an unconditional `true`.
         ui.enabled = input_ok;
         let pop_area = [r[0], grid_top, r[2], m.footer_y - (grid_top - r[1])];
+        let popover = self.v2_gear || self.v2_menu.as_ref().is_some_and(|m| m.pair.is_none());
+        self.v2_pop_since = popover.then(|| self.v2_pop_since.unwrap_or(now));
+        let card = ui.mark();
         if self.v2_gear {
             self.v2_draw_gear(ui, r, footer_y, &p);
         } else if self.v2_menu.as_ref().is_some_and(|m| m.pair.is_none()) {
@@ -1740,6 +1871,10 @@ impl StartMenu {
         } else if pairing && input_ok && matches!(ui.input.release, Some((_, _, Button::Left))) && self.v2_menu.as_ref().is_some_and(|m| m.pair.is_some()) {
             // The click did not land on an app: give the pairing up.
             self.v2_menu = None;
+        }
+        if let Some(e) = entering(self.v2_pop_since, now, 160.0) {
+            ui.reveal(card, [r[0] - 40.0, r[1] - 40.0, r[2] + 80.0, m.content_h + 80.0], 0.35 + 0.65 * e);
+            ui.moving = true;
         }
         m.content_h
     }
@@ -2322,6 +2457,40 @@ mod tests {
         assert_eq!(q.target, Some(1), "a short leave does not close it");
         assert!(!quick_hover(&mut q, None, t + ms(200)));
         assert_eq!(q.target, None);
+    }
+
+    #[test]
+    fn t19_shortcut_spring_settles_alike_at_60_and_120_hz() {
+        let run = |hz: f32| {
+            let (mut p, mut v, mut peak) = (0.0_f32, 0.0_f32, 0.0_f32);
+            let mut at_100ms = 0.0;
+            for i in 1..=(hz as usize) {
+                (p, v) = open_step(p, v, 1.0, 1.0 / hz);
+                peak = peak.max(p);
+                if (i as f32 / hz - 0.1).abs() < 0.5 / hz {
+                    at_100ms = p;
+                }
+            }
+            (at_100ms, peak, p)
+        };
+        let (a, b) = (run(60.0), run(120.0));
+        assert!((a.0 - b.0).abs() < 0.02, "{a:?} {b:?}");
+        assert!(a.1 > 1.0 && a.1 < 1.08, "a small, bounded overshoot: {a:?}");
+        assert!((a.2 - 1.0).abs() < 0.004);
+    }
+
+    #[test]
+    fn t20_the_drop_stretches_then_arrives() {
+        let mut f = [100.0, 0.0, 100.0, 0.0];
+        let mut widest = 0.0_f32;
+        let mut frames = 0;
+        while let Some(next) = flow_step(f, 200.0, 1.0 / 60.0) {
+            f = next;
+            widest = widest.max((f[0] - f[2]).abs());
+            frames += 1;
+            assert!(frames < 240, "it must come to rest");
+        }
+        assert!(widest > 30.0, "head and tail part: {widest}");
     }
 
     fn click_at(x: f32, y: f32) -> crate::widgets::ui::Input {

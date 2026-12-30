@@ -579,6 +579,16 @@ impl<'a> Ui<'a> {
         with_alpha(c, self.alpha)
     }
 
+    /// Where the painting stands, to fade in what follows with `reveal`.
+    pub fn mark(&self) -> (usize, usize) {
+        (self.p.quads.len(), self.p.texts.len())
+    }
+
+    /// What was painted since `from`: only inside `r`, at `alpha`.
+    pub fn reveal(&mut self, from: (usize, usize), r: [f32; 4], alpha: f32) {
+        self.p.reveal(from, r, alpha);
+    }
+
     /// Cut `r` out of the strings painted so far (call before drawing a popover over them).
     pub fn punch(&mut self, r: [f32; 4]) {
         self.p.punch(self.m, r);
