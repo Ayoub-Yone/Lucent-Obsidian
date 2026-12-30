@@ -587,12 +587,27 @@ fn still(h: &HeldMetadata, state: &MediaState) -> bool {
     h.source == state.source_app && (state.status != "Playing" || h.at.elapsed() < CROSSFADE_HOLD || h.duration_ms > 0 && h.duration_ms == state.duration_ms)
 }
 
+/// Reconciles SMTC timeline timestamps across track changes (e.g. crossfade / DJ / session handoff, #299).
+/// When a new track starts playing but the player's `LastUpdatedTime` predates the track change by
+/// more than 1.5 s, re-anchor at `0 ms` from the track-change instant so lyrics stay in sync without
+/// requiring a manual pause/resume.
+fn reconcile_track_timeline(position_ms: i64, position_at: i64, track_changed_at: i64, playing: bool) -> (i64, i64) {
+    if playing && track_changed_at > 0 && position_at > 0 && position_at + 1500 < track_changed_at {
+        (0, track_changed_at)
+    } else {
+        (position_ms, position_at)
+    }
+}
+
 #[derive(Default)]
 struct Poller {
     cover: Option<Cover>,
     held: Option<HeldMetadata>,
     idle_polls: u32,
     windowed: Option<MediaState>,
+    /// Last seen `source|title|artist` and the Unix ms when it changed (for stale crossfade timelines, #299).
+    track_key: String,
+    track_changed_at: i64,
 }
 
 impl Poller {
@@ -676,6 +691,19 @@ impl Poller {
             state.duration_ms = ((t.end - t.start) / 10_000).max(0);
             state.position_ms = ((t.position - t.start) / 10_000).clamp(0, state.duration_ms);
             state.position_at = if t.updated == 0 { 0 } else { unix_ms(t.updated) };
+        }
+        if !state.title.trim().is_empty() {
+            let key = format!("{}|{}|{}", state.source_app, state.title, state.artist);
+            if key != self.track_key {
+                self.track_key = key;
+                self.track_changed_at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+            }
+            let (pos, at) = reconcile_track_timeline(state.position_ms, state.position_at, self.track_changed_at, state.status == "Playing");
+            state.position_ms = pos;
+            state.position_at = at;
         }
         state.can_seek &= state.duration_ms > 0;
 
@@ -872,7 +900,13 @@ impl SessionHook {
             .ok();
         let w2 = wake.clone();
         let props = session
-            .MediaPropertiesChanged(&TypedEventHandler::<GlobalSystemMediaTransportControlsSession, MediaPropertiesChangedEventArgs>::new(move |_, _| {
+            .MediaPropertiesChanged(&TypedEventHandler::<GlobalSystemMediaTransportControlsSession, MediaPropertiesChangedEventArgs>::new(move |s: Ref<GlobalSystemMediaTransportControlsSession>, _| {
+                // Refresh timeline right on track changes (crossfade / DJ transitions often update
+                // metadata without emitting a separate TimelinePropertiesChanged, #299).
+                if let Ok(session) = s.ok() {
+                    let now = Timeline::read(session);
+                    note(object, |seen| seen.timeline = now.or(seen.timeline));
+                }
                 let _ = w2.lock().send(Msg::Wake);
                 Ok(())
             }))
@@ -1056,6 +1090,18 @@ pub fn start(app: Sink) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_crossfade_timeline_reanchors_at_track_change() {
+        let changed = 1_767_225_600_000;
+        // Timeline updated 10 s before track changed (crossfade / DJ): re-anchor to 0 at track change.
+        assert_eq!(reconcile_track_timeline(182_000, changed - 10_000, changed, true), (0, changed));
+        // Fresh timeline updated after (or within 1.5 s of) track change: keep player's exact position.
+        assert_eq!(reconcile_track_timeline(2_400, changed + 500, changed, true), (2_400, changed + 500));
+        assert_eq!(reconcile_track_timeline(500, changed - 500, changed, true), (500, changed - 500));
+        // Paused track: never reset position.
+        assert_eq!(reconcile_track_timeline(90_000, changed - 10_000, changed, false), (90_000, changed - 10_000));
+    }
 
     #[test]
     fn cover_type_comes_from_its_bytes() {
