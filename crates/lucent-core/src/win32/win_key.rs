@@ -854,13 +854,11 @@ pub fn may_take_foreground() {
     send(&[(VK_MASK, 0, false, false), (VK_MASK, 0, true, false)]);
 }
 
-/// Off the hook thread, after a lone Win press-and-release that Windows never saw: the dock takes the foreground
-/// and its menu toggles.
+/// Off the hook thread, after a lone Win press-and-release that Windows never saw: grant foreground
+/// rights and toggle the menu. Avoids calling `SetForegroundWindow` on a `WS_EX_NOACTIVATE` dock or
+/// while closing an already-open menu, which caused open apps to flash (#333).
 fn open_search() {
-    let dock = DOCK.load(Ordering::SeqCst);
-    if dock != 0 {
-        take_foreground(HWND(dock as *mut core::ffi::c_void));
-    }
+    may_take_foreground();
     let Some(handler) = HANDLER.get() else { return };
     let press = PRESSES.fetch_add(1, Ordering::SeqCst) + 1;
     handler(press);
