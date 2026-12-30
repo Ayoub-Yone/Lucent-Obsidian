@@ -120,6 +120,8 @@ enum MenuAction {
     Admin,
     Location,
     Pair,
+    /// Keep the app out of the launcher and search (3.0.32); unpinned apps only, as in the default menu.
+    Hide,
     Uninstall,
     Rename,
     Ungroup,
@@ -185,6 +187,9 @@ impl Menu {
                 }
                 if pinned && query_empty {
                     rows.push((MenuAction::Pair, glyph::ADD, s(cx.lang, "Créer un dossier avec…", "Make folder with…").to_string(), false));
+                }
+                if !games && !pinned {
+                    rows.push((MenuAction::Hide, glyph::EYE_OFF, i18n::ui(cx.lang, "apps.hide").to_string(), false));
                 }
                 if !games {
                     let label = if self.uninstall_armed {
@@ -606,6 +611,13 @@ impl StartMenu {
                         ui.act(Act::OpenPath(app.target.clone()));
                         self.v2_menu = None;
                         ui.close_flyout = true;
+                    }
+                    MenuAction::Hide => {
+                        ui.act(Act::HideApp(app.target.clone(), app.name.clone()));
+                        if !self.query.is_empty() {
+                            ui.act(Act::Search(self.query.clone()));
+                        }
+                        self.v2_menu = None;
                     }
                     MenuAction::Uninstall => {
                         let armed = self.v2_menu.as_ref().is_some_and(|m| m.uninstall_armed);
@@ -2098,6 +2110,20 @@ mod tests {
         assert!(y("Mode icon") - y("Mode 1") > 20.0);
     }
 
+    /// 3.0.32's « Hide » is in the v2 menu for unpinned apps, and only for them.
+    #[test]
+    fn t29_hide_is_offered_for_unpinned_apps() {
+        let fx = Fixture::new();
+        let data = crate::widgets::Data::default();
+        let cx = fx.cx(&data);
+        let m = Menu::app(app("A", "C:\\a.exe"), [0.0; 4]);
+        assert!(m.actions(&cx, true).iter().any(|a| a.0 == MenuAction::Hide));
+        let mut pinned = crate::widgets::Data::default();
+        pinned.apply("dock:pins", serde_json::json!([{ "name": "A", "path": "C:\\a.exe" }]).into());
+        let cx = fx.cx(&pinned);
+        assert!(!m.actions(&cx, true).iter().any(|a| a.0 == MenuAction::Hide));
+    }
+
     fn click_at(x: f32, y: f32) -> crate::widgets::ui::Input {
         crate::widgets::ui::Input {
             cursor: (x, y),
@@ -2151,7 +2177,7 @@ mod tests {
         };
         let b = m.v2_menu_rect(&cx, area).unwrap();
         let mut p = crate::ui::paint::Painter::new(1.0, (700.0, 900.0));
-        let mut input = click_at(b[0] + 40.0, b[1] + V2_POP_PAD + 4.0 * V2_MI_H + V2_MI_H / 2.0);
+        let mut input = click_at(b[0] + 40.0, b[1] + V2_POP_PAD + 5.0 * V2_MI_H + V2_MI_H / 2.0);
         let mut acts = Vec::new();
         let mut fixed = Fixed;
         let pal = palette(&fx.theme);
@@ -2160,7 +2186,7 @@ mod tests {
         assert!(!acts.iter().any(|a| matches!(a, Act::Uninstall(..))), "first click only arms");
         assert!(m.v2_menu.as_ref().is_some_and(|m| m.uninstall_armed));
 
-        let mut input = click_at(b[0] + 40.0, b[1] + V2_POP_PAD + 4.0 * V2_MI_H + V2_MI_H / 2.0);
+        let mut input = click_at(b[0] + 40.0, b[1] + V2_POP_PAD + 5.0 * V2_MI_H + V2_MI_H / 2.0);
         let mut u = Ui::new(&mut p, &mut fixed, &mut input, &mut acts, &cx, 1.0);
         m.v2_draw_menu(&mut u, area, &pal);
         assert!(acts.iter().any(|a| matches!(a, Act::Uninstall(..))), "second click executes");
