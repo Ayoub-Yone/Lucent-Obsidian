@@ -212,3 +212,47 @@ fn tray_order_survives_settings_reload_and_never_appears_in_start() {
     assert_eq!(d.apps.iter().map(|app| app.id.as_str()).collect::<Vec<_>>(), [ID, "tray-item:chat|notify-8", "a", "b", "c"]);
     assert_eq!(d.start_pin_values().len(), 3);
 }
+
+#[test]
+fn a_pinned_tray_icon_dragged_off_the_bar_is_removed_on_each_edge() {
+    for position in ["bottom", "top", "left", "right"] {
+        let (mut d, _, _) = tray_dock(position, Lang::En);
+        d.widgets.close();
+        d.settings.app_order = vec!["a".into(), ID.into(), "tray-item:other|offline".into(), "b".into(), "c".into()];
+        let mut list = d.apps.clone();
+        tray_pins::sync(&mut list, &d.settings.app_order, &d.widgets.data);
+        d.set_apps(list);
+        for _ in 0..5 { d.frame(1.0, &mut Fixed, 1.0); }
+        let r = d.icon_rect(ID).unwrap();
+        let start = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+        let away = match position {
+            "bottom" => (start.0, start.1 - 200.0),
+            "top" => (start.0, start.1 + 200.0),
+            "left" => (start.0 + 200.0, start.1),
+            _ => (start.0 - 200.0, start.1),
+        };
+        // Escape keeps the pin.
+        d.pointer_down(Button::Left, start, None);
+        d.pointer_move(away);
+        assert!(d.tray_dragging() && d.dismiss(), "{position}");
+        assert_eq!(d.pointer_up(Button::Left, away, &mut Fixed, 1.0), None);
+        // Back over the bar it stays; released away from it, it goes.
+        for (end, kept, label) in [(start, true, "tray.dropPin"), (away, false, "tray.unpin")] {
+            d.pointer_down(Button::Left, start, None);
+            d.pointer_move(away);
+            d.pointer_move(end);
+            let frame = d.frame(1.0, &mut Fixed, 1.0);
+            assert!(frame.texts.iter().any(|t| t.text == i18n::ui(Lang::En, label)), "{position} {label}");
+            let Some(Command::TrayOrder { order, .. }) = d.pointer_up(Button::Left, end, &mut Fixed, 1.0) else { panic!("no drop at {position}") };
+            assert_eq!(order.iter().any(|v| v == ID), kept, "{position}");
+            assert!(order.iter().any(|v| v == "tray-item:other|offline"));
+            assert!(!d.holds_pointer() && d.pending_acts.is_empty());
+        }
+        // An ordinary app is never pulled off this way.
+        let r = d.icon_rect("b").unwrap();
+        d.pointer_down(Button::Left, (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0), None);
+        d.pointer_move(away);
+        assert!(!d.tray_dragging());
+        d.dismiss();
+    }
+}

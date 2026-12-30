@@ -11,6 +11,7 @@ use lucent_core::providers::{api_poller, prayer_times, site_icon};
 use lucent_core::storage::{media, secrets, shelf};
 use lucent_core::win32::file_drag::Dropped;
 use lucent_core::win32::games;
+use lucent_core::win32::like;
 use lucent_core::win32::media_smtc::{self, MediaCommand};
 use lucent_core::win32::power::{self, PowerAction};
 use lucent_core::win32::{app_search, apps_enum, audio, bluetooth, brightness, clipboard, desktops, microphone, notifications, recent, telemetry, tray_icons, usb, wifi, working_set};
@@ -43,17 +44,24 @@ pub enum Act {
     Mute(bool),
     AudioDevice(String),
     AppVolume(u32, u32),
+    AppOutput(u32, String),
     AppMute(u32, bool),
     Media(MediaCommand),
+    /// The playing song in or out of its player's likes.
+    Like,
     Seek(i64),
     Brightness(String, u32),
     /// Every display: a level, or (true) a step up or down.
     BrightnessAll(i32, bool),
+    /// Name a display (its id); an empty name brings the default label back.
+    BrightnessName(String, String),
     Radio(&'static str, bool),
     Hotspot(bool),
     KeyboardLayout(i64),
     Eject(String),
     Tray(String, tray_icons::Action),
+    /// Keep an app out of the launcher and search, or an icon out of the hidden icons (`Settings::hidden_apps`): key, name.
+    HideApp(String, String),
     /// Keep a hidden icon on the bar, or not (`tray_pinned` name).
     TrayPin(String, bool),
     /// Not run: the dock opens its glass menu for this hidden icon, at the cursor (id, pin name, pinned, own menu).
@@ -121,6 +129,9 @@ pub enum Act {
     LocalDelete(String),
     ClearRam,
     Power(PowerAction),
+    /// The same in this many minutes (`power::plan`), and dropping that plan.
+    PowerIn(PowerAction, u32),
+    PowerCancel,
     /// Windows' battery saver on / off.
     BatterySaver(bool),
     Search(String),
@@ -249,6 +260,8 @@ pub enum Act {
     WallpaperSet(String, Option<usize>),
     /// Pick a picture (owner HWND, title), copied to the user's folder and shown on that screen.
     WallpaperAdd(isize, String, Option<usize>),
+    /// Put back what each screen showed before Lucent changed it.
+    WallpaperBack,
     /// Open the user's wallpaper folder.
     WallpaperFolder,
     /// Refetch every configured provider (accounts, places or handles changed).
@@ -306,7 +319,7 @@ fn poll_of(need: Need) -> Option<(&'static str, Option<Duration>)> {
     })
 }
 
-fn fetch(need: Need, host: &HostRef) -> Value {
+fn fetch(need: Need, host: &HostRef, tx: &Sender<Msg>) -> Value {
     match need {
         Need::Usb => value(&usb::list()),
         Need::Audio => value(&audio::latest()),
@@ -328,7 +341,14 @@ fn fetch(need: Need, host: &HostRef) -> Value {
         Need::KeyboardLayouts => value(&telemetry::keyboard_layouts()),
         // The list is read while someone looks at it: a fresh scan at most every 20 s (results land a few seconds later).
         Need::Wifi => wifi::list(wifi::scan_due()).map(|l| value(&l)).unwrap_or_else(|e| serde_json::json!({ "error": e })),
-        Need::Bluetooth => bluetooth::devices().map(|l| value(&l)).unwrap_or_else(|e| serde_json::json!({ "error": e })),
+        Need::Bluetooth => {
+            let tx = tx.clone();
+            bluetooth::devices_with_battery(move || {
+                let _ = tx.send(Msg::RefreshIfWanted(Need::Bluetooth));
+            })
+            .map(|l| value(&l))
+            .unwrap_or_else(|e| serde_json::json!({ "error": e }))
+        }
         Need::Batteries => {
             // A device that tells no charge is listed too (`battery` null): the flyout says so.
             let mut l: Vec<Value> = bluetooth::connected_with_battery().into_iter().map(|d| serde_json::json!({ "name": d.name, "kind": d.kind, "battery": d.battery, "charging": false })).collect();
@@ -366,7 +386,8 @@ pub struct Poller(Sender<Msg>);
 impl Poller {
     pub fn start(host: HostRef) -> Poller {
         let (tx, rx) = mpsc::channel();
-        let _ = std::thread::Builder::new().name("lucent-poll".into()).spawn(move || poll_loop(host, rx));
+        let loop_tx = tx.clone();
+        let _ = std::thread::Builder::new().name("lucent-poll".into()).spawn(move || poll_loop(host, loop_tx, rx));
         Poller(tx)
     }
 
@@ -384,12 +405,12 @@ impl Poller {
     }
 }
 
-fn poll_loop(host: HostRef, rx: Receiver<Msg>) {
+fn poll_loop(host: HostRef, tx: Sender<Msg>, rx: Receiver<Msg>) {
     let mut due: HashMap<Need, Option<Instant>> = HashMap::new();
     let mut last: HashMap<&'static str, Value> = HashMap::new();
     let read = |need: Need, last: &mut HashMap<&'static str, Value>| {
         let Some((topic, _)) = poll_of(need) else { return };
-        let v = fetch(need, &host);
+        let v = fetch(need, &host, &tx);
         if last.get(topic) != Some(&v) {
             last.insert(topic, v.clone());
             host.emit(topic, v);
@@ -483,17 +504,45 @@ pub fn wallpapers() -> Value {
     let mut windows = wallpaper::pictures(&wallpaper::windows_folder());
     // Windows keeps a 280 px preview of Spotlight among its wallpapers.
     windows.retain(|p| image::image_dimensions(p).is_ok_and(|(w, _)| w >= 1280));
-    serde_json::json!({ "shown": screens.iter().map(|s| &s.picture).collect::<Vec<_>>(), "own": own, "windows": windows })
+    serde_json::json!({ "before": !crate::ui::wallpaper::before(&screens).is_empty(), "shown": screens.iter().map(|s| &s.picture).collect::<Vec<_>>(), "own": own, "windows": windows })
 }
+
+/// One change of the wallpaper at a time: quick clicks would lose the first picture.
+static WALLS: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 /// `src` on screen number `screen` (the bars' numbers, from 1), or on every screen, each at its own size.
 fn show_wallpaper(src: &str, screen: Option<usize>) -> Result<(), String> {
     use lucent_core::win32::wallpaper;
+    let _one = WALLS.lock();
     let screens = wallpaper::screens()?;
     for s in screens.iter().enumerate().filter(|(i, _)| screen.is_none_or(|n| n == i + 1)).map(|(_, s)| s) {
-        wallpaper::set(Some(&s.id), &crate::ui::wallpaper::file_for(src, s.size)?)?;
+        let file = crate::ui::wallpaper::file_for(src, s.size)?;
+        if file.is_file() {
+            // Read again: the screen before this one was just changed.
+            crate::ui::wallpaper::remember(&wallpaper::screens()?, s, &file)?;
+        }
+        wallpaper::set(Some(&s.id), &file)?;
     }
     Ok(())
+}
+
+fn wallpaper_back() -> Result<(), String> {
+    use lucent_core::win32::wallpaper;
+    let _one = WALLS.lock();
+    let before = crate::ui::wallpaper::before(&wallpaper::screens()?);
+    // The plain colour is for every screen at once: first.
+    if before.values().any(|(first, _)| first.is_empty()) {
+        wallpaper::clear()?;
+    }
+    for (id, (first, _)) in before.iter().filter(|(_, (first, _))| !first.is_empty()) {
+        wallpaper::set(Some(id), first.as_ref())?;
+    }
+    Ok(())
+}
+
+/// Like the playing song, or take it back; a player that asks from which list comes to the front.
+pub(crate) fn like() -> Result<(), String> {
+    if like::press()? { Ok(()) } else { apps_enum::show_player(&media_smtc::latest().source_app) }
 }
 
 fn slow(name: &str, f: impl FnOnce() + Send + 'static) {
@@ -553,6 +602,8 @@ fn all_apps(host: &HostRef) -> Vec<app_search::AppHit> {
     let key = app_search::sort_key(&own.name);
     let at = all.partition_point(|a| app_search::sort_key(&a.name) < key);
     all.insert(at, own);
+    let hidden = host.settings().hidden_apps;
+    all.retain(|a| !hidden.contains_key(&a.path));
     all
 }
 
@@ -696,11 +747,16 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
             Ok(l) => emit("mixer", value(&l)),
             Err(e) => report("app volume", Err(e)),
         },
+        Act::AppOutput(pid, id) => match audio::set_app_output(pid, id) {
+            Ok(l) => emit("mixer", value(&l)),
+            Err(e) => report("app output", Err(e)),
+        },
         Act::AppMute(pid, m) => match audio::set_app_mute(pid, m) {
             Ok(l) => emit("mixer", value(&l)),
             Err(e) => report("app mute", Err(e)),
         },
         Act::Media(c) => report("media", media_smtc::send(c)),
+        Act::Like => slow("like", || report("like", like())),
         Act::Seek(ms) => report("seek", media_smtc::seek(ms)),
         Act::Brightness(id, p) => {
             report("brightness", brightness::set(&id, p).map(drop));
@@ -713,6 +769,7 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
             }
             poller.now(Need::Brightness);
         }
+        Act::BrightnessName(id, name) => edit_settings(host, |s| s.set_brightness_name(&id, &name)),
         Act::MicMute(m) => match microphone::set_mute(m) {
             Ok(s) => emit("mic", value(&s)),
             Err(e) => report("microphone", Err(e)),
@@ -800,6 +857,8 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
                     files.retain(|f| seen.insert(f.path.clone()));
                     files.truncate(5);
                 }
+                let hidden = host.settings().hidden_apps;
+                hits.retain(|h| !hidden.contains_key(&h.path));
                 (value(&hits), value(&files))
             };
             emit("search", serde_json::json!({ "query": q, "hits": hits, "files": files, "paths": app_search::looks_like_path(&q) }));
@@ -1021,6 +1080,11 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
                 s.tray_pinned.push(name);
             }
         }),
+        Act::HideApp(key, name) => {
+            edit_settings(host, |s| drop(s.hidden_apps.insert(key, name)));
+            let host = host.clone();
+            slow("apps", move || host.emit("apps:all", value(&all_apps(&host))))
+        }
         Act::NoteDismiss(id) => {
             report("notification", notifications::dismiss(id));
             poller.now(Need::Notifications);
@@ -1055,6 +1119,14 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
             let host = host.clone();
             slow("ram", move || host.emit("ram:cleared", serde_json::json!(working_set::trim_all_working_sets())))
         }
+        Act::PowerIn(a, minutes) => {
+            power::plan(a, minutes);
+            emit("power:plan", Value::Bool(true));
+        }
+        Act::PowerCancel => {
+            power::cancel_plan();
+            emit("power:plan", Value::Bool(false));
+        }
         Act::Power(a) => slow("power", move || report("power", power::run(a))),
         Act::AllApps => {
             let host = host.clone();
@@ -1075,7 +1147,10 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
         }
         Act::Profile(_) => {}
         Act::Pin(..) | Act::PinStart(..) | Act::UnpinStart(_) | Act::StartPinColor(..) | Act::LucentSettings | Act::Toast(_) => {}
-        Act::Secret(name, v) => {
+        Act::Secret(name, mut v) => {
+            if name == "ics_urls" && !v.is_empty() {
+                v = lucent_core::providers::ical_parser::add_feeds(&secrets::get(host.db(), name).unwrap_or_default(), &v);
+            }
             report("secret", secrets::set(host.db(), name, &v));
             emit("secrets", value(&secrets::names(host.db())));
             refresh_all(host, rt);
@@ -1141,6 +1216,13 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
             slow("wallpaper-pick", move || {
                 let r = crate::overlay::pick_image(owner, &title).and_then(|p| p.map_or(Ok(()), |p| show_wallpaper(&crate::ui::wallpaper::add(&p)?.to_string_lossy(), screen)));
                 report("wallpaper", r);
+                poller.now(Need::Wallpapers);
+            })
+        }
+        Act::WallpaperBack => {
+            let poller = poller.clone();
+            slow("wallpaper-back", move || {
+                report("wallpaper", wallpaper_back());
                 poller.now(Need::Wallpapers);
             })
         }

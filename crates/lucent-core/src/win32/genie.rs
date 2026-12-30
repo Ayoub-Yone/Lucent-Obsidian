@@ -597,19 +597,25 @@ pub fn activate_window(hwnd_raw: i64, icon: Option<[i32; 4]>) -> Result<(), Stri
 }
 
 fn spawn(hwnd: HWND, job: impl FnOnce(HWND) + Send + 'static) {
+    struct BusyGuard(isize);
+    impl Drop for BusyGuard {
+        fn drop(&mut self) {
+            let _ = LANDING.compare_exchange(self.0, 0, Ordering::SeqCst, Ordering::SeqCst);
+            BUSY.lock().remove(&self.0);
+        }
+    }
     let key = hwnd.0 as isize;
     if !BUSY.lock().insert(key) {
         return; // a genie for this window is already running: a double click is ignored
     }
     let run = move || {
+        let _guard = BusyGuard(key);
         // Frames must not wait behind the dock's own work (app list refresh, glass redraw).
         unsafe {
             use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         }
         job(HWND(key as *mut core::ffi::c_void));
-        let _ = LANDING.compare_exchange(key, 0, Ordering::SeqCst, Ordering::SeqCst);
-        BUSY.lock().remove(&key);
     };
     if std::thread::Builder::new().name("lucent-genie".into()).spawn(run).is_err() {
         BUSY.lock().remove(&key);
@@ -659,7 +665,12 @@ fn restored_bounds(hwnd: HWND) -> Option<Rf> {
 }
 
 fn sane(r: Rf) -> Option<Rf> {
-    (r.r - r.l >= 40.0 && r.b - r.t >= 40.0 && r.r - r.l < 20_000.0 && r.b - r.t < 20_000.0).then_some(r)
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect};
+    if r.r - r.l < 40.0 || r.b - r.t < 40.0 || r.r - r.l >= 20_000.0 || r.b - r.t >= 20_000.0 {
+        return None;
+    }
+    let rect = RECT { left: r.l.floor() as i32, top: r.t.floor() as i32, right: r.r.ceil() as i32, bottom: r.b.ceil() as i32 };
+    unsafe { !MonitorFromRect(&rect, MONITOR_DEFAULTTONULL).is_invalid() }.then_some(r)
 }
 
 unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -981,6 +992,7 @@ pub fn set_title_bar_hook(enabled: bool) {
         if HOOK_THREAD.compare_exchange(HOOK_STARTING, tid, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             return; // turned off before it started
         }
+        super::working_set::prioritize_input_hook_thread();
         let instance = GetModuleHandleW(None).unwrap_or_default();
         if let Ok(hook) = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), Some(instance.into()), 0) {
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -1347,6 +1359,25 @@ mod tests {
     }
 
     #[test]
+    fn sane_rejects_iconic_offscreen_rect() {
+        assert_eq!(sane(Rf { l: -31993.0, t: -32000.0, r: -31000.0, b: -31200.0 }), None);
+        assert!(sane(Rf { l: 0.0, t: 0.0, r: 800.0, b: 600.0 }).is_some());
+    }
+
+    #[test]
+    fn spawn_clears_busy_on_panic() {
+        let key = -99999isize;
+        spawn(HWND(key as *mut core::ffi::c_void), |_| {
+            panic!("simulated genie panic");
+        });
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while BUSY.lock().contains(&key) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!BUSY.lock().contains(&key), "BUSY entry leaked after worker panic");
+    }
+
+    #[test]
     fn the_minimize_slot_covers_the_caption_buttons_but_close() {
         let frame = RECT { left: 100, top: 50, right: 1100, bottom: 800 };
         // 100 %: the zone spans 916..1076 in the top 40 px.
@@ -1479,6 +1510,40 @@ mod tests {
             set_transitions(hwnd, true);
             pump(600);
             let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    /// A maximized window with no kept picture is restored once, unseen: restoring it again as it lands took it out of
+    /// maximized, so it filled the screen and then jumped to its small size.
+    #[test]
+    #[ignore = "draws on the real desktop"]
+    fn live_restore_keeps_a_maximized_window_maximized() {
+        use windows::Win32::UI::WindowsAndMessaging::{IsZoomed, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW, WS_VISIBLE};
+        unsafe {
+            for (first, zoomed) in [(&[SW_MAXIMIZE][..], true), (&[], false), (&[SW_MAXIMIZE, SW_RESTORE], false)] {
+                let x: i32 = std::env::var("LUCENT_LIVE_X").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+                let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), w!("Genie test"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, x + 200, 150, 900, 600, None, None, None, None).unwrap();
+                for &show in first {
+                    let _ = ShowWindow(hwnd, show);
+                }
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                assert!(IsIconic(hwnd).as_bool());
+                restore(hwnd, RECT { left: x + 900, top: 1000, right: x + 948, bottom: 1048 }, |_| {});
+                let end = Instant::now() + Duration::from_millis(2500);
+                while Instant::now() < end {
+                    let mut msg = MSG::default();
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    // The right size all along, not only once it has landed.
+                    assert!(IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() == zoomed);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert!(!busy() && !IsIconic(hwnd).as_bool());
+                assert_eq!(IsZoomed(hwnd).as_bool(), zoomed);
+                let _ = DestroyWindow(hwnd);
+            }
         }
     }
 }

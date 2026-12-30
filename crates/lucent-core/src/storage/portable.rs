@@ -24,10 +24,10 @@ pub const SCHEMA_VERSION: u32 = 2;
 
 /// Settings that are about the person or this PC, not the bar: accounts, places and alerts, then screen, hardware,
 /// language and startup choices. Left out of an export; an import keeps the ones already here.
-const LOCAL_KEYS: [&str; 16] = [
+const LOCAL_KEYS: [&str; 17] = [
     "providers", "prayer", "automations", "monitor", "monitorPinned", "gpuPreference", "ecoMode", "adminKeys",
     "launchAtLogin", "launchMethod", "language", "hasCompletedSetup", "simulation", "doNotDisturb", "startTiles",
-    "dictation",
+    "dictation", "brightnessNames",
 ];
 
 /// Widgets whose content is a note `<widget>:<instance>` made of pictures and apps (never the user's writing).
@@ -537,6 +537,7 @@ mod tests {
         let home = home();
         let mut s = Settings { theme: "aurora".into(), admin_keys: true, ..Settings::default() };
         s.providers.gmail_address = "me@example.com".into();
+        s.set_brightness_name("ddc:1", "my left screen");
         s.app_icons.insert(format!(r"{home}\App.exe").to_lowercase(), "frame-1.png".into());
         let src = Db::open_file(&root.join("src.db")).unwrap();
         src.kv_set("settings", &serde_json::to_string(&s).unwrap()).unwrap();
@@ -551,7 +552,7 @@ mod tests {
         export_to_file(&src, &file).unwrap();
         let raw = std::fs::read_to_string(&file).unwrap().to_lowercase();
         let user = home.to_lowercase().replace('\\', r"\\");
-        for private in ["me@example.com", "my secret", "adminkeys", user.as_str()] {
+        for private in ["me@example.com", "my secret", "my left screen", "adminkeys", user.as_str()] {
             assert!(!raw.contains(private), "{private} left this PC");
         }
 

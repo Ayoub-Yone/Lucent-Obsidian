@@ -62,7 +62,7 @@ body:not(.in) #glass i { opacity: .004; }
 #clock:active { cursor: grabbing; }
 #clock:focus { outline: none; }
 #clock:focus-visible { outline: 2px solid var(--a); outline-offset: 6px; }
-:is(#fonts, #note, #bar) { z-index: 2; }
+:is(#fonts, #note, #bar, #about) { z-index: 2; }
 #date, #time { font-family: "Inter", "SF Pro Display", "Plus Jakarta Sans", "Segoe UI Variable Display", "Segoe UI", sans-serif; color: rgb(255 255 255 / .9); text-shadow: 0 4px 24px rgb(0 0 0 / .35); }
 #date { font-size: 2.3vh; font-weight: 500; letter-spacing: .02em; opacity: .75; }
 #time { font-family: var(--clock, "Inter"), "SF Pro Display", "Plus Jakarta Sans", "Segoe UI Variable Display", "Segoe UI", sans-serif; font-size: calc(21vh * var(--wide, 1)); transform: scaleY(var(--tall, 1)); transform-origin: top; margin-bottom: calc((var(--tall, 1) - 1) * 23.1vh * var(--wide, 1)); font-weight: 600; line-height: 1.1; letter-spacing: -.04em; font-variant-numeric: tabular-nums; }
@@ -99,6 +99,8 @@ body:not(.in) #glass i { opacity: .004; }
 #lyric b { display: inline-block; font-weight: inherit; opacity: 0; transform: translate(-.12em, .16em) scale(.88); transform-origin: 0 80%; transition: opacity .2s, transform .45s cubic-bezier(.2, 1.4, .4, 1); }
 #lyric b.soon { opacity: .18; }
 #lyric b.on { opacity: 1; transform: none; }
+/* Held long: it lights up for as long as it is sung (`--held`), so that a slow word flows instead of coming in jumps. */
+#lyric b.held.on { transition: opacity var(--held) linear, transform max(.45s, var(--held)) cubic-bezier(.2, 1.4, .4, 1); }
 #lyric .calm b { transform: none; transition: opacity .6s ease-out; }
 /* A party: each word flies in from anywhere, crooked, some bigger or in the cover's colour (`showLine` draws lots). */
 #lyric .festive { word-spacing: .18em; }
@@ -110,6 +112,14 @@ body:not(.in) #glass i { opacity: .004; }
 #lyric .calm span { transform: translateY(.14em); filter: blur(3px); transition: opacity .75s ease-out, transform 1s cubic-bezier(.16, 1, .3, 1), filter .75s ease-out; }
 #lyric .calm span.soon:not(.on) { opacity: .1; transform: translateY(.14em); filter: blur(3px); }
 #lyric .calm span.on { transform: none; filter: none; }
+/* Smooth: each word glides in from a side of its own (`showLine` goes round the circle), with no bounce and no tilt on the way. */
+#lyric .smooth span { transform: translate(var(--dx), calc(var(--y) + var(--dy))) rotate(var(--r)); filter: blur(5px); transition: opacity .5s ease-out, transform 1s cubic-bezier(.16, 1, .3, 1), filter .5s ease-out; }
+#lyric .smooth span.soon:not(.on) { opacity: 0; transform: translate(var(--dx), calc(var(--y) + var(--dy))) rotate(var(--r)); filter: blur(5px); }
+#lyric .smooth span.on { transform: translateY(var(--y)) rotate(var(--r)); filter: none; }
+#lyric .smooth b { transform: translate(.1em, 0); transition: opacity .5s ease-out, transform .8s cubic-bezier(.16, 1, .3, 1); }
+#lyric .smooth b.on { transform: none; }
+/* While `showLine` puts the words where they start from. */
+#lyric .set.set.set :is(span, b) { transition: none; }
 .words-off #lyric { display: none; }
 
 /* The playing song in the middle, the next ones above it, the last ones under it, smaller and further back as they go.
@@ -156,7 +166,7 @@ button.song:focus-visible { outline: 2px solid var(--a); outline-offset: -2px; }
 #track > div { min-width: 0; }
 #track strong, #track small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; font-weight: 600; line-height: 1.35; }
 #track small { font-size: 13px; font-weight: 400; opacity: .72; }
-#bar #like[hidden] { display: none; }
+#bar :is(#like, #never)[hidden] { display: none; }
 #bar #like { opacity: 1; }
 #like[aria-pressed="true"] { color: var(--a); animation: liked .4s cubic-bezier(.2, 1.6, .4, 1); }
 #like[aria-pressed="true"] path { fill: currentColor; }
@@ -182,6 +192,27 @@ button.song:focus-visible { outline: 2px solid var(--a); outline-offset: -2px; }
 #fonts button:focus-visible { outline: 2px solid var(--a); outline-offset: 2px; }
 #note { position: absolute; bottom: calc(var(--foot) + 92px); left: 50%; translate: -50% 0; font-size: 14px; font-weight: 600; text-shadow: 0 1px 6px #000; opacity: 0; transition: opacity .2s; }
 #note.on { opacity: 1; }
+#note button { display: none; }
+#note.on button { display: inline; margin-inline-start: 12px; padding: 5px 11px; border: 1px solid rgb(255 255 255 / .3); border-radius: 9px; background: rgb(18 18 21 / .7); color: #fff; font: inherit; cursor: pointer; }
+
+/* The playlist over its songs; its name and the songs it skips under it. */
+#playlist { position: absolute; left: 3.4vw; top: 9.5vh; max-width: 21vw; min-width: 0; display: flex; align-items: center; gap: 1.2vh; padding: .8vh 1.4vh .8vh .8vh; border: 0; border-radius: 1.6vh; background: none; color: #fff; font-family: inherit; font-size: 2vh; font-weight: 600; text-align: start; text-shadow: 0 1px 5px rgb(0 0 0 / .7); cursor: pointer; transition: background-color .15s; }
+#playlist[hidden], #about[hidden], .list-off #playlist, .wall #playlist.unnamed { display: none; }
+#playlist:hover, #playlist[aria-expanded="true"] { background: rgb(255 255 255 / .13); }
+#playlist :is(img, b.none) { display: block; width: 5vh; height: 5vh; border-radius: .8vh; object-fit: cover; background: rgb(255 255 255 / .1); }
+#playlist strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: inherit; }
+#playlist.unnamed strong { font-weight: 400; opacity: .78; }
+#about { position: absolute; left: 3.4vw; top: 17.5vh; width: 320px; max-height: 60vh; overflow: auto; padding: 16px; border-radius: 20px; background: rgb(18 18 21 / .92); backdrop-filter: blur(18px); border: 1px solid rgb(255 255 255 / .22); font-size: 14px; }
+#about label, #about h2 { display: block; margin: 0 0 6px; font-size: 13px; font-weight: 600; opacity: .8; }
+#about input { width: 100%; box-sizing: border-box; padding: 9px 11px; border: 1px solid rgb(255 255 255 / .22); border-radius: 10px; background: rgb(255 255 255 / .08); color: #fff; font: inherit; user-select: text; }
+#about h2 { margin-top: 18px; }
+#about small { display: block; margin-bottom: 8px; font-size: 12px; opacity: .7; }
+#about li { display: flex; align-items: center; gap: 10px; padding: 5px 0; }
+#about ul { margin: 0; padding: 0; list-style: none; }
+#about li span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#about li button { flex: none; padding: 5px 10px; border: 1px solid rgb(255 255 255 / .2); border-radius: 9px; background: none; color: #fff; font: inherit; font-size: 13px; cursor: pointer; }
+#about li button:hover { background: rgb(255 255 255 / .12); }
+:is(#playlist, #about input, #about button, #note button):focus-visible { outline: 2px solid var(--a); outline-offset: 2px; }
 
 @media (prefers-reduced-motion: reduce) {
   #dust, .verse, .in :is(#clock, #list, #bar, #lyric) { animation: none; }
@@ -205,12 +236,15 @@ button.song:focus-visible { outline: 2px solid var(--a); outline-offset: -2px; }
 <div id="clock" tabindex="0"><div id="date"></div><div id="time"></div><div id="glass" aria-hidden="true"><i></i><i></i><i></i></div><b id="pull" aria-hidden="true"></b></div>
 <div id="lyric"></div>
 <section id="list"><div id="songs"></div></section>
+<button id="playlist" type="button" aria-expanded="false" aria-controls="about" hidden><span id="pcover"></span><strong id="pname" dir="auto"></strong></button>
+<form id="about" autocomplete="off" hidden><label id="lname" for="iname"></label><input id="iname" maxlength="60" dir="auto"><div id="passed"><h2 id="lpassed"></h2><small id="lstay"></small><ul id="passes"></ul></div></form>
 <div id="fonts" hidden></div>
 <div id="note" role="status"></div>
 <div id="intro" aria-hidden="true"></div>
 <div id="bar" role="toolbar" dir="ltr">
   <div id="track"><span id="art"></span><div><strong id="title"></strong><small id="artist"></small></div>
-    <button id="like" type="button" aria-pressed="false" hidden><svg viewBox="0 0 24 24"><path d="M12 20S3.500 15 3.500 8.900A4.600 4.600 0 0 1 12 6.500a4.600 4.600 0 0 1 8.500 2.400C20.500 15 12 20 12 20z"/></svg></button></div>
+    <button id="like" type="button" aria-pressed="false" hidden><svg viewBox="0 0 24 24"><path d="M12 20S3.500 15 3.500 8.900A4.600 4.600 0 0 1 12 6.500a4.600 4.600 0 0 1 8.500 2.400C20.500 15 12 20 12 20z"/></svg></button>
+    <button id="never" type="button" hidden><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.500"/><path d="m6 6 12 12"/></svg></button></div>
   <div>
     <input id="seek" type="range" min="0" step="1000" value="0">
     <div id="keys"><time id="at"></time>
@@ -273,7 +307,7 @@ function wordsOf(i) {
   }
   return out;
 }
-/* The parts of a word after its first, [{word, at}], for a word sung slowly: at their own time where the lyrics have it,
+/* The parts of a word after its first, [{word, at, held}], for a word sung slowly: at their own time where the lyrics have it,
    else a held word is cut at its vowels and shared over the hold. */
 const VOWEL = "aeiouyàâäáãåæéèêëíîïìóôöòõœúùûüÿаеёиоуыэюяіїє", SYLLABLE = new RegExp(`[^${VOWEL}]*[${VOWEL}]+(?:[^${VOWEL}]*$|[^${VOWEL}](?=[^${VOWEL}]))?`, "giu");
 function parts(w, marks, until) {
@@ -282,14 +316,14 @@ function parts(w, marks, until) {
   let out = [];
   if (inner.length) {
     if (inner.at(-1)[0] - w.at < 200) return [];
-    out = inner.map((m, n) => ({ at: m[0], word: new TextDecoder().decode(all.slice(m[1] - w.from, (inner[n + 1]?.[1] ?? w.from + all.length) - w.from)) }));
+    out = inner.map((m, n) => ({ at: m[0], held: (inner[n + 1]?.[0] ?? until) - m[0], word: new TextDecoder().decode(all.slice(m[1] - w.from, (inner[n + 1]?.[1] ?? w.from + all.length) - w.from)) }));
   } else if (until - w.at >= 800) {
     let cut = w.word.match(SYLLABLE) ?? [];
     // One syllable, held: in two halves, after its vowel.
     if (cut.length === 1 && w.word.length > 3) cut = w.word.match(new RegExp(`^([^${VOWEL}]*[${VOWEL}]+)((?=\\p{L})[^${VOWEL}].*)$`, "iu"))?.slice(1) ?? [];
     // The voice may stop before the next word: never too slow.
     const step = Math.min((until - w.at) * .75 / cut.length, 450);
-    if (cut.join("") === w.word) out = cut.slice(1).map((word, n) => ({ word, at: w.at + step * (n + 1) }));
+    if (cut.join("") === w.word) out = cut.slice(1).map((word, n) => ({ word, at: w.at + step * (n + 1), held: step }));
   }
   return out;
 }
@@ -303,25 +337,29 @@ function slide(e, frames, duration, easing) {
   return e.animate(frames, { duration, easing });
 }
 let line = -1, words = [], sung = [], starts = [], verse = null, mood = "";
+/* How the words come: "auto" follows the song's mood, else always the same way. `feel` is the one of the line that shows. */
+const WAYS = ["auto", "spring", "smooth", "calm", "festive"];
+let feel = "";
+const way = () => { const w = pref("appear", "auto"); return w === "auto" || !WAYS.includes(w) ? mood : w; };
 function comes(i) {
   const at = lines[i][0], w = i ? wordsOf(i - 1).at(-1) : null, last = w?.rest?.at(-1)?.at ?? w?.at ?? 0;
   return Math.min(at - RISE, Math.max(at - GLIDE, last + READ));
 }
 function showLine(i) {
   const again = line === -2, old = verse;
-  line = i; verse = null;
+  line = i; verse = null; feel = slow.matches ? "" : way();
   words = i < 0 ? [] : wordsOf(i); sung = [];
   // The same words, better timed: in place.
   if (old && again && words.map(w => w.word).join() === old.dataset.words) old.remove();
-  else if (old) slide(old, [{}, { opacity: 0, offset: .75 }, { opacity: 0, transform: "translateY(-10vh)", filter: "blur(5px)" }], old.matches(".calm") ? 1000 : 620, "cubic-bezier(.3, 0, .2, 1)").onfinish = () => old.remove();
+  else if (old) slide(old, [{}, { opacity: 0, offset: .75 }, { opacity: 0, transform: "translateY(-10vh)", filter: "blur(5px)" }], old.matches(".calm, .smooth") ? 1000 : 620, "cubic-bezier(.3, 0, .2, 1)").onfinish = () => old.remove();
   if (!words.length) return;
   const n = lines[i][1].length, box = verse = document.createElement("div");
-  box.className = "verse " + (slow.matches ? "" : mood); box.dir = "auto"; box.dataset.words = words.map(w => w.word).join();
+  box.className = "verse set " + feel; box.dir = "auto"; box.dataset.words = words.map(w => w.word).join();
   box.style.fontSize = n < 34 ? "" : n < 60 ? "7.200vh" : "5.600vh";
   box.append(...words.flatMap(w => { w.el = document.createElement("span"); w.el.textContent = w.word;
     if (w.rest?.length) {
       w.el.textContent = w.word.slice(0, w.word.length - w.rest.reduce((n, p) => n + p.word.length, 0));
-      w.el.append(...w.rest.map(p => { p.el = document.createElement("b"); p.el.textContent = p.word; return p.el; }));
+      w.el.append(...w.rest.map(p => { p.el = document.createElement("b"); p.el.textContent = p.word; if (p.held > 200) { p.el.className = "held"; p.el.style.setProperty("--held", p.held + "ms"); } return p.el; }));
     }
     return [w.el, " "];
   }));
@@ -333,12 +371,18 @@ function showLine(i) {
     const x = (w.el.offsetLeft + w.el.offsetWidth / 2 - mid) / mid;
     w.el.style.setProperty("--r", (x * 6).toFixed(2) + "deg");
     w.el.style.setProperty("--y", (x * x * 3).toFixed(2) + "vh");
-    if (mood !== "festive") continue;
+    if (feel === "smooth") {
+      const a = words.indexOf(w) * 2.4; // the golden angle: two words that follow never come from the same side
+      w.el.style.setProperty("--dx", Math.cos(a).toFixed(2) + "em"); w.el.style.setProperty("--dy", Math.sin(a).toFixed(2) + "em");
+    }
+    if (feel !== "festive") continue;
     const any = most => (Math.random() * 2 - 1) * most, side = words.indexOf(w) % 2 ? 1 : -1; // one leans left, the next right
     const lots = { r: side * (1.5 + Math.random() * 4) + "deg", y: any(1) + "vh", dx: any(1.1) + "em", dy: any(.9) + "em", spin: any(32) + "deg", big: .95 + Math.random() * .14 };
     for (const k in lots) w.el.style.setProperty("--" + k, lots[k]);
     w.el.classList.toggle("tint", Math.random() < .18);
   }
+  // Read where they start before any may come: one sung at once would otherwise not move.
+  getComputedStyle(words[0].el).transform; box.classList.remove("set");
 }
 let idle = false; // the wallpaper while windows hide it: nothing moves
 const mmss = ms => { const s = Math.floor(ms / 1000), h = Math.floor(s / 3600), two = n => String(n).padStart(2, "0"); return h ? `${h}:${two(Math.floor(s / 60) % 60)}:${two(s % 60)}` : `${Math.floor(s / 60)}:${two(s % 60)}`; };
@@ -348,18 +392,40 @@ function frame() {
   let i = starts.findLastIndex(at => at <= ms);
   if (i !== line) showLine(i);
   sung.forEach((w, n) => {
-    w.el.classList.toggle("on", w.at - (mood === "calm" ? 200 : RISE) <= ms); // a slow fade starts earlier
+    w.el.classList.toggle("on", w.at - (feel === "calm" || feel === "smooth" ? 200 : RISE) <= ms); // a slow fade starts earlier
     w.el.classList.toggle("soon", w.at - SOON <= ms && (!n || sung[n - 1].at - RISE <= ms)); // one at a time
   });
-  if (S.durationMs && !$("seek").matches(":active")) {
-    $("seek").max = S.durationMs; // before the value, which it bounds
-    $("seek").value = ms;
-    $("seek").style.setProperty("--at", (100 * ms / S.durationMs).toFixed(1) + "%");
+  if (!T.wall && S.durationMs && !$("seek").matches(":active")) {
+    // Only when it moves: written again, even the same, it has the glass clock worked out again (measured: most of the page's cost).
+    const bar = $("seek"), at = (100 * ms / S.durationMs).toFixed(1) + "%";
+    if (bar.max !== String(S.durationMs) || bar.style.getPropertyValue("--at") !== at) {
+      bar.max = S.durationMs; // before the value, which it bounds
+      bar.value = ms;
+      bar.style.setProperty("--at", at);
+    }
     put("at", mmss(ms));
   }
-  glow += ((playing() ? level : 0) - glow) * .22;
+  glow += ((playing() ? level : 0) - glow) * (T.wall ? .4 : .22);
   bars.forEach((b, n) => b.style.transform = `scaleY(${playing() ? (.25 + .75 * Math.abs(Math.sin(performance.now() / (170 + 60 * n) + n)) * (.3 + .7 * glow)).toFixed(2) : .2})`);
-  requestAnimationFrame(frame);
+  // The opening and the way out keep the screen's own rate.
+  if (!T.wall && (leaving || performance.now() < 3000)) { paced = performance.now(); requestAnimationFrame(frame); }
+  else setTimeout(frame, pace() && !T.wall ? 16 : 33);
+}
+/* Its animations move here, 30 times a second, 60 while words or a button move (true). Left to themselves they follow the
+   screen (up to 240), and the glass clock is worked out again for each picture: 3 to 4 times the processor (measured). */
+let paced = 0;
+function pace() {
+  const now = performance.now(), by = Math.min(now - paced, 100);
+  let moving = false;
+  paced = now;
+  for (const a of document.getAnimations()) {
+    a.pause();
+    const end = a.effect.getComputedTiming().endTime;
+    if (end !== Infinity) moving = true; else if (!playing()) continue; // the dust rests with the music: nothing left to draw
+    const at = (a.currentTime ?? 0) + by;
+    if (at < end) a.currentTime = at; else a.finish();
+  }
+  return moving;
 }
 let glow = 0, bars = [];
 
@@ -396,6 +462,7 @@ function loadApi() {
   s.onerror = () => s.remove();
   document.head.append(s);
 }
+let late = false; // a video waits for the wallpaper to be seen
 let calm = 0; // the songs slide until then: the next video, heavy, waits
 const FADE = 550, SIGN = 3900; // `#clip`, out; YouTube's sign
 function videoTime(c) {
@@ -410,12 +477,17 @@ function startClip() {
   // It fades first.
   if (!c) { if (ready) stop = setTimeout(() => player.stopVideo(), FADE); return; }
   running = false;
+  if (idle) { late = true; return; } // nobody sees it: loaded once the windows are gone
   if (!ready) return loadApi();
   if (calm > performance.now()) { stop = setTimeout(startClip, calm - performance.now()); return; }
   jumped = Date.now(); learn = false;
   player.loadVideoById({ videoId: c.id, startSeconds: Math.max(0, videoTime(c) + .5) });
 }
+let scene = "", told;
 setInterval(() => {
+  // The wallpaper has settled on another picture: the bar's glass is told.
+  const now = coverOf + cls.contains("clip");
+  if (T.wall && !idle && now !== scene) { scene = now; clearTimeout(told); told = setTimeout(() => say("scene"), 1500); }
   const c = on.clip && clips[which];
   if (!c || !ready || calm > performance.now()) return cls.remove("clip", "near");
   const want = videoTime(c), length = player.getDuration?.() || 0;
@@ -648,8 +720,12 @@ function list() {
     if (src || !e.src) picture(e, src ?? null);
     e.onclick = () => {
       if (!by || cls.contains("wait")) return turn(-aim);
-      say(`skip ${by + (guess?.far ?? 0)} ${s.title}`); leap(by);
-      cls.add("wait"); clearTimeout(waits); waits = setTimeout(() => cls.remove("wait"), 4000 + 1500 * Math.abs(by));
+      // Played before, in no queue: asked by its name, as the player that shows may have nothing to do with it.
+      const apart = T.plays && by < 0 && !queue?.past.length;
+      say(apart ? "play " + JSON.stringify({ title: s.title, artist: s.artist }) : `skip ${by + (guess?.far ?? 0)} ${s.title}`); leap(by);
+      // The player may have to open first.
+      if (apart) { guess.apart = true; until(20000); }
+      cls.add("wait"); clearTimeout(waits); waits = setTimeout(() => cls.remove("wait"), apart ? 20000 : 4000 + 1500 * Math.abs(by));
     };
     e.onfocus = () => { if (e.matches(":focus-visible")) turn(i - middle - aim); };
     return e;
@@ -721,15 +797,29 @@ function fonts() {
       f.append(b);
     }
     return f;
-  }));
+  }), ways());
 }
-addEventListener("storage", e => { if (e.key?.startsWith("font:")) fonts(); if (e.key === "clock:at") moved(); if (e.key === "clock:size") stretch(...e.newValue.split(",").map(Number)); });
+/* The line that shows is sung again the new way, as a preview. */
+function ways() {
+  const f = document.createElement("fieldset"), l = document.createElement("legend"), now = pref("appear", "auto");
+  l.textContent = T.appear; f.append(l);
+  for (const w of WAYS) {
+    const b = document.createElement("button");
+    b.type = "button"; b.textContent = T.ways?.[w]; b.ariaPressed = w === now;
+    b.onclick = () => { localStorage.setItem("appear", w); line = -2; fonts(); $("fonts").lastElementChild.children[WAYS.indexOf(w) + 1].focus(); };
+    f.append(b);
+  }
+  return f;
+}
+addEventListener("storage", e => { if (e.key === "appear") { line = -2; fonts(); } if (e.key?.startsWith("font:")) fonts(); if (e.key === "clock:at") moved(); if (e.key === "clock:size") stretch(...e.newValue.split(",").map(Number)); });
+let shortcut = false; // the player likes by its shortcut only
 function buttons() {
   const p = playing(), name = (id, t) => { $(id).title = t || ""; $(id).setAttribute("aria-label", t || ""); };
   $("play").style.display = p ? "none" : ""; $("pause").style.display = p ? "" : "none";
-  name("toggle", p ? T.pause : T.play); name("previous", T.previous); name("next", T.next); name("shuffle", T.shuffle); name("like", T.like); name("repeat", T.repeat);
+  name("toggle", p ? T.pause : T.play); name("previous", T.previous); name("next", T.next); name("shuffle", T.shuffle); name("like", T.like); name("never", T.never); name("repeat", T.repeat);
   name("tlist", T.list); name("twords", T.lyrics); name("tclip", T.clip && T.clip + "\n" + T.shift); name("tfont", T.font); name("close", T.close); name("seek", T.seek); name("volume", T.volume);
   $("previous").disabled = !S.canPrevious; $("next").disabled = !S.canNext; $("seek").disabled = !S.canSeek;
+  $("like").hidden = S.liked == null && !shortcut; if (S.liked != null) $("like").ariaPressed = S.liked;
   $("shuffle").disabled = S.shuffle == null; $("shuffle").ariaPressed = !!S.shuffle;
   $("repeat").disabled = S.repeat == null; $("repeat").ariaPressed = !!S.repeat; $("one").style.display = S.repeat === 1 ? "" : "none";
   $("tlist").ariaPressed = on.list; $("twords").ariaPressed = on.words; $("tclip").ariaPressed = on.clip;
@@ -740,7 +830,31 @@ function flip(k) {
   if (k === "clip") startClip();
 }
 let noteOff;
-function note(t) { put("note", t); $("note").classList.add("on"); clearTimeout(noteOff); noteOff = setTimeout(() => $("note").classList.remove("on"), 1200); }
+function note(t, undo) {
+  $("note").textContent = t;
+  if (undo) { const b = document.createElement("button"); b.type = "button"; b.textContent = T.undo; b.onclick = () => { $("note").classList.remove("on"); undo(); }; $("note").append(b); }
+  $("note").classList.add("on"); clearTimeout(noteOff); noteOff = setTimeout(() => $("note").classList.remove("on"), undo ? 6000 : 1200);
+}
+
+/* ---- The playlist: its name, typed here, and the songs it skips ---- */
+let from = null;
+const ask = (what, more) => say(what + " " + JSON.stringify({ id: from.id, ...more }));
+function playlist() {
+  $("playlist").hidden = $("never").hidden = !from;
+  if (!from) return about(false);
+  put("pname", from.name || T.nameit); $("playlist").classList.toggle("unnamed", !from.name);
+  $("playlist").title = from.name || T.nameit; picture($("pcover"), from.cover);
+  put("lname", T.name); put("lpassed", T.passed); put("lstay", T.stay);
+  if (document.activeElement !== $("iname")) $("iname").value = from.name;
+  $("passed").hidden = !from.never.length;
+  $("passes").replaceChildren(...from.never.map(s => {
+    const l = document.createElement("li"), t = document.createElement("span"), b = document.createElement("button");
+    t.textContent = t.title = s.title + " · " + s.artist; t.dir = "auto"; b.type = "button"; b.textContent = T.again; b.setAttribute("aria-label", T.again + " " + s.title);
+    b.onclick = () => again(s); l.append(t, b); return l;
+  }));
+}
+function again(s) { if (!from) return; ask("again", s); from.never = from.never.filter(o => o.title !== s.title || o.artist !== s.artist); playlist(); }
+function about(open) { if ($("about").hidden === !open) return; $("about").hidden = !open; $("playlist").ariaExpanded = open; if (open) $("iname").focus(); }
 function shiftClip(ms) {
   const c = on.clip && clips[which];
   if (!c) return;
@@ -805,11 +919,11 @@ function settle() {
 /* Whether `m` is of the song asked for. One song further, any other one is the right one (shuffle); more, those in between pass by. */
 function came(m) {
   const s = m.state, same = (a, b) => (a || "").toLowerCase() === (b || "").toLowerCase();
-  if (s?.title && (same(s.title, guess.title) && same(s.artist, guess.artist) || m.key !== guess.from && Math.abs(guess.far) === 1)) {
+  if (s?.title && (same(s.title, guess.title) && same(s.artist, guess.artist) || m.key !== guess.from && Math.abs(guess.far) === 1 && !guess.apart)) {
     clearTimeout(guess.timer); guess = null; cls.remove("wait");
     return true;
   }
-  if (s && m.key !== guess.from) until(2500);
+  if (s && m.key !== guess.from && !guess.apart) until(2500);
   guess.kept.push(m);
   return false;
 }
@@ -819,7 +933,7 @@ function hear(m) {
   if ("covered" in m) {
     const was = idle;
     idle = m.covered; cls.toggle("idle", idle);
-    if (was && !idle) requestAnimationFrame(frame);
+    if (was && !idle) { requestAnimationFrame(frame); if (late) { late = false; startClip(); } }
     return;
   }
   if ("level" in m) { level = m.level; return; }
@@ -843,7 +957,8 @@ function hear(m) {
     picture($("art"), cover);
   }
   if (m.history) songs = m.history;
-  if ("queue" in m && m.key === key) { queue = m.queue; $("like").hidden = !m.like; }
+  if ("queue" in m && m.key === key) { queue = m.queue; shortcut = m.like; buttons(); }
+  if ("playlist" in m && m.key === key) { from = m.playlist; playlist(); }
   if (m.lyrics && m.key === key) { lines = m.lyrics.map(l => [l[0], l[1], l[2] || []]); starts = lines.map((_, i) => comes(i)); line = -2; }
   if ("mood" in m && m.key === key) mood = m.mood; // from the next line on
   if (m.clips && m.key === key) { clips = m.clips; which = 0; startClip(); }
@@ -866,14 +981,23 @@ for (const id of ["toggle", "previous", "next", "shuffle", "repeat"]) $(id).oncl
   if (id === "next") leap(1);
   if (id === "previous") held = { ms: 0, at: Date.now(), of: S.positionAt }; // the players first go back to its start
 };
-// The player does not tell whether it is liked already: the heart only shows what was asked here.
+// A player whose heart cannot be read (S.liked is null) but has a shortcut: ours only shows what was asked here.
 $("like").onclick = () => { say("like"); $("like").ariaPressed = $("like").ariaPressed !== "true"; };
+$("never").onclick = () => {
+  if (!from || !S.title) return;
+  const s = { title: S.title, artist: S.artist || "" }, id = from.id;
+  ask("never", s); from.never.unshift(s); playlist(); leap(1);
+  note(T.gone.replace("{}", () => s.title), () => from?.id === id && again(s));
+};
+$("playlist").onclick = () => about($("about").hidden);
+$("iname").onchange = e => { if (!from) return; from.name = e.target.value.trim(); ask("name", { name: from.name }); playlist(); };
+$("about").onsubmit = e => { e.preventDefault(); $("iname").blur(); about(false); $("playlist").focus(); };
 $("tlist").onclick = () => flip("list"); $("twords").onclick = () => flip("words"); $("tclip").onclick = () => flip("clip");
 let leaving = false;
 const quit = () => { if (leaving) return; leaving = true; cls.remove("open"); setTimeout(() => say("close"), 440); };
 $("close").onclick = quit;
 $("tfont").onclick = () => { $("fonts").hidden = !$("fonts").hidden; $("tfont").ariaExpanded = !$("fonts").hidden; };
-addEventListener("pointerdown", e => { if (!e.target.closest("#fonts, #tfont")) $("fonts").hidden = true; });
+addEventListener("pointerdown", e => { if (!e.target.closest("#fonts, #tfont")) $("fonts").hidden = true; if (!e.target.closest("#about, #playlist")) { $("iname").blur(); about(false); } });
 $("seek").oninput = e => { e.target.style.setProperty("--at", (100 * e.target.value / (S.durationMs || 1)).toFixed(1) + "%"); put("at", mmss(e.target.value)); };
 /* The playing app's own volume, none while Windows' mixer does not have it. What the hand asks wins for a moment. */
 let turned = 0, sending;
@@ -888,10 +1012,12 @@ $("volume").oninput = e => {
 };
 $("seek").onchange = e => seek(+e.target.value);
 let rest;
-function wake() { cls.remove("still"); clearTimeout(rest); rest = setTimeout(() => { if ($("fonts").hidden && !$("bar").matches(":hover, :focus-within:has(:focus-visible)")) cls.add("still"); else wake(); }, 3000); }
+function wake() { cls.remove("still"); clearTimeout(rest); rest = setTimeout(() => { if ($("fonts").hidden && $("about").hidden && !$("bar").matches(":hover, :focus-within:has(:focus-visible)")) cls.add("still"); else wake(); }, 3000); }
 addEventListener("pointermove", wake);
 addEventListener("keydown", e => {
   if (e.ctrlKey || e.altKey || e.metaKey) return;
+  if (!$("about").hidden && e.key === "Escape") { $("iname").blur(); about(false); $("playlist").focus(); return e.preventDefault(); }
+  if (e.target.id === "iname") return wake();
   const side = e.key === "ArrowLeft" ? -1 : e.key === "ArrowRight" ? 1 : 0;
   if (e.target.id === "volume" && e.key.startsWith("Arrow")) return wake();
   if (e.key === "Escape") { if ($("fonts").hidden) quit(); else { $("fonts").hidden = true; $("tfont").focus(); } }

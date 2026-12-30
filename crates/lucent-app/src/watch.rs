@@ -9,13 +9,13 @@ use std::time::{Duration, Instant};
 
 use lucent_core::win32::dock::{
     AUTO_HIDE_IDLE_POLL, AUTO_HIDE_MARGIN, AUTO_HIDE_POLL, AutoHide, AutoHideEffect, AutoHideSample, DockEdge, EdgeDwell, FULLSCREEN_DWELL, ForegroundInfo, FullscreenHold, MAXIMIZED_DWELL, SHELL_CLASSES, StaleHold, at_reveal_edge,
-    d3d_fullscreen, foreground_info, in_edge_gap, near_any, should_hide_for,
+    d3d_decides, d3d_fullscreen, foreground_info, in_edge_gap, near_any, should_hide_for, still_covers_monitor,
 };
 use parking_lot::Mutex;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
-use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, IsIconic, IsWindowVisible, IsZoomed, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT};
+use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT};
 use windows::core::BOOL;
 use winit::event_loop::EventLoopProxy;
 
@@ -183,7 +183,7 @@ struct PerDock {
 /// A fullscreen app (or a game covering it) is in front on `monitor` now.
 pub fn fullscreen_in_front(monitor: RECT) -> bool {
     let fg = foreground_info(unsafe { GetForegroundWindow() });
-    should_hide_for(fg.as_ref(), monitor, fg.is_some() && d3d_fullscreen())
+    should_hide_for(fg.as_ref(), monitor, fg.as_ref().is_some_and(d3d_decides) && d3d_fullscreen())
 }
 
 /// Another program (the taskbar and Alt+Tab too) is in front on `monitor`, over Lucent Stage when it is open there.
@@ -245,14 +245,24 @@ fn reconcile_docks(per: &mut Vec<PerDock>, docks: &[Dock]) {
     }).collect();
 }
 
+/// True when `fg` represents a real switch to another app (not Lucent itself, and not Windows' own
+/// Start/Search popup hovering over a fullscreen app/game, #269).
+fn is_real_switch(fg: Option<&ForegroundInfo>) -> bool {
+    fg.is_some_and(|f| !f.own_process && !f.native_start)
+}
+
 /// Hold `gaming` across transient NULL/staging/overlay foreground flickers so topmost windows never flash over a game.
 /// Returns `(gaming, fast_poll)`.
-fn resolve_gaming(was_gaming: bool, game_mode: bool, fg: Option<&ForegroundInfo>, un_game_since: &mut Option<Instant>, now: Instant) -> (bool, bool) {
+fn resolve_gaming(was_gaming: bool, game_mode: bool, fg: Option<&ForegroundInfo>, start_over_game: bool, un_game_since: &mut Option<Instant>, now: Instant) -> (bool, bool) {
     if !game_mode {
         *un_game_since = None;
         return (false, false);
     }
     if fg.is_some_and(|f| f.game && !f.own_process) {
+        *un_game_since = None;
+        return (true, false);
+    }
+    if start_over_game {
         *un_game_since = None;
         return (true, false);
     }
@@ -270,11 +280,17 @@ fn resolve_gaming(was_gaming: bool, game_mode: bool, fg: Option<&ForegroundInfo>
     (hold, hold)
 }
 
+/// Whether game mode hides the dock on `monitor`: during `GAME_LEAVE_GRACE` (`fg` is not a game), keep an
+/// already-hidden bar hidden, but never hide a bar on another screen just because focus moved there (#282).
+fn gaming_hides(gaming: bool, keep_others: bool, fg: Option<&ForegroundInfo>, monitor: RECT, was_hidden: bool) -> bool {
+    gaming && (!keep_others || fg.is_some_and(|f| f.monitor == monitor && (f.game || was_hidden)))
+}
+
 /// « Seulement sur le bureau » (Lucent 2.1.5 `desktop_in_front`): the desktop, a shell surface (Start, Alt+Tab, the
 /// tray) or Lucent itself is in front.
 
 pub fn desktop_in_front(fg: Option<&ForegroundInfo>) -> bool {
-    fg.is_none_or(|fg| fg.own_process || SHELL_CLASSES.contains(&fg.class.as_str()))
+    fg.is_none_or(|fg| fg.own_process || fg.wallpaper || SHELL_CLASSES.contains(&fg.class.as_str()))
 }
 
 /// The adaptive bar's trigger: an app window in front on this screen, maximized or covering it.
@@ -408,10 +424,20 @@ fn elsewhere(fg: Option<&ForegroundInfo>, monitor: RECT) -> bool {
     fg.is_none_or(|f| f.monitor != monitor || matches!(f.class.as_str(), "Progman" | "WorkerW"))
 }
 
+/// Something of `hwnd` can be seen. Once the last app closes, Windows can leave the front to a minimized, hidden or empty
+/// window: that is the desktop (#315).
+fn on_screen(hwnd: HWND) -> bool {
+    let (mut cloaked, mut r) = (0u32, RECT::default());
+    unsafe {
+        let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, std::mem::size_of::<u32>() as u32);
+        IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() && cloaked == 0 && GetWindowRect(hwnd, &mut r).is_ok() && r.right - r.left > 1 && r.bottom - r.top > 1
+    }
+}
+
 /// Window `hwnd` still covers `monitor`.
 fn still_covers(hwnd: isize, monitor: RECT) -> bool {
     let h = windows::Win32::Foundation::HWND(hwnd as *mut _);
-    (unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() }) && should_hide_for(foreground_info(h).as_ref(), monitor, true)
+    (unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() }) && still_covers_monitor(foreground_info(h).as_ref(), monitor)
 }
 
 fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receiver<()>, proxy: EventLoopProxy<E>) {
@@ -421,6 +447,8 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
     let mut last_tick = Instant::now();
     let mut was_gaming = false;
     let mut un_game_since: Option<Instant> = None;
+    let mut game_hwnd: isize = 0;
+    let mut game_mon = RECT::default();
     loop {
         let (docks, auto_hide, hide_full, hide_max, edge, desktop_only, game_mode, keep_others, adaptive_keep_stretched, adaptive_split_stretch) = {
             let mut s = state.lock();
@@ -438,17 +466,27 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
         let now = Instant::now();
         let front = unsafe { GetForegroundWindow() };
         let fg = foreground_info(front);
-        // SHQueryUserNotificationState only when a fullscreen hide is possible at all.
-        let d3d = hide_full && fg.is_some() && d3d_fullscreen();
+        let d3d = hide_full && fg.as_ref().is_some_and(d3d_decides) && d3d_fullscreen();
         let cursor = crate::overlay::cursor().map(|(x, y)| POINT { x, y });
         // An app window in front: a desktop-only dock slides away (the edge still brings it back).
-        let app_in_front = desktop_only && !desktop_in_front(fg.as_ref());
+        let app_in_front = desktop_only && !desktop_in_front(fg.as_ref()) && on_screen(front);
         // Genie lock: the dock stays put while a window pours into it or back out (its icon is the target).
         let genie = lucent_core::win32::genie::busy();
         let landing = genie && lucent_core::win32::genie::landing(front);
         let mut fast = false;
         // « Mode jeu »: a game in front steps every dock back, on every screen, even in a window.
-        let (gaming, game_fast) = resolve_gaming(was_gaming, game_mode, fg.as_ref(), &mut un_game_since, now);
+        if let Some(f) = fg.as_ref().filter(|f| f.game && !f.own_process) {
+            game_hwnd = front.0 as isize;
+            game_mon = f.monitor;
+        }
+        let start_over_game = was_gaming
+            && fg.as_ref().is_some_and(|f| f.native_start)
+            && game_hwnd != 0
+            && still_covers(game_hwnd, game_mon);
+        let (gaming, game_fast) = resolve_gaming(was_gaming, game_mode, fg.as_ref(), start_over_game, &mut un_game_since, now);
+        if !gaming {
+            game_hwnd = 0;
+        }
         fast |= game_fast;
         if gaming != was_gaming {
             was_gaming = gaming;
@@ -496,10 +534,11 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             // Only a maximized window hides it (no fullscreen app, no game): a long rest at the edge shows it.
             let only_max = hide_max && front_max && !(hide_full && fullscreen) && !gaming;
             let mut full = (hide_full && fullscreen) || (hide_max && front_max);
-            full |= gaming && (!keep_others || fg.as_ref().is_some_and(|f| f.monitor == d.monitor));
-            // No foreground or a Lucent window in front is no switch away from the game: the dock stays behind it while
-            // it still covers the screen, and another app must stay in front a moment (games flicker focus as they load).
-            let real = fg.as_ref().is_some_and(|f| !f.own_process);
+            full |= gaming_hides(gaming, keep_others, fg.as_ref(), d.monitor, st.full == Some(true));
+            // No foreground, a Lucent window, or Windows' native Start/Search host (`StartMenuExperienceHost` /
+            // `SearchHost` / `SearchApp`) hovering over a fullscreen app that still covers its monitor is no switch
+            // away (#269). Switching to another app or minimizing the fullscreen window (`!still_covers`) sets `switched`.
+            let real = is_real_switch(fg.as_ref());
             if full && real {
                 st.hold_hwnd = front.0 as isize;
             }
@@ -589,7 +628,8 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             let sample = AutoHideSample {
                 away: !d.rects.is_empty() && !near_any(c, &d.rects, margin) && !in_edge_gap(c, &d.rects, d.monitor, edge),
                 at_edge: d.touches_reveal_edge(c, edge),
-                hold: d.hold || genie,
+                // A window pouring into a hidden bar does not bring it back (#300).
+                hold: d.hold || (genie && !st.auto.is_hidden()),
             };
             if let Some(effect) = st.auto.step(true, sample, now) {
                 if !send(Event::AutoHide(i, effect)) {
@@ -677,7 +717,7 @@ mod tests {
 
     fn fg(class: &str, rect: RECT, zoomed: bool) -> ForegroundInfo {
         let monitor = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
-        ForegroundInfo { class: class.into(), own_process: false, zoomed, has_caption: true, has_thick_frame: true, rect, monitor, game: false, wallpaper: false }
+        ForegroundInfo { class: class.into(), own_process: false, zoomed, has_caption: true, has_thick_frame: true, rect, monitor, game: false, wallpaper: false, native_start: false }
     }
 
     #[test]
@@ -742,16 +782,74 @@ mod tests {
         let mut since = None;
         let t0 = Instant::now();
         // Transient NULL foreground keeps game mode active until NULL_FG_GRACE elapses.
-        assert_eq!(resolve_gaming(true, true, None, &mut since, t0), (true, true));
-        assert_eq!(resolve_gaming(true, true, None, &mut since, t0 + Duration::from_millis(500)), (true, true));
-        assert_eq!(resolve_gaming(true, true, None, &mut since, t0 + NULL_FG_GRACE + Duration::from_millis(1)), (false, false));
+        assert_eq!(resolve_gaming(true, true, None, false, &mut since, t0), (true, true));
+        assert_eq!(resolve_gaming(true, true, None, false, &mut since, t0 + Duration::from_millis(500)), (true, true));
+        assert_eq!(resolve_gaming(true, true, None, false, &mut since, t0 + NULL_FG_GRACE + Duration::from_millis(1)), (false, false));
         // Brief non-game overlay flicker (< 350 ms) holds, then exits once sustained.
         let chrome = fg("Chrome_WidgetWin_1", mon, false);
-        assert_eq!(resolve_gaming(true, true, Some(&chrome), &mut since, t0), (true, true));
-        assert_eq!(resolve_gaming(true, true, Some(&chrome), &mut since, t0 + GAME_LEAVE_GRACE + Duration::from_millis(1)), (false, false));
+        assert_eq!(resolve_gaming(true, true, Some(&chrome), false, &mut since, t0), (true, true));
+        assert_eq!(resolve_gaming(true, true, Some(&chrome), false, &mut since, t0 + GAME_LEAVE_GRACE + Duration::from_millis(1)), (false, false));
         // Lucent's own foreground (e.g. Win key Search) leaves immediately.
         let own = ForegroundInfo { own_process: true, ..chrome };
-        assert_eq!(resolve_gaming(true, true, Some(&own), &mut since, t0), (false, false));
+        assert_eq!(resolve_gaming(true, true, Some(&own), false, &mut since, t0), (false, false));
+    }
+
+    #[test]
+    fn native_start_over_covering_game_holds_game_mode_and_fullscreen() {
+        let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let start = ForegroundInfo { native_start: true, ..fg("Windows.UI.Core.CoreWindow", mon, false) };
+        let own = ForegroundInfo { own_process: true, ..fg("LucentObsidianDock", mon, false) };
+        let chrome = fg("Chrome_WidgetWin_1", mon, false);
+        assert!(!is_real_switch(None));
+        assert!(!is_real_switch(Some(&own)));
+        assert!(!is_real_switch(Some(&start)));
+        assert!(is_real_switch(Some(&chrome)));
+
+        // FullscreenHold stays hidden while native Start hovers over a still-covering fullscreen app.
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut hold = FullscreenHold::new(true);
+        let switched_with_start = is_real_switch(Some(&start));
+        assert!(hold.step(false, switched_with_start, ms(100)));
+        assert!(hold.step(false, switched_with_start, ms(5100)));
+        // Minimizing the fullscreen game (!still_covers) unhides after FULLSCREEN_SETTLE.
+        let switched_minimized = true;
+        assert!(hold.step(false, switched_minimized, ms(5200)));
+        assert!(!hold.step(false, switched_minimized, ms(5450)));
+
+        // Switching to a real app while fullscreen was held also unhides after FULLSCREEN_SETTLE.
+        let mut hold2 = FullscreenHold::new(true);
+        let switched_app = is_real_switch(Some(&chrome));
+        assert!(hold2.step(false, switched_app, ms(100)));
+        assert!(!hold2.step(false, switched_app, ms(350)));
+
+        // Game Mode stays active indefinitely while start_over_game is true, then drops after GAME_LEAVE_GRACE.
+        let mut since = None;
+        assert_eq!(resolve_gaming(true, true, Some(&start), true, &mut since, t0), (true, false));
+        assert_eq!(resolve_gaming(true, true, Some(&start), true, &mut since, t0 + Duration::from_secs(30)), (true, false));
+        assert_eq!(resolve_gaming(true, true, Some(&start), false, &mut since, t0 + Duration::from_secs(31)), (true, true));
+        assert_eq!(resolve_gaming(true, true, Some(&start), false, &mut since, t0 + Duration::from_secs(31) + GAME_LEAVE_GRACE + Duration::from_millis(1)), (false, false));
+    }
+
+    #[test]
+    fn game_leave_grace_never_flashes_bar_on_other_screen() {
+        let m1 = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let m2 = RECT { left: 1920, top: 0, right: 3840, bottom: 1080 };
+        let game = ForegroundInfo { game: true, monitor: m1, ..fg("UnrealWindow", m1, false) };
+        let chrome_m2 = ForegroundInfo { monitor: m2, ..fg("Chrome_WidgetWin_1", m2, false) };
+        let overlay_m1 = ForegroundInfo { monitor: m1, ..fg("Chrome_WidgetWin_1", m1, false) };
+        // Active game on m1 with keep_others on hides only m1.
+        assert!(gaming_hides(true, true, Some(&game), m1, false));
+        assert!(!gaming_hides(true, true, Some(&game), m2, false));
+        // Clicking a non-game window on m2 during GAME_LEAVE_GRACE hides neither bar
+        // (`covered_elsewhere` keeps m1 behind the game without stealing m1's cover HWND).
+        assert!(!gaming_hides(true, true, Some(&chrome_m2), m2, false));
+        assert!(!gaming_hides(true, true, Some(&chrome_m2), m1, true));
+        // Non-game flicker on m1 while m1 was already hidden keeps m1 hidden.
+        assert!(gaming_hides(true, true, Some(&overlay_m1), m1, true));
+        // With keep_others off, game mode still hides both screens.
+        assert!(gaming_hides(true, false, Some(&chrome_m2), m1, true));
+        assert!(gaming_hides(true, false, Some(&chrome_m2), m2, false));
     }
     #[test]
     fn split_screen_windows_count_as_maximized_coverage() {

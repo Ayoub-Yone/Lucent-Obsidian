@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 
+use lucent_core::storage::settings::Settings;
 use lucent_core::win32::tray_icons::Action;
 use lucent_render::Quad;
 use serde_json::Value;
@@ -186,6 +187,17 @@ fn view_height(m: &CardMetrics, content_h: f32) -> f32 {
     content_h.min(max_view_h(m))
 }
 
+/// Widest hover pill, CSS px.
+const TIP_MAX_W: f32 = 360.0;
+
+/// What the pointer over a hidden icon shows: the app's whole tooltip, else its name.
+fn hover_text(icon: &Value) -> &str {
+    match text(icon, "tip") {
+        "" => text(icon, "name"),
+        tip => tip,
+    }
+}
+
 /// Height of the hover pill riding the card's top edge: half of it must fit in `FLYOUT_OVERHANG`.
 fn pill_h(m: &CardMetrics) -> f32 {
     ((8.0 * m.u).round() * 2.0).max(14.0)
@@ -339,12 +351,18 @@ fn grid_cell(size: &Size, pref: &str, rtl: bool, r: [f32; 4], cols: usize, i: us
     [x + col as f32 * (m.cell + m.gap), y + row as f32 * (m.cell + m.gap), m.cell, m.cell]
 }
 
-pub(crate) fn icons(data: &super::data::Data) -> impl Iterator<Item = &Value> {
+pub(crate) fn all(data: &super::data::Data) -> impl Iterator<Item = &Value> {
     data.get("tray").as_array().into_iter().flatten().filter(|i| !flag(i, "isSelf"))
 }
 
+/// The icons of the card: all but those the user hid (`hidden_apps`).
+pub(crate) fn icons<'a>(data: &'a super::data::Data, settings: &'a Settings) -> impl Iterator<Item = &'a Value> {
+    all(data).filter(|i| settings.hidden_apps.is_empty() || !settings.hidden_apps.contains_key(&format!("tray:{}", pin_name(i))))
+}
+
 /// The pointer is already unfolded into the same virtual space as the card.
-pub(crate) fn hit(widgets: &super::Widgets, size: &Size, pref: &str, rtl: bool, p: (f32, f32)) -> Option<String> {
+pub(crate) fn hit(widgets: &super::Widgets, size: &Size, settings: &Settings, rtl: bool, p: (f32, f32)) -> Option<String> {
+    let pref = settings.tray_icon_size.as_str();
     let f = widgets.flyout.as_ref()?;
     if f.closing || f.alpha <= 0.5 || widgets.items.get(f.index)?.widget != "hidden-tray" || !super::ui::inside(f.rect, p) {
         return None;
@@ -352,7 +370,7 @@ pub(crate) fn hit(widgets: &super::Widgets, size: &Size, pref: &str, rtl: bool, 
     let m = flyout_metrics(size, pref);
     let mut r = f.rect;
     r[1] += super::FLYOUT_PAD;
-    let list: Vec<&Value> = icons(&widgets.data).collect();
+    let list: Vec<&Value> = icons(&widgets.data, settings).collect();
     let cols = cols_for(list.len());
     // The card scrolls when its content is taller than it can show: look the icons up at the drawn offset (the same
     // state `flyout` hands `ui.scroll`), and only inside the visible strip.
@@ -431,7 +449,7 @@ impl DockWidget for Tray {
 
     fn flyout_width(&self, cx: &Cx) -> Option<f32> {
         let pref = cx.settings.tray_icon_size.as_str();
-        Some(card_width(&cx.size, pref, icons(cx.data).count(), !drives(cx).is_empty()))
+        Some(card_width(&cx.size, pref, icons(cx.data, cx.settings).count(), !drives(cx).is_empty()))
     }
 
     fn opened(&mut self, _acts: &mut Vec<Act>) {
@@ -443,7 +461,7 @@ impl DockWidget for Tray {
         let cx = ui.cx;
         let (text_c, muted_c, hover_c) = (cx.theme.text, cx.theme.muted, cx.theme.card_hover);
         let tray = cx.data.get("tray");
-        let icons: Vec<&Value> = icons(cx.data).collect();
+        let icons: Vec<&Value> = icons(cx.data, cx.settings).collect();
         let pref = cx.settings.tray_icon_size.as_str();
         let m = flyout_metrics(&cx.size, pref);
         let (pad_px, icon_px, u) = (m.inset, m.icon, m.u);
@@ -475,7 +493,7 @@ impl DockWidget for Tray {
             let in_view = super::ui::inside(view, ui.input.cursor);
             let hovered_name = icons.iter().enumerate().find_map(|(i, icon)| {
                 let b = grid_cell(&cx.size, pref, cx.rtl, r, cols, i, off);
-                (in_view && ui.hovered(b)).then(|| text(icon, "name").to_string())
+                (in_view && ui.hovered(b)).then(|| hover_text(icon).to_string())
             });
             for (i, icon) in icons.iter().enumerate() {
                 let b = grid_cell(&cx.size, pref, cx.rtl, r, cols, i, off);
@@ -523,13 +541,14 @@ impl DockWidget for Tray {
         // never changes height as the pointer moves from one icon to the next. Whole-pixel centre so it never jitters.
         if let Some(name) = hovered_name.filter(|n| !n.is_empty()) {
             let fs = cx.size.small;
-            let pw = (ui.measure(&name, fs, 600) + 24.0).round();
+            // A whole tooltip can be long: at most `TIP_MAX_W` wide (then « … »), and never past the window's sides.
+            let pw = (ui.measure(&name, fs, 600) + 24.0).min(TIP_MAX_W).round();
             let ph = pill_h(&m);
-            let px = (r[0] + (r[2] - pw) / 2.0).round();
+            let px = (r[0] + (r[2] - pw) / 2.0).min(ui.window_w() - pw - 4.0).max(4.0).round();
             let py = (card_top - ph / 2.0).round();
             let fill = [cx.theme.menu[0], cx.theme.menu[1], cx.theme.menu[2], 0.96];
             ui.quad(Quad::new(px, py, pw, ph, fill).radius(ph / 2.0).border(1.0, cx.theme.border));
-            ui.label(&name, fs, 600, px, pw, py + ph / 2.0, Align::Center, text_c);
+            ui.label(&name, fs, 600, px + 10.0, pw - 20.0, py + ph / 2.0, Align::Center, text_c);
         }
         // The framework adds FLYOUT_PAD on both sides; report the visible strip for the card's own inset instead.
         used_h(&m, view[3])
@@ -610,9 +629,21 @@ mod tests {
     use crate::ui::theme::size;
     use crate::widgets::ui::{Input, Ui};
     use crate::widgets::{CxParts, Data};
-    use lucent_core::storage::settings::Settings;
     use lucent_render::TextStyle;
     use serde_json::json;
+
+    #[test]
+    fn a_hidden_icon_leaves_the_card_and_comes_back() {
+        let mut data = Data::default();
+        data.apply("tray", json!([{ "id": "a", "name": "Watcher", "exe": "C:\\x\\Watcher.exe" }, { "id": "b", "name": "Chat", "exe": "C:\\x\\chat.exe" }]));
+        let mut s = Settings::default();
+        let shown = |s: &Settings| icons(&data, s).map(|i| text(i, "id").to_string()).collect::<Vec<_>>();
+        assert_eq!(shown(&s), ["a", "b"]);
+        s.hidden_apps.insert("tray:watcher".into(), "Watcher".into());
+        assert_eq!(shown(&s), ["b"]);
+        s.hidden_apps.clear();
+        assert_eq!(shown(&s), ["a", "b"]);
+    }
 
     /// The card width the widget asks for with `n` hidden icons and no drive rows.
     fn card_w(size: &Size, pref: &str, n: usize) -> f32 {
@@ -693,6 +724,12 @@ mod tests {
     /// The hover pill: the only quad the flyout paints at 96 % alpha.
     fn pill(p: &Painter) -> lucent_render::Quad {
         *p.quads.iter().find(|q| (q.fill[0][3] - 0.96).abs() < 1e-4).expect("a hover pill was painted")
+    }
+
+    #[test]
+    fn hovering_an_icon_reads_its_whole_tooltip() {
+        assert_eq!(hover_text(&json!({ "name": "OneDrive", "tip": "OneDrive · Up to date" })), "OneDrive · Up to date");
+        assert_eq!(hover_text(&json!({ "name": "Steam" })), "Steam");
     }
 
     #[test]

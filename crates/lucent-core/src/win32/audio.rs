@@ -10,7 +10,7 @@
 //!   device appears / disappears.
 //! * Switching the default output uses the shell's `IPolicyConfig` (the interface the Sound
 //!   control panel itself uses; there is no documented API for it).
-//! * Per-app mixer: `IAudioSessionManager2` on the default device; sessions are grouped by
+//! * Per-app mixer: `IAudioSessionManager2` on all active outputs; sessions are grouped by
 //!   executable (a browser plays through several), expired sessions are dropped.
 
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -70,12 +70,14 @@ impl AudioState {
     }
 }
 
-/// One app in the per-app mixer (all of its sessions on the default device).
+/// One app in the per-app mixer (sessions across active render devices).
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AppAudio {
     /// Representative process id (commands address the whole group through it).
     pub pid: u32,
+    /// None when routing is unsupported, empty for the system default.
+    pub output: Option<String>,
     pub pids: Vec<u32>,
     pub exe: String,
     /// Product name; empty for the system-sounds session (the UI labels it « Sons système »).
@@ -131,6 +133,7 @@ pub fn group_sessions(raw: &[RawSession], name_of: impl Fn(&str) -> String) -> V
             key,
             AppAudio {
                 pid: r.pid,
+                output: None,
                 pids: vec![r.pid],
                 exe: r.exe.clone(),
                 name,
@@ -175,6 +178,7 @@ enum Command {
     /// Per-app mixer (replies on its own channel).
     Sessions(Sender<Result<Vec<AppAudio>, String>>),
     SetAppVolume(u32, u32, Sender<Result<Vec<AppAudio>, String>>),
+    Route(u32, String, Sender<Result<Vec<AppAudio>, String>>),
     SetAppMute(u32, bool, Sender<Result<Vec<AppAudio>, String>>),
 }
 
@@ -387,6 +391,7 @@ fn list_devices(enumerator: &IMMDeviceEnumerator, flow: EDataFlow, default_id: &
 }
 
 struct Bound {
+    enumerator: IMMDeviceEnumerator,
     device: IMMDevice,
     endpoint: IAudioEndpointVolume,
     callback: IAudioEndpointVolumeCallback,
@@ -408,7 +413,7 @@ fn bind_default(enumerator: &IMMDeviceEnumerator) -> Option<Bound> {
         let endpoint: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).ok()?;
         let callback: IAudioEndpointVolumeCallback = VolumeCallback.into();
         endpoint.RegisterControlChangeNotify(&callback).ok()?;
-        Some(Bound { endpoint, callback, device_id: device_id(&device), device_name: device_name(&device), device })
+        Some(Bound { enumerator: enumerator.clone(), endpoint, callback, device_id: device_id(&device), device_name: device_name(&device), device })
     }
 }
 
@@ -442,7 +447,7 @@ pub(super) fn device_sessions(device: &IMMDevice) -> Result<Vec<(RawSession, ISi
             let Ok(control2) = control.cast::<IAudioSessionControl2>() else { continue };
             let Ok(volume) = control.cast::<ISimpleAudioVolume>() else { continue };
             let pid = control2.GetProcessId().unwrap_or(0);
-            if pid == own {
+            if pid == own && !cfg!(test) {
                 continue;
             }
             // S_OK (0) means "this is the system sounds session"; S_FALSE (1) means it is not.
@@ -466,16 +471,98 @@ pub(super) fn device_sessions(device: &IMMDevice) -> Result<Vec<(RawSession, ISi
     Ok(out)
 }
 
+// Windows 11 21H2+ AudioPolicyConfig ABI. Keep the interface on the audio MTA.
+mod routing {
+    use super::*;
+    use std::ffi::c_void;
+    use windows::core::{HRESULT, HSTRING, IInspectable_Vtbl};
+    windows_core::imp::define_interface!(Policy, PolicyVtbl, 0xab3d4648_e242_459f_b02f_541c70306324);
+    #[repr(C)]
+    pub struct PolicyVtbl {
+        base: IInspectable_Vtbl,
+        reserved: [usize; 19],
+        set: unsafe extern "system" fn(*mut c_void, u32, EDataFlow, ERole, windows_core::Ref<'_, HSTRING>) -> HRESULT,
+        get: unsafe extern "system" fn(*mut c_void, u32, EDataFlow, ERole, *mut HSTRING) -> HRESULT,
+    }
+    const PREFIX: &str = r"\\?\SWD#MMDEVAPI#";
+    const SUFFIX: &str = "#{e6327cad-dcec-4949-ae8a-991e976a79d2}";
+    pub fn factory() -> Result<Policy, String> {
+        unsafe { windows::Win32::System::WinRT::RoGetActivationFactory::<Policy>(windows::core::h!("Windows.Media.Internal.AudioPolicyConfig")) }
+            .map_err(|e| e.to_string())
+    }
+    impl Policy {
+        pub fn get_id(&self, pid: u32) -> Result<String, String> {
+            let mut value = HSTRING::new();
+            let hr = unsafe { (self.vtable().get)(self.as_raw(), pid, eRender, eMultimedia, &mut value) };
+            if hr.0 == 0x80070490u32 as i32 {
+                return Ok(String::new());
+            }
+            hr.ok().map_err(|e| e.to_string())?;
+            Ok(value.to_string_lossy().trim_start_matches(PREFIX).trim_end_matches(SUFFIX).to_owned())
+        }
+        pub fn set_id(&self, pid: u32, id: &str) -> Result<(), String> {
+            let value = if id.is_empty() { HSTRING::new() } else { HSTRING::from(format!("{PREFIX}{id}{SUFFIX}")) };
+            for role in [eMultimedia, eConsole] {
+                unsafe { (self.vtable().set)(self.as_raw(), pid, eRender, role, (&value).into()) }.ok().map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn all_sessions(b: &Bound) -> Result<Vec<(RawSession, ISimpleAudioVolume)>, String> {
+    let mut result = device_sessions(&b.device)?;
+    unsafe {
+        if let Ok(devices) = b.enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) {
+            for i in 0..devices.GetCount().unwrap_or(0) {
+                let Ok(device) = devices.Item(i) else { continue };
+                if device_id(&device) == b.device_id {
+                    continue;
+                }
+                if let Ok(rows) = device_sessions(&device) {
+                    result.extend(rows.into_iter().filter(|(r, _)| !r.is_system));
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
 fn read_sessions(bound: Option<&Bound>) -> Result<Vec<AppAudio>, String> {
     let b = bound.ok_or("no audio output device")?;
-    let raw: Vec<RawSession> = device_sessions(&b.device)?.into_iter().map(|(r, _)| r).collect();
-    Ok(group_sessions(&raw, apps_enum::friendly_name))
+    let policy = routing::factory().ok();
+    let sessions = if policy.is_some() { all_sessions(b)? } else { device_sessions(&b.device)? };
+    let raw: Vec<_> = sessions.into_iter().map(|(r, _)| r).collect();
+    let mut groups = group_sessions(&raw, apps_enum::friendly_name);
+    if let Some(policy) = policy {
+        for app in groups.iter_mut().filter(|g| !g.is_system && g.pid != 0) {
+            app.output = policy.get_id(app.pid).ok();
+        }
+    }
+    Ok(groups)
+}
+
+pub fn set_app_output(pid: u32, id: String) -> Result<Vec<AppAudio>, String> {
+    request_sessions(|reply| Command::Route(pid, id, reply))
+}
+
+fn route(bound: Option<&Bound>, pid: u32, id: &str) -> Result<(), String> {
+    let b = bound.ok_or("no output")?;
+    if !id.is_empty() && !list_devices(&b.enumerator, eRender, &b.device_id).iter().any(|d| d.id == id) {
+        return Err("Output disconnected".into());
+    }
+    let app = read_sessions(bound)?.into_iter().find(|g| !g.is_system && g.pids.contains(&pid)).ok_or("Session ended")?;
+    let policy = routing::factory()?;
+    for p in app.pids.into_iter().filter(|p| *p != 0) {
+        policy.set_id(p, id)?;
+    }
+    Ok(())
 }
 
 /// Apply `f` to every session of the app group that `pid` belongs to.
 fn for_app_group(bound: Option<&Bound>, pid: u32, f: impl Fn(&ISimpleAudioVolume) -> windows::core::Result<()>) -> Result<(), String> {
     let b = bound.ok_or("no audio output device")?;
-    let sessions = device_sessions(&b.device)?;
+    let sessions = if routing::factory().is_ok() { all_sessions(b)? } else { device_sessions(&b.device)? };
     let target = sessions.iter().find(|(r, _)| r.pid == pid && !r.expired).map(|(r, _)| group_key(r)).ok_or("this app has no audio session")?;
     for (r, volume) in sessions.iter().filter(|(r, _)| !r.expired && group_key(r) == target) {
         f(volume).map_err(|e| format!("session {}: {e}", r.pid))?;
@@ -485,6 +572,9 @@ fn for_app_group(bound: Option<&Bound>, pid: u32, f: impl Fn(&ISimpleAudioVolume
 
 fn apply_session_command(bound: Option<&Bound>, command: Command) {
     match command {
+        Command::Route(pid, id, reply) => {
+            let _ = reply.send(route(bound, pid, &id).and_then(|_| read_sessions(bound)));
+        }
         Command::Sessions(reply) => {
             let _ = reply.send(read_sessions(bound));
         }
@@ -539,7 +629,7 @@ fn apply(enumerator: &IMMDeviceEnumerator, bound: &mut Option<Bound>, command: C
                 };
                 b.endpoint.SetMute(target, &LUCENT_CONTEXT).map_err(|e| e.to_string())?;
             }
-            Command::Rebind | Command::SetDefault(_) | Command::Sessions(_) | Command::SetAppVolume(..) | Command::SetAppMute(..) => {}
+            Command::Rebind | Command::SetDefault(_) | Command::Sessions(_) | Command::SetAppVolume(..) | Command::Route(..) | Command::SetAppMute(..) => {}
         }
     }
     Ok(())
@@ -572,7 +662,7 @@ fn run(rx: Receiver<(Command, Option<Reply>)>) {
     super::request_trim(Duration::from_secs(2));
 
     for (command, reply) in rx {
-        if matches!(command, Command::Sessions(_) | Command::SetAppVolume(..) | Command::SetAppMute(..)) {
+        if matches!(command, Command::Sessions(_) | Command::SetAppVolume(..) | Command::Route(..) | Command::SetAppMute(..)) {
             apply_session_command(bound.as_ref(), command);
             continue;
         }
@@ -603,6 +693,56 @@ pub fn start(sink: Sink) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "Requires Windows 11 and two active outputs"]
+    fn isolated_output_roundtrip() {
+        use windows::Win32::Media::Audio::{AUDCLNT_SHAREMODE_SHARED, IAudioClient};
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+        }
+        let en: IMMDeviceEnumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.unwrap();
+        let b = bind_default(&en).unwrap();
+        let outputs = list_devices(&en, eRender, &b.device_id);
+        let other = outputs.iter().find(|d| !d.is_default).unwrap();
+        let pid = std::process::id();
+        let policy = routing::factory().unwrap();
+        let initial = policy.get_id(pid).unwrap();
+        let play = || unsafe {
+            let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
+            let device = en.GetDefaultAudioEndpoint(eRender, eMultimedia).unwrap();
+            eprintln!("WASAPI multimedia endpoint {}", device_name(&device));
+            let client: IAudioClient = device.Activate(CLSCTX_ALL, None).unwrap();
+            let fmt = client.GetMixFormat().unwrap();
+            let init = client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1_000_000, 0, fmt, None);
+            CoTaskMemFree(Some(fmt.cast()));
+            init.unwrap();
+            client.Start().unwrap();
+            std::thread::sleep(Duration::from_millis(450));
+            client
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let first = play();
+            route(Some(&b), pid, &other.id).unwrap();
+            drop(first);
+            std::thread::sleep(Duration::from_millis(500));
+            let _second = play();
+            let app = read_sessions(Some(&b)).unwrap().into_iter().find(|a| a.pid == pid).unwrap();
+            eprintln!("{} outputs, target {}, readback {:?}", outputs.len(), other.name, app.output);
+            assert!(app.output.as_deref().unwrap().eq_ignore_ascii_case(&other.id));
+            let d = unsafe { en.GetDevice(PCWSTR(super::super::wide(&other.id).as_ptr())) }.unwrap();
+            let active = device_sessions(&d).unwrap().iter().any(|(r, _)| r.pid == pid && r.active);
+            eprintln!("Silent stream active on selected endpoint: {active}");
+            route(Some(&b), pid, "").unwrap();
+            assert!(policy.get_id(pid).unwrap().is_empty());
+            assert_eq!(bind_default(&en).unwrap().device_id, b.device_id);
+            assert!(active);
+        }));
+        policy.set_id(pid, &initial).unwrap();
+        if let Err(e) = result {
+            std::panic::resume_unwind(e);
+        }
+    }
 
     #[test]
     fn percent_conversion_matches_the_windows_flyout() {

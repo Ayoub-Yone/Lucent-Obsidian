@@ -2,13 +2,17 @@
 
 A glass bar that replaces the Windows 10 and 11 taskbar (x64). It is the next version of [Lucent](https://github.com/Ayoub-Yone/Lucent), rewritten as one native Rust program: no WebView, no browser engine in the bar (only the full-screen music player opens one, for the video, and closes it with it).
 
+<a href="https://ko-fi.com/ayoubyone"><img src="docs/support.png" alt="Support Lucent on Ko-fi" height="52"></a>
+
+Lucent is free and has no ads. A tip helps keep it going.
+
 ### [Download Lucent Obsidian for Windows](https://github.com/Ayoub-Yone/Lucent-Obsidian/releases/latest)
 
 1. On that page, under **Assets**, click `LucentObsidian_<version>_x64-setup.exe`.
 2. Run it. If SmartScreen warns you (the app is not signed), click **More info**, then **Run anyway**.
 3. The bar appears at the bottom of the screen. Press **Ctrl + Alt + Shift + R** at any time to get the Windows taskbar back.
 
-[Join the Discord](https://discord.gg/y2U57CQ5CC) · [Support the project on Ko-fi](https://ko-fi.com/ayoubyone)
+[Join the Discord](https://discord.gg/y2U57CQ5CC)
 
 ![The music player pulled off the bar, with live lyrics](docs/player.jpg)
 
@@ -43,7 +47,7 @@ For custom CSS and recipe import and export, see [Lucent 2.1.6](https://github.c
 - No telemetry. Your data stays in `%APPDATA%\lucent-obsidian`.
 - A Start menu tile that opens a website gets that site's own icon: Lucent asks the site for it (and whatever address the site keeps its icon at), never a favicon service, and keeps a copy.
 - Lyrics are off by default: turning them on sends the artist, title, album and length of the song that plays to free lyrics services: [LRCLIB](https://lrclib.net), LyricsPlus and Unison, then Binimum, lrcmux, Kugou and NetEase when none of those has its words timed.
-- Lucent Stage goes online only while it is open (its wallpaper mode is off by default). It sends the artist and the title to YouTube to find the video, which YouTube's own player shows, to the lyrics services above and to Deezer's public catalogue, and it loads fonts from Google Fonts. [SponsorBlock](https://sponsor.ajay.app) says which parts of a video are not the song: it gets the start of a hash, never the video. To show the next songs, Lucent reads the queue that Deezer, Kernl or Liner keeps on this PC, or asks Spotify or YouTube Music for the playlist that plays.
+- Lucent Stage goes online only while it is open (its wallpaper mode is off by default). It sends the artist and the title to YouTube to find the video, which YouTube's own player shows, to the lyrics services above and to Deezer's public catalogue, and it loads fonts from Google Fonts. [SponsorBlock](https://sponsor.ajay.app) says which parts of a video are not the song: it gets the start of a hash, never the video. To show the next songs, Lucent reads the queue that Deezer, Kernl or Liner keeps on this PC, or asks Spotify or YouTube Music for the playlist that plays. With Kernl, a click on an earlier song sends its artist and title to YouTube Music to find it again.
 - Dictation is off by default. The microphone is open only while you dictate, and your voice goes only to the server you chose: this PC, or the address you typed.
 - The Trending widget asks Google Trends for your country's list, only while it is on a bar.
 - 17 languages, Arabic, Persian and Hebrew right to left.

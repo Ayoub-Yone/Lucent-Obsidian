@@ -46,9 +46,10 @@ const INSET: f32 = 16.0;
 const CARD_R: f32 = 16.0;
 const PILL_H: f32 = 28.0;
 const FIELD_H: f32 = 32.0;
-/// `Ui::scroll` ids: the pane, the search results.
+/// `Ui::scroll` ids: the pane, the search results, the sidebar.
 const PANE: u64 = 10;
 const RESULTS: u64 = 11;
+const TABS: u64 = 12;
 /// A search jump outlines its row this long.
 const FLASH: Duration = Duration::from_millis(1400);
 /// City / mosque search starts this long after the last key.
@@ -350,6 +351,8 @@ enum Custom {
     Launcher,
     /// « All bars · Screen 1 · Screen 2 »: which bar Appearance edits.
     Screens,
+    /// The apps and icons the user hid, each with « Show again ».
+    Hidden,
     /// Continuous pixel slider for Hidden Icons size (opens the live flyout on the dock).
     TraySize,
     /// Settings › AI Chat: each AI of the chat, its state and its one action.
@@ -442,6 +445,7 @@ pub fn setup_row(provider: &str) -> Option<usize> {
         "deepseek" => ("deepseek_api_key", ""),
         "glm" => ("glm_api_key", ""),
         "minimax" => ("minimax_api_key", ""),
+        "kimi" => ("kimi_api_key", ""),
         "stripe" => ("stripe_api_key", ""),
         "polar" => ("polar_access_token", ""),
         "dodo" => ("dodo_api_key", ""),
@@ -973,7 +977,7 @@ fn set_clock_zone<const N: usize>(s: &mut Settings, v: &str) {
 type Account = (&'static str, &'static [(&'static str, &'static str)], Option<&'static str>);
 
 /// `AI_ACCOUNTS` / `OTHER_ACCOUNTS`: name, (secret, label) fields, note.
-const AI_ACCOUNTS: [Account; 8] = [
+const AI_ACCOUNTS: [Account; 9] = [
     ("Claude", &[("claude_session_key", "account.claude.session"), ("claude_oauth_token", "account.claude.oauth")], Some("account.claude.note")),
     ("ChatGPT", &[("chatgpt_access_token", "account.chatgpt.token"), ("chatgpt_account_id", "account.chatgpt.account")], Some("account.chatgpt.note")),
     ("Gemini", &[("gemini_api_key", "account.gemini.chatKey"), ("gemini_oauth_token", "account.gemini.token"), ("gemini_project_id", "account.gemini.project")], None),
@@ -982,6 +986,7 @@ const AI_ACCOUNTS: [Account; 8] = [
     ("DeepSeek", &[("openrouter_api_key", "account.deepseek.openrouter"), ("deepseek_api_key", "account.apiKey")], None),
     ("GLM (Z.ai)", &[("glm_api_key", "account.glm.key")], None),
     ("MiniMax", &[("minimax_api_key", "account.minimax.key")], None),
+    ("Kimi (Moonshot)", &[("kimi_api_key", "account.kimi.key")], None),
 ];
 /// « Sign in with … » for the AI accounts whose official CLI can sign in (`accounts::AI_PROVIDERS`).
 fn sign_in_button(section: &str) -> Option<&'static [(Label, Cmd)]> {
@@ -1215,6 +1220,16 @@ fn build() -> Table {
         }),
     )
     .show = |s| s.auto_hide_dock || s.desktop_only;
+    b.row(
+        K("settings.barHotkey"),
+        Some("settings.barHotkeyHint"),
+        seg(&["off", "ctrl-alt-h", "ctrl-alt-b", "f9"], |s| s.bar_hotkey.clone(), |s, v| s.bar_hotkey = v.into(), |l, v| match v {
+            "ctrl-alt-h" => "Ctrl + Alt + H".into(),
+            "ctrl-alt-b" => "Ctrl + Alt + B".into(),
+            "f9" => "F9".into(),
+            _ => tr(l, "sysmenu.off").into(),
+        }),
+    );
     b.row(K("settings.desktopDoubleClickIcons"), None, toggle!(desktop_double_click_icons));
     b.row(K("settings.dockSnap"), None, toggle!(dock_snap));
     b.row(K("settings.appAttentionFlash"), None, toggle!(app_attention_flash));
@@ -1258,6 +1273,7 @@ fn build() -> Table {
     b.row(K("settings.hideIdleMedia"), Some("settings.hideIdleMediaHint"), toggle!(hide_idle_media));
     b.row(K("settings.autoBalanceSearch"), Some("settings.autoBalanceSearchHint"), toggle!(auto_balance_search));
     b.row(K("settings.adaptiveSplitStretch"), Some("settings.adaptiveSplitStretchHint"), toggle!(adaptive_split_stretch)).show = |s| s.adaptive_bar;
+    b.row(K("settings.solidMaximized"), Some("settings.solidMaximizedHint"), toggle!(solid_maximized)).show = |s| !s.clear_mode && theme::theme(&s.theme, &s.accent).body == theme::Body::Live && s.theme != "transparent";
     b.row(K("settings.dockOffset"), Some("settings.dockOffsetHint"), Ctl::Slider { get: |s| s.dock_offset.min(48.0), set: |s, v| s.dock_offset = v, min: 0.0, max: 48.0, step: 1.0, fmt: px });
     b.row(K("settings.windowGap"), Some("settings.windowGapHint"), Ctl::Slider { get: |s| s.window_gap, set: |s, v| s.window_gap = v, min: 0.0, max: 48.0, step: 1.0, fmt: px }).show =
         |s| s.reserves_space() && s.taskbar_mode != "native";
@@ -1373,6 +1389,10 @@ fn build() -> Table {
 
     // ------------------------------------------------ Appearance
     b.tab = Tab::Appearance;
+    // First on the page, and only while the glass should show and cannot.
+    b.sec(K("settings.glassOff"), Some("settings.glassOffHint"));
+    b.row(Label::None, None, Ctl::Info(|_| graphics::status(), None)).show =
+        |s| crate::dock::body_of(s, true) == theme::Body::Live && s.theme != "transparent" && graphics::unavailable();
     b.sec(Label::Screens, None);
     b.row(Label::PerScreen, None, toggle!(bars_per_screen));
     b.row(Label::None, None, Ctl::Custom(Custom::Screens));
@@ -1570,6 +1590,7 @@ fn build() -> Table {
         seg(&["1", "2", "5"], |s| s.app_volume_step.to_string(), |s, v| s.app_volume_step = v.parse().unwrap_or(2), |l, v| format::percent(l, v.parse().unwrap_or(0.0))),
     )
     .show = |s| s.bar_scroll_volume;
+    b.row(K("settings.brightnessStep"), None, Ctl::Slider { get: |s| s.brightness_step, set: |s, v| s.brightness_step = v, min: 1.0, max: 20.0, step: 1.0, fmt: format::percent });
     b.row(
         Label::TrayIconSize,
         None,
@@ -1591,6 +1612,8 @@ fn build() -> Table {
         ),
     );
     b.row(Label::None, None, Ctl::Custom(Custom::TraySize));
+    b.sec(K("settings.hidden"), Some("settings.hiddenDesc"));
+    b.row(Label::None, None, Ctl::Custom(Custom::Hidden)).show = |s| !s.hidden_apps.is_empty();
     b.sec(K("settings.weather"), Some("settings.weatherDesc"));
     b.row(K("weather.searchCity"), None, Ctl::Custom(Custom::Weather));
     b.row(K("settings.cityLabel"), None, text!("Paris", providers.weather_city));
@@ -1777,6 +1800,7 @@ fn build() -> Table {
     b.row(K("settings.revenueGoal"), Some("settings.revenueGoalHint"), Ctl::Text(number!("0", 0, 1.0e12, f64, providers.revenue_goal)));
     b.row(K("settings.deepseekBudget"), Some("settings.deepseekBudgetHint"), Ctl::Text(number!("0", 0, 1.0e9, f64, providers.deepseek_budget)));
     b.row(K("settings.grokBudget"), None, Ctl::Text(number!("0", 0, 1.0e9, f64, providers.grok_budget)));
+    b.row(K("settings.kimiBudget"), None, Ctl::Text(number!("0", 0, 1.0e9, f64, providers.kimi_budget)));
 
     // ------------------------------------------------ Automations & shortcuts
     b.tab = Tab::Automations;
@@ -1794,6 +1818,7 @@ fn build() -> Table {
     b.row(Raw("Antigravity"), None, toggle!(automations.ai_reset.antigravity));
     b.row(Raw("GLM (Z.ai)"), None, toggle!(automations.ai_reset.glm));
     b.row(Raw("MiniMax"), None, toggle!(automations.ai_reset.minimax));
+    b.row(Raw("Kimi (Moonshot)"), None, toggle!(automations.ai_reset.kimi));
     b.sec(K("settings.rule2"), Some("settings.rule2Desc"));
     b.row(K("common.enabled"), None, Ctl::Rule("aiLimitWarning", |s| s.automations.ai_limit_warning.enabled, |s, v| s.automations.ai_limit_warning.enabled = v));
     b.row(
@@ -1869,17 +1894,24 @@ fn build() -> Table {
     b.tab = Tab::About;
     b.sec(Native(Text::UpdatesTitle), None);
     b.row(Label::None, None, Ctl::Custom(Custom::Update));
+    b.sec(K("settings.support"), None);
+    b.row(K("settings.supportLabel"), Some("settings.supportHint"), Ctl::Actions(&[(Raw("Ko-fi"), Cmd::Url(SUPPORT_URL))]));
+    b.row(K("settings.supportButton"), None, toggle!(support_button));
     b.sec(Native(Text::DiagTitle), Some("report.snapshotHint"));
     b.row(Label::None, None, Ctl::Custom(Custom::Diagnostics));
     b.sec(Raw("Lucent Obsidian"), None);
     b.row(K("report.title"), Some("report.rowHint"), Ctl::Actions(&[(K("report.open"), Cmd::Url(ISSUES_URL))]));
-    b.row(K("settings.supportLabel"), Some("settings.supportHint"), Ctl::Actions(&[(Raw("Ko-fi"), Cmd::Url(SUPPORT_URL))]));
     // The server holds every wallpaper seen in the Lucent video.
     b.row(Label::Discord, None, Ctl::Actions(&[(Raw("discord.gg/y2U57CQ5CC"), Cmd::Url(DISCORD_URL))]));
     b.row(Raw("GitHub"), None, Ctl::Actions(&[(Raw("github.com/Ayoub-Yone/Lucent-Obsidian"), Cmd::Url(GITHUB_URL))]));
     b.row(K("settings.thanks"), None, Ctl::Info(|_| BUG_REPORTERS.join(" · "), Some((K("report.open"), Cmd::Url(THANKS_URL)))));
     b.row(Native(Text::Credits), None, Ctl::Info(|_| "Orchard Core · BSD 3-Clause".into(), Some((K("report.open"), Cmd::Url(CREDITS_URL)))));
     b.t
+}
+
+/// A section that is only there while something is wrong.
+fn is_notice(title: &Label) -> bool {
+    matches!(title, Label::Key("settings.glassOff"))
 }
 
 /// A row's title: its label, or its section's when the control takes the whole row.
@@ -1913,7 +1945,7 @@ fn update_notes(v: &serde_json::Value) -> Vec<String> {
 fn search(lang: Lang, q: &str, s: &Settings) -> Vec<usize> {
     let tb = table();
     let all: Vec<usize> = (0..tb.rows.len())
-        .filter(|&i| !matches!(tb.rows[i].label, Label::Key("settings.launchMethod")) || (tb.rows[i].show)(s))
+        .filter(|&i| !(matches!(tb.rows[i].label, Label::Key("settings.launchMethod")) || is_notice(&tb.secs[tb.rows[i].sec].title)) || (tb.rows[i].show)(s))
         .collect();
     let mut hits = lucent_core::search::filter(all, q, |&i| {
         let r = &tb.rows[i];
@@ -2622,13 +2654,15 @@ impl State {
             }
         } else {
             let mut pick = None;
-            ui.clipped(area, |ui| {
-                let mut y = top;
+            // Every tab fits at the full height (About was cut off below the last ones); a short screen scrolls them.
+            let content = NAV.iter().map(|(_, items)| 24.0 + items.len() as f32 * 30.0).sum::<f32>() - 6.0;
+            ui.scroll(TABS, area, content, |ui, off| {
+                let mut y = top - off;
                 for (group, items) in NAV {
                     ui.label(&tr(lang, group).to_uppercase(), 10.0, 600, ui.at(sb, pad, iw), iw, y + 8.0, Align::Start, t.faint);
-                    y += 20.0;
+                    y += 18.0;
                     for &tab in items.iter() {
-                        let row = [area[0], y, area[2], 32.0];
+                        let row = [area[0], y, area[2], 28.0];
                         self.hot.push(row);
                         let on = tab == self.tab;
                         // 2.x: the current tab is a lit glass row with a hairline, never an accent fill.
@@ -2637,17 +2671,17 @@ impl State {
                         } else if ui.hovered(row) {
                             ui.quad(Quad::new(row[0], row[1], row[2], row[3], veil(&t, 0.05)).radius(10.0));
                         }
-                        // Icon tile: 22 px, its corners rounded in the picture (≈ radius 6: row 8 - padding 5, concentric).
-                        let tile = [ui.at(row, 6.0, 22.0), y + 5.0, 22.0, 22.0];
+                        // Icon tile: 22 px, its corners rounded in the picture (≈ radius 6: row 9 - padding 3, concentric).
+                        let tile = [ui.at(row, 6.0, 22.0), y + 3.0, 22.0, 22.0];
                         if !ui.loaded_icon(nav_key(tab), tile) {
                             ui.quad(Quad::new(tile[0], tile[1], tile[2], tile[3], nav_tint(tab)).radius(6.0));
                         }
                         let lw = row[2] - 44.0;
-                        ui.label(tab_label(lang, tab), 12.5, if on { 600 } else { 500 }, ui.at(row, 36.0, lw), lw, y + 16.0, Align::Start, t.text);
+                        ui.label(tab_label(lang, tab), 12.5, if on { 600 } else { 500 }, ui.at(row, 36.0, lw), lw, y + 14.0, Align::Start, t.text);
                         if ui.clicked(row) {
                             pick = Some(tab);
                         }
-                        y += 34.0;
+                        y += 30.0;
                     }
                     y += 6.0;
                 }
@@ -2678,6 +2712,9 @@ impl State {
         }
         if matches!(row.label, Label::Key("settings.searchHotkey")) && lucent_core::win32::sentinel::search_hotkey_status() == "taken" {
             return Some((tr(lang, "settings.searchHotkeyTaken").to_string(), true));
+        }
+        if matches!(row.label, Label::Key("settings.barHotkey")) && lucent_core::win32::sentinel::bar_hotkey_taken() {
+            return Some((tr(lang, "dictation.hotkeyTaken").to_string(), true));
         }
         if matches!(row.label, Label::Key("dictation.hotkey")) && lucent_core::win32::sentinel::dictation_hotkey_taken() {
             return Some((tr(lang, "dictation.hotkeyTaken").to_string(), true));
@@ -2808,8 +2845,9 @@ impl State {
             Custom::Diagnostics => crate::diag::summary(s, c.lang).len() as f32 * 22.0 + 10.0 + PILL_H,
             Custom::Screens => if s.bars_per_screen && self.screens > 1 { PILL_H } else { 0.0 },
             Custom::TraySize => 28.0,
+            Custom::Hidden => s.hidden_apps.len() as f32 * 34.0,
             Custom::BarColor => looks::PICKER_H,
-            Custom::WallScreens => if self.screens > 1 { PILL_H } else { 0.0 },
+            Custom::WallScreens => pills_h(usize::from(self.screens > 1) + usize::from(looks::wall_changed(c.data))),
             Custom::Walls(g) => looks::walls_h(g, self.inner_w, s, c.data),
             Custom::AiAccounts => AI_NOTE + lucent_core::providers::chat::CHAT_AIS.len() as f32 * AI_ROW,
             Custom::LocalAi => local_items(c.data.get("local-ai")).iter().map(LocalItem::h).sum(),
@@ -2861,7 +2899,23 @@ impl State {
         let label_w = ui.measure(pin_label, 12.5, 500).min(pw * 0.4);
         let pin_w = label_w + 8.0 + 34.0;
         let pin_off = pw - 44.0 - pin_w;
-        let title_w = pin_off - 12.0;
+        // The Ko-fi button, on every page unless turned off in About. A narrow window keeps its title instead.
+        let ask = tr(lang, "settings.supportLabel");
+        let ask_w = ui.measure(ask, 12.5, 600) + 44.0;
+        let ask_off = pin_off - 20.0 - ask_w;
+        let asks = s.support_button && ask_off > ui.measure(title, 20.0, 600) + 12.0;
+        let title_w = if asks { ask_off } else { pin_off } - 12.0;
+        if asks {
+            let b = [ui.at(pane, ask_off, ask_w), hy - 15.0, ask_w, 30.0];
+            self.hot.push(b);
+            let ink = theme::ink_on(t.accent);
+            ui.quad(Quad::new(b[0], b[1], b[2], b[3], if ui.hovered(b) { theme::lighten(t.accent, 0.04) } else { t.accent }).radius(15.0));
+            ui.glyph(glyph::COFFEE, 14.0, ui.at(b, 13.0, 14.0) + 7.0, hy, ink);
+            ui.label(ask, 12.5, 600, ui.at(b, 32.0, ask_w - 44.0), ask_w - 44.0, hy, Align::Start, ink);
+            if ui.clicked(b) {
+                p.acts.push(Act::Open(SUPPORT_URL.into()));
+            }
+        }
         ui.label(title, 20.0, 600, ui.at(pane, 0.0, title_w), title_w, hy, Align::Start, t.text);
         ui.label(pin_label, 12.5, 500, ui.at(pane, pin_off, label_w), label_w, hy, Align::Start, t.muted);
         self.hot.push([ui.at(pane, pin_off, pin_w), hy - 16.0, pin_w, 32.0]);
@@ -2900,6 +2954,10 @@ impl State {
             let shown: Vec<usize> = tb.rows.iter().enumerate().filter(|(_, x)| x.sec == si && (x.show)(s)).map(|(i, _)| i).collect();
             for i in shown {
                 rows.push((i, self.geo(ui, &tb.rows[i], cw, s, c)));
+            }
+            // An empty section keeps its title (« Hidden apps »), but a notice with nothing to say is gone.
+            if rows.is_empty() && is_notice(&sec.title) {
+                continue;
             }
             blocks.push((sec.title.text(lang), desc, rows));
         }
@@ -3591,8 +3649,27 @@ impl State {
             Custom::Update => self.update_block(ui, r, c, p),
             Custom::Launcher => self.launcher_block(ui, r, s, c, p),
             Custom::TraySize => self.tray_size_block(ui, r, s, p),
+            Custom::Hidden => {
+                let again = lucent_core::i18n::ui(lang, "settings.hiddenShow");
+                let mut back = None;
+                for (n, (key, name)) in s.hidden_apps.iter().enumerate() {
+                    let cy = r[1] + n as f32 * 34.0 + 17.0;
+                    let rtl = ui.rtl();
+                    let end = if rtl { r[0] } else { r[0] + r[2] };
+                    let (b, go) = ui.pill_button(end, cy, again, 12.0, !rtl);
+                    let w = r[2] - b[2] - 12.0;
+                    ui.label(name, 12.5, 500, ui.at(r, 0.0, w), w, cy, Align::Start, t.text);
+                    if go {
+                        back = Some(key.clone());
+                    }
+                }
+                if let Some(key) = back {
+                    s.hidden_apps.remove(&key);
+                    p.changed = true;
+                }
+            }
             Custom::BarColor => self.color_block(ui, r, s, lang, p),
-            Custom::WallScreens => if self.screens > 1 { self.wall_screens(ui, r, lang) },
+            Custom::WallScreens => self.wall_screens(ui, r, lang, p),
             Custom::Walls(g) => self.walls_block(ui, g, r, s, lang, p),
             Custom::AiAccounts => self.ai_accounts_block(ui, r, c, p),
             Custom::LocalAi => self.local_block(ui, r, s, c, p),
@@ -3937,6 +4014,15 @@ mod tests {
         for r in &RECIPES {
             assert!(has(&format!("recipes.{}.name", r.id)) && has(&format!("recipes.{}.desc", r.id)), "recipe {}", r.id);
         }
+    }
+
+    #[test]
+    fn the_missing_glass_is_only_told_while_it_is_missing() {
+        // No capture runs in a test: the glass is fine, and nothing says otherwise.
+        let s = Settings { theme: "liquid-glass".into(), ..Settings::default() };
+        let (i, row) = table().rows.iter().enumerate().find(|(_, r)| is_notice(&table().secs[r.sec].title)).expect("the notice");
+        assert!(row.tab == Tab::Appearance && !(row.show)(&s));
+        assert!(!search(Lang::En, "live glass is off", &s).contains(&i));
     }
 
     #[test]

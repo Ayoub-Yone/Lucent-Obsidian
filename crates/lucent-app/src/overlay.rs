@@ -217,12 +217,23 @@ pub fn place(hwnd: HWND, r: RECT) {
 }
 
 /// Cut the window to its rows `top .. top + height` (client px): the rest of it neither shows nor takes the pointer.
-pub fn clip(hwnd: HWND, width: i32, top: i32, height: i32) {
+/// Window-local clip rect `[left, top, right, bottom]` of the strip `0..width x top..top+height` intersected with
+/// `monitor` (where `origin` is the native window's top-left in screen space). Keeps a dock's transparent `PAD`
+/// overhang from sliding across the seam onto an adjacent monitor.
+pub fn clip_rect_to_monitor(origin: (i32, i32), width: i32, top: i32, height: i32, monitor: RECT) -> [i32; 4] {
+    let l = (monitor.left - origin.0).clamp(0, width);
+    let t = (monitor.top - origin.1).clamp(top, top + height);
+    let r = (monitor.right - origin.0).clamp(l, width);
+    let b = (monitor.bottom - origin.1).clamp(t, top + height);
+    [l, t, r, b]
+}
+
+pub fn clip(hwnd: HWND, left: i32, top: i32, right: i32, bottom: i32) {
     use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn};
     unsafe {
-        let rgn = CreateRectRgn(0, top, width, top + height);
+        let rgn = CreateRectRgn(left, top, right, bottom);
         // Windows owns the region from here on, unless it refused it.
-        if SetWindowRgn(hwnd, Some(rgn), false) == 0 {
+        if !rgn.is_invalid() && SetWindowRgn(hwnd, Some(rgn), false) == 0 {
             let _ = DeleteObject(rgn.into());
         }
     }
@@ -269,13 +280,23 @@ pub fn cursor() -> Option<(i32, i32)> {
 /// above the work area's bottom so that a pill sitting `pad` above the window's bottom is `offset` above the work area.
 /// Full width so the capsule can grow, and menus open anywhere, without ever resizing the swapchain.
 /// The dock window on its edge (`position`: bottom / top / left / right). A left / right window is `height` wide
-/// (the column and the popups beside it) and as tall as the work area; it sits flush with its edge. `sx`: `scale` across
-/// (narrower on a stretched screen).
+/// (the column and the popups beside it) and as tall as the work area, offset by `offset - pad` from its edge like
+/// top / bottom. `sx`: `scale` across (narrower on a stretched screen).
 pub fn bar_rect(work: RECT, scale: f64, sx: f64, height: f64, pad: f64, offset: f64, position: &str) -> RECT {
     let across = (height * sx).round() as i32;
+    let side_offset = || {
+        let room = ((work.right - work.left - across) as f64 / sx + pad).max(0.0);
+        ((offset.min(room) - pad) * sx).round() as i32
+    };
     match position {
-        "left" => RECT { left: work.left, top: work.top, right: work.left + across, bottom: work.bottom },
-        "right" => RECT { left: work.right - across, top: work.top, right: work.right, bottom: work.bottom },
+        "left" => {
+            let l = work.left + side_offset();
+            RECT { left: l, top: work.top, right: l + across, bottom: work.bottom }
+        }
+        "right" => {
+            let r = work.right - side_offset();
+            RECT { left: r - across, top: work.top, right: r, bottom: work.bottom }
+        }
         _ => window_rect(work, scale, height, pad, offset, position == "top"),
     }
 }
@@ -620,6 +641,46 @@ mod tests {
         assert_eq!(r.top, 0);
         assert!(overlay_ex_style(WS_EX_APPWINDOW.0 as isize) & WS_EX_APPWINDOW.0 as isize == 0);
     }
+
+    #[test]
+    fn side_bar_rect_applies_edge_offset_and_clamps_to_work_area() {
+        let work = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let l0 = bar_rect(work, 1.0, 1.0, 760.0, 23.0, 0.0, "left");
+        assert_eq!((l0.left, l0.right, l0.top, l0.bottom), (-23, 737, 0, 1080));
+        let l10 = bar_rect(work, 1.0, 1.0, 760.0, 23.0, 10.0, "left");
+        assert_eq!((l10.left, l10.right), (-13, 747));
+        let l48 = bar_rect(work, 1.0, 1.0, 760.0, 23.0, 48.0, "left");
+        assert_eq!((l48.left, l48.right), (25, 785));
+        let l_dpi = bar_rect(work, 1.5, 1.5, 760.0, 23.0, 48.0, "left");
+        assert_eq!((l_dpi.left, l_dpi.right), (38, 1178));
+
+        let r0 = bar_rect(work, 1.0, 1.0, 760.0, 23.0, 0.0, "right");
+        assert_eq!((r0.left, r0.right), (1183, 1943));
+        let r48 = bar_rect(work, 1.0, 1.0, 760.0, 23.0, 48.0, "right");
+        assert_eq!((r48.left, r48.right), (1135, 1895));
+
+        let l_max = bar_rect(work, 1.0, 1.0, 760.0, 23.0, 4000.0, "left");
+        assert_eq!(l_max.right, 1920);
+        let r_max = bar_rect(work, 1.0, 1.0, 760.0, 23.0, 4000.0, "right");
+        assert_eq!(r_max.left, 0);
+    }
+
+    #[test]
+    fn clip_rect_to_monitor_clips_only_overhang_past_monitor_edge() {
+        // Bottom dock on upper stacked monitor inside v3.0.30's tall native window.
+        let top_mon = RECT { left: 117, top: -768, right: 1477, bottom: 0 };
+        assert_eq!(clip_rect_to_monitor((117, -768), 1360, 635, 156, top_mon), [0, 635, 1360, 768]);
+
+        // Top dock on lower stacked monitor overhanging upward by 23 px.
+        let bot_mon = RECT { left: 0, top: 0, right: 1600, bottom: 900 };
+        assert_eq!(clip_rect_to_monitor((0, -23), 1600, 0, 156, bot_mon), [0, 23, 1600, 156]);
+
+        // Strip fully inside its monitor keeps its exact bounds.
+        assert_eq!(clip_rect_to_monitor((0, 0), 1600, 744, 156, bot_mon), [0, 744, 1600, 900]);
+
+        // Side overhang clipped horizontally.
+        assert_eq!(clip_rect_to_monitor((-23, 0), 203, 0, 900, bot_mon), [23, 0, 203, 900]);
+    }
 }
 
 /// Floating windows kept over every other app (the music player): re-raised to the top of the topmost band by
@@ -695,7 +756,7 @@ pub fn notch_touched() {
 }
 
 /// The window under the mouse, 0 = none.
-fn under_cursor() -> isize {
+pub fn under_cursor() -> isize {
     let mut p = windows::Win32::Foundation::POINT::default();
     unsafe { GetCursorPos(&mut p) }.map_or(0, |()| unsafe { windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(p) }.0 as isize)
 }
@@ -754,7 +815,10 @@ pub fn start_float_keeper() {
             std::thread::sleep(std::time::Duration::from_millis(150));
             let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }.0 as isize;
             n += 1;
-            let exclusive = game.is_some() && lucent_core::win32::dock::exclusive_fullscreen();
+            // Asking wakes the tray host and Explorer (`d3d_fullscreen`), so only while a game is in front and there is a
+            // notch to put over it. Without one the game counts as exclusive: a notch that comes later waits its turn.
+            let no_notch = NOTCH.load(std::sync::atomic::Ordering::Relaxed) == 0;
+            let exclusive = game.is_some_and(|g| g.1) && (no_notch || lucent_core::win32::dock::exclusive_fullscreen());
             // Gone exclusive under the notch: down at once.
             if fg != last || n >= 7 || (exclusive && notch_over_game()) {
                 last = fg;

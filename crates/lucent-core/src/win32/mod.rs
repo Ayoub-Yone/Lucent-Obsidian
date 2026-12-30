@@ -21,6 +21,7 @@ pub mod genie;
 pub mod genie_funnel;
 pub mod guardian;
 pub mod lights;
+pub mod like;
 pub mod liner;
 pub mod media_smtc;
 pub mod hidpp;

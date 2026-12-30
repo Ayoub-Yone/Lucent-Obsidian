@@ -151,6 +151,15 @@ impl GeniePipeline {
     /// snapshot's BGRA mip chain, level 0 first, each `(w, h, pixels)` top-down and half the previous one.
     pub fn surface(&self, hwnd: isize, width: u32, height: u32, levels: &[(u32, u32, &[u8])]) -> Result<GenieSurface, String> {
         let gpu = &self.gpu;
+        let max = gpu.device.limits().max_texture_dimension_2d;
+        let (w, h) = (width.max(1), height.max(1));
+        if w > max || h > max {
+            return Err(format!("genie: {w}x{h} exceeds max texture size {max}"));
+        }
+        let (w0, h0, _) = *levels.first().ok_or("genie: empty snapshot")?;
+        if w0 == 0 || h0 == 0 || w0 > max || h0 > max {
+            return Err(format!("genie: snapshot {w0}x{h0} exceeds max texture size {max}"));
+        }
         // SAFETY: the caller keeps `hwnd` alive until the returned surface is dropped (it destroys the window after).
         let surface = crate::surface_of(&gpu.instance, hwnd)?;
         let caps = surface.get_capabilities(&gpu.adapter);
@@ -160,8 +169,8 @@ impl GeniePipeline {
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: FORMAT,
-            width: width.max(1),
-            height: height.max(1),
+            width: w,
+            height: h,
             // Paced by DwmFlush on the genie thread: a vsynced present would wait a second refresh.
             present_mode: present_mode(),
             desired_maximum_frame_latency: frame_latency(),
@@ -171,7 +180,6 @@ impl GeniePipeline {
         };
         surface.configure(&gpu.device, &config);
 
-        let (w0, h0, _) = *levels.first().ok_or("genie: empty snapshot")?;
         let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("genie snapshot"),
             size: wgpu::Extent3d { width: w0, height: h0, depth_or_array_layers: 1 },

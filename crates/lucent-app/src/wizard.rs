@@ -1,7 +1,9 @@
 //! SetupWizard: the first-run guide (a fresh profile, `--setup-wizard`, Settings › Avancé › « Relancer le guide »).
-//! One card, six slides: language, Lucent colour, dock and taskbar, starter widgets, window motion, then what is worth
-//! knowing. Every pick is saved at once, so the real dock behind the card previews it. The language starts on the
+//! One card, seven slides: language, Lucent colour, dock and taskbar, starter widgets, window motion, what is worth
+//! knowing, then how to support the project. Every pick is saved at once, so the real dock behind the card previews it. The language starts on the
 //! app's (Windows' display language on a fresh profile). « Get Started » saves `has_completed_setup`; closing early (Escape, ✕) brings it back next launch.
+
+use std::time::Instant;
 
 use chrono::Local;
 use lucent_core::i18n::{Lang, ui as tr};
@@ -13,12 +15,12 @@ use winit::event_loop::ActiveEventLoop;
 
 use crate::panel::{Frame, Panel, Style};
 use crate::picker;
-use crate::settings::{RECIPES, wrap_lines};
+use crate::settings::{DISCORD_ICON, DISCORD_URL, GITHUB_URL, RECIPES, SUPPORT_URL, wrap_lines};
 use crate::ui::paint::Align;
 use crate::ui::theme::{self, Theme, with_alpha};
 use crate::widgets::format;
 use crate::widgets::ui::{KeyIn, Ui, glyph, inside};
-use crate::widgets::{Data, Item};
+use crate::widgets::{Act, Data, Item};
 
 const W: f32 = 760.0;
 const H: f32 = 640.0;
@@ -26,7 +28,12 @@ const RADIUS: f32 = 32.0;
 const PAD: f32 = 32.0;
 /// Choice tiles: concentric with the card (32 − 16 of padding).
 const TILE_R: f32 = 16.0;
-const STEPS: usize = 6;
+const STEPS: usize = 7;
+/// A slide comes in over this long, seconds.
+const SLIDE: f32 = 0.24;
+/// One minimize and restore of a motion card, and how many it plays by itself (then only under the pointer).
+const REPLAY: f32 = 2.4;
+const REPLAYS: f32 = 3.0;
 /// `LANGUAGE_ORDER` in SetupWizard.tsx.
 const LANGS: [Lang; 17] = [Lang::En, Lang::Fr, Lang::Es, Lang::Pt, Lang::De, Lang::Nl, Lang::Pl, Lang::It, Lang::Ru, Lang::Uk, Lang::Tr, Lang::Ar, Lang::Fa, Lang::He, Lang::Ja, Lang::Ko, Lang::Zh];
 /// The Lucent colour themes (`APP_ICON_THEMES` but black).
@@ -44,11 +51,12 @@ const HEADS: [(&str, &str); STEPS] = [
     ("setup.lang.title", "setup.lang.subtitle"),
     ("setup.style.title", "setup.style.subtitle"),
     ("setup.dock.title", "setup.dock.subtitle"),
-    ("recipes.title", "recipes.desc"),
+    ("setup.widgets.title", "setup.widgets.subtitle"),
     ("setup.motion.title", "setup.motion.subtitle"),
-    ("setup.ready.title", "setup.ready.subtitle"),
+    ("setup.tips.title", "setup.ready.subtitle"),
+    ("setup.ready.title", "setup.done.subtitle"),
 ];
-/// The last slide: what new users asked about most (glyph, title key or a literal shortcut, line key).
+/// The tips slide: what new users asked about most (glyph, title key or a literal shortcut, line key).
 const TIPS: [(char, &str, &str); 6] = [
     (glyph::KEYBOARD, "Ctrl + Alt + Shift + R", "setup.tip.restore"),
     (glyph::PIN, "setup.tip.pinTitle", "setup.tip.pin"),
@@ -79,6 +87,12 @@ struct State {
     /// The starter recipe applied from this run of the guide.
     recipe: Option<usize>,
     grip: [f32; 4],
+    /// The slide last drawn, whether it came in from the reading end, and since when.
+    shown: usize,
+    forward: bool,
+    since: Instant,
+    /// The motion cards replay from here.
+    replay: Instant,
 }
 
 impl Wizard {
@@ -89,7 +103,7 @@ impl Wizard {
         let mut panel = Panel::new(event_loop, gpus, pos, (W, H), RADIUS, lang, "LucentObsidianSetup", exclude)?;
         panel.show();
         crate::overlay::set_focusable(panel.hwnd, true);
-        Ok(Wizard { panel, st: State { step: 0, picked: Some(lang), recipe: None, grip: [0.0; 4] } })
+        Ok(Wizard { panel, st: State { step: 0, picked: Some(lang), recipe: None, grip: [0.0; 4], shown: 0, forward: true, since: Instant::now(), replay: Instant::now() } })
     }
 
     pub fn window_event(&mut self, event: &WindowEvent, key: Option<KeyIn>) {
@@ -170,7 +184,7 @@ impl State {
         if ui.icon_button(close, glyph::CLOSE, 11.0, t.muted, None) {
             out.close = true;
         }
-        // Dots toward the reading end, then « n / 5 ».
+        // Dots toward the reading end, then « n / 7 ».
         let mut x = iw - 40.0;
         for i in (0..STEPS).rev() {
             let w = if i == self.step { 18.0 } else { 6.0 };
@@ -183,6 +197,21 @@ impl State {
         let cw = 40.0;
         ui.label_ltr(&count, 11.5, 600, ui.at(inner, x - cw - 6.0, cw), cw, hy, Align::End, t.muted);
 
+        // A new slide fades in while it settles from the side it comes from.
+        if self.shown != self.step {
+            self.forward = self.step > self.shown;
+            self.shown = self.step;
+            self.since = Instant::now();
+            self.replay = self.since;
+        }
+        let k = if crate::motion::reduced() { 1.0 } else { (self.since.elapsed().as_secs_f32() / SLIDE).min(1.0) };
+        let left = (1.0 - k).powi(3);
+        ui.moving |= k < 1.0;
+        let whole = ui.alpha;
+        ui.alpha = whole * (1.0 - left);
+        let page = inner;
+        let inner = [inner[0] + 20.0 * left * if self.forward != ui.rtl() { 1.0 } else { -1.0 }, inner[1], inner[2], inner[3]];
+
         // Heading.
         let (title, sub) = HEADS[self.step];
         ui.label(tr(lang, title), 26.0, 700, ui.at(inner, 0.0, iw), iw, r[1] + 84.0, Align::Start, t.text);
@@ -194,9 +223,12 @@ impl State {
             1 => themes(ui, body, s, lang),
             2 => dock(ui, body, s, lang),
             3 => self.recipes(ui, body, out, lang),
-            4 => motion(ui, body, s, lang),
-            _ => ready(ui, body, lang),
+            4 => self.motion(ui, body, s, lang),
+            5 => tips(ui, body, lang),
+            _ => support(ui, body, lang),
         }
+        ui.alpha = whole;
+        let inner = page;
 
         // Footer: Back at the reading start, the primary action at the reading end.
         let fy = r[1] + r[3] - 40.0;
@@ -241,7 +273,7 @@ impl State {
             let x = ui.at(b, 14.0, w - 28.0);
             // Each tile in its own language and date format, on purpose.
             ui.label(native_name(*l), 16.0, 600, x, w - 28.0, y + 22.0, Align::Start, t.text);
-            ui.label(&format::full_date(*l, today), 11.0, 400, x, w - 28.0, y + 44.0, Align::Start, t.muted);
+            ui.label(&format::medium_date(*l, today), 11.0, 400, x, w - 28.0, y + 44.0, Align::Start, t.muted);
         }
         let rows = LANGS.len().div_ceil(cols) as f32;
         ui.label(tr(lang, "setup.lang.note"), 12.0, 400, ui.at(r, 0.0, r[2]), r[2], r[1] + rows * (h + gap) + 12.0, Align::Start, t.muted);
@@ -268,6 +300,42 @@ impl State {
                 ui.label(line, 11.5, 400, x, w, y + 70.0 + 15.0 * k as f32, Align::Start, t.faint);
             }
             y += h + 10.0;
+        }
+    }
+
+    fn motion(&mut self, ui: &mut Ui, r: [f32; 4], s: &mut Settings, lang: Lang) {
+        let t = ui.t().clone();
+        let on = s.macos_window_animation && s.window_animation_style != "none";
+        let (h, flip) = switch_row(ui, r[0], r[1], r[2], tr(lang, "setup.motion.toggle"), tr(lang, "setup.motion.hint"), on);
+        if let Some(v) = flip {
+            s.macos_window_animation = v;
+            if v && s.window_animation_style == "none" {
+                s.window_animation_style = "genie".into();
+            }
+        }
+        let gap = 10.0;
+        let w = (r[2] - 3.0 * gap) / 4.0;
+        let y = r[1] + h + 14.0;
+        let alpha = if s.macos_window_animation { 1.0 } else { 0.55 };
+        let time = self.replay.elapsed().as_secs_f32();
+        for (n, id) in MOTIONS.iter().enumerate() {
+            let b = [ui.at(r, n as f32 * (w + gap), w), y, w, 224.0];
+            let picked = s.macos_window_animation && s.window_animation_style == *id;
+            if choice(ui, b, picked) {
+                s.macos_window_animation = true;
+                s.window_animation_style = (*id).into();
+                self.replay = Instant::now();
+            }
+            let plays = !crate::motion::reduced() && (ui.hovered(b) || picked && time < REPLAY * REPLAYS);
+            ui.moving |= plays;
+            replay(ui, [b[0] + 12.0, y + 12.0, w - 24.0, 88.0], id, if plays { replay_at(time) } else { 0.0 });
+            let x = ui.at(b, 12.0, w - 24.0);
+            let name = lucent_core::i18n::ui_dyn(lang, &format!("anim.{id}")).unwrap_or(id);
+            ui.label(name, 13.0, 600, x, w - 24.0, y + 122.0, Align::Start, with_alpha(t.text, alpha));
+            let desc = lucent_core::i18n::ui_dyn(lang, &format!("anim.{id}.desc")).unwrap_or_default();
+            for (k, line) in wrapped(ui, desc, 11.0, w - 24.0, 5).iter().enumerate() {
+                ui.label(line, 11.0, 400, x, w - 24.0, y + 144.0 + k as f32 * 15.0, Align::Start, with_alpha(t.muted, alpha));
+            }
         }
     }
 }
@@ -421,39 +489,51 @@ fn dock(ui: &mut Ui, r: [f32; 4], s: &mut Settings, lang: Lang) {
     }
 }
 
-fn motion(ui: &mut Ui, r: [f32; 4], s: &mut Settings, lang: Lang) {
-    let t = ui.t().clone();
-    let on = s.macos_window_animation && s.window_animation_style != "none";
-    let (h, flip) = switch_row(ui, r[0], r[1], r[2], tr(lang, "setup.motion.toggle"), tr(lang, "setup.motion.hint"), on);
-    if let Some(v) = flip {
-        s.macos_window_animation = v;
-        if v && s.window_animation_style == "none" {
-            s.window_animation_style = "genie".into();
+/// A small window over a bar, `p` of the way into it (0 open, 1 gone), the way motion `id` takes it there.
+fn replay(ui: &mut Ui, r: [f32; 4], id: &str, p: f32) {
+    let ink = ui.t().text;
+    let (cx, bar) = (r[0] + r[2] / 2.0, r[1] + r[3] - 9.0);
+    ui.quad(Quad::new(cx - 34.0, bar - 5.0, 68.0, 10.0, with_alpha(ink, 0.16)).radius(5.0));
+    ui.quad(Quad::new(cx - 3.0, bar - 3.0, 6.0, 6.0, with_alpha(ink, 0.7)).radius(2.0));
+    let (w, h) = (86.0, 54.0);
+    let (top, mid) = (r[1] + 6.0, r[1] + 6.0 + h / 2.0);
+    let mix = |a: f32, b: f32, k: f32| a + (b - a) * k;
+    if id == "genie" && p > 0.0 {
+        // Rows leave bottom first and narrow on the way: the funnel.
+        const ROWS: usize = 54;
+        let at = |v: f32| {
+            let k = (p * 1.7 - (1.0 - v) * 0.7).clamp(0.0, 1.0);
+            // Whole pixels: half-covered edges would show as stripes.
+            (mix(top + v * h, bar, k * k).round(), mix(w, 6.0, k * k * (3.0 - 2.0 * k)))
+        };
+        for n in 0..ROWS {
+            let ((y, rw), (end, _)) = (at(n as f32 / ROWS as f32), at((n + 1) as f32 / ROWS as f32));
+            if end > y {
+                ui.quad(Quad::new(cx - rw / 2.0, y, rw, end - y, with_alpha(ink, if (5..9).contains(&n) { 0.65 } else { 0.4 })));
+            }
         }
+        return;
     }
-    // shortcut: named cards without the WebView's mini replay of each motion; a click still sets it on the real dock.
-    let gap = 10.0;
-    let w = (r[2] - 3.0 * gap) / 4.0;
-    let y = r[1] + h + 14.0;
-    let alpha = if s.macos_window_animation { 1.0 } else { 0.55 };
-    for (n, id) in MOTIONS.iter().enumerate() {
-        let b = [ui.at(r, n as f32 * (w + gap), w), y, w, 132.0];
-        if choice(ui, b, s.macos_window_animation && s.window_animation_style == *id) {
-            s.macos_window_animation = true;
-            s.window_animation_style = (*id).into();
-        }
-        let x = ui.at(b, 12.0, w - 24.0);
-        let name = lucent_core::i18n::ui_dyn(lang, &format!("anim.{id}")).unwrap_or(id);
-        ui.label(name, 13.0, 600, x, w - 24.0, y + 22.0, Align::Start, with_alpha(t.text, alpha));
-        let desc = lucent_core::i18n::ui_dyn(lang, &format!("anim.{id}.desc")).unwrap_or_default();
-        for (k, line) in wrapped(ui, desc, 11.0, w - 24.0, 5).iter().enumerate() {
-            ui.label(line, 11.0, 400, x, w - 24.0, y + 44.0 + k as f32 * 15.0, Align::Start, with_alpha(t.muted, alpha));
-        }
-    }
+    let (scale, cy, a) = match id {
+        "pop" => (mix(1.0, 0.8, p), mid, 1.0 - p),
+        "glide" => (1.0, mid + 16.0 * p, 1.0 - p),
+        "windows" => (mix(1.0, 0.3, p), mix(mid, bar, p), 1.0 - p),
+        _ => (1.0, mid, 1.0),
+    };
+    let (w, h) = (w * scale, h * scale);
+    ui.quad(Quad::new(cx - w / 2.0, cy - h / 2.0, w, h, with_alpha(ink, 0.4 * a)).radius(6.0 * scale));
+    ui.quad(Quad::new(cx - w / 2.0 + 5.0 * scale, cy - h / 2.0 + 5.0 * scale, 22.0 * scale, 4.0 * scale, with_alpha(ink, 0.6 * a)).radius(2.0 * scale));
 }
 
-/// The last slide: six tiles, two per row, each a glyph, a short title and what to do.
-fn ready(ui: &mut Ui, r: [f32; 4], lang: Lang) {
+/// How far into the bar the replayed window is, `t` seconds in: open, away, back.
+fn replay_at(t: f32) -> f32 {
+    let t = t % REPLAY;
+    let ease = |k: f32| { let k = k.clamp(0.0, 1.0); k * k * (3.0 - 2.0 * k) };
+    ease((t - 0.4) / 0.55) - ease((t - 1.45) / 0.5)
+}
+
+/// Six tiles, two per row, each a glyph, a short title and what to do.
+fn tips(ui: &mut Ui, r: [f32; 4], lang: Lang) {
     let t = ui.t().clone();
     let (cols, gap) = (2usize, 10.0);
     let w = (r[2] - gap) / cols as f32;
@@ -480,10 +560,73 @@ fn ready(ui: &mut Ui, r: [f32; 4], lang: Lang) {
     }
 }
 
+/// The last slide: a tip on Ko-fi, then the two ways to help that cost nothing. « Get Started » leaves without any.
+fn support(ui: &mut Ui, r: [f32; 4], lang: Lang) {
+    let t = ui.t().clone();
+    let tile = |ui: &mut Ui, b: [f32; 4], hover: bool| {
+        let a = if hover && ui.hovered(b) { 0.1 } else { 0.06 };
+        ui.quad(Quad::new(b[0], b[1], b[2], b[3], with_alpha(t.text, a)).radius(TILE_R).border(1.0, with_alpha(t.text, 0.12)));
+    };
+    let lines = wrapped(ui, tr(lang, "settings.supportHint"), 13.5, r[2] - 118.0, 3);
+    let card = [r[0], r[1], r[2], 138.0 + 19.0 * lines.len() as f32];
+    tile(ui, card, false);
+    let d = 52.0;
+    let gx = ui.at(card, 24.0, d);
+    ui.quad(Quad::new(gx, r[1] + 24.0, d, d, with_alpha(t.text, 0.1)).radius(d / 2.0));
+    ui.glyph(glyph::COFFEE, 24.0, gx + d / 2.0, r[1] + 24.0 + d / 2.0, t.text);
+    let tw = r[2] - 24.0 - d - 18.0 - 24.0;
+    let tx = ui.at(card, 24.0 + d + 18.0, tw);
+    ui.label(tr(lang, "settings.support"), 18.0, 700, tx, tw, r[1] + 38.0, Align::Start, t.text);
+    for (k, l) in lines.iter().enumerate() {
+        ui.label(l, 13.5, 400, tx, tw, r[1] + 64.0 + 19.0 * k as f32, Align::Start, t.muted);
+    }
+    let ask = tr(lang, "settings.supportLabel");
+    let aw = ui.measure(ask, 14.0, 600);
+    let b = [ui.at(card, 24.0 + d + 18.0, aw + 60.0), r[1] + card[3] - 64.0, aw + 60.0, 40.0];
+    let ink = theme::ink_on(t.accent);
+    ui.quad(Quad::new(b[0], b[1], b[2], b[3], if ui.hovered(b) { theme::lighten(t.accent, 0.04) } else { t.accent }).radius(20.0));
+    ui.glyph(glyph::COFFEE, 16.0, ui.at(b, 18.0, 16.0) + 8.0, b[1] + 20.0, ink);
+    ui.label(ask, 14.0, 600, ui.at(b, 42.0, aw), aw, b[1] + 20.0, Align::Start, ink);
+    if ui.clicked(b) {
+        ui.act(Act::Open(SUPPORT_URL.into()));
+    }
+
+    let y = r[1] + card[3] + 24.0;
+    ui.label(tr(lang, "setup.done.free"), 12.0, 600, ui.at(r, 0.0, r[2]), r[2], y, Align::Start, t.muted);
+    let w = (r[2] - 10.0) / 2.0;
+    for (n, (title, line, url)) in [("setup.done.star", "setup.done.starHint", GITHUB_URL), ("setup.done.discord", "setup.done.discordHint", DISCORD_URL)].into_iter().enumerate() {
+        let b = [ui.at(r, n as f32 * (w + 10.0), w), y + 14.0, w, 84.0];
+        tile(ui, b, true);
+        let d = 34.0;
+        let gx = ui.at(b, 14.0, d);
+        if n == 0 {
+            ui.quad(Quad::new(gx, b[1] + 14.0, d, d, with_alpha(t.text, 0.1)).radius(d / 2.0));
+            ui.glyph(glyph::STAR, 15.0, gx + d / 2.0, b[1] + 14.0 + d / 2.0, t.text);
+        } else {
+            ui.app_icon(DISCORD_ICON, [gx, b[1] + 14.0, d, d]);
+        }
+        let tw = w - 14.0 - d - 12.0 - 14.0;
+        let tx = ui.at(b, 14.0 + d + 12.0, tw);
+        ui.label(tr(lang, title), 13.5, 600, tx, tw, b[1] + 24.0, Align::Start, t.text);
+        for (k, l) in wrapped(ui, tr(lang, line), 11.5, tw, 2).iter().enumerate() {
+            ui.label(l, 11.5, 400, tx, tw, b[1] + 44.0 + 15.0 * k as f32, Align::Start, t.muted);
+        }
+        if ui.clicked(b) {
+            ui.act(Act::Open(url.into()));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use lucent_core::i18n::ui_dyn;
+
+    #[test]
+    fn a_replay_goes_in_and_comes_back() {
+        assert_eq!((replay_at(0.0), replay_at(1.2), replay_at(2.3)), (0.0, 1.0, 0.0));
+        assert!((0..240).all(|n| (0.0..=1.0).contains(&replay_at(n as f32 / 50.0))));
+    }
 
     #[test]
     fn every_wizard_string_exists() {
@@ -494,7 +637,7 @@ mod tests {
         keys.extend(MOTIONS.iter().flat_map(|id| [format!("anim.{id}"), format!("anim.{id}.desc")]));
         keys.extend(TIPS.iter().flat_map(|(_, a, b)| [a.to_string(), b.to_string()]).filter(|k| k.contains('.')));
         keys.extend(["settings.dayNight", "setup.dayNight.hint"].map(String::from));
-        keys.extend(["setup.back", "setup.next", "setup.finish", "setup.lang.note", "setup.fullscreen.label", "setup.fullscreen.hint", "settings.winKeyMenu", "settings.winKeyMenuHint", "settings.taskbar", "settings.dockHeight", "setup.motion.toggle", "setup.motion.hint"].map(String::from));
+        keys.extend(["setup.back", "setup.next", "setup.finish", "setup.lang.note", "setup.fullscreen.label", "setup.fullscreen.hint", "settings.winKeyMenu", "settings.winKeyMenuHint", "settings.taskbar", "settings.dockHeight", "setup.motion.toggle", "setup.motion.hint", "settings.support", "settings.supportHint", "settings.supportLabel", "setup.done.free", "setup.done.star", "setup.done.starHint", "setup.done.discord", "setup.done.discordHint"].map(String::from));
         for k in &keys {
             for l in LANGS {
                 assert!(ui_dyn(l, k).is_some_and(|v| !v.is_empty()), "{k} in {}", l.code());
@@ -506,5 +649,61 @@ mod tests {
         codes.dedup();
         assert_eq!(codes.len(), 17);
         assert!(THEMES.iter().all(|id| theme::theme(id, "#0A84FF").icon_theme));
+    }
+
+    /// Every slide, and Settings on its first tab, drawn by the real renderer in windows that are never shown:
+    /// `LUCENT_SHOTS=<folder> cargo test -p lucent-app shots_of_the_guide -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs a GPU and LUCENT_SHOTS"]
+    fn shots_of_the_guide() {
+        use crate::settings::{SettingsPanel, Tab, nav_png};
+        use winit::platform::windows::EventLoopBuilderExtWindows;
+        struct App;
+        fn load(p: &mut Panel, f: &Frame) {
+            for k in &f.icons {
+                if let Some(m) = nav_png(k).and_then(crate::ui::icons::icon_mips) {
+                    p.set_icon(k, &m);
+                }
+            }
+        }
+        impl winit::application::ApplicationHandler for App {
+            fn window_event(&mut self, _: &ActiveEventLoop, _: winit::window::WindowId, _: WindowEvent) {}
+            fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+                let dir = std::path::PathBuf::from(std::env::var("LUCENT_SHOTS").expect("LUCENT_SHOTS"));
+                let work = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+                let (mut gpus, size, data) = (Vec::new(), theme::size("medium"), Data::default());
+                for (name, look, lang) in [("en", "beige", Lang::En), ("fr", "obsidian", Lang::Fr), ("de", "cobalt", Lang::De), ("ar", "frost", Lang::Ar), ("ja", "liquid-glass", Lang::Ja)] {
+                    let settings = Settings { theme: look.into(), language: lang.code().into(), ..Default::default() };
+                    let theme = theme::theme(look, &settings.accent);
+                    let style = Style { settings: &settings, theme: &theme, size: &size, lang };
+                    let mut w = Wizard::new(event_loop, &mut gpus, work, 1.0, lang, false).unwrap();
+                    for step in 0..STEPS {
+                        w.st.step = step;
+                        let f = w.draw(&style, &data).frame;
+                        load(&mut w.panel, &f);
+                        // Landed, and the picked motion halfway through its replay.
+                        w.st.since -= std::time::Duration::from_secs(1);
+                        w.st.replay = Instant::now() - std::time::Duration::from_millis(680);
+                        for _ in 0..3 {
+                            let f = w.draw(&style, &data).frame;
+                            load(&mut w.panel, &f);
+                        }
+                        w.panel.shot = Some(dir.join(format!("guide-{name}-{}.png", step + 1)));
+                        w.draw(&style, &data);
+                    }
+                    for tab in [Tab::General, Tab::About] {
+                        let mut p = SettingsPanel::new(event_loop, &mut gpus, work, 1.0, lang, false, Vec::new(), tab).unwrap();
+                        for _ in 0..3 {
+                            let f = p.draw(&style, &data).frame;
+                            load(&mut p.panel, &f);
+                        }
+                        p.panel.shot = Some(dir.join(format!("settings-{name}-{tab:?}.png")));
+                        p.draw(&style, &data);
+                    }
+                }
+                event_loop.exit();
+            }
+        }
+        winit::event_loop::EventLoop::builder().with_any_thread(true).build().unwrap().run_app(&mut App).unwrap();
     }
 }

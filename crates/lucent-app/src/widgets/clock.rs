@@ -52,7 +52,7 @@ fn in_zone(cx: &Cx, zone: &str) -> Option<chrono::NaiveDateTime> {
 
 /// A round stroke from `len0` to `len1` px along `angle` (degrees, clockwise from 12), as a row of discs: quads have
 /// no rotation, and overlapping round dots read as an anti-aliased line.
-fn hand(ui: &mut Ui, c: (f32, f32), angle: f32, len0: f32, len1: f32, width: f32, color: Rgba) {
+pub(super) fn hand(ui: &mut Ui, c: (f32, f32), angle: f32, len0: f32, len1: f32, width: f32, color: Rgba) {
     let (s, k) = angle.to_radians().sin_cos();
     let mut t = len0;
     while t <= len1 {

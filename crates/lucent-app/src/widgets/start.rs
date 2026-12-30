@@ -933,10 +933,11 @@ impl StartMenu {
         if ui.icon_button([ui.at(r, r[2] - 24.0, 24.0), cy - crate::widgets::ls(12.0), 24.0, 24.0], glyph::CLOSE, 10.0, muted, None) {
             self.pin_bar = None;
             self.uninstall_armed = false;
+            ui.input.release = None;
             return 28.0;
         }
         #[derive(PartialEq)]
-        enum A { Start, Dock, Admin, Location, Uninstall }
+        enum A { Start, Dock, Admin, Location, Hide, Uninstall }
         let mut acts: Vec<(A, String)> = vec![(A::Start, i18n::ui(cx.lang, if pinned { "menu.unpinStart" } else { "menu.pinStart" }).to_string())];
         if !games {
             acts.push((A::Dock, i18n::dock(cx.lang, Dock::Pin).to_string()));
@@ -947,6 +948,9 @@ impl StartMenu {
         // « Ouvrir l'emplacement du fichier »: a shortcut, exe, file or folder on disk (not a Store app id).
         if has_location(&app.target) {
             acts.push((A::Location, i18n::ui(cx.lang, "apps.openLocation").to_string()));
+        }
+        if !games && !pinned {
+            acts.push((A::Hide, i18n::ui(cx.lang, "apps.hide").to_string()));
         }
         // « Jeux » is part of Lucent: nothing to uninstall. « Désinstaller », then « Oui, désinstaller X ».
         if !games {
@@ -999,6 +1003,13 @@ impl StartMenu {
                 self.pin_bar = None;
                 ui.close_flyout = true;
             }
+            Some(A::Hide) => {
+                ui.act(Act::HideApp(app.target.clone(), app.name.clone()));
+                if !self.query.is_empty() {
+                    ui.act(Act::Search(self.query.clone()));
+                }
+                self.pin_bar = None;
+            }
             Some(A::Uninstall) if self.uninstall_armed => {
                 ui.act(Act::Uninstall(app.target.clone(), app.name.clone()));
                 self.pin_bar = None;
@@ -1009,6 +1020,8 @@ impl StartMenu {
             None => {}
         }
         if self.pin_bar.is_none() {
+            // The list moves up under the pointer in this same frame: it must not take the click too (#290).
+            ui.input.release = None;
             return 28.0;
         }
         let used = ly - cy + 14.0;

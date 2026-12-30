@@ -27,12 +27,13 @@ pub struct AiResetRule {
     pub gemini: bool,
     pub glm: bool,
     pub minimax: bool,
+    pub kimi: bool,
     pub antigravity: bool,
 }
 
 impl Default for AiResetRule {
     fn default() -> Self {
-        Self { enabled: true, sound: false, claude: true, chatgpt: true, gemini: true, antigravity: true, glm: true, minimax: true }
+        Self { enabled: true, sound: false, claude: true, chatgpt: true, gemini: true, antigravity: true, glm: true, minimax: true, kimi: true }
     }
 }
 
@@ -44,6 +45,7 @@ impl AiResetRule {
             "gemini" => self.gemini,
             "glm" => self.glm,
             "minimax" => self.minimax,
+            "kimi" => self.kimi,
             "antigravity" => self.antigravity,
             _ => false,
         }
@@ -162,6 +164,7 @@ pub struct ProviderConfig {
     pub revenue_goal: f64,
     pub deepseek_budget: f64,
     pub grok_budget: f64,
+    pub kimi_budget: f64,
     /// MiniMax API site: `cn` (api.minimaxi.com) or `global` (api.minimax.io).
     pub minimax_region: String,
     /// Read Gemini CLI / Codex CLI credentials from the user's profile when no token is set.
@@ -188,6 +191,7 @@ impl Default for ProviderConfig {
             revenue_goal: 15000.0,
             deepseek_budget: 50.0,
             grok_budget: 50.0,
+            kimi_budget: 50.0,
             minimax_region: "cn".into(),
             use_local_cli_credentials: false,
             poll_minutes: 5,
@@ -251,6 +255,8 @@ pub const MAX_DRAG_OFFSET: f64 = 4000.0;
 
 /// Largest « CSS personnalisé » kept (bytes).
 pub const MAX_CUSTOM_CSS: usize = 32 * 1024;
+/// Longest monitor name, characters.
+pub const MAX_BRIGHTNESS_NAME: usize = 40;
 
 /// Missing in settings from older releases, which used HKCU Run exclusively.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -399,6 +405,8 @@ pub struct Settings {
     pub launch_method: LaunchMethod,
     /// Keep the Settings window above other apps after it loses focus.
     pub settings_always_on_top: bool,
+    /// The Ko-fi button at the top of Settings.
+    pub support_button: bool,
     /// « Mode économie (PC peu puissant) »: live glass at 15 fps, slower hardware sampling. A missing
     /// value (fresh install or an older settings document) starts on when the PC is low-end.
     pub eco_mode: bool,
@@ -453,6 +461,9 @@ pub struct Settings {
     pub game_mode: bool,
     /// « Changer l'icône… »: dock apps drawn with the user's own picture (app id -> `widget_media` file name).
     pub app_icons: std::collections::BTreeMap<String, String>,
+    /// Kept out of the launcher, search and the hidden icons: an app's path, or `tray:` and its `tray_pinned` name -> the
+    /// name shown in Settings.
+    pub hidden_apps: std::collections::BTreeMap<String, String>,
     /// « Pack d'icônes »: every app icon redrawn in one style (`ui::iconpack::PACKS`); « original » leaves them alone.
     pub icon_pack: String,
     /// Where a bar's own colour comes from: « off » (picked by hand), « wallpaper », « accent » (Windows), « lights ».
@@ -461,6 +472,10 @@ pub struct Settings {
     pub lights_out: bool,
     /// Volume change per wheel notch (%), on the media widget, the player and the app icons (fast spins: twice).
     pub volume_step: f64,
+    /// Brightness change per wheel notch (whole %), on the brightness tile and its sliders.
+    pub brightness_step: f64,
+    /// The user's own monitor names (`brightness::Display::id` -> name); a missing one shows its default label.
+    pub brightness_names: std::collections::BTreeMap<String, String>,
     /// The volume of an app or of the music, after a wheel notch, on a drop of the bar's glass (else on a small badge).
     pub volume_drop: bool,
     /// The volume keys too: Lucent answers them, and Windows' own volume pop-up stays away.
@@ -535,6 +550,8 @@ pub struct Settings {
     pub tray_icon_size: String,
     /// Alt+Space opens Lucent search (off by default: it is Windows' window menu and PowerToys Run's shortcut).
     pub search_hotkey: bool,
+    /// The shortcut that hides or shows the bar: "off" (default) or one of `BAR_HOTKEYS`.
+    pub bar_hotkey: String,
     /// "float": windows go under the dock (full-height work area); "reserve": the dock's band is taken off the
     /// work area so maximized windows stop above it (only while the dock does not auto-hide).
     pub window_overlap: String,
@@ -558,6 +575,8 @@ pub struct Settings {
     pub auto_balance_search: bool,
     /// Keep the adaptive bar stretched when snapped split-screen windows fill the monitor.
     pub adaptive_split_stretch: bool,
+    /// The live glass turns solid while a maximized window shares its screen (white type over a bright page).
+    pub solid_maximized: bool,
     /// Only show sound wave and music ambiance on the monitor hosting the media app window.
     pub per_monitor_media: bool,
     /// Auto-hide motion: "slide" | "fade" | "scale" (« Moderne »: sinks while it shrinks and fades).
@@ -652,6 +671,7 @@ impl Default for Settings {
             launch_at_login: true,
             launch_method: LaunchMethod::Registry,
             settings_always_on_top: false,
+            support_button: true,
             eco_mode: crate::win32::os::low_end_pc(),
             accent: "#0A84FF".into(),
             auto_theme: "off".into(),
@@ -675,6 +695,7 @@ impl Default for Settings {
             legacy_mode: false,
             legacy_backup: String::new(),
             app_icons: std::collections::BTreeMap::new(),
+            hidden_apps: std::collections::BTreeMap::new(),
             icon_pack: "original".into(),
             bar_follow: "off".into(),
             lights_out: false,
@@ -682,6 +703,8 @@ impl Default for Settings {
             quick_toggles: ["wifi", "bluetooth", "hotspot", "focus"].map(String::from).to_vec(),
             widget_options: std::collections::BTreeMap::new(),
             volume_step: 2.0,
+            brightness_step: 5.0,
+            brightness_names: std::collections::BTreeMap::new(),
             volume_drop: false,
             volume_keys: false,
             music_bulge: 1.0,
@@ -719,6 +742,7 @@ impl Default for Settings {
             tray_icon_size: "medium".into(),
             win_key_menu: true, // on by default (also for WinGlass users, whose settings never had the key)
             search_hotkey: false,
+            bar_hotkey: "off".into(),
             window_overlap: "float".into(),
             dock_offset: DEFAULT_DOCK_OFFSET,
             window_gap: 0.0,
@@ -729,6 +753,7 @@ impl Default for Settings {
             win_key_opens_search: false,
             auto_balance_search: false,
             adaptive_split_stretch: false,
+            solid_maximized: false,
             per_monitor_media: false,
             auto_hide_style: "slide".into(),
             bar_outline: true,
@@ -874,6 +899,8 @@ impl Settings {
         settings.floating_dock_anchor = settings.floating_dock_anchor.filter(|p| p.x.is_finite() && p.y.is_finite()).map(|p| DockAnchor { x: p.x.clamp(0.0, 1.0), y: p.y.clamp(0.0, 1.0) });
         settings.window_gap = if settings.window_gap.is_finite() { settings.window_gap.clamp(0.0, MAX_DOCK_OFFSET) } else { 0.0 };
         settings.dock_offset = if settings.dock_offset.is_finite() { settings.dock_offset.clamp(0.0, MAX_DRAG_OFFSET) } else { DEFAULT_DOCK_OFFSET };
+        settings.brightness_step = if settings.brightness_step.is_finite() { settings.brightness_step.round().clamp(1.0, 20.0) } else { 5.0 };
+        settings.brightness_names.retain(|_, name| !name.trim().is_empty());
         if !matches!(settings.app_volume_step, 1 | 2 | 5) {
             settings.app_volume_step = 5;
         }
@@ -954,6 +981,16 @@ impl Settings {
         self.start_tiles = tiles;
     }
 
+    /// Names display `id`, trimmed and capped; an empty name brings its default label back.
+    pub fn set_brightness_name(&mut self, id: &str, name: &str) {
+        let name: String = name.trim().chars().take(MAX_BRIGHTNESS_NAME).collect();
+        if name.is_empty() {
+            self.brightness_names.remove(id);
+        } else {
+            self.brightness_names.insert(id.into(), name);
+        }
+    }
+
     pub fn start_layout_ids(&self) -> Vec<&'static str> {
         ordered_ids(&self.start_layout, &START_LAYOUT)
     }
@@ -995,6 +1032,12 @@ impl Settings {
     /// The liquid-glass backdrop is captured only while the bar itself is drawn: Mode Clear removes it.
     pub fn uses_glass_capture(&self) -> bool {
         matches!(self.theme.as_str(), "liquid-glass" | "matte-glass") && !self.clear_mode
+    }
+
+    /// The bar's shortcut: a bar that stays starts to auto-hide (the screen's edge still brings it back), any other stays.
+    pub fn toggle_bar(&mut self) {
+        self.auto_hide_dock = !self.auto_hide_dock && !self.desktop_only;
+        self.desktop_only = false;
     }
 
     /// The dock's band comes off the work area: « Réserver l'espace » with a dock that stays on screen.
@@ -1096,7 +1139,7 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_FROST_LEVEL, DEFAULT_MINIMIZED_OPACITY, MAX_CUSTOM_CSS, MAX_DOCK_OFFSET, Settings};
+    use super::{DEFAULT_FROST_LEVEL, DEFAULT_MINIMIZED_OPACITY, MAX_BRIGHTNESS_NAME, MAX_CUSTOM_CSS, MAX_DOCK_OFFSET, Settings};
 
     #[test]
     fn minimax_service_defaults_to_china_and_reset_notifications_on() {
@@ -1175,6 +1218,19 @@ mod tests {
     }
 
     #[test]
+    fn the_bar_shortcut_always_leaves_a_way_back() {
+        let mut s = Settings { auto_hide_dock: false, window_overlap: "reserve".into(), ..Settings::default() };
+        assert_eq!(s.bar_hotkey, "off");
+        s.toggle_bar();
+        assert!(s.auto_hide_dock && !s.reserves_space(), "auto-hide: the screen edge still brings it back");
+        s.toggle_bar();
+        assert!(!s.auto_hide_dock && s.reserves_space(), "the band it kept is back too");
+        let mut s = Settings { auto_hide_dock: false, desktop_only: true, ..Settings::default() };
+        s.toggle_bar();
+        assert!(!s.auto_hide_dock && !s.desktop_only);
+    }
+
+    #[test]
     fn dock_offset_and_overlap_are_clamped_and_reserve_needs_a_dock_that_stays() {
         let d = Settings::default();
         assert_eq!((d.dock_offset, d.window_overlap.as_str(), d.search_hotkey), (10.0, "float", false));
@@ -1204,6 +1260,29 @@ mod tests {
         assert_eq!(Settings::parse(r#"{"appVolumeStep":2}"#).0.app_volume_step, 2);
         assert_eq!(Settings::parse(r#"{"appVolumeStep":0}"#).0.app_volume_step, 5);
         assert_eq!(Settings::parse(r#"{"appVolumeStep":99}"#).0.app_volume_step, 5);
+    }
+
+    #[test]
+    fn the_brightness_step_is_a_whole_percent_and_defaults_to_five() {
+        let step = |json: &str| Settings::parse(json).0.brightness_step;
+        assert_eq!((Settings::default().brightness_step, step("{}")), (5.0, 5.0));
+        assert_eq!(step(r#"{"brightnessStep":2}"#), 2.0);
+        assert_eq!(step(r#"{"brightnessStep":2.4}"#), 2.0);
+        assert_eq!((step(r#"{"brightnessStep":0}"#), step(r#"{"brightnessStep":-3}"#), step(r#"{"brightnessStep":99}"#)), (1.0, 1.0, 20.0));
+    }
+
+    #[test]
+    fn monitor_names_are_trimmed_capped_and_cleared_by_an_empty_one() {
+        let mut s = Settings::parse("{}").0;
+        assert!(s.brightness_names.is_empty(), "a file from before the names still loads");
+        s.set_brightness_name("a", "  Left  ");
+        s.set_brightness_name("b", &"é".repeat(MAX_BRIGHTNESS_NAME + 5));
+        let mut s = Settings::parse(&serde_json::to_string(&s).unwrap()).0;
+        assert_eq!(s.brightness_names["a"], "Left");
+        assert_eq!(s.brightness_names["b"].chars().count(), MAX_BRIGHTNESS_NAME);
+        s.set_brightness_name("a", "   ");
+        assert!(!s.brightness_names.contains_key("a"));
+        assert!(Settings::parse(r#"{"brightnessNames":{"a":" "}}"#).0.brightness_names.is_empty());
     }
 
     #[test]

@@ -252,6 +252,11 @@ fn wall_sources(group: Walls, s: &Settings, data: &crate::widgets::Data) -> Vec<
     }
 }
 
+/// A screen shows a wallpaper picked in Lucent, and its old one is known.
+pub(super) fn wall_changed(data: &crate::widgets::Data) -> bool {
+    data.get("wallpapers")["before"] == true
+}
+
 fn wall_h(w: f32) -> f32 {
     ((w - (WALL_COLS - 1) as f32 * GAP) / WALL_COLS as f32 * 9.0 / 16.0).round()
 }
@@ -263,11 +268,21 @@ pub(super) fn walls_h(group: Walls, w: f32, s: &Settings, data: &crate::widgets:
 }
 
 impl State {
-    /// The screens to change (when there are several), over the gallery.
-    pub(super) fn wall_screens(&mut self, ui: &mut Ui, r: [f32; 4], lang: Lang) {
+    /// The way back once Lucent changed the wallpaper, and the screens to change (when there are several), over the gallery.
+    pub(super) fn wall_screens(&mut self, ui: &mut Ui, r: [f32; 4], lang: Lang, p: &mut Pending) {
+        let mut top = r[1];
+        if wall_changed(ui.cx.data) {
+            if pills(ui, [r[0], top, r[2], PILL_H], &[(tr(lang, "wallpaper.back").to_string(), None, false)], false).is_some() {
+                p.acts.push(Act::WallpaperBack);
+            }
+            top += PILL_H + 6.0;
+        }
+        if self.screens < 2 {
+            return;
+        }
         let mut items = vec![(tr(lang, "wallpaper.everyScreen").to_string(), None, self.wall_screen == 0)];
         items.extend((1..=self.screens).map(|n| (format!("{} {n}", super::screens_text(lang, 3)), None, self.wall_screen == n)));
-        if let Some(i) = pills(ui, [r[0], r[1], r[2], PILL_H], &items, false) {
+        if let Some(i) = pills(ui, [r[0], top, r[2], PILL_H], &items, false) {
             self.wall_screen = i;
         }
     }

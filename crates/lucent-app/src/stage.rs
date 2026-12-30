@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use lucent_core::host::HostRef;
 use lucent_core::i18n::{Lang, bi, ui};
 use lucent_core::providers::{clip, lyrics, mood, queue};
+use lucent_core::win32::apps_enum;
 use lucent_core::win32::audio::{self, AppAudio};
 use lucent_core::win32::media_smtc::{self, MediaCommand, MediaState};
 use lucent_core::win32::meter;
@@ -30,6 +31,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, Interface, PCWSTR, w};
 
 use crate::widgets::act::{lyrics_key, report, track_lyrics};
+
+mod playlist;
 
 const PAGE: &str = include_str!("stage/index.html");
 /// The page's own origin: a name that exists nowhere, served from a folder (YouTube refuses pages without an origin).
@@ -69,6 +72,7 @@ pub fn toggle(host: &HostRef, rt: &tokio::runtime::Handle) {
         let _ = unsafe { PostMessageW(Some(HWND(open as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0)) };
         return;
     }
+    media_smtc::music_first();
     start(host, rt, false);
 }
 
@@ -414,16 +418,46 @@ fn command(hwnd: HWND, said: &str) {
             let _ = unsafe { PostMessageW(Some(hwnd), WM_TIMER, WPARAM(LEAVE), LPARAM(0)) };
             return;
         }
+        // Another picture on the desktop: the glass that holds a still of it takes a new one.
+        "scene" => return lucent_core::graphics::dxgi_capture::retake_snapshot_soon(),
         "toggle" => Box::new(|| media_smtc::send(MediaCommand::TogglePlayPause)),
         "next" => Box::new(|| media_smtc::send(MediaCommand::Next)),
         "previous" => Box::new(|| media_smtc::send(MediaCommand::Previous)),
-        "like" => Box::new(|| lucent_core::win32::desktops::press(&queue::like_shortcut(&media_smtc::latest()).ok_or("this player has no like")?)),
+        "like" => Box::new(|| {
+            let m = media_smtc::latest();
+            match queue::like_shortcut(&m).filter(|_| m.liked.is_none()) {
+                Some(keys) => lucent_core::win32::desktops::press(&keys),
+                None => crate::widgets::act::like(),
+            }
+        }),
+        "name" | "never" | "again" => {
+            let host = STAGE.with(|s| {
+                let mut s = s.try_borrow_mut().ok()?;
+                let s = s.as_mut()?;
+                s.queued.0.clear(); // shown anew at the next look
+                Some(s.host.clone())
+            });
+            let Some(host) = host else { return };
+            // Here and now: the look comes after it.
+            let kept = playlist::change(&host, what, arg);
+            let next = what == "never";
+            Box::new(move || {
+                kept?;
+                if next { media_smtc::send(MediaCommand::Next) } else { Ok(()) }
+            })
+        }
         "shuffle" => Box::new(|| media_smtc::switch(true)),
         "repeat" => Box::new(|| media_smtc::switch(false)),
         "skip" => {
             let Some((by, title)) = arg.split_once(' ') else { return };
             let (by, title) = (by.parse().unwrap_or(0), title.to_string());
             Box::new(move || skip(by, &title))
+        }
+        "play" => {
+            let Ok(song) = serde_json::from_str::<Value>(arg) else { return };
+            let Some(rt) = STAGE.with(|s| s.try_borrow().ok()?.as_ref().map(|s| s.rt.clone())) else { return };
+            let window = hwnd.0 as isize;
+            Box::new(move || play(&rt, window, song["title"].as_str().unwrap_or_default(), song["artist"].as_str().unwrap_or_default()))
         }
         "volume" => match arg.parse() {
             Ok(v) => Box::new(move || turn(v)),
@@ -456,6 +490,34 @@ fn turn(volume: u32) -> Result<(), String> {
         audio::set_app_mute(app.pid, false)?;
     }
     audio::set_app_volume(app.pid, WANTED.load(Ordering::SeqCst)).map(drop)
+}
+
+/// Start a song played before, whatever plays now. Kernl comes to the front with it: the player `window` goes back over it.
+fn play(rt: &tokio::runtime::Handle, window: isize, title: &str, artist: &str) -> Result<(), String> {
+    let link = rt.block_on(queue::link(title, artist)).ok_or_else(|| format!("« {title} » ?"))?;
+    let now = media_smtc::latest();
+    if now.status == "Playing" && !queue::by_kernl(&now) {
+        media_smtc::send(MediaCommand::Pause)?;
+    }
+    apps_enum::shell_open(&link, None)?;
+    // Closed, it takes about ten seconds to open.
+    let (until, mut there) = (Instant::now() + Duration::from_secs(20), None::<Instant>);
+    while Instant::now() < until && there.is_none_or(|t| t.elapsed() < Duration::from_secs(1)) {
+        std::thread::sleep(Duration::from_millis(80));
+        let hwnd = HWND(window as *mut _);
+        if OPEN.load(Ordering::SeqCst) != window || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+            return Ok(()); // closed meanwhile
+        }
+        let front = apps_enum::process_image_path(apps_enum::window_pid(unsafe { GetForegroundWindow() })).unwrap_or_default();
+        if front.to_ascii_lowercase().ends_with(r"\kernl.exe") {
+            lucent_core::win32::win_key::take_foreground(hwnd);
+        }
+        let m = media_smtc::latest();
+        if there.is_none() && m.title == title && m.status == "Playing" {
+            there = Some(Instant::now());
+        }
+    }
+    if there.is_some() { Ok(()) } else { Err(format!("« {title} » ?")) }
 }
 
 /// Go to a song of the list, `by` songs further (or back): Windows can only ask a player for the next or the previous one.
@@ -615,11 +677,16 @@ impl Stage {
         if IS_WALL.get() && self.ticks % (SLOW * 5) == 1 {
             self.settle();
         }
-        if let Some(m) = self.shown.as_ref().filter(|m| m.status == "Playing" && !self.covered) {
+        // Half as often for the wallpaper, which stays all day.
+        if let Some(m) = self.shown.as_ref().filter(|m| m.status == "Playing" && !self.covered && (!IS_WALL.get() || self.ticks % 2 == 0)) {
             self.tell(&json!({ "level": meter::level(&meter::exe_key(&m.source_app)) }));
+            if IS_WALL.get() {
+                lucent_core::graphics::dxgi_capture::backdrop_moves();
+            }
         }
         self.ticks += 1;
-        if self.ticks % SLOW != 1 {
+        // Behind windows, once a second is enough to follow the songs.
+        if self.ticks % if self.covered { SLOW * 5 } else { SLOW } != 1 {
             return;
         }
         if self.shown.is_none() {
@@ -656,11 +723,12 @@ impl Stage {
         }
         if !self.covered && song(&m) && self.asked == self.waiting.0 && (self.queued.0 != self.asked || self.queued.1.elapsed() > Duration::from_secs(10)) {
             self.queued = (self.asked.clone(), Instant::now());
-            let (id, tx) = (self.asked.clone(), self.news.0.clone());
+            let (id, tx, host, playing) = (self.asked.clone(), self.news.0.clone(), self.host.clone(), m.clone());
             self.rt.spawn(async move {
+                let from = tokio::task::spawn_blocking(move || queue::playlist(&playing, false).map(|p| playlist::shown(&host, &p))).await.unwrap_or_default();
                 let around = queue::around(&m).await;
                 let like = around.is_some() && queue::like_shortcut(&m).is_some();
-                let _ = tx.send((id, json!({ "key": key, "queue": around, "like": like })));
+                let _ = tx.send((id, json!({ "key": key, "queue": around, "like": like, "playlist": from })));
             });
         }
         while let Ok((of, v)) = self.news.1.try_recv() {
@@ -710,8 +778,17 @@ impl Stage {
             "hour12": match s.time_format.as_str() { "12h" => json!(true), "24h" => json!(false), _ => Value::Null },
             "edge": s.position,
             "wall": IS_WALL.get(),
+            "plays": queue::plays_links(),
             "idle": ui(lang, "media.notPlaying"),
-            "font": bi(lang, "Police", "Font"),
+            "font": bi(lang, "Police et animation", "Font and animation"),
+            "appear": bi(lang, "Apparition des mots", "How the words appear"),
+            "ways": {
+                "auto": bi(lang, "Auto, selon la chanson", "Auto, from the song"),
+                "spring": bi(lang, "Rebond", "Bouncy"),
+                "smooth": bi(lang, "Lisse, de tous les côtés", "Smooth, from every side"),
+                "calm": bi(lang, "Calme", "Calm"),
+                "festive": bi(lang, "Mélangé", "Mixed up"),
+            },
             "clock": ui(lang, "widget.clock.name"),
             "glass": bi(lang, "Verre", "Glass"),
             "grab": bi(lang, "Glisser pour déplacer, tirer le coin pour étirer, double-clic pour remettre en place", "Drag to move, pull the corner to stretch, double-click to put back"),
@@ -723,6 +800,14 @@ impl Stage {
             "volume": ui(lang, "volume.title"),
             "close": ui(lang, "common.close"),
             "like": bi(lang, "J'aime", "Like"),
+            "nameit": bi(lang, "Nommer cette playlist", "Name this playlist"),
+            "name": bi(lang, "Nom de la playlist", "Playlist name"),
+            "never": bi(lang, "Ne plus jouer dans cette playlist", "Never play in this playlist"),
+            "passed": bi(lang, "Sons sautés", "Skipped songs"),
+            "stay": bi(lang, "Ils restent dans la playlist, Lucent passe au suivant.", "They stay in the playlist, Lucent goes to the next one."),
+            "again": bi(lang, "Rejouer", "Play again"),
+            "gone": bi(lang, "« {} » ne sera plus joué ici", "“{}” will not play here again"),
+            "undo": bi(lang, "Annuler", "Undo"),
             "shuffle": bi(lang, "Lecture aléatoire", "Shuffle"),
             "repeat": bi(lang, "Répéter", "Repeat"),
             "list": bi(lang, "Liste des titres", "Song list"),
@@ -754,14 +839,14 @@ pub fn heard(host: &HostRef) {
         return;
     }
     let key = lyrics_key(&m.artist, &m.title);
-    let cover = {
+    let (cover, new) = {
         let mut last = LAST.lock();
         if last.0 == key && last.1 == m.thumbnail {
             return;
         }
-        let cover = own_cover(&last, &key, &m.thumbnail);
+        let (cover, new) = (own_cover(&last, &key, &m.thumbnail), last.0 != key);
         *last = (key.clone(), m.thumbnail.clone());
-        cover
+        (cover, new)
     };
     let host = host.clone();
     let _ = std::thread::Builder::new().name("lucent-heard".into()).spawn(move || {
@@ -772,6 +857,9 @@ pub fn heard(host: &HostRef) {
             let _ = host.db().kv_set(HISTORY_KEY, &Value::Array(join(old, &m.title, &m.artist, cover.and_then(small))).to_string());
         };
         keep(cover.as_deref());
+        if new {
+            playlist::pass(&host, &m);
+        }
         if cover.is_none() && m.thumbnail.is_some() {
             // Still the same after a while: two songs of one album.
             std::thread::sleep(Duration::from_secs(5));
@@ -813,7 +901,7 @@ mod tests {
 
     #[test]
     fn the_volume_is_the_playing_apps() {
-        let app = |pid, exe: &str, is_system| AppAudio { pid, pids: vec![pid], exe: exe.into(), name: String::new(), icon_key: String::new(), is_system, active: true, volume: 40, muted: false };
+        let app = |pid, exe: &str, is_system| AppAudio { pid, output: None, pids: vec![pid], exe: exe.into(), name: String::new(), icon_key: String::new(), is_system, active: true, volume: 40, muted: false };
         let apps = [app(1, "", true), app(2, "chrome.exe", false), app(3, r"C:\Apps\liner.exe", false)];
         assert_eq!(in_mixer(&apps, "com.hkamori.liner").map(|a| a.pid), Some(3));
         assert_eq!(in_mixer(&apps, "Spotify.exe").map(|a| a.pid), None);
@@ -893,8 +981,17 @@ mod tests {
             return;
         }
         toggle(&host, &handle);
-        for _ in 0..secs {
+        // « title|artist »: played from the list after five seconds.
+        let click = std::env::var("LUCENT_STAGE_PLAY").ok();
+        for i in 0..secs {
             std::thread::sleep(Duration::from_secs(1));
+            if let Some((title, artist)) = click.as_deref().filter(|_| i == 5).and_then(|c| c.split_once('|')) {
+                println!("before: {}", media_smtc::latest().title);
+                let at = Instant::now();
+                assert_eq!(play(&handle, OPEN.load(Ordering::SeqCst), title, artist), Ok(()));
+                let front = unsafe { GetForegroundWindow() }.0 as isize == OPEN.load(Ordering::SeqCst);
+                println!("after {:?}: {} ({}), in front: {front}", at.elapsed(), media_smtc::latest().title, media_smtc::latest().status);
+            }
             heard(&host);
         }
         assert!(OPEN.load(Ordering::SeqCst) > 0, "it opened, and nothing closed it");

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use image::RgbaImage;
 use image::imageops::FilterType;
+use lucent_core::win32::wallpaper::Screen;
 use lucent_render::{ICON_SIZE, Rgba};
 
 use super::theme::{custom_colors, from_oklab, oklab};
@@ -185,6 +186,55 @@ pub fn is_shown(src: &str, shown: &str) -> bool {
     src.eq_ignore_ascii_case(shown)
 }
 
+/// By screen (Windows' id): the picture it had before Lucent changed it (empty: a plain colour), and the one Lucent put.
+pub type Before = std::collections::BTreeMap<String, (String, String)>;
+
+fn before_file() -> PathBuf {
+    lucent_core::storage::db::data_dir().join("wallpapers").join("before.json")
+}
+
+/// The screens that still show Lucent's pick: one changed in Windows since then is left alone.
+fn still_ours(mut all: Before, screens: &[Screen]) -> Before {
+    all.retain(|id, (_, put)| screens.iter().any(|s| s.id == *id && s.picture.eq_ignore_ascii_case(put)));
+    all
+}
+
+pub fn before(screens: &[Screen]) -> Before {
+    let all = std::fs::read_to_string(before_file()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    still_ours(all, screens)
+}
+
+/// `put` goes on `screen`: its first picture is kept through any number of picks, until it is picked again.
+fn with_pick(mut all: Before, screen: &Screen, put: &str, keep: impl FnOnce(&str) -> String) -> Before {
+    let first = all.remove(&screen.id).map_or_else(|| keep(&screen.picture), |(first, _)| first);
+    if !first.eq_ignore_ascii_case(put) {
+        all.insert(screen.id.clone(), (first, put.into()));
+    }
+    all
+}
+
+/// Remember what `screen` shows, right before `put` replaces it.
+// shortcut: of a slideshow or Spotlight only the picture shown comes back; restart them too if users ask.
+pub fn remember(screens: &[Screen], screen: &Screen, put: &std::path::Path) -> Result<(), String> {
+    let file = before_file();
+    std::fs::create_dir_all(file.parent().unwrap_or(&file)).map_err(|e| e.to_string())?;
+    let all = with_pick(before(screens), screen, &put.to_string_lossy(), |shown| own_copy(shown).unwrap_or_else(|| shown.into()));
+    std::fs::write(file, serde_json::to_string(&all).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+}
+
+/// Windows writes over the pictures of its Themes folder at every change: those are copied to Lucent's.
+fn own_copy(shown: &str) -> Option<String> {
+    if !shown.to_lowercase().contains(r"\microsoft\windows\themes\") {
+        return None;
+    }
+    let bytes = std::fs::read(shown).ok()?;
+    let ext = if image::guess_format(&bytes).ok()? == image::ImageFormat::Png { "png" } else { "jpg" };
+    let dir = before_file().parent()?.to_path_buf();
+    let to = (1..).map(|n| dir.join(format!("before-{n}.{ext}"))).find(|p| !p.exists())?;
+    std::fs::write(&to, bytes).ok()?;
+    Some(to.to_string_lossy().into_owned())
+}
+
 /// Copies a picked picture into the user's folder, as a PNG when Windows may not read its format. Never over another file.
 pub fn add(picked: &std::path::Path) -> Result<PathBuf, String> {
     let dir = lucent_core::win32::wallpaper::folder().ok_or("no Pictures folder")?;
@@ -217,6 +267,22 @@ mod tests {
             let off = img.pixels().filter(|p| p.0[0] as i32 > p.0[1] as i32 + 6).count();
             assert_eq!(off, 0, "{motif:?}: red in a teal wallpaper");
         }
+    }
+
+    #[test]
+    fn the_first_wallpaper_is_kept_until_it_is_back_or_changed_in_windows() {
+        let on = |id: &str, picture: &str| Screen { id: id.into(), size: (1920, 1080), picture: picture.into() };
+        let pick = |all, s: &Screen, put| with_pick(all, s, put, str::to_string);
+        let all = pick(Before::new(), &on("A", r"C:\cat.jpg"), "folds.png");
+        let all = pick(all, &on("A", "folds.png"), "lotus.png");
+        let all = pick(all, &on("B", ""), "lotus.png");
+        assert_eq!(all["A"], (r"C:\cat.jpg".to_string(), "lotus.png".to_string()), "two picks later, still the first one");
+        assert_eq!(all["B"].0, "", "a plain colour is remembered too");
+        // Screen B was changed in Windows since: only A goes back.
+        let left = still_ours(all.clone(), &[on("A", "LOTUS.png"), on("B", "dog.jpg")]);
+        assert_eq!(left.keys().collect::<Vec<_>>(), ["A"]);
+        // The old one picked by hand: nothing left to undo.
+        assert!(!pick(all, &on("A", "lotus.png"), r"c:\CAT.jpg").contains_key("A"));
     }
 
     #[test]

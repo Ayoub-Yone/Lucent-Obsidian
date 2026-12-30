@@ -68,6 +68,8 @@ pub mod glyph {
     pub const PREV: char = '\u{F8AC}';
     pub const NEXT: char = '\u{F8AD}';
     pub const MUSIC: char = '\u{EC4F}';
+pub const HEART: char = '\u{EB51}';
+pub const HEART_FULL: char = '\u{EB52}';
     pub const CALENDAR: char = '\u{E787}';
     pub const NOTE: char = '\u{E70B}';
     pub const DESKTOPS: char = '\u{E7C4}';
@@ -104,6 +106,8 @@ pub mod glyph {
     pub const UNLOCK: char = '\u{E785}';
     pub const EYE: char = '\u{E7B3}';
     pub const EYE_OFF: char = '\u{ED1A}';
+    pub const COFFEE: char = '\u{EC32}';
+    pub const STAR: char = '\u{E734}';
     pub const CHAT: char = '\u{E8BD}';
     pub const DOWNLOAD: char = '\u{E896}';
     pub const FIRE: char = '\u{ECAD}';
@@ -561,6 +565,11 @@ impl<'a> Ui<'a> {
 
     // ------------------------------------------------------------------ paint
 
+    /// Width of the window drawn into, CSS px.
+    pub fn window_w(&self) -> f32 {
+        (self.p.window[2] - self.p.window[0]) / self.p.s
+    }
+
     pub fn quad(&mut self, q: Quad) {
         let a = q.shape[3] * self.alpha;
         self.p.quad(q.opacity(a));
@@ -677,7 +686,7 @@ impl<'a> Ui<'a> {
         }
     }
 
-    /// A tray icon: a picture the app drew (`data:`) keeps its own pixels, one read from a program fills `r`.
+    /// A tray icon: a picture the app drew (`data:`) keeps its own pixels when they about fill `r`, else it is scaled to it.
     pub fn tray_icon(&mut self, key: &str, r: [f32; 4]) -> bool {
         if key.is_empty() {
             return false;
@@ -821,7 +830,11 @@ impl<'a> Ui<'a> {
         if fill > 0.0 {
             let fw = w * fill.min(1.0);
             let from = if caret::is_rtl(text) { x + w - fw } else { x };
-            self.clipped([from, cy - size * 1.5, fw, size * 3.0], |ui| ui.text(text, size, weight, x, cy, color));
+            let c = self.fade(color);
+            let (p, m) = (&mut *self.p, &mut *self.m);
+            p.filled([from, cy - size * 1.5, fw, size * 3.0], from > x, |p, a| {
+                p.text(m, text, size, weight, false, x, cy, false, with_alpha(c, a));
+            });
         }
         w
     }
@@ -928,9 +941,13 @@ impl<'a> Ui<'a> {
         self.lens_switch([x, cy - crate::widgets::ls(10.0), 36.0, 20.0], on, None)
     }
 
-    /// A switch's eased travel 0..1 (~0.2 s); `held`: where the pointer holds it.
-    fn switch_travel(&mut self, key: u64, on: bool, held: Option<f32>) -> f32 {
-        let target = if on { 1.0 } else { 0.0 };
+    /// A value (0..1) that eases to `target` at the switches' pace, at rest the first time it is drawn.
+    pub fn glide(&mut self, n: u64, target: f32) -> f32 {
+        self.travel(self.id(n), target, None)
+    }
+
+    /// Eased travel 0..1 (~0.2 s); `held`: where the pointer holds it.
+    fn travel(&mut self, key: u64, target: f32, held: Option<f32>) -> f32 {
         let now = std::time::Instant::now();
         let mut p = match self.input.anim.get(&key) {
             _ if held.is_some() => held.unwrap_or(target),
@@ -970,7 +987,7 @@ impl<'a> Ui<'a> {
                 held = Some((if on { 1.0 } else { 0.0 } + dx / (r[2] - r[3])).clamp(0.0, 1.0));
             }
         }
-        let p = self.switch_travel(key, on, held);
+        let p = self.travel(key, if on { 1.0 } else { 0.0 }, held);
         let mix = |a: [f32; 4], b: [f32; 4]| [a[0] + (b[0] - a[0]) * p, a[1] + (b[1] - a[1]) * p, a[2] + (b[2] - a[2]) * p, a[3] + (b[3] - a[3]) * p];
         let rad = r[3] / 2.0;
         // On = the accent colour (any hue picked in Settings), shaded from lit top to deep bottom.
@@ -1401,8 +1418,13 @@ pub(crate) mod pointer {
 
     /// `with_ui` over `data`, keeping what the frame asked for in `acts`.
     pub(crate) fn with_data<T>(input: &mut Input, lang: Lang, data: &crate::widgets::Data, acts: &mut Vec<Act>, f: impl FnOnce(&mut Ui) -> T) -> T {
+        with_settings(input, lang, data, &Default::default(), acts, f)
+    }
+
+    /// `with_data` under the user's own `settings`.
+    pub(crate) fn with_settings<T>(input: &mut Input, lang: Lang, data: &crate::widgets::Data, settings: &lucent_core::storage::settings::Settings, acts: &mut Vec<Act>, f: impl FnOnce(&mut Ui) -> T) -> T {
         let parts = crate::widgets::CxParts {
-            settings: &Default::default(),
+            settings,
             theme: &crate::ui::theme::theme("dark", ""),
             size: &crate::ui::theme::size("medium"),
             lang,

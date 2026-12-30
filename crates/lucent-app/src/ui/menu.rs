@@ -4,6 +4,7 @@
 
 use lucent_core::i18n::{self, Dock, Lang};
 use lucent_core::win32::jump_list::{Group, Item, Kind};
+use lucent_core::win32::power::PowerAction;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -57,6 +58,8 @@ pub enum Action {
     PosTop,
     PosLeft,
     PosRight,
+    /// Leave an icon out of the hidden icons.
+    Hide,
     /// A background app's own right-click menu (hidden icons).
     AppMenu,
     /// Start menu power choices; Restart / Shut down ask once more in place (the row becomes the question).
@@ -66,6 +69,10 @@ pub enum Action {
     Shutdown,
     RestartConfirm,
     ShutdownConfirm,
+    /// « Programmer… »: the delays, opened in place of the power menu; one of them (minutes); and dropping the plan.
+    PowerLater,
+    PowerIn(PowerAction, u32),
+    PowerCancel,
     /// Shift + right click, the rows the shell owns: the app's folder, its path on the clipboard, its properties page.
     Reveal,
     CopyPath,
@@ -130,6 +137,34 @@ pub const TOOLS: [(&str, char, &str, &str, Option<&str>); 13] = [
 
 pub fn tool_entries(lang: Lang) -> Vec<Entry> {
     TOOLS.iter().enumerate().map(|(i, t)| entry(Action::Tool(i), i18n::ui(lang, t.0), t.1, true, matches!(i, 8 | 11))).collect()
+}
+
+/// « Shut down in 30 min ».
+pub fn power_in(lang: Lang, action: PowerAction, minutes: i64) -> String {
+    let key = match action {
+        PowerAction::Restart => "power.restartIn",
+        PowerAction::Sleep => "power.sleepIn",
+        _ => "power.shutdownIn",
+    };
+    i18n::ui_fill(lang, key, &[("time", &crate::widgets::format::wait(lang, minutes))])
+}
+
+/// « Cancel: Shut down in 12 min », while something is planned.
+pub fn power_cancel(lang: Lang) -> Option<String> {
+    let (action, left) = lucent_core::win32::power::planned()?;
+    let minutes = left.as_secs().div_ceil(60).max(1) as i64;
+    let colon = if lang == Lang::Fr { " : " } else { ": " };
+    Some(format!("{}{colon}{}", i18n::ui(lang, "sysmenu.cancel"), power_in(lang, action, minutes)))
+}
+
+/// The delays the power menu offers.
+pub fn later_entries(lang: Lang) -> Vec<Entry> {
+    use PowerAction::{Shutdown, Sleep};
+    [(Shutdown, 15), (Shutdown, 30), (Shutdown, 60), (Shutdown, 120), (Sleep, 30), (Sleep, 60)]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (a, m))| entry(Action::PowerIn(a, m), power_in(lang, a, i64::from(m)), ' ', true, i == 4))
+        .collect()
 }
 
 /// The four edges for the bar's own menu, the current one checked; `position` is `Settings::position`.
@@ -206,6 +241,7 @@ impl Action {
             Action::TaskManager => "activity",
             Action::Undo => "undo-2",
             Action::AppMenu => "list",
+            Action::Hide => "eye-off",
             Action::Lock => "lock",
             Action::Sleep => "moon",
             Action::Restart | Action::RestartConfirm => "rotate-cw",
@@ -213,7 +249,11 @@ impl Action {
             Action::CopyPath => return None,
             Action::Properties => "settings-2",
             Action::Tools | Action::Tool(_) | Action::Jump(_) | Action::JumpHead => return None,
-            Action::Shutdown | Action::ShutdownConfirm => "power",
+            Action::Shutdown | Action::ShutdownConfirm | Action::PowerIn(PowerAction::Shutdown, _) => "power",
+            Action::PowerIn(PowerAction::Sleep, _) => "moon",
+            Action::PowerIn(..) => "rotate-cw",
+            Action::PowerLater => "timer",
+            Action::PowerCancel => "x",
             Action::PosBottom | Action::PosTop | Action::PosLeft | Action::PosRight | Action::StartSquare | Action::StartCircle | Action::StartOval => return None,
         })
     }

@@ -185,6 +185,21 @@ impl Island {
         Ok(Island { panel, data: Data::default(), grip: [0.0; 4], dragged: false, save_at: None, asked: String::new(), lyrics: Vec::new(), line_on: None, line_prev: String::new(), line_at: None, lyrics_pause: Default::default(), vol: Default::default(), hold: None, moved: false, big: false, shown: Value::Null, leaving: None, swap_at: None, dir: 1.0, waiting: None })
     }
 
+    /// Both sizes of the player, drawn into `dir`.
+    #[cfg(test)]
+    pub fn shots(&mut self, style: &Style, song: Value, dir: &std::path::Path, name: &str) {
+        self.data.apply("media:state", song);
+        for big in [false, true] {
+            self.big = big;
+            for _ in 0..60 {
+                self.draw(style);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            self.panel.shot = Some(dir.join(format!("island-{name}-{big}.png")));
+            self.draw(style);
+        }
+    }
+
     fn media(&self) -> &Value {
         self.data.get("media:state")
     }
@@ -371,7 +386,9 @@ impl Island {
         };
         let has_lyrics = lyric_alpha > 0.0;
         let recheck = recheck.into_iter().chain(lyric_wake.filter(|_| self.panel.shown)).reduce(f32::min);
-        self.panel.resize(if self.big { (BIG.0, if has_lyrics { BIG.1 + LYRIC_BIG } else { BIG.1 }) } else { (W, if has_lyrics { H + LYRIC_H } else { H }) });
+        // Room for the heart: the title keeps its own.
+        let love = if m["liked"].is_boolean() { BTN + 2.0 } else { 0.0 };
+        self.panel.resize(if self.big { (BIG.0, if has_lyrics { BIG.1 + LYRIC_BIG } else { BIG.1 }) } else { (W + love, if has_lyrics { H + LYRIC_H } else { H }) });
         let pos = Self::position(&m);
         let line = current(lyrics, pos);
         let next_at = lyrics.get(line.map_or(0, |i| i + 1)).map(|l| l.0);
@@ -512,8 +529,9 @@ impl Island {
             // Right after a wheel notch: the volume on the background, under the content.
             vol.backdrop(ui, [r[0], r[1], r[2], if has_lyrics { H } else { r[3] }], RADIUS);
             let cy = r[1] + H / 2.0;
+            let controls = CONTROLS + love;
             let tx = INSET + ART + 12.0;
-            let tw = r[2] - tx - CONTROLS - 8.0;
+            let tw = r[2] - tx - controls - 8.0;
             // Art, title and artist of one track, `dx` px aside (the skip slide), faded by `a`.
             let track = |ui: &mut Ui, t: &Value, dx: f32, a: f32| {
                 let rr = [r[0] + dx, r[1], r[2], r[3]];
@@ -532,7 +550,7 @@ impl Island {
                 ui.label(artist, 11.0, 400, x0, tw, cy + 9.0, Align::Start, with_alpha(muted, a));
             };
             // Clipped short of the controls: the leaving track slides out under them, the new one in.
-            let band = [r[0], r[1], r[2] - CONTROLS - 4.0, H];
+            let band = [ui.at(r, 0.0, r[2] - controls - 4.0), r[1], r[2] - controls - 4.0, H];
             let flip = if rtl { -1.0 } else { 1.0 };
             ui.clipped(band, |ui| {
                 if let Some(old) = &leaving {
@@ -546,7 +564,12 @@ impl Island {
                 ui.moving = true;
             }
             // Transport, plain white.
-            let mut x = r[2] - CONTROLS;
+            let mut x = r[2] - controls;
+            if love > 0.0 {
+                let ink = ui.media_ink(white);
+                crate::widgets::media::heart(ui, [ui.at(r, x, BTN), cy - BTN / 2.0, BTN, BTN], 13.0, &m, ink);
+                x += BTN + 2.0;
+            }
             for (cmd, g, can) in [
                 (MediaCommand::Previous, glyph::PREV, flag(&m, "canPrevious")),
                 (MediaCommand::TogglePlayPause, if playing { glyph::PAUSE } else { glyph::PLAY }, true),
@@ -567,7 +590,7 @@ impl Island {
             // Corner: open the app that plays, ending where the Next button starts (#159).
             crate::widgets::media::open_source(ui, [ui.at(r, r[2] - 17.0, 15.0), r[1] + 1.0, 15.0, 11.0], &m, muted);
             // The grip: art and text.
-            let gw = r[2] - CONTROLS;
+            let gw = r[2] - controls;
             grip = [ui.at(r, 0.0, gw), r[1], gw, r[3]];
             if has_lyrics {
                 // The current line in the middle of the strip under the player: white, bold, one line (the instrumental gaps: ♪).

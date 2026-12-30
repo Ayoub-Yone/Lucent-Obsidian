@@ -352,7 +352,7 @@ impl Funnel {
         let (l, t) = (win.l.min(icon.l).floor() as i32, win.t.min(icon.t).floor() as i32);
         let (r, b) = (win.r.max(icon.r).ceil() as i32, win.b.max(icon.b).ceil() as i32);
         let (w, h) = (r - l, b - t);
-        if w <= 0 || h <= 0 {
+        if w <= 0 || h <= 0 || w > 16_384 || h > 16_384 {
             return None;
         }
         let dib = Dib::new(w, h)?;

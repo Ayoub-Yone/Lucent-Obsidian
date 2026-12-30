@@ -25,7 +25,7 @@ use crate::host::HostRef;
 
 const IDLE_CUTOFF_MS: u32 = 5 * 60 * 1000;
 const FLUSH_EVERY: Duration = Duration::from_secs(15);
-const BROWSERS: &[&str] = &["chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc", "zen", "librewolf"];
+pub(crate) const BROWSERS: &[&str] = &["chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc", "zen", "librewolf"];
 
 fn idle_ms() -> u32 {
     let mut info = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
