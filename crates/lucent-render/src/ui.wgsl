@@ -145,13 +145,16 @@ fn fs_ui(v: VsOut) -> @location(0) vec4f {
     }
     var col = vec4f(fill.rgb * fill.a, fill.a);
 
-    // Compute UV derivatives once in uniform control flow, then sample only the texture this quad actually uses.
-    // Solid, gradient, and shadow quads (tex.x < 0.5) do zero texture fetches instead of three wasted ones.
+    // Exact analytical screen-space UV gradients for axis-aligned quads: avoids FXC sinking
+    // ddx/ddy into the branch below and reading inactive 2x2 helper lanes on odd-aligned edges
+    // (which blew up the gradient and sampled the 1x1/2x2 mip as a 1px colored border on icons).
+    // Solid, gradient, and shadow quads (tex.x < 0.5) still do zero texture fetches.
     let inset = v.tex.z;
-    let q = (v.local - inset) / max(size - 2.0 * inset, vec2f(1.0));
+    let span = max(size - 2.0 * inset, vec2f(1.0));
+    let q = (v.local - inset) / span;
     let tuv = mix(v.uv.xy, v.uv.zw, q);
-    let dx = dpdx(tuv);
-    let dy = dpdy(tuv);
+    let dx = vec2f((v.uv.z - v.uv.x) / span.x, 0.0);
+    let dy = vec2f(0.0, (v.uv.w - v.uv.y) / span.y);
     var texel = vec4f(0.0);
     if v.tex.x >= 0.5 && q.x >= 0.0 && q.x <= 1.0 && q.y >= 0.0 && q.y <= 1.0 {
         if v.tex.x < 1.5 {
