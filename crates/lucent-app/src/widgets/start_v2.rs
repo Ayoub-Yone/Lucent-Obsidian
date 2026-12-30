@@ -35,6 +35,13 @@ pub(super) fn enabled() -> bool {
 /// V13's single-row quick bar and the gap above the footer; all other frame metrics come from `start.rs::frame`.
 const V2_QUICK_H: f32 = 44.0;
 const V2_QUICK_GAP: f32 = 8.0;
+/// Quick row: a closed custom shortcut, the space between items, and the most the three may grow by together.
+const Q_ROUND: f32 = 44.0;
+const Q_GAP: f32 = 6.0;
+const Q_BUDGET: f32 = 150.0;
+/// Hover delays before a shortcut opens and closes.
+const Q_OPEN: std::time::Duration = std::time::Duration::from_millis(58);
+const Q_CLOSE: std::time::Duration = std::time::Duration::from_millis(94);
 const V2_ROWS: usize = super::ROWS;
 /// V13 popover metrics: 220 logical px wide, 6 px padding, 30 px per row.
 const V2_POP_W: f32 = 220.0;
@@ -238,11 +245,78 @@ pub(super) fn close_button(ui: &mut Ui, r: [f32; 4]) -> bool {
     ui.clicked(r)
 }
 
+#[derive(Default)]
+pub(super) struct QuickAnim {
+    /// The open custom shortcut (its place among the three).
+    target: Option<usize>,
+    /// A change waiting for its delay.
+    pending: Option<(Option<usize>, Instant)>,
+    /// The shortcut with the keyboard focus, as last drawn.
+    focus: Option<usize>,
+    /// Opening progress and speed of each shortcut.
+    p: [(f32, f32); 3],
+    at: Option<Instant>,
+}
+
+/// The pointer (or focus) is on `over`: it becomes the open one once it has stayed for the delay. True while waiting.
+fn quick_hover(q: &mut QuickAnim, over: Option<usize>, now: Instant) -> bool {
+    if over == q.target {
+        q.pending = None;
+        return false;
+    }
+    let since = match q.pending {
+        Some((p, at)) if p == over => at,
+        _ => now,
+    };
+    if now.duration_since(since) >= if over.is_some() { Q_OPEN } else { Q_CLOSE } {
+        q.target = over;
+        q.pending = None;
+        return false;
+    }
+    q.pending = Some((over, since));
+    true
+}
+
+/// The widths of one radio and of the three shortcuts, in a row `row` wide. `want` is what each shortcut would grow
+/// by; together they never pass the budget, nor squeeze a radio under `radio_min`.
+fn quick_widths(row: f32, radio_min: f32, want: [f32; 3]) -> (f32, [f32; 3]) {
+    let fixed = 4.0 * Q_GAP + 3.0 * Q_ROUND;
+    let budget = Q_BUDGET.min(row - fixed - 2.0 * radio_min).max(0.0);
+    let total: f32 = want.iter().sum();
+    let k = if total > budget { budget / total } else { 1.0 };
+    let slots = want.map(|w| Q_ROUND + w * k);
+    let radio = (row - 4.0 * Q_GAP - slots.iter().sum::<f32>()) / 2.0;
+    (radio, slots)
+}
+
+/// A raised surface: a soft shadow, the fill and border, and a light along the top edge. Pressed, it sits flat and
+/// darker. All tones come from the theme.
+fn surface(ui: &mut Ui, b: [f32; 4], radius: f32, fill: Rgba, border: Rgba, lift: f32) {
+    let dark = theme::is_dark(&ui.cx.theme);
+    let pressed = ui.held(b);
+    if !pressed && lift > 0.0 {
+        let a = if dark { 0.3 } else { 0.13 };
+        ui.quad(Quad::new(b[0], b[1] + lift, b[2], b[3], [0.0, 0.0, 0.0, a]).radius(radius).soft(lift * 3.0));
+    }
+    let fill = if pressed { theme::mix_oklch(fill, [0.0, 0.0, 0.0, 1.0], if dark { 0.18 } else { 0.07 }) } else { fill };
+    ui.quad(Quad::new(b[0], b[1], b[2], b[3], fill).radius(radius).border(1.0, border));
+    if !pressed {
+        top_light(ui, b, radius);
+    }
+}
+
+/// The one-pixel light along a surface's top edge.
+fn top_light(ui: &mut Ui, b: [f32; 4], radius: f32) {
+    let a = if theme::is_dark(&ui.cx.theme) { 0.08 } else { 0.6 };
+    let inset = radius.min(b[2] / 2.0) * 0.7;
+    ui.quad(Quad::new(b[0] + inset, b[1] + 1.0, b[2] - 2.0 * inset, 1.0, [1.0, 1.0, 1.0, a]));
+}
+
 /// The round frame behind a footer button.
 fn ring(ui: &mut Ui, r: [f32; 4], p: &Palette) {
     let fill = if ui.hovered(r) { theme::mix_oklch(p.track, p.text, 0.16) } else { p.track };
     let d = 32.0_f32.min(r[2]);
-    ui.quad(Quad::new(r[0] + (r[2] - d) / 2.0, r[1] + (r[3] - d) / 2.0, d, d, fill).radius(d / 2.0).border(1.0, p.border));
+    surface(ui, [r[0] + (r[2] - d) / 2.0, r[1] + (r[3] - d) / 2.0, d, d], d / 2.0, fill, p.border, 2.0);
 }
 
 /// A profile's name as v2 shows it: the automatic « Profile N » reads « Scene N ». The stored name is untouched.
@@ -358,6 +432,7 @@ impl StartMenu {
         ui.punch(b);
         ui.quad(Quad::new(b[0], b[1] + 6.0, b[2], b[3], [0.0, 0.0, 0.0, 0.4]).radius(14.0).soft(18.0));
         ui.quad(Quad::new(b[0], b[1], b[2], b[3], p.panel).radius(12.0).border(1.0, p.border));
+        top_light(ui, b, 12.0);
     }
 
     /// Draw the grid cells of a search page.
@@ -367,7 +442,7 @@ impl StartMenu {
         for (k, item) in items.iter().enumerate().take(COLS * rows) {
             let b = slot(ui, k);
             if ui.enabled && inside(b, ui.input.cursor) {
-                ui.quad(Quad::new(b[0], b[1], b[2], b[3], p.hover).radius(14.0));
+                surface(ui, [b[0], b[1], b[2], b[3]], 14.0, p.hover, p.border, 2.0);
             }
             let visible = ui.enabled && !self.drag.as_ref().is_some_and(|d| d.live)
                 && (inside(b, ui.input.cursor) || self.v2_kbd_cell == Some(k) || self.v2_menu.as_ref().is_some_and(|m| m.anchor == b));
@@ -844,27 +919,94 @@ impl StartMenu {
         // Two radios first, three custom slots after, projected from the saved order without writing back.
         let radios: Vec<usize> = layout.iter().enumerate().filter(|(_, id)| **id == "wifi" || **id == "bluetooth").map(|(i, _)| i).collect();
         let customs: Vec<usize> = layout.iter().enumerate().filter(|(_, id)| **id != "wifi" && **id != "bluetooth").map(|(i, _)| i).collect();
-        let gap = 6.0;
-        let round = 44.0;
-        let radio_w = (r[2] - 4.0 * gap - 3.0 * round) / 2.0;
-        let mut rects: Vec<(&'static str, [f32; 4])> = Vec::with_capacity(5);
-        for (k, &i) in radios.iter().enumerate() {
-            let b = [ui.at(r, k as f32 * (radio_w + gap), radio_w), y, radio_w, V2_QUICK_H];
-            let id = layout[i];
-            rects.push((id, b));
-            let idx = if id == "wifi" { 0 } else { 1 };
-            self.v2_radio_tile(ui, b, idx, &network);
-        }
-        for (k, &i) in customs.iter().enumerate().take(3) {
-            let b = [ui.at(r, 2.0 * (radio_w + gap) + k as f32 * (round + gap), round), y, round, V2_QUICK_H];
-            let id = layout[i];
-            rects.push((id, b));
+        let customs: Vec<(&'static str, usize)> = customs
+            .iter()
+            .take(3)
+            .enumerate()
             // The saved layout id is "tile0"/"tile1"/"tile2": use its real slot, never the layout index.
-            let slot = id.strip_prefix("tile").and_then(|n| n.parse::<usize>().ok()).unwrap_or(k);
-            self.v2_quick_slot(ui, b, slot.min(2));
+            .map(|(k, &i)| (layout[i], layout[i].strip_prefix("tile").and_then(|n| n.parse::<usize>().ok()).unwrap_or(k).min(2)))
+            .collect();
+        // What each shortcut says when open, and the room that takes.
+        let mut labels: [String; 3] = Default::default();
+        let mut full = [0.0_f32; 3];
+        for (k, &(_, slot)) in customs.iter().enumerate() {
+            let id = cx.settings.start_tile(slot);
+            labels[k] = if id.is_empty() {
+                cx.t("sysmenu.addTile").to_string()
+            } else if let Some((_, _, name)) = custom_start_tile(&id) {
+                name.to_string()
+            } else {
+                cx.t(super::start_tile(&id).1).to_string()
+            };
+            full[k] = (ui.measure(&labels[k], 12.0, 500) + 2.0).min(Q_BUDGET - 10.0);
+        }
+        // A radio keeps room for its whole name and its chevron.
+        let name_w = ["sysmenu.wifi", "sysmenu.bluetooth"].iter().map(|k| ui.measure(cx.t(k), 13.0, 500)).fold(0.0, f32::max);
+        let radio_min = (38.0 + name_w + 8.0 + 36.0).min((r[2] - 4.0 * Q_GAP - 3.0 * Q_ROUND) / 2.0);
+        let want = |q: &QuickAnim| std::array::from_fn::<f32, 3, _>(|k| q.p[k].0.clamp(0.0, 1.0) * (full[k] + 8.0));
+        let slot_rects = |ui: &Ui, q: &QuickAnim| {
+            let (radio_w, slots) = quick_widths(r[2], radio_min, want(q));
+            let mut x = 2.0 * (radio_w + Q_GAP);
+            let rects = slots.map(|w| {
+                let b = [ui.at(r, x, w), y, w, V2_QUICK_H];
+                x += w + Q_GAP;
+                b
+            });
+            (radio_w, rects)
+        };
+        let now = Instant::now();
+        // While the button is down or coming up, nothing moves: a click lands on what was pressed.
+        let frozen = ui.input.down || ui.input.release.is_some();
+        if self.editing || self.picking.is_some() {
+            self.v2_q = QuickAnim::default();
+        } else if !frozen {
+            let (_, now_rects) = slot_rects(ui, &self.v2_q);
+            let over = (0..customs.len()).find(|&k| ui.hovered(now_rects[k])).or(self.v2_q.focus);
+            let mut moving = quick_hover(&mut self.v2_q, over, now);
+            let dt = self.v2_q.at.map_or(0.0, |at| now.duration_since(at).as_secs_f32().min(0.05));
+            for k in 0..3 {
+                let to = if self.v2_q.target == Some(k) { 1.0 } else { 0.0 };
+                let (mut p, mut speed) = if crate::motion::reduced() { (to, 0.0) } else { crate::hover::spring_step(self.v2_q.p[k].0, self.v2_q.p[k].1, to, 24.0, dt) };
+                if (p - to).abs() < 0.004 && speed.abs() < 0.05 {
+                    (p, speed) = (to, 0.0);
+                } else {
+                    moving = true;
+                }
+                self.v2_q.p[k] = (p, speed);
+            }
+            self.v2_q.at = Some(now);
+            ui.moving |= moving;
+        }
+        let (radio_w, open_rects) = slot_rects(ui, &self.v2_q);
+        let mut radio_rects: Vec<(&'static str, [f32; 4])> = Vec::with_capacity(2);
+        for (k, &i) in radios.iter().enumerate() {
+            let b = [ui.at(r, k as f32 * (radio_w + Q_GAP), radio_w), y, radio_w, V2_QUICK_H];
+            let id = layout[i];
+            radio_rects.push((id, b));
+            self.v2_radio_tile(ui, b, if id == "wifi" { 0 } else { 1 }, &network);
+        }
+        let mut custom_rects: Vec<(&'static str, [f32; 4])> = Vec::with_capacity(3);
+        let mut focus = None;
+        for (k, &(id, slot)) in customs.iter().enumerate() {
+            let b = open_rects[k];
+            custom_rects.push((id, b));
+            if self.v2_quick_slot(ui, b, slot, &labels[k], full[k], self.v2_q.p[k].0) {
+                focus = Some(k);
+            }
+        }
+        if focus != self.v2_q.focus {
+            self.v2_q.focus = focus;
+            ui.moving = true;
         }
         if self.editing {
-            self.drag_swap(ui, false, &rects, |ui, item, at| {
+            // A drag swaps within its own group only: the saved order's mix of the two is not disturbed.
+            let radio = match (self.moving_item, ui.input.press) {
+                (Some((false, id)), _) => id == "wifi" || id == "bluetooth",
+                (_, Some((x, y, _))) => radio_rects.iter().any(|(_, b)| inside(*b, (x, y))),
+                _ => false,
+            };
+            let rects = if radio { &radio_rects } else { &custom_rects };
+            self.drag_swap(ui, false, rects, |ui, item, at| {
                 let id = match item {
                     "wifi" | "bluetooth" => String::new(),
                     _ => ui.cx.settings.start_tile(item.as_bytes()[4] as usize - b'0' as usize),
@@ -903,7 +1045,7 @@ impl StartMenu {
         let active = !link && on == Some(true);
         let fill = if ui.hovered(b) { p.hover } else if active { p.accent_soft } else { p.panel };
         let border = if active { with_alpha(p.accent, 0.45) } else { p.border };
-        ui.quad(Quad::new(b[0], b[1], b[2], b[3], fill).radius(cx.card_radius.min(12.0)).border(1.0, border));
+        surface(ui, b, cx.card_radius.min(12.0), fill, border, 2.0);
         let ix = ui.at(b, 12.0, 20.0) + 10.0;
         ui.glyph(g, 15.0, ix, cy, if active { p.accent } else { p.muted });
         // The name takes what it needs; the state gets the rest.
@@ -911,7 +1053,10 @@ impl StartMenu {
         let nw = (ui.measure(cx.t(key), 13.0, 500) + 2.0).min(room);
         let sw = (room - nw - 6.0).max(0.0);
         ui.label(cx.t(key), 13.0, 500, ui.at(b, 38.0, nw), nw, cy, Align::Start, p.text);
-        ui.label(status, 11.0, 400, ui.at(b, 38.0 + nw + 6.0, sw), sw, cy, Align::Start, p.muted);
+        // Squeezed by an opening shortcut, the state goes rather than showing two letters of itself.
+        if sw >= 28.0 {
+            ui.label(status, 11.0, 400, ui.at(b, 38.0 + nw + 6.0, sw), sw, cy, Align::Start, p.muted);
+        }
         if self.editing {
             return;
         }
@@ -939,8 +1084,9 @@ impl StartMenu {
         }
     }
 
-    /// Compact icon-only quick slot inside the single-row bar; all existing click, picker and edit behaviour stays.
-    fn v2_quick_slot(&mut self, ui: &mut Ui, b: [f32; 4], slot: usize) {
+    /// A custom shortcut: the icon alone, or « icon + label » as `open` goes to 1. All click, picker and edit
+    /// behaviour stays. True when it has the keyboard focus.
+    fn v2_quick_slot(&mut self, ui: &mut Ui, b: [f32; 4], slot: usize, label: &str, full: f32, open: f32) -> bool {
         let cx = ui.cx;
         let st = cx.settings;
         let id = st.start_tile(slot);
@@ -950,17 +1096,36 @@ impl StartMenu {
         let cy = b[1] + b[3] / 2.0;
         let badge = [ui.at(b, b[2] - 20.0, 18.0), b[1] + 2.0, 18.0, 18.0];
         let remove = self.editing && ui.clicked(badge);
+        // The icon stays at the reading start while the pill grows away from it.
+        let icon_x = ui.at(b, 12.0, 20.0) + 10.0;
+        let click = ui.clicked_named(b, label);
+        let focused = ui.kb_stop(b);
+        let words = |ui: &mut Ui, ink: Rgba| {
+            let alpha = ((open - 0.35) / 0.5).clamp(0.0, 1.0);
+            let room = b[2] - 48.0;
+            if alpha <= 0.0 || room <= 0.0 {
+                return;
+            }
+            let clip = [ui.at(b, 40.0, room), b[1], room, b[3]];
+            let at = ui.at(b, 40.0, full);
+            let saved = ui.alpha;
+            ui.alpha *= alpha;
+            ui.clipped(clip, |ui| ui.label(label, 12.0, 500, at, full, cy, Align::Start, ink));
+            ui.alpha = saved;
+        };
         if id.is_empty() {
-            let fill = if ui.hovered(b) { cx.theme.card_hover } else { [0.0; 4] };
-            ui.quad(Quad::new(b[0], b[1], b[2], b[3], fill).radius(cx.card_radius.min(12.0)).border(1.0, cx.theme.border));
-            ui.glyph(glyph::ADD, 14.0, b[0] + b[2] / 2.0, cy, cx.theme.muted);
-            if ui.clicked(b) || ui.clicked_with(b, Button::Right) {
+            let p = palette(&cx.theme);
+            let fill = if ui.hovered(b) { p.hover } else { p.panel };
+            surface(ui, b, 12.0, fill, p.border, 2.0);
+            ui.glyph(glyph::ADD, 14.0, icon_x, cy, p.muted);
+            words(ui, p.muted);
+            if click || ui.clicked_with(b, Button::Right) {
                 self.picking = Some(slot);
             }
             if ui.enabled && ui.hovered(b) {
                 self.v2_hint = Some(cx.t("sysmenu.addTile").to_string());
             }
-            return;
+            return focused;
         }
         let (flag, on) = match id.as_str() {
             "clear" => ("clear", st.clear_mode),
@@ -975,20 +1140,21 @@ impl StartMenu {
         let active = custom.is_none() && on && !self.editing;
         let hover = ui.hovered(b);
         let fill = if hover { p.hover } else if active { p.accent_soft } else { p.panel };
-        let border = if active { with_alpha(p.accent, 0.45) } else { p.border };
-        ui.quad(Quad::new(b[0], b[1], b[2], b[3], fill).radius(12.0).border(1.0, border));
+        let border = if active || focused { with_alpha(p.accent, if focused { 0.9 } else { 0.45 }) } else { p.border };
+        surface(ui, b, 12.0, fill, border, 2.0);
         let glyph = if custom.is_some() { tile_glyph(&id) } else { g };
         let ink = if active { p.accent } else { p.muted };
         if let Some(k) = &picture {
-            let at = [b[0] + (b[2] - 20.0) / 2.0, cy - 10.0, 20.0, 20.0];
+            let at = [icon_x - 10.0, cy - 10.0, 20.0, 20.0];
             if matches!(custom, Some(("app", ..))) {
                 ui.app_icon(k, at);
             } else {
                 ui.loaded_icon(k, at);
             }
         } else {
-            ui.glyph(glyph, 15.0, b[0] + b[2] / 2.0, cy, ink);
+            ui.glyph(glyph, 15.0, icon_x, cy, ink);
         }
+        words(ui, if active { p.accent } else { p.text });
         if let Some(("url", url, _)) = custom {
             if picture.is_none() && self.icons_asked.insert(url.to_string()) {
                 ui.act(Act::SiteIcon(url.to_string()));
@@ -999,9 +1165,9 @@ impl StartMenu {
         }
         if remove {
             ui.act(Act::StartTile(slot, String::new()));
-        } else if ui.clicked_with(b, Button::Right) || (self.editing && ui.clicked(b)) {
+        } else if ui.clicked_with(b, Button::Right) || (self.editing && click) {
             self.picking = Some(slot);
-        } else if ui.clicked(b) {
+        } else if click {
             if let Some((kind, target, _)) = custom {
                 ui.act(if kind == "app" { Act::Launch(target.to_string()) } else { Act::Open(target.to_string()) });
                 ui.close_flyout = true;
@@ -1016,6 +1182,7 @@ impl StartMenu {
             let state = if custom.is_none() && on { s(cx.lang, " (activé)", " (on)") } else { "" };
             self.v2_hint = Some(format!("{}{}: {}", label, state, s(cx.lang, "clic droit pour changer", "right-click to change")));
         }
+        focused
     }
 
     /// The three non-overlapping footer zones, in the footer band whose top is `y` (never `r[1]`).
@@ -1047,7 +1214,10 @@ impl StartMenu {
         let s = folder::s;
         let h = super::frame().band_h;
         let band = [r[0] - 12.0, y, r[2] + 24.0, h];
-        ui.quad(Quad::new(band[0], band[1], band[2], band[3], p.panel).radius(cx.card_radius.min(14.0)));
+        // The footer sits a step under the content.
+        let floor = theme::mix_oklch(p.panel, [0.0, 0.0, 0.0, 1.0], if theme::is_dark(&cx.theme) { 0.16 } else { 0.035 });
+        ui.quad(Quad::new(band[0], band[1], band[2], band[3], floor).radius(cx.card_radius.min(14.0)));
+        top_light(ui, band, cx.card_radius.min(14.0));
         ui.hairline(band[0] + 14.0, band[1], band[2] - 28.0);
         let cy = y + 26.0;
         if self.editing {
@@ -1392,7 +1562,7 @@ impl StartMenu {
         let g = if cx.rtl { glyph::CHEVRON_RIGHT } else { glyph::CHEVRON_LEFT };
         let back = [ui.at(r, 0.0, 28.0), cy - 14.0, 28.0, 28.0];
         let fill = if ui.hovered(back) { theme::mix_oklch(p.track, p.text, 0.16) } else { p.track };
-        ui.quad(Quad::new(back[0], back[1], back[2], back[3], fill).radius(9.0).border(1.0, p.border));
+        surface(ui, back, 9.0, fill, p.border, 2.0);
         if ui.icon_button(back, g, 12.0, p.text, None) {
             self.v2_back(ui);
         }
@@ -2122,6 +2292,36 @@ mod tests {
         pinned.apply("dock:pins", serde_json::json!([{ "name": "A", "path": "C:\\a.exe" }]).into());
         let cx = fx.cx(&pinned);
         assert!(!m.actions(&cx, true).iter().any(|a| a.0 == MenuAction::Hide));
+    }
+
+    #[test]
+    fn t06_shortcut_widths_stay_inside_the_row() {
+        let row = 576.0;
+        let (radio, slots) = quick_widths(row, 146.0, [0.0; 3]);
+        assert_eq!((radio, slots), (210.0, [44.0; 3]));
+        for want in [[80.0, 0.0, 0.0], [0.0, 0.0, 400.0], [120.0, 120.0, 0.0]] {
+            let (radio, slots) = quick_widths(row, 146.0, want);
+            assert!((2.0 * radio + slots.iter().sum::<f32>() + 4.0 * Q_GAP - row).abs() < 0.01);
+            assert!(radio >= 145.99, "{radio}");
+            assert!(slots.iter().sum::<f32>() - 3.0 * Q_ROUND <= Q_BUDGET + 0.01);
+        }
+        // No room at all: nothing grows.
+        assert_eq!(quick_widths(424.0, 134.0, [90.0, 0.0, 0.0]).1, [44.0; 3]);
+    }
+
+    #[test]
+    fn t07_shortcut_opens_and_closes_after_its_delay() {
+        let t = Instant::now();
+        let ms = std::time::Duration::from_millis;
+        let mut q = QuickAnim::default();
+        assert!(quick_hover(&mut q, Some(1), t));
+        assert!(quick_hover(&mut q, Some(1), t + ms(40)));
+        assert!(!quick_hover(&mut q, Some(1), t + ms(60)));
+        assert_eq!(q.target, Some(1));
+        assert!(quick_hover(&mut q, None, t + ms(100)));
+        assert_eq!(q.target, Some(1), "a short leave does not close it");
+        assert!(!quick_hover(&mut q, None, t + ms(200)));
+        assert_eq!(q.target, None);
     }
 
     fn click_at(x: f32, y: f32) -> crate::widgets::ui::Input {
