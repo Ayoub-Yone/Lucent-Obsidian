@@ -469,25 +469,57 @@ impl Runner {
         let (tx, rx) = mpsc::channel::<Act>();
         let _ = FAILURES.set(host.clone());
         let _ = std::thread::Builder::new().name("lucent-act".into()).spawn(move || {
-            while let Ok(mut act) = rx.recv() {
-                // Latest intent wins: a drag queues many.
-                while let Ok(next) = rx.try_recv() {
-                    let same = matches!((&act, &next), (Act::Volume(_), Act::Volume(_)) | (Act::Seek(_), Act::Seek(_)))
-                        || matches!((&act, &next), (Act::Brightness(a, _), Act::Brightness(b, _)) if a == b)
-                        || matches!((&act, &next), (Act::AppVolume(a, _), Act::AppVolume(b, _)) if a == b);
-                    if !same {
-                        run(act, &host, &rt, &poller);
-                    }
-                    act = next;
-                }
-                run(act, &host, &rt, &poller);
-            }
+            pump(&rx, |act| run(act, &host, &rt, &poller));
         });
         Runner { tx }
     }
 
     pub fn send(&self, act: Act) {
         let _ = self.tx.send(act);
+    }
+}
+
+/// How long the brightness must rest before it is written: longer than the gap between two notches of a turning wheel.
+const BRIGHTNESS_REST: Duration = Duration::from_millis(250);
+
+/// Hands the acts to `run`. A brightness waits until it rests, then each display gets one write, straight to the last
+/// level: a burst of DDC/CI writes is slow, and drags the backlight through every level on the way.
+fn pump(rx: &Receiver<Act>, mut run: impl FnMut(Act)) {
+    let mut levels: Vec<(String, u32)> = Vec::new();
+    let mut due = Instant::now();
+    let mut held = None;
+    loop {
+        let got = match held.take() {
+            Some(act) => Ok(act),
+            None if levels.is_empty() => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            None => rx.recv_timeout(due.saturating_duration_since(Instant::now())),
+        };
+        if let Ok(Act::Brightness(id, p)) = got {
+            levels.retain(|l| l.0 != id);
+            levels.push((id, p));
+            due = Instant::now() + BRIGHTNESS_REST;
+            continue;
+        }
+        // At rest, closing, or a step from the level just asked for.
+        if matches!(got, Err(_) | Ok(Act::BrightnessAll(..))) {
+            levels.drain(..).for_each(|(id, p)| run(Act::Brightness(id, p)));
+        }
+        let mut act = match got {
+            Ok(act) => act,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        // Latest intent wins: a drag queues many.
+        while let Ok(next) = rx.try_recv() {
+            let same = matches!((&act, &next), (Act::Volume(_), Act::Volume(_)) | (Act::Seek(_), Act::Seek(_)))
+                || matches!((&act, &next), (Act::AppVolume(a, _), Act::AppVolume(b, _)) if a == b);
+            if !same {
+                held = Some(next);
+                break;
+            }
+            act = next;
+        }
+        run(act);
     }
 }
 
@@ -1380,5 +1412,31 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
                 poller.now(Need::Wifi);
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod pump_tests {
+    use super::*;
+
+    fn ran(acts: Vec<Act>) -> Vec<Act> {
+        let (tx, rx) = mpsc::channel();
+        acts.into_iter().for_each(|a| tx.send(a).unwrap());
+        drop(tx);
+        let mut out = Vec::new();
+        pump(&rx, |a| out.push(a));
+        out
+    }
+
+    #[test]
+    fn a_turn_of_the_wheel_writes_each_display_once() {
+        let level = |id: &str, p: u32| Act::Brightness(id.into(), p);
+        // 0 to 60 by 2 on two displays, as the tile sends it.
+        let turn: Vec<Act> = (1..=30).flat_map(|n| [level("a", n * 2), level("b", n * 2)]).collect();
+        assert_eq!(ran(turn), [level("a", 60), level("b", 60)]);
+        // A step for every display counts from the level just asked for.
+        let all = || Act::BrightnessAll(10, true);
+        assert_eq!(ran(vec![level("a", 20), level("a", 40), all(), level("a", 70)]), [level("a", 40), all(), level("a", 70)]);
+        assert_eq!(ran(vec![Act::Volume(1), Act::Volume(2), level("a", 5), Act::Volume(3)]), [Act::Volume(2), Act::Volume(3), level("a", 5)]);
     }
 }
