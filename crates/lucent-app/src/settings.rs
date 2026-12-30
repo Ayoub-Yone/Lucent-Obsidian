@@ -298,6 +298,7 @@ fn discord_label(lang: Lang) -> &'static str {
         Lang::Fa => "دیسکورد · همهٔ تصاویر پس‌زمینهٔ ویدیو",
         Lang::Pl => "Discord · wszystkie tapety z filmu",
         Lang::He => "Discord · כל הרקעים מהסרטון",
+        Lang::El => "Discord · όλες οι ταπετσαρίες από το βίντεο",
     }
 }
 
@@ -715,7 +716,7 @@ fn pct(lang: Lang, v: f64) -> String {
     format::percent(lang, v * 100.0)
 }
 
-const LANG_CODES: [&str; 17] = ["fr", "en", "es", "de", "tr", "ar", "ja", "pt", "it", "ru", "uk", "ko", "zh", "nl", "fa", "pl", "he"];
+const LANG_CODES: [&str; 18] = ["fr", "en", "es", "de", "tr", "ar", "ja", "pt", "it", "ru", "uk", "ko", "zh", "nl", "fa", "pl", "he", "el"];
 
 /// Each language in its own name (`LANGUAGES` in translations.ts).
 fn lang_name(code: &str) -> &'static str {
@@ -737,6 +738,7 @@ fn lang_name(code: &str) -> &'static str {
         "fa" => "فارسی",
         "pl" => "Polski",
         "he" => "עברית",
+        "el" => "Ελληνικά",
         _ => "",
     }
 }

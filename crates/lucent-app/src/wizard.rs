@@ -378,6 +378,7 @@ fn native_name(l: Lang) -> &'static str {
         Lang::Fa => "فارسی",
         Lang::Pl => "Polski",
         Lang::He => "עברית",
+        Lang::El => "Ελληνικά",
     }
 }
 

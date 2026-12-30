@@ -28,12 +28,13 @@ pub fn locale(lang: Lang) -> &'static str {
         Lang::Fa => "fa-IR",
         Lang::Pl => "pl-PL",
         Lang::He => "he-IL",
+        Lang::El => "el-GR",
     }
 }
 
 /// Languages that write `3,5` rather than `3.5`.
 fn comma(lang: Lang) -> bool {
-    matches!(lang, Lang::Fr | Lang::Es | Lang::De | Lang::Tr | Lang::Pt | Lang::It | Lang::Ru | Lang::Uk | Lang::Nl | Lang::Pl)
+    matches!(lang, Lang::Fr | Lang::Es | Lang::De | Lang::Tr | Lang::Pt | Lang::It | Lang::Ru | Lang::Uk | Lang::Nl | Lang::Pl | Lang::El)
 }
 
 /// `v` with exactly `digits` decimals, locale separator.
@@ -101,6 +102,7 @@ fn time_units(lang: Lang) -> (&'static str, &'static str, &'static str, bool) {
         Lang::Uk => ("год", "хв", "с", true),
         Lang::Ar => ("س", "د", "ث", true),
         Lang::Fa => ("ساعت", "دقیقه", "ثانیه", true),
+        Lang::El => ("ώ", "λ", "δ", true),
         Lang::Ja => ("時間", "分", "秒", false),
         Lang::Ko => ("시간", "분", "초", false),
         Lang::Zh => ("小时", "分", "秒", false),
@@ -287,7 +289,7 @@ pub fn month_day(lang: Lang, d: NaiveDate) -> String {
 
 /// `firstDayOfWeek` as days from Monday: Monday in French, Sunday otherwise (as the WebView).
 pub fn first_weekday(lang: Lang) -> u32 {
-    if lang == Lang::Fr { 0 } else { 6 }
+    if matches!(lang, Lang::Fr | Lang::El) { 0 } else { 6 }
 }
 
 /// `formatRelativeDay`: "today" / "tomorrow" / "on Thursday".
@@ -525,6 +527,10 @@ mod tests {
         assert_eq!(hour(Lang::En, "auto", 16), "4pm");
         assert_eq!(hour(Lang::Fr, "auto", 16), "16h");
         assert_eq!(month_year(Lang::Fr, 2026, 11), "Novembre 2026");
+        assert_eq!(locale(Lang::El), "el-GR");
+        assert_eq!(decimal(Lang::El, 1.5, 1), "1,5");
+        assert_eq!(minutes_short(Lang::El, 5), "5 λεπτά");
+        assert_eq!(first_weekday(Lang::El), 0);
     }
 
     #[test]
