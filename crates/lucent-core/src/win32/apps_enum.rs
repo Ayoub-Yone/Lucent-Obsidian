@@ -1776,15 +1776,39 @@ pub fn minimize_window(hwnd: HWND) {
     }
 }
 
-/// Restore any window. On an elevated window `ShowWindow` is access-denied; `SwitchToThisWindow`
-/// (the Alt+Tab path) is allowed and restores it. A window that is not minimized stays as it is: SW_RESTORE would take
-/// a maximized one back to its small size.
+/// ShowWindow fallback for a minimized window: preserve maximized state when Windows recorded it (#339).
+fn restore_show_cmd(placement_flags: u32) -> SHOW_WINDOW_CMD {
+    use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWMAXIMIZED, WPF_RESTORETOMAXIMIZED};
+    if placement_flags & WPF_RESTORETOMAXIMIZED.0 != 0 {
+        SW_SHOWMAXIMIZED
+    } else {
+        SW_RESTORE
+    }
+}
+
+/// Restore any window while preserving maximized and borderless-fullscreen state (#339).
+/// Sending `WM_SYSCOMMAND(SC_RESTORE)` matches the Windows taskbar, lets fullscreen apps re-enter
+/// fullscreen cleanly, and crosses UIPI for elevated windows; `ShowWindow` and `SwitchToThisWindow`
+/// remain as fallbacks if the window is still iconic.
 pub fn restore_window(hwnd: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowPlacement, SC_RESTORE, WINDOWPLACEMENT, WM_SYSCOMMAND,
+    };
     unsafe {
         if !IsIconic(hwnd).as_bool() {
             return;
         }
-        let _ = ShowWindow(hwnd, SW_RESTORE);
+        let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        let cmd = if GetWindowPlacement(hwnd, &mut wp).is_ok() {
+            restore_show_cmd(wp.flags.0)
+        } else {
+            SW_RESTORE
+        };
+        let mut _res = 0usize;
+        let _ = SendMessageTimeoutW(hwnd, WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0), SMTO_ABORTIFHUNG, 120, Some(&mut _res));
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, cmd);
+        }
         if IsIconic(hwnd).as_bool() {
             SwitchToThisWindow(hwnd, true);
         }
