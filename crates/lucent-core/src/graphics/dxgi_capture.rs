@@ -508,10 +508,27 @@ pub fn with_extra<T>(label: &str, f: impl FnOnce(&FrameBuffer) -> T) -> Option<T
     (frame.seq != 0).then(|| f(&frame))
 }
 
+/// Whether an extra dock's forced refresh may reuse its previously captured frame buffer.
+/// When the capture rect shrank (e.g. a hover preview card or flyout closed on a secondary
+/// monitor), reusing the old larger buffer can leave the closed preview/app frozen in the glass
+/// until something else repaints behind the bar (#345).
+fn can_republish_extra(read: &RECT, prev_pill: Option<&RECT>, pill: &RECT, read_age: Duration) -> bool {
+    let shrank = prev_pill.is_some_and(|p| {
+        (pill.right - pill.left) < (p.right - p.left) || (pill.bottom - pill.top) < (p.bottom - p.top)
+    });
+    !shrank
+        && read_age < STALE_READ
+        && pill.left >= read.left
+        && pill.top >= read.top
+        && pill.right <= read.right
+        && pill.bottom <= read.bottom
+}
+
 fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
     let hwnd = HWND(slot.hwnd as *mut core::ffi::c_void);
     let mut capture: Option<Capture> = None;
     let mut failures = 0u32;
+    let mut last_pill: Option<RECT> = None;
     // Snapshot mode: one still per placement, then capturable (like Settings). An extra dock's is a band along its whole
     // edge, so a clock or a track title that resizes the dock reuses it. `snapped`: the screen region it holds.
     let overlay = !label.starts_with("dock");
@@ -620,14 +637,22 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
             }
             Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                 if force {
-                    // Static desktop: the frame held is still current, republished if the pill fits in it (see
-                    // `republish`). Otherwise a new duplication, whose first frame is the whole image.
-                    match cap.dock_read.and_then(|read| republish(&slot.frame, &read, &pill)) {
+                    // Static desktop: reuse the held buffer only when the capture rect did not shrink
+                    // from a closed preview/flyout and is still fresh; otherwise force a fresh read (#345).
+                    let reused = cap
+                        .dock_read
+                        .filter(|read| can_republish_extra(read, last_pill.as_ref(), &pill, cap.read_at.elapsed()))
+                        .and_then(|read| republish(&slot.frame, &read, &pill));
+                    match reused {
                         Some(seq) => {
+                            last_pill = Some(pill);
                             slot.force.store(false, Ordering::SeqCst);
                             notify(&label, "glass:frame", seq);
                         }
-                        None => screen.refresh(),
+                        None => {
+                            cap.dock_read = None;
+                            screen.refresh();
+                        }
                     }
                 }
                 continue;
@@ -647,6 +672,7 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
             if force || frame.changed(&watch) || (frame.presented() && cap.read_at.elapsed() >= STALE_READ) {
                 if let Ok(seq) = cap.read_region(texture, &local, inner_rect(&local, &pill), 0, &slot.frame) {
                     cap.dock_read = Some(local);
+                    last_pill = Some(pill);
                     cap.read_at = Instant::now();
                     if force {
                         // Moved meanwhile: asked again for the new place.
