@@ -15,7 +15,7 @@ use lucent_render::{GlassDraw, GlassRenderer, Gpu, Hover, Look, bright_diffusion
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{HWND, RECT};
 use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowLevel};
 
@@ -92,6 +92,8 @@ pub struct Panel {
     lum: f32,
     /// Deep matte frost over the live desktop (Settings, System Settings style): heavy blur, no lens refraction.
     pub matte: bool,
+    /// Active touch location (physical px) for touch-drag scrolling (#238).
+    touch_pos: Option<(f64, f64)>,
     /// The next frame goes to this picture (`shots_of_the_notch`).
     #[cfg(test)]
     pub shot: Option<std::path::PathBuf>,
@@ -137,6 +139,7 @@ impl Panel {
         let renderer = GlassRenderer::new(&gpu, surface, 64, 64, lang.code())?;
         let mut panel = Panel {
             matte: false,
+            touch_pos: None,
             #[cfg(test)]
             shot: None,
             scale: window.scale_factor(),
@@ -399,6 +402,7 @@ impl Panel {
             self.shown = false;
             overlay::hide(self.hwnd);
             self.input = Input::default();
+            self.touch_pos = None;
         }
     }
 
@@ -465,6 +469,30 @@ impl Panel {
                     MouseScrollDelta::LineDelta(_, y) => *y,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
                 };
+                true
+            }
+            WindowEvent::Touch(touch) => {
+                let p = (touch.location.x as f32 / self.sx() as f32, touch.location.y as f32 / s);
+                self.input.cursor = p;
+                match touch.phase {
+                    TouchPhase::Started => {
+                        self.touch_pos = Some((touch.location.x, touch.location.y));
+                        self.input.pointer_down(Button::Left, p);
+                    }
+                    TouchPhase::Moved => {
+                        if let Some((_, prev_y)) = self.touch_pos {
+                            let delta = touch_scroll_lines(prev_y, touch.location.y, self.scale);
+                            if delta.abs() > 0.01 {
+                                self.input.wheel += delta;
+                            }
+                        }
+                        self.touch_pos = Some((touch.location.x, touch.location.y));
+                    }
+                    TouchPhase::Ended | TouchPhase::Cancelled => {
+                        self.touch_pos = None;
+                        self.input.pointer_up(Button::Left, p);
+                    }
+                }
                 true
             }
             WindowEvent::Ime(winit::event::Ime::Commit(text)) => {
@@ -609,6 +637,11 @@ impl Drop for Panel {
             lucent_core::graphics::dxgi_capture::clear_overlay(&l);
         }
     }
+}
+
+/// Convert a touch drag delta (physical px) into smooth scroll wheel lines (#238).
+pub fn touch_scroll_lines(prev: f64, curr: f64, scale: f64) -> f32 {
+    ((curr - prev) / (40.0 * scale.max(0.5))) as f32
 }
 
 /// Where the drawn shape (`v`, CSS px inside the card at `pos`, screen px) lies in a captured frame whose top-left pixel is
