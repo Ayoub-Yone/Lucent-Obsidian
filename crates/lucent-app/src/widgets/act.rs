@@ -842,7 +842,8 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
             let (hits, files) = if app_search::looks_like_path(&q) {
                 (value(&app_search::complete_path(&q)), Value::Array(Vec::new()))
             } else {
-                let mut hits = app_search::search(&q);
+                let habits = super::search::habits(&host.db().get_note(super::search::HISTORY_NOTE), &q);
+                let mut hits = app_search::search_by(&q, habits);
                 let own = games_app(host);
                 if means_games(&q, &own.name) {
                     hits.insert(0, own);

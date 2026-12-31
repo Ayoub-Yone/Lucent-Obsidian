@@ -90,8 +90,10 @@ pub struct Panel {
     /// Screen position of that frame's top-left pixel.
     origin: [i32; 2],
     lum: f32,
-    /// Deep matte frost over the live desktop (Settings, System Settings style): heavy blur, no lens refraction.
+    /// Deep matte frost over what is behind (the search bar): heavy blur, no lens refraction.
     pub matte: bool,
+    /// The frame behind the card is one still picture (`set_still`), not a capture.
+    still: bool,
     /// The next frame goes to this picture (`shots_of_the_notch`).
     #[cfg(test)]
     pub shot: Option<std::path::PathBuf>,
@@ -137,6 +139,7 @@ impl Panel {
         let renderer = GlassRenderer::new(&gpu, surface, 64, 64, lang.code())?;
         let mut panel = Panel {
             matte: false,
+            still: false,
             #[cfg(test)]
             shot: None,
             scale: window.scale_factor(),
@@ -284,9 +287,20 @@ impl Panel {
         self.dirty = true;
     }
 
+    /// Glass over one picture (BGRA, `w` wide, its top-left pixel at `origin` on the screen) taken before the card shows: no
+    /// capture runs, and the card stays visible to screenshots. For a card that is only up for a moment.
+    pub fn set_still(&mut self, w: u32, h: u32, bgra: &[u8], origin: [i32; 2]) {
+        self.renderer.upload(w, h, bgra);
+        self.still = true;
+        self.origin = origin;
+        self.inner = shape_in_frame(self.pos, (self.sx(), self.scale), self.shape(), origin);
+        self.lum = crate::pill_luminance(bgra, w, [0, 0, w, h]).0;
+        self.dirty = true;
+    }
+
     /// Showing a captured desktop (else the flat frosted frame).
     pub fn is_live(&self) -> bool {
-        self.live.is_some() && self.inner != [0.0, 0.0, 32.0, 16.0]
+        (self.live.is_some() || self.still) && self.inner != [0.0, 0.0, 32.0, 16.0]
     }
 
 
@@ -339,6 +353,9 @@ impl Panel {
             self.dirty = true;
             // The held frame, re-mapped onto the new shape (the notch grows without a new capture).
             self.on_frame();
+            if self.still {
+                self.aim();
+            }
         }
     }
 
@@ -559,7 +576,7 @@ impl Panel {
         let live = self.is_live();
         let frost = if self.matte && live {
             // Thick frosted glass: the deepest blur, a dark veil, no refraction or rim lensing, gentle colour.
-            lucent_render::Frost { refraction: 0.0, clarity: 0.0, rim: 0.3, vibrancy: 1.2, tint: 0.42, ..frost_preset(&t.id, 0.75) }
+            lucent_render::Frost { refraction: 0.0, clarity: 0.0, rim: 0.3, vibrancy: 1.2, tint: 0.42, ..frost_preset(&t.id, 1.0) }
         } else {
             let f = frost_preset(&t.id, style.settings.glass_frost_level as f32);
             lucent_render::Frost { refraction: f.refraction * style.settings.glass_refraction as f32, ..f }

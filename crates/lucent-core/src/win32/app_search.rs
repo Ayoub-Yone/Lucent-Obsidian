@@ -29,7 +29,7 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, FOLDERID_AppsFolder, FOLDERID_Desktop, FOLDERID_PublicDesktop, IEnumShellItems, IShellItem, KF_FLAG_DEFAULT,
-    SHGetKnownFolderItem, SHGetKnownFolderPath, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
+    SHCreateItemFromParsingName, SHGetKnownFolderItem, SHGetKnownFolderPath, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
 };
 use windows::core::{GUID, PCWSTR, PWSTR};
 
@@ -66,6 +66,10 @@ pub struct AppHit {
 struct Entry {
     hit: AppHit,
     name_f: String,
+    /// The shortcut's file name when Windows shows another one (« dfrgui »): typed whole or in part, it still finds the app.
+    alias: String,
+    /// One of Windows' own maintenance tools: listed after the apps that match as well.
+    system: bool,
     folder_f: String,
     initials: String,
     /// Every reading of each character (empty when the name has no Chinese characters).
@@ -78,7 +82,11 @@ impl Entry {
         let folder_f = folder.as_deref().map(fold).unwrap_or_default();
         let initials = words(&name_f).filter_map(|w| w.chars().next()).collect();
         let py = readings(&name_f);
-        Entry { hit: AppHit { name, path, kind, folder }, name_f, folder_f, initials, py }
+        let stem = Path::new(&path).file_stem().and_then(|s| s.to_str()).map(fold).unwrap_or_default();
+        let alias = if kind == AppKind::Shortcut && stem != name_f { stem } else { String::new() };
+        // The folders' names on disk are the same in every language of Windows.
+        let system = folder.as_deref().is_some_and(|f| ["Administrative Tools", "System Tools"].contains(&f));
+        Entry { hit: AppHit { name, path, kind, folder }, name_f, alias, system, folder_f, initials, py }
     }
 }
 
@@ -286,6 +294,9 @@ fn token_score(e: &Entry, q: &str) -> Option<u32> {
     if e.name_f.contains(q) {
         return Some(620);
     }
+    if q.len() >= 3 && e.alias.starts_with(q) {
+        return Some(610);
+    }
     if q.len() >= 2 && e.initials.starts_with(q) {
         return Some(580);
     }
@@ -310,9 +321,11 @@ fn entry_score(e: &Entry, tokens: &[String]) -> Option<u32> {
     for t in tokens {
         total += token_score(e, t)?;
     }
-    // Shortcuts and packaged apps are what the Start Menu shows; App Paths entries are a fallback.
-    if matches!(e.hit.kind, AppKind::Shortcut | AppKind::Packaged) {
-        total += 5;
+    // Windows' tools and programs with no shortcut (App Paths: « devenv », « IEDIAG ») come after the apps that match as
+    // well, never after a lesser match; the whole name typed is the one that is meant.
+    let whole = tokens.len() == 1 && (e.name_f == tokens[0] || e.alias == tokens[0]);
+    if !whole && (e.system || e.hit.kind == AppKind::App) {
+        total -= total.saturating_sub(STRONG).min(35);
     }
     Some(total)
 }
@@ -320,7 +333,13 @@ fn entry_score(e: &Entry, tokens: &[String]) -> Option<u32> {
 /// A token score from here up is a real match (the name, its initials or its folder), below it is a guess.
 const STRONG: u32 = 500;
 
+#[cfg(test)]
 fn rank(entries: &[Entry], query: &str, limit: usize) -> Vec<AppHit> {
+    rank_by(entries, query, limit, |_| 0)
+}
+
+/// `bonus`: what the user's own habits add to an app (by its path), counted before the list is cut.
+fn rank_by(entries: &[Entry], query: &str, limit: usize, bonus: impl Fn(&str) -> u32) -> Vec<AppHit> {
     let tokens: Vec<String> = words(&fold(query.trim())).map(String::from).collect();
     if tokens.is_empty() {
         return Vec::new();
@@ -331,6 +350,7 @@ fn rank(entries: &[Entry], query: &str, limit: usize) -> Vec<AppHit> {
     if scored.iter().any(|(s, _)| *s >= strong) {
         scored.retain(|(s, _)| *s >= strong);
     }
+    scored.iter_mut().for_each(|(s, e)| *s += bonus(&e.hit.path));
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.hit.name.len().cmp(&b.1.hit.name.len())).then_with(|| a.1.name_f.cmp(&b.1.name_f)));
     scored.into_iter().take(limit).map(|(_, e)| e.hit.clone()).collect()
 }
@@ -350,12 +370,35 @@ fn is_noise(name_f: &str) -> bool {
     name_f.starts_with("about ") || name_f.starts_with("acerca de ") || NOISE.iter().any(|n| name_f.contains(n))
 }
 
+/// The names Windows shows for these shortcuts, where it shows another than the file's (« dfrgui.lnk » is « Defragment and
+/// Optimize Drives »): a folder's `desktop.ini` says so.
+fn shown_names(dir: &Path, files: Vec<PathBuf>) -> std::collections::HashMap<PathBuf, String> {
+    if files.is_empty() || !dir.join("desktop.ini").exists() {
+        return Default::default();
+    }
+    super::apps_enum::with_com(move || {
+        files
+            .into_iter()
+            .filter_map(|p| {
+                let w = wide(&p.to_string_lossy());
+                let item: IShellItem = unsafe { SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None::<&IBindCtx>) }.ok()?;
+                let name = shell_display_name(&item, SIGDN_NORMALDISPLAY)?;
+                Some((p, name.trim_end_matches(".lnk").trim_end_matches(".url").to_string()))
+            })
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
 fn scan_dir(root: &Path, dir: &Path, depth: usize, out: &mut Vec<Entry>, seen: &mut HashSet<String>) {
     if depth > MAX_DEPTH || out.len() >= MAX_ENTRIES {
         return;
     }
     let Ok(read) = std::fs::read_dir(dir) else { return };
-    for item in read.flatten() {
+    let items: Vec<_> = read.flatten().collect();
+    let links = items.iter().map(|i| i.path()).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk") || e.eq_ignore_ascii_case("url"))).collect();
+    let shown = shown_names(dir, links);
+    for item in items {
         let path = item.path();
         let Ok(kind) = item.file_type() else { continue };
         if kind.is_dir() {
@@ -366,9 +409,10 @@ fn scan_dir(root: &Path, dir: &Path, depth: usize, out: &mut Vec<Entry>, seen: &
         if !matches!(ext.as_deref(), Some("lnk") | Some("url")) {
             continue;
         }
-        let Some(name) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else { continue };
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+        let name = shown.get(&path).cloned().unwrap_or_else(|| stem.to_string());
         let name_f = fold(&name);
-        if is_noise(&name_f) || !seen.insert(name_f) {
+        if is_noise(&name_f) || is_noise(&fold(stem)) || !seen.insert(name_f) {
             continue;
         }
         // Top-level folder below the scan root ("Riot Games"), not the root itself.
@@ -730,7 +774,12 @@ fn command_prompt(query: &str) -> Option<AppHit> {
 }
 
 pub fn search(query: &str) -> Vec<AppHit> {
-    let mut hits = rank(&index(), query, MAX_RESULTS);
+    search_by(query, |_| 0)
+}
+
+/// `search`, with a bonus per app (`rank_by`).
+pub fn search_by(query: &str, bonus: impl Fn(&str) -> u32) -> Vec<AppHit> {
+    let mut hits = rank_by(&index(), query, MAX_RESULTS, bonus);
     if let Some(cmd) = command_prompt(query) {
         hits.retain(|h| !h.path.eq_ignore_ascii_case(&cmd.path));
         hits.insert(0, cmd);
@@ -989,6 +1038,26 @@ mod tests {
         let l = [e("Brave", None), e("XMaxima", Some("Maxima computer algebra system")), e("Bluetooth radio", None)];
         assert_eq!(rank(&l, "bra", 8).iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), ["Brave"]);
         assert_eq!(rank(&l, "maxima", 8).len(), 1);
+    }
+
+    #[test]
+    fn windows_tools_come_after_the_apps_and_habits_count_before_the_cut() {
+        let e = |n: &str, file: &str, kind, f: Option<&str>| Entry::new(n.into(), file.into(), kind, f.map(String::from));
+        let mut l = vec![
+            e("Defragment and Optimize Drives", r"C:\SM\Administrative Tools\dfrgui.lnk", AppKind::Shortcut, Some("Administrative Tools")),
+            e("Disk Cleanup", r"C:\SM\Administrative Tools\Disk Cleanup.lnk", AppKind::Shortcut, Some("Administrative Tools")),
+            e("devenv", r"C:\VS\devenv.exe", AppKind::App, None),
+            e("Discord", r"C:\SM\Discord Inc\Discord.lnk", AppKind::Shortcut, Some("Discord Inc")),
+            e("GitHub Desktop", r"C:\SM\GitHub Desktop.lnk", AppKind::Shortcut, None),
+        ];
+        assert_eq!(names(&rank(&l, "d", 8)), ["Discord", "devenv", "Disk Cleanup", "Defragment and Optimize Drives", "GitHub Desktop"]);
+        for q in ["dfrgui", "dfr", "defrag"] {
+            assert_eq!(names(&rank(&l, q, 8)), ["Defragment and Optimize Drives"], "{q}");
+        }
+        assert_eq!(names(&rank(&l, "devenv", 8)), ["devenv"]);
+        l.extend((0..10).map(|i| e(&format!("Dx{i}"), &format!("{i}.lnk"), AppKind::Shortcut, None)));
+        assert!(!names(&rank(&l, "d", 8)).contains(&"GitHub Desktop"));
+        assert_eq!(names(&rank_by(&l, "d", 8, |p| if p.ends_with("GitHub Desktop.lnk") { 160 } else { 0 }))[0], "GitHub Desktop");
     }
 
     #[test]
