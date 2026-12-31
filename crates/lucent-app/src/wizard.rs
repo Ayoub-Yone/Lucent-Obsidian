@@ -49,7 +49,7 @@ const TASKBAR: [(&str, &str, &str); 3] = [
     ("auto_hide", "settings.taskbar.autoHide", "settings.taskbar.hintAutoHide"),
     ("native", "settings.taskbar.keep", "settings.taskbar.hintKeep"),
 ];
-const SIZES: [&str; 4] = ["xs", "compact", "medium", "large"];
+const SIZES: [&str; 5] = ["xs", "compact", "medium", "large", "64"];
 const MOTIONS: [&str; 4] = ["genie", "pop", "glide", "windows"];
 const HEADS: [(&str, &str); SLIDES] = [
     ("setup.lang.title", "setup.lang.subtitle"),
@@ -480,17 +480,18 @@ fn dock(ui: &mut Ui, r: [f32; 4], s: &mut Settings, lang: Lang) {
     let y = taskbar(ui, r, s, lang, gap);
     ui.label(tr(lang, "settings.dockHeight"), 12.0, 600, ui.at(r, 0.0, r[2]), r[2], y + 6.0, Align::Start, t.muted);
     let y = y + 18.0;
-    let w = (r[2] - 3.0 * gap) / 4.0;
+    let w = (r[2] - (SIZES.len() - 1) as f32 * gap) / SIZES.len() as f32;
     for (n, id) in SIZES.iter().enumerate() {
         let b = [ui.at(r, n as f32 * (w + gap), w), y, w, 84.0];
         if choice(ui, b, s.size == *id) {
             s.size = (*id).into();
         }
-        // The capsule at half its real height, so the four sizes compare at a glance.
+        // The capsule at half its real height, so the sizes compare at a glance.
         let ch = theme::size(id).height / 2.0;
         let cw = w * 0.8;
         ui.quad(Quad::new(b[0] + (w - cw) / 2.0, y + 12.0 + (29.0 - ch) / 2.0, cw, ch, with_alpha(t.text, 0.16)).radius(ch / 2.0).border(1.0, with_alpha(t.text, 0.22)));
-        ui.label(lucent_core::i18n::ui_dyn(lang, &format!("size.{id}")).unwrap_or(id), 13.0, 600, b[0] + 6.0, w - 12.0, y + 56.0, Align::Center, t.text);
+        let name = if *id == "64" { lucent_core::i18n::bi(lang, "Très grande", "Extra large") } else { lucent_core::i18n::ui_dyn(lang, &format!("size.{id}")).unwrap_or(id) };
+        ui.label(name, 13.0, 600, b[0] + 6.0, w - 12.0, y + 56.0, Align::Center, t.text);
         ui.label_ltr(&format!("{} px", theme::size(id).height), 11.0, 400, b[0], w, y + 72.0, Align::Center, t.muted);
     }
     let y = y + 84.0 + 14.0;
@@ -649,7 +650,7 @@ mod tests {
         #[cfg(windows)]
         keys.extend(TASKBAR.iter().flat_map(|(_, a, b)| [a.to_string(), b.to_string()]));
         keys.extend(THEMES.iter().map(|id| format!("theme.{id}.name")));
-        keys.extend(SIZES.iter().map(|id| format!("size.{id}")));
+        keys.extend(SIZES.iter().filter(|id| **id != "64").map(|id| format!("size.{id}")));
         keys.extend(MOTIONS.iter().flat_map(|id| [format!("anim.{id}"), format!("anim.{id}.desc")]));
         keys.extend(TIPS.iter().flat_map(|(_, a, b)| [a.to_string(), b.to_string()]).filter(|k| k.contains('.')));
         keys.extend(["settings.dayNight", "setup.dayNight.hint"].map(String::from));

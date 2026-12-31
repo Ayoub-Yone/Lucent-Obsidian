@@ -1057,7 +1057,7 @@ pub const RECIPES: [Recipe; 3] = [
     Recipe {
         id: "minimal-dock",
         theme: "liquid-glass",
-        size: "medium",
+        size: "64",
         position: "bottom",
         tint: "clear",
         frost: Some(0.2),

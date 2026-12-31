@@ -635,7 +635,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: "beige".into(), // the Lucent icon colour; a new install starts in Lucent, not the WinGlass glass
-            size: "medium".into(),
+            size: "64".into(), // apps big enough to read at a glance; the wizard and Settings have smaller ones
             position: "bottom".into(),
             desktop_double_click_icons: false,
             dock_snap: true,
