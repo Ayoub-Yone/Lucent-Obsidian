@@ -749,6 +749,7 @@ impl Widgets {
             }
             ui.id_base = i as u64 * 1_000_003;
             ui.open = open == Some(i);
+            ui.on_bar = true;
             if !self.side && cx.settings.lyrics_placement == "outside" && clipped.is_none_or(|c| {
                 let center = r[0] + r[2] / 2.0;
                 center >= c.rect[0] && center <= c.rect[0] + c.rect[2]

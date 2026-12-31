@@ -231,7 +231,7 @@ impl Media {
     pub(crate) fn badge(&mut self, ui: &mut Ui, r: [f32; 4], m: &Value) {
         let Some(until) = self.badge_until else { return };
         // A dock tile: the dock shows it on its glass drop.
-        if Instant::now() >= until || (ui.dock_lyric.is_some() && ui.cx.settings.glass_volume()) {
+        if Instant::now() >= until || (ui.on_bar && ui.cx.settings.glass_volume()) {
             self.badge_until = None;
             return;
         }
@@ -1132,6 +1132,29 @@ mod tests {
         input.cursor = (50.0, 16.0);
         input.wheel = 1.0;
         assert!(!with_data(&mut input, lucent_core::i18n::Lang::En, &data, &mut acts, |ui| media.wheel(ui, pill, &m)), "off the pill");
+    }
+
+    #[test]
+    fn a_dock_tile_leaves_its_volume_to_the_glass_drop() {
+        use crate::widgets::ui::{Input, pointer::with_settings};
+        use lucent_core::storage::settings::Settings;
+        let mut data = crate::widgets::Data::default();
+        let m = json!({ "available": true, "status": "Playing", "title": "Song", "sourceApp": "Spotify.exe" });
+        data.apply("mixer", json!([{ "pid": 7, "exe": "Spotify.exe", "volume": 40.0 }]));
+        let tile = [0.0, 0.0, 230.0, 32.0];
+        // With the lyrics in the bar too, and still a badge without the drop or off the bar.
+        for (volume_drop, on_bar, badge) in [(true, true, None), (true, false, Some(42.0)), (false, true, Some(42.0))] {
+            let settings = Settings { volume_drop, lyrics_placement: "dock".into(), ..Settings::default() };
+            let (mut media, mut input, mut acts) = (Media::default(), Input::default(), Vec::new());
+            (input.cursor, input.wheel) = ((100.0, 16.0), 1.0);
+            with_settings(&mut input, lucent_core::i18n::Lang::En, &data, &settings, &mut acts, |ui| {
+                ui.on_bar = on_bar;
+                media.wheel(ui, tile, &m);
+                media.badge(ui, tile, &m);
+            });
+            assert_eq!(acts, vec![Act::AppVolume(7, 42)]);
+            assert_eq!(media.level(), badge, "drop: {volume_drop}, on the bar: {on_bar}");
+        }
     }
 
     #[test]
