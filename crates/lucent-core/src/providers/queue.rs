@@ -53,10 +53,16 @@ fn same_artist(a: &str, b: &str) -> bool {
 }
 
 /// Whether this PC has a player that starts a song from its address: Kernl.
+#[cfg(windows)]
 pub fn plays_links() -> bool {
     use windows::Win32::System::Registry::{HKEY_CLASSES_ROOT, RRF_RT_REG_SZ, RegGetValueW};
     use windows::core::w;
     unsafe { RegGetValueW(HKEY_CLASSES_ROOT, w!("kernl"), w!("URL Protocol"), RRF_RT_REG_SZ, None, None, None) }.is_ok()
+}
+
+#[cfg(not(windows))]
+pub fn plays_links() -> bool {
+    false
 }
 
 /// The address that makes Kernl play this song, open or not: its number is in Kernl's own queue, else YouTube Music's

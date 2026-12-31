@@ -1,0 +1,126 @@
+//! Files and folders in the search (« holiday » finds `Holiday 2025.mp4`): a name index of the user's own folders
+//! (Desktop, Documents, Downloads, Pictures, Videos, Music, their OneDrive copies), built on a background thread at
+//! the first search and rebuilt when older than 10 minutes. Names only: no file is opened or read.
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use serde::Serialize;
+use super::app_search::fold;
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FileHit {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+}
+
+struct Entry {
+    folded: String,
+    hit: FileHit,
+}
+
+struct Index {
+    built: Option<Instant>,
+    building: bool,
+    entries: Vec<Entry>,
+}
+
+static INDEX: Mutex<Index> = Mutex::new(Index { built: None, building: false, entries: Vec::new() });
+const MAX_ENTRIES: usize = 200_000;
+const MAX_DEPTH: usize = 8;
+const FRESH: Duration = Duration::from_secs(600);
+/// Folders never worth listing: dependencies, build output, VCS and caches.
+fn skipped(name: &str) -> bool {
+    name.starts_with('.') || matches!(name, "node_modules" | "target" | "__pycache__" | "venv" | ".venv" | "dist" | "build" | "obj" | "bin" | "$RECYCLE.BIN")
+}
+
+fn walk(dir: &Path, depth: usize, out: &mut Vec<Entry>) {
+    if depth > MAX_DEPTH || out.len() >= MAX_ENTRIES {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        if out.len() >= MAX_ENTRIES {
+            return;
+        }
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Ok(ft) = e.file_type() else { continue };
+        // Junctions / symlinks are not followed (loops, other drives).
+        if ft.is_symlink() {
+            continue;
+        }
+        let is_dir = ft.is_dir();
+        if is_dir && skipped(&name) {
+            continue;
+        }
+        let path = e.path();
+        out.push(Entry { folded: fold(&name), hit: FileHit { name: name.clone(), path: path.to_string_lossy().into_owned(), is_dir } });
+        if is_dir {
+            walk(&path, depth + 1, out);
+        }
+    }
+}
+
+fn build() {
+    let mut entries = Vec::new();
+    for r in roots() {
+        walk(&r, 0, &mut entries);
+    }
+    if let Ok(mut i) = INDEX.lock() {
+        i.entries = entries;
+        i.built = Some(Instant::now());
+        i.building = false;
+    }
+}
+
+/// Rank: whole name, then name start, then a word start, then anywhere; shorter names first within a rank.
+fn rank(name: &str, q: &str) -> Option<(u8, usize)> {
+    let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
+    let r = if stem == q || name == q {
+        0
+    } else if name.starts_with(q) {
+        1
+    } else if name.match_indices(q).any(|(i, _)| i > 0 && !name.as_bytes()[i - 1].is_ascii_alphanumeric()) {
+        2
+    } else if name.contains(q) {
+        3
+    } else {
+        return None;
+    };
+    Some((r, name.len()))
+}
+
+fn best(entries: &[Entry], q: &str, limit: usize) -> Vec<FileHit> {
+    let mut hits: Vec<((u8, usize), &FileHit)> = entries.iter().filter_map(|e| rank(&e.folded, q).map(|k| (k, &e.hit))).collect();
+    hits.sort_by_key(|(k, _)| *k);
+    hits.into_iter().take(limit).map(|(_, h)| h.clone()).collect()
+}
+
+/// The best `limit` files and folders whose name contains the query (3 letters at least). Empty while the first
+/// index is still being built.
+pub fn search(query: &str, limit: usize) -> Vec<FileHit> {
+    let q = fold(query.trim());
+    if q.chars().count() < 3 {
+        return Vec::new();
+    }
+    let Ok(mut i) = INDEX.lock() else { return Vec::new() };
+    if !i.building && i.built.is_none_or(|t| t.elapsed() > FRESH) {
+        i.building = true;
+        let _ = std::thread::Builder::new().name("lucent-files".into()).spawn(build);
+    }
+    best(&i.entries, &q, limit)
+}
+
+fn roots() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for kind in ["DESKTOP", "DOCUMENTS", "DOWNLOAD", "PICTURES", "VIDEOS", "MUSIC"] {
+        // A kind without a folder is the home itself: too wide.
+        if let Some(p) = super::proc::user_dir(kind).filter(|p| p.is_dir() && *p != super::proc::home()) {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}

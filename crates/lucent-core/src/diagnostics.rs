@@ -201,6 +201,7 @@ const SETTINGS_KEYS: [&str; 59] = [
 ];
 
 /// Every monitor: device, primary, rect, work area, refresh rate and effective DPI scale.
+#[cfg(windows)]
 pub fn monitors() -> Vec<Value> {
     use windows::Win32::Foundation::{LPARAM, RECT};
     use windows::Win32::Graphics::Gdi::{
@@ -234,6 +235,13 @@ pub fn monitors() -> Vec<Value> {
         let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut out as *mut Vec<Value> as isize));
     }
     out
+}
+
+#[cfg(not(windows))]
+pub fn monitors() -> Vec<Value> {
+    let xywh = |r: &windows::Win32::Foundation::RECT| [r.left, r.top, r.right - r.left, r.bottom - r.top];
+    let one = |m: windows::desk::Monitor| json!({ "device": m.name, "primary": m.primary, "rect": xywh(&m.rect), "workArea": xywh(&m.work), "refreshHz": m.refresh_mhz / 1000, "scale": m.scale, "squeeze": 1.0 });
+    windows::desk::monitors().into_iter().map(one).collect()
 }
 
 /// Last lines of `%APPDATA%\lucent\exit.log` (quits, panics, DXGI failures, watchdog notes).

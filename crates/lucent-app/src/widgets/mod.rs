@@ -166,15 +166,15 @@ struct StoredItem {
     span: String,
 }
 
-/// `DEFAULT_LAYOUT` of WidgetRegistry.ts.
+/// What a new install shows: small tiles, so that the apps have the room (the bar starts big, on a 1080p screen too).
 const DEFAULT_LAYOUT: &[(&str, &str, &str)] = &[
     ("apps-default", "apps", "auto"),
-    ("search-default", "search", "2x1"),
+    ("search-default", "search", "1x1"),
     ("media-default", "media", "2x1"),
-    ("claude-default", "claude", "2x1"),
-    ("calendar-default", "calendar", "2x1"),
+    ("claude-default", "claude", "1x1"),
+    ("calendar-default", "calendar", "1x1"),
     ("cpu-default", "cpu", "1x1"),
-    ("weather-default", "weather", "2x1"),
+    ("weather-default", "weather", "1x1"),
     ("volume-default", "volume", "1x1"),
     ("hidden-tray-default", "hidden-tray", "auto"),
     ("clock-default", "clock", "1x1"),

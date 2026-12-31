@@ -3,13 +3,21 @@
 use std::time::Duration;
 use std::sync::mpsc::{self, Sender};
 
-use lucent_core::win32::{apps_enum::{self, AppEntry}, media_smtc::{self, MediaCommand, Status}};
+#[cfg(windows)]
+use lucent_core::win32::apps_enum;
+use lucent_core::win32::{apps_enum::AppEntry, media_smtc::{self, MediaCommand, Status}};
+#[cfg(not(windows))]
+use lucent_core::win32::media_smtc::Session;
+#[cfg(windows)]
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session,
     GlobalSystemMediaTransportControlsSessionManager as MediaManager,
 };
+#[cfg(windows)]
 use windows::Win32::Foundation::HWND;
+#[cfg(windows)]
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 use winit::{event_loop::EventLoopProxy, window::WindowId};
 
@@ -63,10 +71,12 @@ fn file_name(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path)
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn browser_exe(path: &str) -> bool {
     matches!(file_name(path), "chrome.exe" | "msedge.exe" | "firefox.exe" | "brave.exe" | "opera.exe" | "vivaldi.exe" | "arc.exe")
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn media_matches(source: &str, package: Option<&str>, exe: Option<&str>, window_ids: &[String]) -> bool {
     let source = source.to_ascii_lowercase();
     if package == Some(source.as_str()) {
@@ -81,6 +91,24 @@ fn media_matches(source: &str, package: Option<&str>, exe: Option<&str>, window_
     !browser_exe(exe) && (source == exe || source == name || window_ids.iter().any(|id| id.eq_ignore_ascii_case(&source)))
 }
 
+/// The player of the hovered app. A browser's could be any of its tabs.
+#[cfg(not(windows))]
+fn media_session(target: &Target) -> Option<Session> {
+    use lucent_core::win32::meter::{exe_key, same_app};
+    let own = [target.exe.as_deref().map(exe_key), Some(exe_key(&target.app))];
+    let browser = |k: &str| ["chrome", "chromium", "msedge", "microsoft-edge", "firefox", "brave", "opera", "vivaldi", "librewolf", "zen"].iter().any(|b| k.contains(b));
+    if own.iter().flatten().any(|k| browser(k)) {
+        return None;
+    }
+    let mut matching = media_smtc::sessions().into_iter().filter(|s| {
+        let key = exe_key(&media_smtc::session_aumid(s));
+        !key.is_empty() && own.iter().flatten().any(|o| !o.is_empty() && same_app(&key, o))
+    });
+    let session = matching.next()?;
+    matching.next().is_none().then_some(session)
+}
+
+#[cfg(windows)]
 fn media_session(manager: &MediaManager, target: &Target) -> Option<Session> {
     let exe = target.exe.as_deref();
     // Desktop apps can register an explicit Windows identity instead of using their executable name.
@@ -129,20 +157,28 @@ pub struct Request {
 pub fn start(proxy: EventLoopProxy<UserEvent>) -> Sender<Request> {
     let (tx, rx) = mpsc::channel::<Request>();
     let _ = std::thread::Builder::new().name("lucent-preview-actions".into()).spawn(move || {
+        #[cfg(windows)]
         let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+        #[cfg(windows)]
         let mut media = None;
         while let Ok(Request { bar, target, action }) = rx.recv() {
+            #[cfg(windows)]
             if media.is_none() {
                 media = MediaManager::RequestAsync().and_then(|op| op.join()).ok();
             }
+            #[cfg(windows)]
             let session = media.as_ref().and_then(|m| media_session(m, &target));
+            #[cfg(not(windows))]
+            let session = media_session(&target);
             let result = action.map(|a| session.as_ref().is_some_and(|s| act(s, a)));
             let actions = session.as_ref().map(media_actions).unwrap_or_default();
             if proxy.send_event(UserEvent::PreviewActions { bar, target, actions, result }).is_err() {
                 break;
             }
         }
+        #[cfg(windows)]
         drop(media);
+        #[cfg(windows)]
         if initialized {
             unsafe { CoUninitialize() };
         }

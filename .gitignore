@@ -5,3 +5,5 @@ target/
 *.key
 .env
 sweep.timestamp
+# .cargo/config.toml's Windows build folder, should cargo run on Linux without CARGO_TARGET_DIR.
+C:/

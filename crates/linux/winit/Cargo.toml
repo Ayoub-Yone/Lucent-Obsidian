@@ -1,0 +1,23 @@
+[package]
+name = "lucent-winit"
+description = "The part of winit's API Lucent uses, on Wayland layer surfaces (winit cannot place a bar there)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+lucent-win = { path = "../win" }
+dpi = "0.1.2"
+cursor-icon = "1.2"
+smol_str = "0.3"
+raw-window-handle = { version = "0.6", features = ["std"] }
+parking_lot.workspace = true
+smithay-client-toolkit = { version = "0.20", default-features = false, features = ["xkbcommon"] }
+rustix = { version = "1", features = ["event", "fs"] }
+wayland-client = { version = "0.31", features = ["system"] }
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+wayland-protocols-plasma = { version = "0.3", features = ["client"] }

@@ -18,7 +18,9 @@
 //! dock's `brand.rs`, a catalog row and its strings (see the `antigravity` entry).
 
 use std::ffi::OsString;
+#[cfg(windows)]
 use std::os::windows::ffi::OsStringExt;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -28,8 +30,11 @@ use chrono::Utc;
 use once_cell::sync::Lazy;
 use serde::Serialize;
 use serde_json::{Value, json};
+#[cfg(windows)]
 use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+#[cfg(windows)]
 use windows::Win32::System::Threading::{CREATE_NEW_CONSOLE, CREATE_NO_WINDOW};
+#[cfg(windows)]
 use windows::core::{PCWSTR, w};
 
 use crate::host::HostRef;
@@ -414,8 +419,9 @@ pub fn run_cli_io(exe: &Path, args: &[&str], input: Option<&str>, cwd: Option<&P
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
-        .stderr(if input.is_some() || cwd.is_some() { Stdio::piped() } else { Stdio::null() })
-        .creation_flags(CREATE_NO_WINDOW.0);
+        .stderr(if input.is_some() || cwd.is_some() { Stdio::piped() } else { Stdio::null() });
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW.0);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
@@ -483,6 +489,7 @@ pub fn status(app: &HostRef, provider: &str) -> AccountStatus {
 // ---------------------------------------------------------------------------------------------
 
 /// A PATH as Windows keeps it now (`%VARS%` expanded).
+#[cfg(windows)]
 fn registry_path(root: HKEY, key: PCWSTR) -> Option<OsString> {
     let get = |buf: Option<*mut core::ffi::c_void>, size: &mut u32| unsafe { RegGetValueW(root, key, w!("Path"), RRF_RT_REG_SZ, None, buf, Some(size)) };
     let mut size = 0u32;
@@ -496,6 +503,7 @@ fn registry_path(root: HKEY, key: PCWSTR) -> Option<OsString> {
 
 /// Where the CLIs can be: Lucent's PATH, then the PATH of today (Lucent keeps the one of the moment it started, so a tool
 /// installed since is only in the registry's), then the folders the official installers use.
+#[cfg(windows)]
 fn search_dirs() -> Vec<PathBuf> {
     let paths = [
         std::env::var_os("PATH"),
@@ -514,12 +522,32 @@ fn search_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+#[cfg(not(windows))]
+fn search_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").iter().flat_map(std::env::split_paths).collect();
+    // The desktop's PATH often lacks the folders a shell adds.
+    let home = crate::win32::home();
+    dirs.extend([".local/bin", ".npm-global/bin", ".bun/bin", ".volta/bin", ".cargo/bin"].map(|d| home.join(d)));
+    dirs.extend(["/usr/local/bin", "/usr/bin"].map(PathBuf::from));
+    let mut seen = std::collections::HashSet::new();
+    dirs.retain(|d| !d.as_os_str().is_empty() && seen.insert(d.clone()));
+    dirs
+}
+
 fn path_of(dirs: &[PathBuf]) -> OsString {
     std::env::join_paths(dirs).unwrap_or_else(|_| std::env::var_os("PATH").unwrap_or_default())
 }
 
+#[cfg(windows)]
 fn which(names: &[&str], dirs: &[PathBuf]) -> Option<PathBuf> {
     dirs.iter().flat_map(|d| names.iter().map(move |n| d.join(n))).find(|p| p.is_file())
+}
+
+#[cfg(not(windows))]
+fn which(names: &[&str], dirs: &[PathBuf]) -> Option<PathBuf> {
+    // `claude.exe` and `claude.cmd` are `claude` here.
+    let bare = |n: &str| n.trim_end_matches(".exe").trim_end_matches(".cmd").to_string();
+    dirs.iter().flat_map(|d| names.iter().map(move |n| d.join(bare(n)))).find(|p| p.is_file())
 }
 
 pub fn find_cli(provider: &str) -> Option<PathBuf> {
@@ -532,6 +560,7 @@ fn login_command(login: &Login, cli: &Path) -> String {
 
 /// What installs the provider's official CLI on this PC; None when neither winget nor npm can. winget asks the user itself
 /// to accept its terms.
+#[cfg(windows)]
 fn install_command(login: &Login, dirs: &[PathBuf]) -> Option<String> {
     if let Some((id, exe)) = login.winget.zip(which(&["winget.exe"], dirs)) {
         return Some(format!("\"{}\" install --id {id} --exact --source winget", exe.display()));
@@ -540,7 +569,15 @@ fn install_command(login: &Login, dirs: &[PathBuf]) -> Option<String> {
     Some(format!("\"{}\" install -g {package}", exe.display()))
 }
 
+#[cfg(not(windows))]
+fn install_command(login: &Login, dirs: &[PathBuf]) -> Option<String> {
+    let (package, exe) = login.npm.zip(which(&["npm"], dirs))?;
+    // Into the user's own folder: npm's default one belongs to the system.
+    Some(format!("\"{}\" install -g --prefix \"{}\" {package}", exe.display(), crate::win32::home().join(".local").display()))
+}
+
 /// Run a command in a console the user sees. It closes by itself, and stays open on a failure so the reason can be read.
+#[cfg(windows)]
 fn open_console(name: &str, command: &str, dirs: &[PathBuf]) -> Result<Child, String> {
     // Tests run the same commands with no window.
     let flags = if cfg!(test) { CREATE_NO_WINDOW } else { CREATE_NEW_CONSOLE };
@@ -550,6 +587,33 @@ fn open_console(name: &str, command: &str, dirs: &[PathBuf]) -> Result<Child, St
         .creation_flags(flags.0)
         .spawn()
         .map_err(|e| format!("could not open a console: {e}"))
+}
+
+#[cfg(not(windows))]
+fn open_console(name: &str, command: &str, dirs: &[PathBuf]) -> Result<Child, String> {
+    let script = format!("{command} || {{ echo; echo '(Enter)'; read -r _; }}");
+    let sh = ["sh", "-c", &script];
+    let title = format!("Lucent - {name}");
+    let mut c = if cfg!(test) {
+        // Tests run the same commands with no window.
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", command]).stdin(std::process::Stdio::null());
+        c
+    } else if let Some(k) = which(&["konsole"], dirs) {
+        let mut c = Command::new(k);
+        // One process of its own, which ends with the command.
+        c.args(["--separate", "-p", &format!("tabtitle={title}"), "-e"]).args(sh);
+        c
+    } else {
+        let t = which(&["foot", "alacritty", "kitty", "xterm"], dirs).ok_or("no terminal was found")?;
+        let mut c = Command::new(&t);
+        if !t.ends_with("foot") && !t.ends_with("kitty") {
+            c.arg("-e");
+        }
+        c.args(sh);
+        c
+    };
+    c.env("PATH", path_of(dirs)).spawn().map_err(|e| format!("could not open a terminal: {e}"))
 }
 
 fn modified(path: &PathBuf) -> Option<SystemTime> {
@@ -712,6 +776,7 @@ mod tests {
         assert!(["grok", "deepseek", "glm"].iter().all(|id| ai(id).unwrap().login.is_none()), "key-only providers");
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_missing_cli_is_installed_with_what_the_pc_has() {
         let (bare, node, both) = (temp("bare"), temp("node"), temp("both"));
@@ -732,6 +797,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn the_installers_folders_are_searched_outside_the_path() {
         let dirs = search_dirs();
@@ -743,8 +809,37 @@ mod tests {
         assert!(!path_of(&dirs).is_empty());
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn a_missing_cli_is_installed_with_npm_for_this_user() {
+        let dir = temp("node");
+        assert_eq!(install_command(login("chatgpt"), std::slice::from_ref(&dir)), None);
+        std::fs::write(dir.join("npm"), "").unwrap();
+        let cmd = install_command(login("chatgpt"), std::slice::from_ref(&dir)).unwrap();
+        assert!(cmd.contains("/npm\" install -g --prefix \"") && cmd.ends_with(".local\" @openai/codex"), "{cmd}");
+        std::fs::write(dir.join("claude"), "").unwrap();
+        assert_eq!(which(login("claude").exe, std::slice::from_ref(&dir)), Some(dir.join("claude")));
+        assert!(search_dirs().contains(&crate::win32::home().join(".local/bin")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Stand-in CLI kept in a keyring-like way: `login` signs in, `login --status` tells.
+    #[cfg(windows)]
     const FAKE_AGY: &str = "@echo off\r\nif \"%2\"==\"--status\" (if exist \"%~dp0signed\" (exit /b 0) else (exit /b 1))\r\necho x>\"%~dp0signed\"\r\nexit /b 0\r\n";
+
+    #[cfg(not(windows))]
+    const FAKE_AGY: &str = "#!/bin/sh\nPATH=/usr/bin:/bin\nd=$(dirname \"$0\")\nif [ \"$2\" = --status ]; then test -e \"$d/signed\"; exit $?; fi\ntouch \"$d/signed\"\n";
+
+    /// A program in `dir`, as the system runs it: `name.cmd`, or `name`.
+    fn program(dir: &Path, name: &str, windows: &str, unix: &str) {
+        if cfg!(windows) {
+            return std::fs::write(dir.join(format!("{name}.cmd")), windows).unwrap();
+        }
+        let path = dir.join(name);
+        std::fs::write(&path, unix).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    }
 
     static FAKE: AiProvider = AiProvider {
         id: "fake",
@@ -786,7 +881,7 @@ mod tests {
             assert_eq!(wait(connect(ai(id).unwrap(), dirs_absent)), Err(SignInError::NoTool), "{id}");
         }
         // An installer that ends without the CLI (cancelled, no network).
-        std::fs::write(dirs_absent()[0].join("npm.cmd"), "@exit /b 0\r\n").unwrap();
+        program(&dirs_absent()[0], "npm", "@exit /b 0\r\n", "#!/bin/sh\n");
         assert_eq!(wait(connect(&FAKE, dirs_absent)), Err(SignInError::NoTool));
         let _ = std::fs::remove_dir_all(&dirs_absent()[0]);
     }
@@ -796,7 +891,12 @@ mod tests {
         let dir = temp("install");
         // The stand-in npm puts the CLI down, in a folder that is not on the PATH.
         std::fs::write(dir.join("payload.txt"), FAKE_AGY).unwrap();
-        std::fs::write(dir.join("npm.cmd"), "@if \"%3\"==\"fake-agy\" copy /y \"%~dp0payload.txt\" \"%~dp0agy.cmd\" >nul\r\n").unwrap();
+        program(
+            &dir,
+            "npm",
+            "@if \"%3\"==\"fake-agy\" copy /y \"%~dp0payload.txt\" \"%~dp0agy.cmd\" >nul\r\n",
+            "#!/bin/sh\nPATH=/usr/bin:/bin\nd=$(dirname \"$0\")\n[ \"$5\" = fake-agy ] && cp \"$d/payload.txt\" \"$d/agy\" && chmod +x \"$d/agy\"\n",
+        );
         assert_eq!(wait(connect(&FAKE, dirs_install)), Ok(()));
         assert!(dir.join("signed").exists());
         let _ = std::fs::remove_dir_all(&dir);
@@ -805,7 +905,7 @@ mod tests {
     #[test]
     fn a_login_window_closed_early_is_told() {
         let dir = temp("unfinished");
-        std::fs::write(dir.join("agy.cmd"), "@if \"%2\"==\"--status\" exit /b 1\r\n@exit /b 0\r\n").unwrap();
+        program(&dir, "agy", "@if \"%2\"==\"--status\" exit /b 1\r\n@exit /b 0\r\n", "#!/bin/sh\n[ \"$2\" != --status ]\n");
         assert_eq!(wait(connect(&FAKE, dirs_unfinished)), Err(SignInError::Unfinished));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -843,6 +943,15 @@ mod tests {
         assert!(!cli_signed_in("antigravity", &json!({ "access_token": "a" })));
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn cli_runner_reads_stdout_and_stops_at_the_deadline_on_linux() {
+        let sh = PathBuf::from("/bin/sh");
+        assert_eq!(run_cli(&sh, &["-c", "echo '[1,2]'"], Duration::from_secs(10)), Ok((true, b"[1,2]\n".to_vec())));
+        assert!(run_cli(&sh, &["-c", "exec sleep 5"], Duration::from_millis(200)).is_err());
+    }
+
+    #[cfg(windows)]
     #[test]
     fn cli_runner_reads_stdout_and_stops_at_the_deadline() {
         let cmd = PathBuf::from(std::env::var("ComSpec").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".into()));

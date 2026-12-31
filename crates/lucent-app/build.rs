@@ -1,5 +1,9 @@
 //! Windows resources of lucent-obsidian.exe: icon, manifest and version info. resources/lucent-obsidian.rc is the
 //! template; its VER_* names and file names are filled in here (rc.exe's /D cannot carry a quoted string).
+#[cfg(not(windows))]
+fn main() {}
+
+#[cfg(windows)]
 fn main() {
     println!("cargo:rerun-if-changed=resources");
     let dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("resources");

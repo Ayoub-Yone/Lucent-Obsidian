@@ -22,6 +22,7 @@ No Orchard Core source code, assets or text are included in Lucent.
 Dependencies keep their own licenses, listed in `Cargo.toml` and the crates' manifests (winit, wgpu, the `windows`
 crate, rusqlite, reqwest and the others). `vendor/glyphon` is a patched copy of
 [glyphon](https://github.com/grovesNL/glyphon) (MIT, Apache 2.0 or zlib). The Inter typeface is under the SIL Open Font
-License (`crates/lucent-render/fonts/Inter-LICENSE.txt`). Glyphs come from [Lucide](https://lucide.dev) (ISC).
+License (`crates/lucent-render/fonts/Inter-LICENSE.txt`). Glyphs come from [Lucide](https://lucide.dev) (ISC). On Linux they are also a font
+(`crates/lucent-render/fonts/LucentIcons.ttf`, `LucentIcons-LICENSE.txt`).
 Brand logos belong to their owners. The MiniMax tile uses the waveform from the official MiniMax Brand VI logo
 asset pack (https://www.minimax.io/brand-vi), normalised to the 24-unit artboard.

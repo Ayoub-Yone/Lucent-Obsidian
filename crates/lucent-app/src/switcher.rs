@@ -15,7 +15,9 @@ use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU};
-use windows::Win32::UI::WindowsAndMessaging::{GA_ROOTOWNER, GetAncestor, GetForegroundWindow, GetLastActivePopup, IsIconic};
+#[cfg(windows)]
+use windows::Win32::UI::WindowsAndMessaging::{GA_ROOTOWNER, GetAncestor, GetLastActivePopup};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsIconic};
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 
@@ -58,7 +60,10 @@ fn hwnd(h: i64) -> HWND {
 }
 
 fn foreground() -> i64 {
-    unsafe { GetAncestor(GetForegroundWindow(), GA_ROOTOWNER) }.0 as i64
+    #[cfg(windows)]
+    return unsafe { GetAncestor(GetForegroundWindow(), GA_ROOTOWNER) }.0 as i64;
+    #[cfg(not(windows))]
+    return unsafe { GetForegroundWindow() }.0 as i64;
 }
 
 /// At start: the windows' stacking order stands in for the order they were used in.
@@ -117,7 +122,11 @@ pub fn switch_to(h: i64, icon: Option<[i32; 4]>) {
                 eprintln!("lucent-obsidian: switcher: {e}");
             }
         } else {
-            apps_enum::focus(unsafe { GetLastActivePopup(hwnd(h)) });
+            #[cfg(windows)]
+            let to = unsafe { GetLastActivePopup(hwnd(h)) };
+            #[cfg(not(windows))]
+            let to = hwnd(h);
+            apps_enum::focus(to);
         }
     });
 }

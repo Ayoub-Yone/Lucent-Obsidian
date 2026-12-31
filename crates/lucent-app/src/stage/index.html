@@ -994,7 +994,7 @@ $("iname").onchange = e => { if (!from) return; from.name = e.target.value.trim(
 $("about").onsubmit = e => { e.preventDefault(); $("iname").blur(); about(false); $("playlist").focus(); };
 $("tlist").onclick = () => flip("list"); $("twords").onclick = () => flip("words"); $("tclip").onclick = () => flip("clip");
 let leaving = false;
-const quit = () => { if (leaving) return; leaving = true; cls.remove("open"); setTimeout(() => say("close"), 440); };
+const quit = () => { if (leaving) return; leaving = true; say("leaving"); cls.remove("open"); setTimeout(() => say("close"), 440); };
 $("close").onclick = quit;
 $("tfont").onclick = () => { $("fonts").hidden = !$("fonts").hidden; $("tfont").ariaExpanded = !$("fonts").hidden; };
 addEventListener("pointerdown", e => { if (!e.target.closest("#fonts, #tfont")) $("fonts").hidden = true; if (!e.target.closest("#about, #playlist")) { $("iname").blur(); about(false); } });

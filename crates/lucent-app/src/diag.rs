@@ -30,6 +30,7 @@ pub fn gpu_line() -> String {
 }
 
 /// This process's working set and private bytes, in MB.
+#[cfg(windows)]
 pub fn memory_mb() -> (f64, f64) {
     use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
     use windows::Win32::System::Threading::GetCurrentProcess;
@@ -39,9 +40,23 @@ pub fn memory_mb() -> (f64, f64) {
     if ok { (mb(c.WorkingSetSize), mb(c.PrivateUsage)) } else { (0.0, 0.0) }
 }
 
+#[cfg(not(windows))]
+/// This process's memory in RAM, and the part only it uses, in MB.
+pub fn memory_mb() -> (f64, f64) {
+    let text = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let mb = |key: &str| text.lines().find_map(|l| l.strip_prefix(key)?.trim_start_matches(':').split_whitespace().next()?.parse::<f64>().ok()).map_or(0.0, |kb| (kb / 102.4).round() / 10.0);
+    (mb("VmRSS"), mb("RssAnon"))
+}
+
+#[cfg(windows)]
 fn windows_line() -> String {
     let v = os::version();
     format!("{} {}.{} build {}", v.name(), v.major, v.minor, v.build)
+}
+
+#[cfg(not(windows))]
+fn windows_line() -> String {
+    os::version().name().to_string()
 }
 
 /// « 2560×1440 · 100 % (primary) », one per monitor. Pure.

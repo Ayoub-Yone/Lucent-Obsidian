@@ -11,7 +11,7 @@ repository.workspace = true
 name = "lucent-obsidian"
 path = "src/main.rs"
 
-[build-dependencies]
+[target.'cfg(windows)'.build-dependencies]
 # Icon, manifest and version info (resources/lucent-obsidian.rc) through the Windows SDK's rc.exe.
 embed-resource = "3.0.12"
 
@@ -19,8 +19,6 @@ embed-resource = "3.0.12"
 lru = { version = "0.16", default-features = false }
 lucent-core = { path = "../lucent-core" }
 lucent-render = { path = "../lucent-render" }
-winit = "0.30"
-windows.workspace = true
 serde_json.workspace = true
 pollster = "1"
 parking_lot.workspace = true
@@ -38,7 +36,21 @@ resvg = { version = "0.50.0", default-features = false }
 # Update signatures: the Tauri updater's minisign format, same key (pure Rust, no dependencies). Here rather than in
 # lucent-core so src-tauri's lock file stays as it is.
 minisign-verify = "0.3.0"
+
+[target.'cfg(windows)'.dependencies]
+winit = "0.30"
+windows.workspace = true
 accesskit_winit = { version = "0.34", default-features = false, features = ["rwh_06"] }
 accesskit = "0.25.2"
 # The full-screen player only (stage.rs): the music video plays in Windows' own web view.
 webview2-com = "0.39.1"
+
+[target.'cfg(not(windows))'.dependencies]
+# Named `winit` and `windows` by main.rs.
+lucent-winit = { path = "../linux/winit" }
+lucent-win = { path = "../linux/win" }
+accesskit = "0.25.2"
+accesskit_unix = "0.24"
+# The names of days and months, which come from Windows on Windows.
+chrono = { version = "0.4.45", features = ["unstable-locales"] }
+rustix = { version = "1", features = ["process"] }

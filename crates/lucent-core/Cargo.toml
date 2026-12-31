@@ -8,9 +8,6 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
-windows.workspace = true
-windows-core.workspace = true
-windows-collections.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 once_cell.workspace = true
@@ -29,3 +26,22 @@ image = { version = "0.25.10", default-features = false, features = ["png", "bmp
 # `time` for the API poller loop (reqwest already runs on Tokio).
 tokio = { version = "1.54.1", features = ["rt", "time"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "gzip", "http2", "query", "form", "system-proxy"] }
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+windows-core.workspace = true
+windows-collections.workspace = true
+
+[target.'cfg(not(windows))'.dependencies]
+# Named `windows` by lib.rs.
+lucent-win = { path = "../linux/win" }
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+# Icon themes are mostly SVG.
+resvg = { version = "0.50.0", default-features = false }
+rustix = { version = "1", features = ["fs", "process", "system", "event", "pipe", "param"] }
+signal-hook = "0.3"
+# The clipboard's history: a program without a window may only watch it through ext-data-control.
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+# The installer's signature check (BCrypt on Windows).
+sha2 = "0.10"

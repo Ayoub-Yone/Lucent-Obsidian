@@ -18,7 +18,10 @@ use lucent_core::i18n::Lang;
 use lucent_core::providers::lyrics::{Line, current, progress, sung};
 use lucent_render::Gpu;
 use serde_json::{Value, json};
-use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, RECT, WPARAM};
+#[cfg(windows)]
+use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{POINT, RECT};
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::HHOOK;
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
@@ -199,6 +202,7 @@ static WHEEL_ON: AtomicBool = AtomicBool::new(false);
 /// Wheel units (120 a notch) taken over the locked pill and not drawn yet.
 static WHEEL: AtomicI32 = AtomicI32::new(0);
 
+#[cfg(windows)]
 unsafe extern "system" fn wheel_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     use windows::Win32::UI::WindowsAndMessaging::{CallNextHookEx, HC_ACTION, MSLLHOOKSTRUCT, WM_MOUSEWHEEL};
     if code == HC_ACTION as i32 && wp.0 as u32 == WM_MOUSEWHEEL && WHEEL_ON.load(Ordering::Relaxed) {
@@ -209,9 +213,11 @@ unsafe extern "system" fn wheel_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
     unsafe { CallNextHookEx(None, code, wp, lp) }
 }
 
+#[cfg(windows)]
 /// The mouse hook of the thread that made it; gone when dropped.
 struct WheelHook(HHOOK);
 
+#[cfg(windows)]
 impl WheelHook {
     fn new() -> Option<WheelHook> {
         use windows::Win32::UI::WindowsAndMessaging::{SetWindowsHookExW, WH_MOUSE_LL};
@@ -223,12 +229,14 @@ impl WheelHook {
     }
 }
 
+#[cfg(windows)]
 impl Drop for WheelHook {
     fn drop(&mut self) {
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::UnhookWindowsHookEx(self.0) };
     }
 }
 
+#[cfg(windows)]
 /// Waits `ms`, answering the hook at once: Windows holds the mouse until it does.
 fn wait_hooked(ms: u32) {
     use windows::Win32::UI::WindowsAndMessaging::{MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT};
@@ -247,6 +255,7 @@ fn wait_hooked(ms: u32) {
 }
 
 impl Padlock {
+    #[cfg(windows)]
     fn watch(panel: &Panel) -> Arc<Padlock> {
         let lock = Arc::new(Padlock { rects: parking_lot::Mutex::new([[0.0; 4]; 7]), over: AtomicU8::new(AWAY) });
         let (weak, window, hwnd): (Weak<Padlock>, _, _) = (Arc::downgrade(&lock), Arc::downgrade(&panel.window), panel.hwnd.0 as isize);
@@ -280,6 +289,36 @@ impl Padlock {
                     std::thread::sleep(Duration::from_millis(if over == AWAY { 40 } else { 8 }));
                 }
             }
+        });
+        lock
+    }
+
+    /// Clicks cannot go through a window that must know when the pointer is over it: the closed notch takes them.
+    #[cfg(not(windows))]
+    fn watch(panel: &Panel) -> Arc<Padlock> {
+        let lock = Arc::new(Padlock { rects: parking_lot::Mutex::new([[0.0; 4]; 7]), over: AtomicU8::new(AWAY) });
+        let (weak, window, hwnd): (Weak<Padlock>, _, _) = (Arc::downgrade(&lock), Arc::downgrade(&panel.window), panel.hwnd);
+        crate::overlay::set_click_through(hwnd, false);
+        let _ = std::thread::Builder::new().name("lucent-padlock".into()).spawn(move || {
+            let mut shapes = None;
+            while let Some(lock) = weak.upgrade() {
+                let rects = *lock.rects.lock();
+                if shapes != Some(rects) {
+                    shapes = Some(rects);
+                    let px = |r: &[f32; 4]| RECT { left: r[0] as i32, top: r[1] as i32, right: (r[0] + r[2]).ceil() as i32, bottom: (r[1] + r[3]).ceil() as i32 };
+                    crate::overlay::set_shapes(hwnd, rects.iter().filter(|r| r[2] > 0.0).map(px).collect());
+                }
+                let own = crate::overlay::actual_rect(hwnd).unwrap_or_default();
+                let at = crate::overlay::cursor().filter(|_| crate::overlay::under_cursor() == hwnd.0 as isize).map(|p| ((p.0 - own.left) as f32, (p.1 - own.top) as f32));
+                let over = at.map_or(AWAY, |p| zone(&rects, p));
+                if lock.over.swap(over, Ordering::Relaxed) != over {
+                    let Some(w) = window.upgrade() else { return };
+                    w.request_redraw();
+                }
+                drop(lock);
+                std::thread::sleep(Duration::from_millis(if over == AWAY { 40 } else { 8 }));
+            }
+            crate::overlay::all_shapes(hwnd);
         });
         lock
     }
@@ -1394,6 +1433,7 @@ mod tests {
         assert_eq!(zone(&[[0.0; 4]; 7], (0.0, 0.0)), AWAY, "not laid out yet");
     }
 
+    #[cfg(windows)]
     #[test]
     fn the_locked_pill_takes_the_wheel_only_with_a_track() {
         use windows::Win32::UI::WindowsAndMessaging::{MSLLHOOKSTRUCT, WM_MOUSEWHEEL};
@@ -1447,9 +1487,11 @@ mod tests {
 
     /// The notch with the time and a dictation, drawn by the real renderer in windows that are never shown:
     /// `LUCENT_SHOTS=<folder> cargo test -p lucent-app shots_of_the_notch -- --ignored --nocapture`.
+    #[cfg(windows)]
     #[test]
     #[ignore = "needs a GPU and LUCENT_SHOTS"]
     fn shots_of_the_notch() {
+        #[cfg(windows)]
         use winit::platform::windows::EventLoopBuilderExtWindows;
         struct App;
         impl winit::application::ApplicationHandler for App {

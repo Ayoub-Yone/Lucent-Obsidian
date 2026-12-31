@@ -18,11 +18,18 @@
 //! `--snapshot` = « Visible dans les captures »; `--test-pill` = a flat orange capsule and no capture;
 //! `--cpu-genie` = the layered-window genie instead of the GPU one). Everything else comes from Lucent's own
 //! settings in `%APPDATA%\lucent\lucent.db`.
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+// Linux: the parts of these two crates Lucent uses, over Wayland, KWin and D-Bus.
+#[cfg(not(windows))]
+extern crate lucent_win as windows;
+#[cfg(not(windows))]
+extern crate lucent_winit as winit;
 
 /// Signals RivaTuner Statistics Server (RTSS) not to hook this process or draw its OSD overlay
 /// over the dock's DirectComposition/DX12 swapchain. Users can still override with `ForceHooking=1`
 /// in RTSS if desired.
+#[cfg(windows)]
 #[used]
 #[unsafe(no_mangle)]
 #[allow(non_upper_case_globals)]
@@ -30,12 +37,15 @@ pub static RTSSHooksCompatibility: u32 = 0;
 
 mod ambiance;
 mod automations;
+#[cfg_attr(not(windows), path = "linux/autostart.rs")]
 mod autostart;
+mod bar_rects;
 mod diag;
 mod dictation;
 mod dock;
 mod floating;
 mod follow;
+#[cfg(windows)]
 mod genie_gpu;
 mod modes;
 mod motion;
@@ -56,12 +66,14 @@ fn in_notch_zone(p: &panel::Panel) -> bool {
     let c = (p.pos.0 + (p.card.0 as f64 * p.sx() / 2.0) as i32, p.pos.1 + (p.card.1 as f64 * s / 2.0) as i32);
     pinned::in_notch_zone(c, pinned::monitor_at(c), s)
 }
+#[cfg_attr(not(windows), path = "linux/overlay.rs")]
 mod overlay;
 mod panel;
 mod picker;
 mod presets;
 mod settings;
 mod wizard;
+#[cfg_attr(not(windows), path = "linux/shell.rs")]
 mod shell;
 mod stage;
 mod switcher;
@@ -105,7 +117,9 @@ use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key as WKey, ModifiersState, NamedKey};
 use winit::monitor::MonitorHandle;
+#[cfg(windows)]
 use winit::platform::windows::{MonitorHandleExtWindows, WindowAttributesExtWindows};
+#[cfg(windows)]
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Window, WindowId, WindowLevel};
 
@@ -176,6 +190,9 @@ enum UserEvent {
     PinsDropped(usize, Vec<apps_enum::Pin>),
     /// The jump list of the app whose menu opened on this bar (its window, the app's id).
     JumpList(isize, String, Vec<jump_list::Group>),
+    /// A background app's own menu was read: the bar's window, the icon, where it was asked for.
+    #[cfg(not(windows))]
+    TrayRows(isize, String, (f32, f32), Vec<lucent_core::win32::tray_icons::MenuItem>),
     /// A lone Windows key press the helper process took (its number, answered through `win_key::answered`).
     WinKey(u64),
     /// A volume key Lucent answered: the PC's volume after it, and muted.
@@ -313,6 +330,17 @@ fn ordered_monitors(event_loop: &ActiveEventLoop) -> Vec<MonitorHandle> {
     let mut others: Vec<MonitorHandle> = event_loop.available_monitors().filter(|m| Some(m) != primary.as_ref()).collect();
     others.sort_by_key(|m| m.position().x);
     primary.into_iter().chain(others).collect()
+}
+
+/// The number Windows (or `lucent-winit`) knows this window by.
+fn hwnd_of(window: &Window) -> Result<HWND, String> {
+    #[cfg(windows)]
+    return match window.window_handle().map_err(|e| e.to_string())?.as_raw() {
+        RawWindowHandle::Win32(handle) => Ok(HWND(handle.hwnd.get() as *mut core::ffi::c_void)),
+        _ => Err("not a Win32 window".into()),
+    };
+    #[cfg(not(windows))]
+    Ok(HWND(window.hwnd() as *mut core::ffi::c_void))
 }
 
 fn hmonitor(m: &MonitorHandle) -> HMONITOR {
@@ -886,6 +914,9 @@ struct Bar {
     focus_at: Option<Instant>,
     /// WS_EX_NOACTIVATE is off for a keyboard flyout.
     focused: bool,
+    /// An open menu holds the keyboard.
+    #[cfg(not(windows))]
+    grabs: bool,
     /// Explorer drops are accepted (a File Shelf is on this dock).
     accepts_files: bool,
     /// The GPU side changed (capture, icon, picture, size): present even if the scene is the same.
@@ -999,8 +1030,15 @@ impl Bar {
         let strip_top = self.strip_top();
         // Only the strip takes the pointer, and never past this dock's monitor (stacked screens' PAD overhang).
         let [cl, ct, cr, cb] = overlay::clip_rect_to_monitor((client.left, self.native_rect().top), w as i32, strip_top, h as i32, self.monitor_rect);
+        #[cfg(windows)]
         overlay::clip(self.hwnd, cl, ct, cr, cb);
-        self.renderer.resize_in(w, h, self.squeeze, (self.base.bottom - self.base.top) as u32, strip_top);
+        #[cfg(windows)]
+        let tall = (self.base.bottom - self.base.top) as u32;
+        // The shapes that take the pointer are set one by one (`sync_hit`), and the picture is as tall as its window:
+        // the compositor would stretch any other.
+        #[cfg(not(windows))]
+        let (tall, _) = (self.window.inner_size().height, (cl, ct, cr, cb));
+        self.renderer.resize_in(w, h, self.squeeze, tall, strip_top);
         self.dock.set_window(w as f32 / self.sx() as f32, h as f32 / self.scale as f32);
     }
 
@@ -1029,11 +1067,50 @@ impl Bar {
         *self.shared.shape.lock() = Shape { pill: self.to_screen(pill), radius: radius * s, popups: popups.into_iter().map(|m| self.to_screen(m)).collect(), card: card.into_iter().map(|m| self.to_screen(m)).collect() };
         let hold = self.dock.holds();
         watch.update(index, |d| (d.rects, d.hold, d.window, d.scale) = (rects, hold, self.window_rect, self.scale));
+        #[cfg(not(windows))]
+        self.sync_shapes(watch.hides());
+        #[cfg(windows)]
         let interactive = self.visible() && (self.dock.holds_pointer() || self.dock.interactive_at(self.cursor_local()));
+        #[cfg(windows)]
         if interactive != self.interactive || overlay::is_click_through(self.hwnd) == interactive {
             self.interactive = interactive;
             overlay::set_click_through(self.hwnd, !interactive);
         }
+    }
+
+    /// Wayland says nothing of the pointer outside what a window takes: the shapes are given beforehand, the whole window
+    /// while a menu is open (a click beside it closes it).
+    #[cfg(not(windows))]
+    fn sync_shapes(&mut self, hides: bool) {
+        let (pill, _, popups, card) = self.dock.shape();
+        let on = self.visible() && !self.dock.slid_away();
+        self.interactive = on;
+        overlay::set_click_through(self.hwnd, !on);
+        let (native, base) = (self.native_rect(), self.base);
+        let whole = RECT { left: 0, top: 0, right: native.right - native.left, bottom: native.bottom - native.top };
+        // The handle that widens the bar is a little outside of it.
+        let near = (8.0 * self.scale).round() as i32;
+        let mut p = Self::rect_of(self.to_screen(pill));
+        if pill[2] <= 0.0 {
+            return overlay::set_shapes(self.hwnd, Vec::new());
+        }
+        p = RECT { left: p.left - near, top: p.top - near / 2, right: p.right + near, bottom: p.bottom + near / 2 };
+        if hides {
+            // The way from the screen's edge to the bar counts as the bar, else it left as the pointer came.
+            match self.dock.settings.position.as_str() {
+                "top" => p.top = base.top,
+                "left" => p.left = base.left,
+                "right" => p.right = base.right,
+                _ => p.bottom = base.bottom,
+            }
+        }
+        let shapes = if popups.is_empty() && !self.dock.tray_dragging() {
+            let others = card.into_iter().map(|r| Self::rect_of(self.to_screen(r)));
+            std::iter::once(p).chain(others).map(|r| RECT { left: r.left - native.left, top: r.top - native.top, right: r.right - native.left, bottom: r.bottom - native.top }).collect()
+        } else {
+            vec![whole]
+        };
+        overlay::set_shapes(self.hwnd, shapes);
     }
 
     fn show(&mut self) {
@@ -1406,9 +1483,16 @@ impl Bar {
             // mode on the UI thread.
             file_drag::accept(self.hwnd, true);
         }
+        // On Wayland only the window with the keyboard hears Escape: an open menu takes it (`start_cursor_thread`).
+        #[cfg(not(windows))]
+        if (frame.focus || self.dock.grabs()) != self.grabs {
+            self.grabs = !self.grabs;
+            overlay::set_focusable(self.hwnd, self.grabs);
+        }
         if frame.focus != self.focused {
             self.focused = frame.focus;
             self.shared.keyboard.store(frame.focus, Ordering::Relaxed);
+            #[cfg(windows)]
             overlay::set_focusable(self.hwnd, frame.focus);
             self.focus_at = frame.focus.then(Instant::now);
         }
@@ -2123,10 +2207,7 @@ impl App {
         // Chinese / Japanese / Korean input methods hand their text over as IME commits (`Ime::Commit`).
         // shortcut: the candidate list opens at the window's corner; call set_ime_cursor_area if users ask for it at the caret.
         window.set_ime_allowed(true);
-        let RawWindowHandle::Win32(handle) = window.window_handle().map_err(|e| e.to_string())?.as_raw() else {
-            return Err("not a Win32 window".into());
-        };
-        let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
+        let hwnd = hwnd_of(&window)?;
         // Extra docks get live glass of their own only with « Verre liquide sur tous les écrans ».
         let shared = if index > 0 && self.body == Body::Live && !self.settings.glass_all_monitors { Body::Solid } else { self.body };
         let body = own_body(shared, &dock.settings);
@@ -2165,6 +2246,7 @@ impl App {
         }
         if !self.genie_installed && !self.options.cpu_genie && !gpu.is_software {
             self.genie_installed = true;
+            #[cfg(windows)]
             genie_gpu::install(&gpu);
         }
         let size = window.inner_size();
@@ -2212,6 +2294,8 @@ impl App {
             cover_at: Instant::now(),
             base,
             focused: false,
+            #[cfg(not(windows))]
+            grabs: false,
             focus_at: None,
             accepts_files: false,
             dirty: true,
@@ -2594,7 +2678,7 @@ impl App {
 
     /// « Réserver l'espace » while the taskbar is hidden: a band per dock off its monitor's work area.
     fn sync_bands(&self) {
-        let Some(t) = self.taskbar.as_ref().filter(|t| t.hides()) else { return };
+        let Some(t) = self.taskbar.as_ref().filter(|t| t.hides() || cfg!(not(windows))) else { return };
         let s = &self.settings;
         let bands = if s.reserves_space() {
             self.bars
@@ -5447,6 +5531,13 @@ impl ApplicationHandler<UserEvent> for App {
                 bar.dock.show_jump_list(&id, &groups, bar.renderer.text(), s);
                 bar.redraw();
             }
+            #[cfg(not(windows))]
+            UserEvent::TrayRows(hwnd, id, at, rows) => {
+                let Some(bar) = self.bars.iter_mut().find(|b| b.hwnd.0 as isize == hwnd) else { return };
+                let s = bar.scale as f32;
+                bar.dock.show_tray_rows(&id, &rows, at, bar.renderer.text(), s);
+                bar.redraw();
+            }
             UserEvent::Drop(hwnd, x, y, what) => {
                 let Some(bar) = self.bars.iter().find(|b| b.hwnd.0 as isize == hwnd) else { return };
                 let p = bar.client_local((x, y));
@@ -5526,6 +5617,22 @@ impl ApplicationHandler<UserEvent> for App {
                         Act::Pin(target, name) => Command::Pin { icon_key: target.clone(), target, name },
                         Act::PinStart(target, name) => Command::PinStart { icon_key: target.clone(), target, name },
                         Act::UnpinStart(target) => Command::UnpinStart(target),
+                        // Wayland lets no program open a menu over another's window: the bar draws it.
+                        #[cfg(not(windows))]
+                        Act::Tray(id, lucent_core::win32::tray_icons::Action::Menu) => {
+                            use lucent_core::win32::tray_icons;
+                            let Some(bar) = self.bars.get(i) else { continue };
+                            let (proxy, hwnd, at) = (self.proxy.clone(), bar.hwnd.0 as isize, bar.cursor_local());
+                            let _ = std::thread::Builder::new().name("lucent-traymenu".into()).spawn(move || {
+                                let rows = tray_icons::menu(&id);
+                                if rows.is_empty() {
+                                    let _ = tray_icons::act(&id, tray_icons::Action::Menu);
+                                } else {
+                                    let _ = proxy.send_event(UserEvent::TrayRows(hwnd, id, at, rows));
+                                }
+                            });
+                            continue;
+                        }
                         Act::LucentSettings => Command::Settings,
                         Act::Profile(op) => {
                             self.profile(op, event_loop);
@@ -5722,6 +5829,15 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             // Its monitor's scale changed (or the window was created on another): our own size for that scale.
+            #[cfg(not(windows))]
+            WindowEvent::ScaleFactorChanged { .. } => {
+                let monitor = self.bars[i].monitor.clone();
+                if let Some((base, _)) = self.base(&monitor) {
+                    self.bars[i].layout(base);
+                    self.sync_bands();
+                }
+            }
+            #[cfg(windows)]
             WindowEvent::ScaleFactorChanged { mut inner_size_writer, .. } => {
                 let monitor = self.bars[i].monitor.clone();
                 if let Some((base, _)) = self.base(&monitor) {
@@ -6001,6 +6117,7 @@ fn key_in(event: &winit::event::KeyEvent, mods: ModifiersState) -> Option<KeyIn>
                 KeyCode::ArrowRight => Some(if shift { KeyIn::SelWordRight } else { KeyIn::WordRight }),
                 KeyCode::Backspace => Some(KeyIn::DeleteWordBack),
                 KeyCode::Delete => Some(KeyIn::DeleteWordForward),
+                #[allow(unreachable_patterns)] // every key `lucent-winit` knows is above
                 _ => None,
             };
             if k.is_some() {
@@ -6081,6 +6198,7 @@ fn content_hash(quads: &[lucent_render::Quad], texts: &[lucent_render::TextDraw]
 }
 
 /// Ends the processes owning these windows (never Lucent itself or Explorer, which is the shell).
+#[cfg(windows)]
 fn kill_windows(hwnds: &[i64]) -> Result<(), String> {
     use windows::Win32::Foundation::{CloseHandle, HWND};
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess};
@@ -6107,7 +6225,35 @@ fn kill_windows(hwnds: &[i64]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(windows))]
+/// Ends the processes owning these windows (never Lucent itself, the desktop or the compositor).
+fn kill_windows(hwnds: &[i64]) -> Result<(), String> {
+    let mut pids: Vec<u32> = hwnds.iter().map(|&h| apps_enum::window_pid(HWND(h as *mut _))).filter(|&p| p > 1 && p != std::process::id()).collect();
+    pids.sort_unstable();
+    pids.dedup();
+    for pid in pids {
+        let name = lucent_core::win32::proc::name(pid).unwrap_or_default();
+        if !matches!(name.as_str(), "plasmashell" | "kwin_wayland" | "kwin_x11" | "Xwayland") {
+            lucent_core::win32::proc::kill(pid)?;
+        }
+    }
+    Ok(())
+}
+
+/// Lucent's files, and the places its shared code reads under their Windows names. Before any thread starts.
+#[cfg(not(windows))]
+fn name_the_folders() {
+    use lucent_core::win32::proc;
+    let data = proc::data();
+    for (name, dir) in [("APPDATA", &data), ("LOCALAPPDATA", &data), ("USERPROFILE", &proc::home())] {
+        // SAFETY: the only thread there is.
+        unsafe { std::env::set_var(name, dir) };
+    }
+}
+
 fn main() {
+    #[cfg(not(windows))]
+    name_the_folders();
     // The key helper copy (`--lucent-winkey …`) only hooks the keyboard for the dock. First of all: it may run as
     // administrator, where nothing below may touch the user's files.
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -6471,6 +6617,7 @@ mod tests {
         assert!(!front_changed(1, 7, own) && !front_changed(1, 0, own) && !front_changed(0, 1, own));
     }
 
+    #[cfg(windows)] // « x » and « X » are two files on Linux
     #[test]
     fn explorer_pins_keep_drop_order_and_skip_duplicates() {
         let pin = |id: &str| apps_enum::Pin { target: id.into(), name: id.into(), icon_key: id.into(), exe: None };

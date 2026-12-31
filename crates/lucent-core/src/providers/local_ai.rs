@@ -15,6 +15,7 @@ use super::chat::Turn;
 /// What a local model's id starts with in the chat (`local:gemma3:1b`).
 pub const PREFIX: &str = "local:";
 const API: &str = "http://127.0.0.1:11434";
+#[cfg(windows)]
 const INSTALLER_URL: &str = "https://ollama.com/download/OllamaSetup.exe";
 /// A first reply loads the model into memory first, which takes a while on a slow disk.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(300);
@@ -60,11 +61,17 @@ pub fn valid_model(name: &str) -> bool {
 }
 
 /// Ollama's own exe, where its installer puts it, else on PATH.
+#[cfg(windows)]
 pub fn exe() -> Option<PathBuf> {
     let installed = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Programs").join("Ollama").join("ollama.exe"));
     installed.filter(|p| p.is_file()).or_else(|| {
         std::env::var_os("PATH").and_then(|path| std::env::split_paths(&path).map(|d| d.join("ollama.exe")).find(|p| p.is_file()))
     })
+}
+
+#[cfg(not(windows))]
+pub fn exe() -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join("ollama")).find(|p| p.is_file())
 }
 
 fn client(timeout: Duration) -> Result<reqwest::Client, String> {
@@ -121,6 +128,7 @@ pub async fn status() -> Value {
 }
 
 /// Starts Ollama in the background: its tray app when installed, else `ollama serve` with no window.
+#[cfg(windows)]
 pub fn start() -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     let exe = exe().ok_or("Ollama is not installed")?;
@@ -131,6 +139,18 @@ pub fn start() -> Result<(), String> {
     }
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     cmd.creation_flags(CREATE_NO_WINDOW).spawn().map(drop).map_err(|e| format!("could not start Ollama: {e}"))
+}
+
+#[cfg(not(windows))]
+pub fn start() -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    let exe = exe().ok_or("Ollama is not installed")?;
+    // The distribution's own service when it is set up; it may ask for a password, then the user's own one is started.
+    let service = Command::new("systemctl").args(["--no-ask-password", "start", "ollama.service"]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    if service.is_ok_and(|s| s.success()) {
+        return Ok(());
+    }
+    Command::new(exe).arg("serve").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(drop).map_err(|e| format!("could not start Ollama: {e}"))
 }
 
 /// Downloads Ollama's official installer and opens it (its own window asks before installing). `progress` gets the
@@ -152,6 +172,7 @@ pub async fn install(progress: impl Fn(&Job)) -> Result<(), String> {
     r
 }
 
+#[cfg(windows)]
 async fn download_installer(job: &mut Job, progress: &impl Fn(&Job)) -> Result<(), String> {
     use std::io::Write;
     let mut resp = client(Duration::from_secs(1800))?.get(INSTALLER_URL).send().await.map_err(|e| e.to_string())?.error_for_status().map_err(|e| e.to_string())?;
@@ -174,6 +195,12 @@ async fn download_installer(job: &mut Job, progress: &impl Fn(&Job)) -> Result<(
     }
     // Through the shell: an installer that asks for admin rights gets its UAC prompt.
     crate::win32::apps_enum::shell_open(&path.to_string_lossy(), None).map_err(|e| format!("could not open the installer: {e}"))
+}
+
+#[cfg(not(windows))]
+async fn download_installer(_job: &mut Job, _progress: &impl Fn(&Job)) -> Result<(), String> {
+    // A package of the distribution, which asks for the administrator's password: the page says how.
+    crate::win32::apps_enum::shell_open("https://ollama.com/download/linux", None)
 }
 
 /// Has Ollama download `model`, reporting its progress; Ollama keeps a stopped download and resumes it.
@@ -542,6 +569,9 @@ pub fn pc() -> &'static Pc {
 
 fn scan() -> Pc {
     let gpu = crate::win32::telemetry::gpu_adapter();
+    #[cfg(not(windows))]
+    let ram = crate::win32::telemetry::memory().1 * 1073741824.0;
+    #[cfg(windows)]
     let ram = {
         use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
         let mut m = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
@@ -557,6 +587,7 @@ fn scan() -> Pc {
 }
 
 /// (MT/s, modules) from `Win32_PhysicalMemory`; (0, 0) when WMI does not answer.
+#[cfg(windows)]
 fn memory_modules() -> (u32, u32) {
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
     use windows::Win32::System::Variant::VARIANT;
@@ -591,6 +622,12 @@ fn memory_modules() -> (u32, u32) {
         unsafe { CoUninitialize() };
     }
     out
+}
+
+#[cfg(not(windows))]
+fn memory_modules() -> (u32, u32) {
+    // Only the administrator may read them: `ram_bandwidth` takes its cautious guess.
+    (0, 0)
 }
 
 /// `{ fit, tps }` for a model of `bytes` on this PC: what Settings colours. Pure apart from the cached scan.

@@ -135,7 +135,7 @@ fn show_home(s: &str, home: &str) -> String {
 }
 
 fn home() -> String {
-    std::env::var("USERPROFILE").unwrap_or_default()
+    std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_default()
 }
 
 fn map_bundle(bundle: &PortableBundle, f: &mut dyn FnMut(&str) -> String) -> Result<PortableBundle, String> {

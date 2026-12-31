@@ -11,6 +11,7 @@ pub enum Action {
     Open,
     NewWindow,
     /// « Exécuter en tant qu'administrateur » (Windows asks through its UAC prompt).
+    #[cfg_attr(not(windows), allow(dead_code))]
     RunAsAdmin,
     Close,
     /// « Fin de tâche »: ends the app's processes, like Task Manager (the middle click does the same).
@@ -83,7 +84,11 @@ pub enum Action {
     /// A row of the app's own jump list, by its place in `Dock::jump`, and the name above a list (not a button).
     Jump(usize),
     JumpHead,
+    /// A row of a background app's own menu, by its place in `Dock::tray_rows` (Linux: the tray draws it).
+    #[cfg(not(windows))]
+    TrayRow(usize),
 }
+
 
 /// The app's jump list over its other rows: its lists (with their names), then its tasks, in at most `room` rows. The
 /// tasks come first when there is not room for all.
@@ -118,7 +123,26 @@ pub fn jump_entries(lang: Lang, groups: &[Group], room: usize) -> (Vec<Entry>, V
     (entries, items)
 }
 
+/// A background app's own menu (dbusmenu), in the tray's style, with the rows its places stand for.
+#[cfg(not(windows))]
+pub fn tray_entries(items: &[lucent_core::win32::tray_icons::MenuItem]) -> (Vec<Entry>, Vec<lucent_core::win32::tray_icons::MenuItem>) {
+    let (mut entries, mut rows, mut rule) = (Vec::new(), Vec::new(), false);
+    for i in items {
+        if i.separator {
+            rule = !entries.is_empty();
+            continue;
+        }
+        let mark = if i.checked == Some(true) { "✓ " } else { "" };
+        let more = if i.children.is_empty() { "" } else { " ›" };
+        let short: String = i.label.chars().filter(|c| !c.is_control()).take(60).collect();
+        entries.push(entry(Action::TrayRow(rows.len()), format!("{mark}{short}{more}"), ' ', i.enabled, std::mem::take(&mut rule)));
+        rows.push(i.clone());
+    }
+    (entries, rows)
+}
+
 /// What Windows' own Win+X menu opens: label, icon, shell verb, target, arguments.
+#[cfg(windows)]
 pub const TOOLS: [(&str, char, &str, &str, Option<&str>); 13] = [
     ("winx.apps", '\u{E71D}', "open", "ms-settings:appsfeatures", None),
     ("winx.power-options", '\u{E7E8}', "open", "powercfg.cpl", None),
@@ -134,9 +158,24 @@ pub const TOOLS: [(&str, char, &str, &str, Option<&str>); 13] = [
     ("winx.explorer", '\u{E838}', "open", "explorer.exe", None),
     ("winx.run", '\u{E768}', "open", "rundll32.exe", Some("shell32.dll,#61")),
 ];
+/// Plasma's twins. A menu entry of a program (`*.desktop`), else a page of the system settings.
+#[cfg(not(windows))]
+pub const TOOLS: [(&str, char, &str, &str, Option<&str>); 9] = [
+    ("winx.power-options", '\u{E7E8}', "open", "ms-settings:powersleep", None),
+    ("winx.system", '\u{E770}', "open", "ms-settings:about", None),
+    ("winx.devmgmt", '\u{E772}', "open", "shell:AppsFolder\\org.kde.kinfocenter", None),
+    ("winx.network", '\u{E839}', "open", "ms-settings:network", None),
+    ("winx.diskmgmt", '\u{EDA2}', "open", "shell:AppsFolder\\org.kde.partitionmanager", None),
+    ("winx.terminal", '\u{E756}', "open", "shell:AppsFolder\\org.kde.konsole", None),
+    ("winx.control", '\u{E713}', "open", "ms-settings:", None),
+    ("winx.explorer", '\u{E838}', "open", "shell:AppsFolder\\org.kde.dolphin", None),
+    ("winx.run", '\u{E768}', "open", "busctl", Some("--user call org.kde.krunner /App org.kde.krunner.App display")),
+];
+/// The rows that open a group: the terminal, then the settings or the file manager.
+const TOOL_GROUPS: [usize; 2] = if cfg!(windows) { [8, 11] } else { [5, 7] };
 
 pub fn tool_entries(lang: Lang) -> Vec<Entry> {
-    TOOLS.iter().enumerate().map(|(i, t)| entry(Action::Tool(i), i18n::ui(lang, t.0), t.1, true, matches!(i, 8 | 11))).collect()
+    TOOLS.iter().enumerate().map(|(i, t)| entry(Action::Tool(i), i18n::ui(lang, t.0), t.1, true, TOOL_GROUPS.contains(&i))).collect()
 }
 
 /// « Shut down in 30 min ».
@@ -248,6 +287,8 @@ impl Action {
             Action::Reveal => "external-link",
             Action::CopyPath => return None,
             Action::Properties => "settings-2",
+            #[cfg(not(windows))]
+            Action::TrayRow(_) => return None,
             Action::Tools | Action::Tool(_) | Action::Jump(_) | Action::JumpHead => return None,
             Action::Shutdown | Action::ShutdownConfirm | Action::PowerIn(PowerAction::Shutdown, _) => "power",
             Action::PowerIn(PowerAction::Sleep, _) => "moon",
@@ -278,6 +319,7 @@ pub fn app_entries_with(lang: Lang, windows: usize, can_launch: bool, on_disk: b
         entry(Action::Open, i18n::dock(lang, Dock::Open), '\u{E8A7}', can_launch, false)
     }];
     if can_launch {
+        #[cfg(windows)] // Linux programs ask for the password themselves
         e.push(entry(Action::RunAsAdmin, i18n::ui(lang, "menu.runAsAdmin"), '\u{E7EF}', true, false));
     }
     if on_disk {
@@ -317,6 +359,7 @@ pub fn shell_entries(lang: Lang, windows: usize, has_target: bool, on_disk: bool
         // « File location », « Copy as path » and « Properties » work on a file: a packaged app's target is a shell
         // item (`shell:AppsFolder\<AUMID>`), which has no folder to open, no path to copy and no property sheet.
         entry(Action::Reveal, i18n::ui(lang, "apps.openLocation"), '\u{E838}', on_disk, false),
+        #[cfg(windows)]
         entry(Action::RunAsAdmin, i18n::ui(lang, "menu.runAsAdmin"), '\u{E7EF}', has_target, false),
         entry(Action::CopyPath, i18n::ui(lang, "menu.copyPath"), '\u{E8C8}', on_disk, false),
         entry(Action::Properties, i18n::ui(lang, "menu.properties"), '\u{E713}', on_disk, false),
@@ -379,7 +422,7 @@ pub fn start_entries(lang: Lang, has_picture: bool) -> Vec<Entry> {
     let mut rest = dock_entries(lang);
     rest[0].separator_before = true;
     let tools = rest.iter().position(|x| x.action == Action::TaskManager).map_or(rest.len(), |i| i + 1);
-    rest.insert(tools, entry(Action::Tools, i18n::ui(lang, "sysmenu.winx"), '\u{E90F}', true, false));
+    rest.insert(tools, entry(Action::Tools, if cfg!(windows) { i18n::ui(lang, "sysmenu.winx") } else { i18n::bi(lang, "Outils système", "System tools") }, '\u{E90F}', true, false));
     e.extend(rest);
     e
 }
@@ -390,7 +433,7 @@ pub fn dock_entries(lang: Lang) -> Vec<Entry> {
         entry(Action::Undo, i18n::bi(lang, "Annuler la dernière action", "Undo last change"), '\u{E7A7}', true, false),
         entry(Action::AddWidgets, i18n::ui(lang, "menu.addWidgets"), '\u{E710}', true, false),
         entry(Action::TaskManager, i18n::ui(lang, "winx.taskmgr"), '\u{E9D9}', true, false),
-        entry(Action::Settings, i18n::dock(lang, Dock::Settings), '\u{E713}', true, false), entry(Action::Quit, i18n::dock(lang, Dock::RestoreQuit), '\u{E7E8}', true, true)]
+        entry(Action::Settings, i18n::dock(lang, Dock::Settings), '\u{E713}', true, false), entry(Action::Quit, if cfg!(windows) { i18n::dock(lang, Dock::RestoreQuit) } else { i18n::ui(lang, "common.quit") }, '\u{E7E8}', true, true)]
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -490,6 +533,12 @@ pub fn inside(r: [f32; 4], p: (f32, f32)) -> bool {
     p.0 >= r[0] && p.0 < r[0] + r[2] && p.1 >= r[1] && p.1 < r[1] + r[3]
 }
 
+/// The rows of this system: no « run as administrator » on Linux.
+#[cfg(test)]
+pub fn here(rows: &[Action]) -> Vec<Action> {
+    rows.iter().copied().filter(|a| cfg!(windows) || *a != Action::RunAsAdmin).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -497,14 +546,15 @@ mod tests {
     #[test]
     fn app_menus_follow_the_app_state() {
         let actions = |e: Vec<Entry>| e.iter().map(|e| e.action).collect::<Vec<_>>();
-        assert_eq!(actions(app_entries(Lang::En, 0, true, false)), [Action::Open, Action::RunAsAdmin, Action::Pin, Action::Uninstall]);
-        assert_eq!(actions(app_entries(Lang::En, 2, true, true)), [Action::NewWindow, Action::RunAsAdmin, Action::Close, Action::EndTask, Action::Unpin, Action::Uninstall]);
-        assert_eq!(app_entries(Lang::En, 2, true, true)[2].label, "Close all windows");
+        assert_eq!(actions(app_entries(Lang::En, 0, true, false)), here(&[Action::Open, Action::RunAsAdmin, Action::Pin, Action::Uninstall]));
+        assert_eq!(actions(app_entries(Lang::En, 2, true, true)), here(&[Action::NewWindow, Action::RunAsAdmin, Action::Close, Action::EndTask, Action::Unpin, Action::Uninstall]));
+        assert!(app_entries(Lang::En, 2, true, true).iter().any(|e| e.label == "Close all windows"));
         assert_eq!(app_entries(Lang::Fr, 0, true, false)[0].label, "Ouvrir");
         // An app that is a file on disk also shows its folder.
-        assert_eq!(actions(app_entries_with(Lang::En, 1, true, true, true, None))[..3], [Action::NewWindow, Action::RunAsAdmin, Action::Reveal]);
+        assert!(actions(app_entries_with(Lang::En, 1, true, true, true, None)).starts_with(&here(&[Action::NewWindow, Action::RunAsAdmin, Action::Reveal])));
         // Nothing can start it again (web app with no Start entry): Open and Pin are greyed out.
         assert!(app_entries(Lang::En, 0, false, false).iter().all(|e| !e.enabled));
+        #[cfg(windows)]
         assert_eq!(dock_entries(Lang::Ar)[4].label, "استعادة شريط المهام والخروج");
     }
 
@@ -513,11 +563,11 @@ mod tests {
         let e = shell_entries(Lang::En, 1, true, true, true);
         assert_eq!(
             e.iter().map(|x| x.action).collect::<Vec<_>>(),
-            [Action::Open, Action::Reveal, Action::RunAsAdmin, Action::CopyPath, Action::Properties, Action::Close, Action::Unpin]
+            here(&[Action::Open, Action::Reveal, Action::RunAsAdmin, Action::CopyPath, Action::Properties, Action::Close, Action::Unpin])
         );
-        assert_eq!(shell_entries(Lang::De, 0, true, true, false)[4].label, "Eigenschaften");
+        assert!(shell_entries(Lang::De, 0, true, true, false).iter().any(|e| e.label == "Eigenschaften"));
         // A web app with no Start entry and no exe: every shell row is greyed out, the pin too.
-        assert!(shell_entries(Lang::En, 0, false, false, false).iter().take(5).all(|x| !x.enabled));
+        assert!(shell_entries(Lang::En, 0, false, false, false).iter().take(if cfg!(windows) { 5 } else { 4 }).all(|x| !x.enabled));
     }
 
     #[test]
@@ -526,7 +576,7 @@ mod tests {
         // work on a file cannot, and they are greyed instead of clicking through to nothing.
         let e = shell_entries(Lang::En, 0, true, false, false);
         let rows: Vec<(Action, bool)> = e.iter().map(|x| (x.action, x.enabled)).collect();
-        assert!(rows.contains(&(Action::Open, true)) && rows.contains(&(Action::RunAsAdmin, true)), "{rows:?}");
+        assert!(rows.contains(&(Action::Open, true)) && rows.contains(&(Action::RunAsAdmin, true)) == cfg!(windows), "{rows:?}");
         for a in [Action::Reveal, Action::CopyPath, Action::Properties] {
             assert!(rows.contains(&(a, false)), "{a:?} works on a file: {rows:?}");
         }

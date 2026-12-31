@@ -39,6 +39,7 @@ pub fn parse(xml: &str) -> Vec<Trend> {
 }
 
 /// This PC's country (`FR`), from Windows' own region setting.
+#[cfg(windows)]
 pub fn country() -> String {
     use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
     use windows::core::w;
@@ -47,6 +48,14 @@ pub fn country() -> String {
     let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, w!(r"Control Panel\International\Geo"), w!("Name"), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut size)) };
     let name = String::from_utf16_lossy(&buf).trim_end_matches('\0').to_ascii_uppercase();
     if r.is_ok() && name.len() == 2 && name.bytes().all(|b| b.is_ascii_uppercase()) { name } else { "US".into() }
+}
+
+#[cfg(not(windows))]
+pub fn country() -> String {
+    let set = ["LC_ALL", "LC_ADDRESS", "LANG"].iter().find_map(|v| std::env::var(v).ok().filter(|v| !v.is_empty())).unwrap_or_default();
+    // `fr_FR.UTF-8`
+    let name = set.split(['.', '@']).next().and_then(|l| l.split_once('_')).map(|l| l.1.to_ascii_uppercase()).unwrap_or_default();
+    if name.len() == 2 && name.bytes().all(|b| b.is_ascii_uppercase()) { name } else { "US".into() }
 }
 
 pub async fn fetch(country: &str) -> Result<Vec<Trend>, String> {

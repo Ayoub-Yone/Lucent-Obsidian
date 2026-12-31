@@ -3,6 +3,7 @@
 //!
 //! The one part of Lucent that uses WebView2 (Windows' browser engine): YouTube plays nowhere else. It lives on its own
 //! thread, started when the player opens and gone when it closes: the docks never wait for it and pay nothing for it.
+//! On Linux the same page is in Qt's browser (`linux/stage/page.rs`).
 
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
@@ -17,21 +18,36 @@ use lucent_core::win32::audio::{self, AppAudio};
 use lucent_core::win32::media_smtc::{self, MediaCommand, MediaState};
 use lucent_core::win32::meter;
 use serde_json::{Value, json};
+#[cfg(windows)]
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
+#[cfg(windows)]
 use webview2_com::{
     CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler, NavigationStartingEventHandler,
     NewWindowRequestedEventHandler, ProcessFailedEventHandler, WebMessageReceivedEventHandler, take_pwstr,
 };
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+#[cfg(windows)]
+use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::HWND;
+#[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MapWindowPoints, MonitorFromPoint};
+#[cfg(windows)]
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+#[cfg(windows)]
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+#[cfg(windows)]
 use windows::Win32::System::Power::{ES_DISPLAY_REQUIRED, SetThreadExecutionState};
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::*;
+#[cfg(not(windows))]
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+#[cfg(windows)]
 use windows::core::{HSTRING, Interface, PCWSTR, w};
 
 use crate::widgets::act::{lyrics_key, report, track_lyrics};
 
+#[cfg(not(windows))]
+#[path = "linux/stage/page.rs"]
+mod page;
 mod playlist;
 
 const PAGE: &str = include_str!("stage/index.html");
@@ -41,6 +57,7 @@ const HOST: &str = "stage.lucent.example";
 const TICK: u32 = 33;
 const SLOW: u32 = 6;
 /// The timer that ends a page which does not answer when asked to leave (ms, longer than its way out).
+#[cfg(windows)]
 const LEAVE: usize = 2;
 const LEAVE_MS: u32 = 900;
 /// Songs kept in the list.
@@ -57,7 +74,11 @@ static WALL: AtomicIsize = AtomicIsize::new(0);
 /// The wallpaper outlives a pause this long: the gap between two songs is no end.
 const QUIET: Duration = Duration::from_secs(8);
 
+#[cfg(not(windows))]
+pub use page::covers;
+
 /// The open player (not the wallpaper) covers `monitor`: the bar, the notch and what floats there leave it the screen.
+#[cfg(windows)]
 pub fn covers(monitor: RECT) -> bool {
     let (open, mut r) = (HWND(OPEN.load(Ordering::SeqCst).max(0) as *mut _), RECT::default());
     !open.is_invalid()
@@ -65,11 +86,14 @@ pub fn covers(monitor: RECT) -> bool {
         && r.left <= monitor.left && r.top <= monitor.top && r.right >= monitor.right && r.bottom >= monitor.bottom
 }
 
-/// Open the player on the screen the pointer is on, or close it.
+/// Open the player on the screen the pointer is on (on Linux: on every screen), or close it.
 pub fn toggle(host: &HostRef, rt: &tokio::runtime::Handle) {
     let open = OPEN.load(Ordering::SeqCst);
     if open > 0 {
+        #[cfg(windows)]
         let _ = unsafe { PostMessageW(Some(HWND(open as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        #[cfg(not(windows))]
+        page::ask_close(false);
         return;
     }
     media_smtc::music_first();
@@ -97,6 +121,9 @@ fn start(host: &HostRef, rt: &tokio::runtime::Handle, wall: bool) {
     let started = std::thread::Builder::new().name("lucent-stage".into()).spawn(move || {
         let lang = Lang::parse(&host.settings().language);
         IS_WALL.set(wall);
+        #[cfg(not(windows))]
+        let r = run(host.clone(), rt.clone(), lang);
+        #[cfg(windows)]
         let r = unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let r = run(host.clone(), rt.clone(), lang);
@@ -125,8 +152,12 @@ type News = (String, Value);
 struct Stage {
     host: HostRef,
     rt: tokio::runtime::Handle,
+    #[cfg(windows)]
     controller: ICoreWebView2Controller,
+    #[cfg(windows)]
     view: ICoreWebView2,
+    #[cfg(not(windows))]
+    page: page::Page,
     news: (Sender<News>, Receiver<News>),
     ticks: u32,
     /// What the page has.
@@ -137,6 +168,7 @@ struct Stage {
     waiting: (String, Instant),
     /// The track whose queue was asked, and when: players write it down a little late.
     queued: (String, Instant),
+    #[cfg(windows)]
     hwnd: HWND,
     /// The wallpaper: windows hide it, and since when no song plays.
     covered: bool,
@@ -149,10 +181,97 @@ thread_local! {
     static STAGE: RefCell<Option<Stage>> = const { RefCell::new(None) };
 }
 
+#[cfg(windows)]
 fn text(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+/// The same player in a program of its own (`page`): what it says and the time that passes come to this loop.
+#[cfg(not(windows))]
+fn run(host: HostRef, rt: tokio::runtime::Handle, lang: Lang) -> Result<(), String> {
+    use std::sync::mpsc::RecvTimeoutError;
+    let (wall, slot) = (IS_WALL.get(), if IS_WALL.get() { &WALL } else { &OPEN });
+    let (tx, rx) = channel();
+    let page = page::Page::open(PAGE, &format!("https://{HOST}"), lang.code(), wall, tx)?;
+    let now = Instant::now();
+    STAGE.with(|s| {
+        *s.borrow_mut() = Some(Stage {
+            host,
+            rt,
+            page,
+            news: channel(),
+            ticks: 0,
+            shown: None,
+            history: None,
+            asked: String::new(),
+            waiting: (String::new(), now),
+            queued: (String::new(), now),
+            covered: false,
+            quiet: None,
+        })
+    });
+    let (mut ready, mut leaves, mut next) = (false, None::<Instant>, now);
+    // Looks left to put a window on every screen, and when the next one is.
+    let mut spread = (0, now);
+    let ended = loop {
+        let wait = next.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(wait) {
+            // It has faded out.
+            Ok(page::Heard::Said(s)) if s == "close" => break Ok(()),
+            Ok(page::Heard::Said(s)) if s == "ready" => {
+                ready = true;
+                spread = (if wall { 0 } else { 40 }, now);
+                STAGE.with(|s| {
+                    if let Some(s) = s.borrow_mut().as_mut() {
+                        s.page.show();
+                        // Said again when a screen joins: its page knows nothing yet.
+                        (s.shown, s.history, s.covered) = (None, None, false);
+                        s.asked.clear();
+                    }
+                });
+                if wall {
+                    slot.store(1, Ordering::SeqCst);
+                }
+            }
+            Ok(page::Heard::Said(s)) => command(HWND(slot.load(Ordering::SeqCst) as *mut _), &s),
+            Ok(page::Heard::Close) => {
+                STAGE.with(|s| if let Some(s) = s.borrow().as_ref() { s.tell(&json!({ "close": true })) });
+                leaves.get_or_insert(Instant::now() + Duration::from_millis(LEAVE_MS.into()));
+            }
+            Ok(page::Heard::Gone) if ready => break Ok(()),
+            Ok(page::Heard::Gone) => break Err("qml6 (qt6-webengine) ?".into()),
+            Err(RecvTimeoutError::Disconnected) => break Ok(()),
+            Err(RecvTimeoutError::Timeout) => {
+                next = Instant::now() + Duration::from_millis(TICK.into());
+                if leaves.is_some_and(|t| Instant::now() >= t) {
+                    break Ok(());
+                }
+                if !ready && now.elapsed() > Duration::from_secs(30) {
+                    break Err("QtWebEngine ?".into());
+                }
+                if ready {
+                    STAGE.with(|s| {
+                        if let Some(s) = s.borrow_mut().as_mut() {
+                            if let Some(w) = s.page.window().filter(|_| !wall) {
+                                slot.store(w, Ordering::SeqCst);
+                            }
+                            if spread.0 > 0 && Instant::now() >= spread.1 {
+                                spread = (if s.page.spread() { 0 } else { spread.0 - 1 }, Instant::now() + Duration::from_millis(250));
+                            }
+                            s.tick();
+                        }
+                    });
+                }
+            }
+        }
+    };
+    // Its window goes before another one may open.
+    let stage = STAGE.with(|s| s.borrow_mut().take());
+    drop(stage);
+    ended
+}
+
+#[cfg(windows)]
 unsafe fn run(host: HostRef, rt: tokio::runtime::Handle, lang: Lang) -> Result<(), String> {
     unsafe {
         let mut version = windows::core::PWSTR::null();
@@ -223,8 +342,10 @@ unsafe fn run(host: HostRef, rt: tokio::runtime::Handle, lang: Lang) -> Result<(
 }
 
 /// The window goes with the player, however it ends.
+#[cfg(windows)]
 struct Close(HWND);
 
+#[cfg(windows)]
 impl Drop for Close {
     fn drop(&mut self) {
         unsafe {
@@ -236,6 +357,7 @@ impl Drop for Close {
 }
 
 /// `live_stage` may play in a corner and leave the keyboard alone: `LUCENT_STAGE_AT` = left, top, right, bottom.
+#[cfg(windows)]
 fn corner() -> Option<RECT> {
     if !cfg!(test) {
         return None;
@@ -247,6 +369,7 @@ fn corner() -> Option<RECT> {
 
 /// A clear window over the whole screen the pointer is on, shown once the page is ready: the page draws all of it, and the
 /// desktop shows around the scene as it comes and goes. Not topmost: another app comes over it, and the bar with it (`covers`).
+#[cfg(windows)]
 unsafe fn window() -> Result<HWND, String> {
     unsafe {
         let module = GetModuleHandleW(None).map_err(text)?;
@@ -277,6 +400,7 @@ unsafe fn window() -> Result<HWND, String> {
 
 /// Put the window behind the desktop's icons, over the wallpaper. Windows 11 24H2 keeps both inside Progman; before, the
 /// icons' window and a WorkerW behind it are apart (Progman makes them on 0x052C). None: Explorer is not there.
+#[cfg(windows)]
 unsafe fn behind_icons(hwnd: HWND) -> Option<()> {
     unsafe {
         let progman = FindWindowW(w!("Progman"), None).ok()?;
@@ -302,12 +426,25 @@ unsafe fn behind_icons(hwnd: HWND) -> Option<()> {
     }
 }
 
+#[cfg(windows)]
 fn main_screen() -> Option<RECT> {
     let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     unsafe { GetMonitorInfoW(MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY), &mut info) }.as_bool().then_some(info.rcMonitor)
 }
 
+/// Windows hide the wallpaper, on every screen it is on.
+#[cfg(windows)]
+fn hidden() -> bool {
+    main_screen().is_some_and(crate::watch::desktop_covered)
+}
+
+#[cfg(not(windows))]
+fn hidden() -> bool {
+    lucent_win::desk::monitors().iter().all(|m| crate::watch::desktop_covered(m.rect))
+}
+
 /// The wallpaper covers the main screen, whatever became of the screens (a child window is not told).
+#[cfg(windows)]
 fn fit(hwnd: HWND) {
     let (Some(want), mut is) = (corner().or_else(main_screen), RECT::default()) else { return };
     unsafe {
@@ -319,6 +456,7 @@ fn fit(hwnd: HWND) {
     }
 }
 
+#[cfg(windows)]
 unsafe fn setup(controller: &ICoreWebView2Controller, hwnd: HWND) -> windows::core::Result<ICoreWebView2> {
     unsafe {
         let mut r = RECT::default();
@@ -386,6 +524,7 @@ unsafe fn setup(controller: &ICoreWebView2Controller, hwnd: HWND) -> windows::co
 fn command(hwnd: HWND, said: &str) {
     let (what, arg) = said.split_once(' ').unwrap_or((said, ""));
     let act: Box<dyn FnOnce() -> Result<(), String> + Send> = match what {
+        #[cfg(windows)]
         "ready" => {
             unsafe {
                 if IS_WALL.get() {
@@ -414,6 +553,7 @@ fn command(hwnd: HWND, said: &str) {
             return;
         }
         // It has faded out.
+        #[cfg(windows)]
         "close" => {
             let _ = unsafe { PostMessageW(Some(hwnd), WM_TIMER, WPARAM(LEAVE), LPARAM(0)) };
             return;
@@ -505,7 +645,11 @@ fn play(rt: &tokio::runtime::Handle, window: isize, title: &str, artist: &str) -
     while Instant::now() < until && there.is_none_or(|t| t.elapsed() < Duration::from_secs(1)) {
         std::thread::sleep(Duration::from_millis(80));
         let hwnd = HWND(window as *mut _);
-        if OPEN.load(Ordering::SeqCst) != window || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        #[cfg(windows)]
+        let there_still = unsafe { IsWindow(Some(hwnd)) }.as_bool();
+        #[cfg(not(windows))]
+        let there_still = true;
+        if OPEN.load(Ordering::SeqCst) != window || !there_still {
             return Ok(()); // closed meanwhile
         }
         let front = apps_enum::process_image_path(apps_enum::window_pid(unsafe { GetForegroundWindow() })).unwrap_or_default();
@@ -549,6 +693,7 @@ fn skip(by: i32, title: &str) -> Result<(), String> {
 }
 
 /// Made in a hidden window, the page thinks nobody sees it and draws nothing until told otherwise.
+#[cfg(windows)]
 fn seen() {
     STAGE.with(|s| {
         if let Ok(Some(s)) = s.try_borrow().as_deref() {
@@ -558,6 +703,7 @@ fn seen() {
 }
 
 /// The keyboard goes to the page.
+#[cfg(windows)]
 fn focus() {
     STAGE.with(|s| {
         if let Ok(Some(s)) = s.try_borrow().as_deref() {
@@ -568,6 +714,7 @@ fn focus() {
     });
 }
 
+#[cfg(windows)]
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         match msg {
@@ -642,6 +789,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
 
 impl Stage {
     fn tell(&self, v: &Value) {
+        #[cfg(not(windows))]
+        self.page.tell(v);
+        #[cfg(windows)]
         let _ = unsafe { self.view.PostWebMessageAsJson(&HSTRING::from(v.to_string())) };
     }
 
@@ -652,21 +802,28 @@ impl Stage {
         }
         let quiet = self.quiet.get_or_insert_with(Instant::now).elapsed();
         if !self.host.settings().stage_wallpaper || quiet > QUIET {
+            #[cfg(not(windows))]
+            page::ask_close(true);
+            #[cfg(windows)]
             let _ = unsafe { PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
             return;
         }
+        #[cfg(windows)]
         fit(self.hwnd);
         // Its WM_SIZE finds this player busy: the page follows here.
+        #[cfg(windows)]
         let (mut now, mut page) = (RECT::default(), RECT::default());
+        #[cfg(windows)]
         unsafe {
             if GetClientRect(self.hwnd, &mut now).is_ok() && self.controller.Bounds(&mut page).is_ok() && now != page {
                 let _ = self.controller.SetBounds(now);
             }
         }
-        let covered = OPEN.load(Ordering::SeqCst) != 0 || main_screen().is_some_and(crate::watch::desktop_covered);
+        let covered = OPEN.load(Ordering::SeqCst) != 0 || hidden();
         if covered != self.covered {
             self.covered = covered;
             self.tell(&json!({ "covered": covered }));
+            #[cfg(windows)]
             if let Ok(v) = self.view.cast::<ICoreWebView2_19>() {
                 let _ = unsafe { v.SetMemoryUsageTargetLevel(if covered { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW } else { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL }) };
             }
@@ -695,8 +852,11 @@ impl Stage {
         let m = media_smtc::latest();
         if m.status == "Playing" && !IS_WALL.get() {
             // A video is on: the screen does not go to sleep.
+            #[cfg(windows)]
             unsafe { SetThreadExecutionState(ES_DISPLAY_REQUIRED) };
         }
+        #[cfg(not(windows))]
+        self.page.keep_awake(m.status == "Playing" && !IS_WALL.get());
         let key = lyrics_key(&m.artist, &m.title);
         if self.shown.as_ref() != Some(&m) {
             let mut v = json!({ "key": key, "state": MediaState { thumbnail: None, ..m.clone() } });

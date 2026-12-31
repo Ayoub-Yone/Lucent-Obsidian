@@ -60,6 +60,9 @@ pub enum Act {
     KeyboardLayout(i64),
     Eject(String),
     Tray(String, tray_icons::Action),
+    /// A row of a background app's own menu, by the app's number for it.
+    #[cfg(not(windows))]
+    TrayRow(String, i32),
     /// Keep an app out of the launcher and search, or an icon out of the hidden icons (`Settings::hidden_apps`): key, name.
     HideApp(String, String),
     /// Keep a hidden icon on the bar, or not (`tray_pinned` name).
@@ -1061,6 +1064,14 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
             })
         }
         Act::TrayMenu(..) | Act::PowerMenu => {}
+        #[cfg(not(windows))]
+        Act::TrayRow(id, row) => {
+            let poller = poller.clone();
+            slow("tray", move || {
+                report("tray menu", tray_icons::menu_click(&id, row));
+                poller.now(Need::Tray);
+            })
+        }
         Act::Tray(id, action) => {
             let poller = poller.clone();
             slow("tray", move || {

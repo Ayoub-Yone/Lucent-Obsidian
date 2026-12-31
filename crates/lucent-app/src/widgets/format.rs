@@ -4,8 +4,11 @@
 
 use chrono::{Datelike, NaiveDate, Timelike};
 use lucent_core::i18n::Lang;
+#[cfg(windows)]
 use windows::Win32::Foundation::SYSTEMTIME;
+#[cfg(windows)]
 use windows::Win32::Globalization::{CAL_GREGORIAN, CAL_SABBREVDAYNAME1, CAL_SABBREVMONTHNAME1, CAL_SDAYNAME1, CAL_SMONTHNAME1, DATE_LONGDATE, DATE_SHORTDATE, ENUM_DATE_FORMATS_FLAGS, GetCalendarInfoEx, GetDateFormatEx, GetTimeFormatEx, TIME_NOSECONDS};
+#[cfg(windows)]
 use windows::core::{HSTRING, PCWSTR};
 
 /// `LANGUAGES[].locale` of translations.ts, with a Gregorian Arabic locale (Windows' bare `ar` is ar-SA, Hijri).
@@ -29,6 +32,19 @@ pub fn locale(lang: Lang) -> &'static str {
         Lang::Pl => "pl-PL",
         Lang::He => "he-IL",
     }
+}
+
+/// The C library's names for these places, built into chrono.
+#[cfg(not(windows))]
+fn posix(lang: Lang) -> chrono::Locale {
+    let name = locale(lang).replace('-', "_");
+    chrono::Locale::try_from(name.as_str()).unwrap_or(chrono::Locale::en_US)
+}
+
+/// `picture` (strftime) of the day `d` in the language's words.
+#[cfg(not(windows))]
+fn worded(lang: Lang, d: NaiveDate, picture: &str) -> String {
+    d.format_localized(picture, posix(lang)).to_string().trim().to_string()
 }
 
 /// Languages that write `3,5` rather than `3.5`.
@@ -322,6 +338,7 @@ pub fn start_time(lang: Lang, time_format: &str, start: chrono::NaiveDateTime, a
     }
 }
 
+#[cfg(windows)]
 fn system_time(t: &impl Timelike, d: &impl Datelike) -> SYSTEMTIME {
     SYSTEMTIME {
         wYear: d.year() as u16,
@@ -346,6 +363,7 @@ pub fn time_with_seconds(lang: Lang, time_format: &str, t: &(impl Timelike + Dat
     format_time(lang, time_format, t, true)
 }
 
+#[cfg(windows)]
 fn format_time(lang: Lang, time_format: &str, t: &(impl Timelike + Datelike), show_seconds: bool) -> String {
     let st = system_time(t, t);
     let picture = match (time_format, lang, show_seconds) {
@@ -371,7 +389,27 @@ fn format_time(lang: Lang, time_format: &str, t: &(impl Timelike + Datelike), sh
     }
 }
 
+#[cfg(not(windows))]
+fn format_time(lang: Lang, time_format: &str, t: &(impl Timelike + Datelike), show_seconds: bool) -> String {
+    let twelve = match time_format {
+        "24h" => false,
+        "12h" => true,
+        // What Windows' own locales do.
+        _ => matches!(lang, Lang::En | Lang::Ar | Lang::Ko),
+    };
+    let seconds = if show_seconds { format!(":{:02}", t.second()) } else { String::new() };
+    if !twelve {
+        // Without a zero before the hour in these, as Windows writes them.
+        return if time_format == "auto" && matches!(lang, Lang::Es | Lang::Ja | Lang::Fa) { format!("{}:{:02}{seconds}", t.hour(), t.minute()) } else { format!("{:02}:{:02}{seconds}", t.hour(), t.minute()) };
+    }
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).and_then(|d| d.and_hms_opt(t.hour(), 0, 0));
+    let half = day.map(|d| d.and_utc().format_localized("%p", posix(lang)).to_string()).filter(|p| !p.is_empty()).unwrap_or_else(|| if t.hour() < 12 { "AM" } else { "PM" }.into());
+    let clock = format!("{}:{:02}{seconds}", (t.hour() + 11) % 12 + 1, t.minute());
+    if matches!(lang, Lang::Ko | Lang::Zh | Lang::Ja) { format!("{half} {clock}") } else { format!("{clock} {half}") }
+}
+
 /// `formatTimeSeconds`: "16:05:09" (24 h in every language, as the WebView).
+#[cfg(windows)]
 pub fn time_seconds(lang: Lang, t: &(impl Timelike + Datelike)) -> String {
     let st = system_time(t, t);
     let loc = HSTRING::from(locale(lang));
@@ -381,6 +419,12 @@ pub fn time_seconds(lang: Lang, t: &(impl Timelike + Datelike)) -> String {
     if n > 1 { String::from_utf16_lossy(&buf[..n as usize - 1]) } else { format!("{:02}:{:02}:{:02}", t.hour(), t.minute(), t.second()) }
 }
 
+#[cfg(not(windows))]
+pub fn time_seconds(_lang: Lang, t: &(impl Timelike + Datelike)) -> String {
+    format!("{:02}:{:02}:{:02}", t.hour(), t.minute(), t.second())
+}
+
+#[cfg(windows)]
 fn windows_date(lang: Lang, d: NaiveDate, flags: ENUM_DATE_FORMATS_FLAGS) -> String {
     let st = SYSTEMTIME { wYear: d.year() as u16, wMonth: d.month() as u16, wDayOfWeek: d.weekday().num_days_from_sunday() as u16, wDay: d.day() as u16, ..Default::default() };
     let loc = HSTRING::from(locale(lang));
@@ -410,13 +454,44 @@ pub fn without_year(date: &str, year: i32) -> String {
 }
 
 /// `formatNumericDate`: the locale's short date ("05/12/2026", "12/5/2026").
+#[cfg(windows)]
 pub fn numeric_date(lang: Lang, d: NaiveDate) -> String {
     windows_date(lang, d, DATE_SHORTDATE)
 }
 
+#[cfg(not(windows))]
+pub fn numeric_date(lang: Lang, d: NaiveDate) -> String {
+    let (y, m, day) = (d.year(), d.month(), d.day());
+    match lang {
+        Lang::En => format!("{m}/{day}/{y}"),
+        Lang::Fr | Lang::It | Lang::Pt => format!("{day:02}/{m:02}/{y}"),
+        Lang::Es | Lang::Ar => format!("{day}/{m}/{y}"),
+        Lang::De | Lang::Tr | Lang::Ru | Lang::Uk | Lang::Pl => format!("{day:02}.{m:02}.{y}"),
+        Lang::He => format!("{day}.{m}.{y}"),
+        Lang::Ja => format!("{y}/{m:02}/{day:02}"),
+        Lang::Zh | Lang::Fa => format!("{y}/{m}/{day}"),
+        Lang::Ko => format!("{y}. {m}. {day}."),
+        Lang::Nl => format!("{day}-{m}-{y}"),
+    }
+}
+
 /// `formatFullDate`: weekday, day, month and year in the locale's long form.
+#[cfg(windows)]
 pub fn full_date(lang: Lang, d: NaiveDate) -> String {
     windows_date(lang, d, DATE_LONGDATE)
+}
+
+#[cfg(not(windows))]
+pub fn full_date(lang: Lang, d: NaiveDate) -> String {
+    let short = ordered(lang, d, weekday(lang, d.weekday().num_days_from_monday()), month(lang, d.month()));
+    match lang {
+        Lang::En => format!("{short}, {}", d.year()),
+        Lang::Es | Lang::Pt => format!("{short} de {}", d.year()),
+        Lang::Ja | Lang::Zh => format!("{}年{short}", d.year()),
+        Lang::Ko => format!("{}년 {short}", d.year()),
+        Lang::Tr => format!("{} {} {} {}", d.day(), month(lang, d.month()), d.year(), weekday(lang, d.weekday().num_days_from_monday())),
+        _ => format!("{short} {}", d.year()),
+    }
 }
 
 /// `formatMediumDate`: short weekday, short month, day ("Sat, Dec 5" / "sam. 5 déc.").
@@ -431,6 +506,7 @@ pub fn clock(secs: f64) -> String {
     if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m:02}:{s:02}") }
 }
 
+#[cfg(windows)]
 fn calendar_name(lang: Lang, caltype: u32) -> String {
     let loc = HSTRING::from(locale(lang));
     let mut buf = [0u16; 80];
@@ -439,21 +515,45 @@ fn calendar_name(lang: Lang, caltype: u32) -> String {
 }
 
 /// Full month name, `m` 1..12.
+#[cfg(windows)]
 pub fn month(lang: Lang, m: u32) -> String {
     calendar_name(lang, CAL_SMONTHNAME1 + m.clamp(1, 12) - 1)
 }
 
+#[cfg(not(windows))]
+pub fn month(lang: Lang, m: u32) -> String {
+    NaiveDate::from_ymd_opt(2026, m.clamp(1, 12), 1).map_or_else(String::new, |d| worded(lang, d, "%B"))
+}
+
+#[cfg(windows)]
 pub fn month_short(lang: Lang, m: u32) -> String {
     calendar_name(lang, CAL_SABBREVMONTHNAME1 + m.clamp(1, 12) - 1)
 }
 
+#[cfg(not(windows))]
+pub fn month_short(lang: Lang, m: u32) -> String {
+    NaiveDate::from_ymd_opt(2026, m.clamp(1, 12), 1).map_or_else(String::new, |d| worded(lang, d, "%b"))
+}
+
 /// Weekday name, `d` = days from Monday (0..6).
+#[cfg(windows)]
 pub fn weekday(lang: Lang, d: u32) -> String {
     calendar_name(lang, CAL_SDAYNAME1 + d.min(6))
 }
 
+#[cfg(not(windows))]
+pub fn weekday(lang: Lang, d: u32) -> String {
+    NaiveDate::from_ymd_opt(2026, 6, 1 + d.min(6)).map_or_else(String::new, |d| worded(lang, d, "%A"))
+}
+
+#[cfg(windows)]
 pub fn weekday_short(lang: Lang, d: u32) -> String {
     calendar_name(lang, CAL_SABBREVDAYNAME1 + d.min(6))
+}
+
+#[cfg(not(windows))]
+pub fn weekday_short(lang: Lang, d: u32) -> String {
+    NaiveDate::from_ymd_opt(2026, 6, 1 + d.min(6)).map_or_else(String::new, |d| worded(lang, d, "%a"))
 }
 
 /// Weekday, day and month names in each language's order.
