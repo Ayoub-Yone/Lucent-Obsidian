@@ -82,6 +82,46 @@ fn sd_round_box(p: vec2f, b: vec2f, r: f32) -> f32 {
     return select(length(max(q, vec2f(0.0))), corner, k > 1e-3) + min(max(q.x, q.y), 0.0) - k;
 }
 
+// A horizontal capsule (or a circle when `half` <= `r`) centred on (cx, 0).
+fn sd_capsule(p: vec2f, cx: f32, half: f32, r: f32) -> f32 {
+    return length(vec2f(max(abs(p.x - cx) - max(half - r, 0.0), 0.0), p.y)) - r;
+}
+
+// Smooth union: two shapes closer than about k grow a neck into each other.
+fn smin(a: f32, b: f32, k: f32) -> f32 {
+    let h = max(k - abs(a - b), 0.0) / max(k, 1e-4);
+    return min(a, b) - h * h * k * 0.25;
+}
+
+// Mode 5 (`Quad::liquid`): three capsules and, while the drop travels, a head, a tail and the thread between them.
+// Lengths across are fractions of the quad's width, radii fractions of its height.
+fn sd_liquid(v: VsOut) -> vec4f {
+    let size = v.rect.zw;
+    let p = vec2f(v.local.x, v.local.y - size.y * 0.5);
+    let r = size.y * 0.5;
+    let k = v.edge1.w * size.y;
+    let h0 = v.fill1.y * size.x;
+    let h1 = v.fill1.w * size.x;
+    let h2 = v.fill2.y * size.x;
+    let d0 = sd_capsule(p, v.fill1.x * size.x, h0, min(r, h0));
+    let d1 = sd_capsule(p, v.fill1.z * size.x, h1, min(r, h1));
+    let d2 = sd_capsule(p, v.fill2.x * size.x, h2, min(r, h2));
+    var d = smin(smin(d0, d1, k), d2, k);
+    let head = v.fill2.z * size.x;
+    let tail = v.edge1.x * size.x;
+    let lo = min(head, tail);
+    let hi = max(head, tail);
+    let thread = length(vec2f(p.x - clamp(p.x, lo, hi), p.y)) - v.edge1.z * size.y;
+    let drops = min(length(p - vec2f(head, 0.0)) - v.fill2.w * size.y, length(p - vec2f(tail, 0.0)) - v.edge1.y * size.y);
+    d = select(d, smin(d, smin(thread, drops, k), k), v.uv.w > 0.5);
+    return vec4f(d, d0, d1, d2);
+}
+
+// Fine static noise, -0.5..0.5 per target pixel.
+fn grain_at(p: vec2f) -> f32 {
+    return fract(sin(dot(floor(p), vec2f(12.9898, 78.233))) * 43758.5453) - 0.5;
+}
+
 // Colour at `t` of a gradient with stops at s.y, s.z, s.w (clamped outside them).
 fn ramp(t: f32, s: vec4f, c0: vec4f, c1: vec4f, c2: vec4f) -> vec4f {
     let a = clamp((t - s.y) / max(s.z - s.y, 1e-5), 0.0, 1.0);
@@ -94,7 +134,14 @@ fn fs_ui(v: VsOut) -> @location(0) vec4f {
     let size = v.rect.zw;
     let half = size * 0.5;
     let r = min(v.shape.x, min(half.x, half.y));
-    let d = sd_round_box(v.local - half, half, r);
+    var d = sd_round_box(v.local - half, half, r);
+    let liquid = v.stops.x > 4.5 && v.stops.x < 5.5;
+    var parts = vec3f(0.0);
+    if liquid {
+        let l = sd_liquid(v);
+        d = l.x;
+        parts = l.yzw;
+    }
     let soft = v.shape.z;
     // Edge antialiasing over one device pixel whatever the units (fwidth), so curved corners never step.
     // 1.5 device px: a 1 px ramp still read as steps on the bar's round corners.
@@ -104,7 +151,32 @@ fn fs_ui(v: VsOut) -> @location(0) vec4f {
     let n = v.local / max(size, vec2f(1.0));
     let t = select(select(n.y, n.x, v.stops.x > 0.5), 0.5 * (n.x + n.y), v.stops.x > 1.5);
     var fill = ramp(t, v.stops, v.fill0, v.fill1, v.fill2);
-    if v.stops.x > 3.5 {
+    if liquid {
+        // The colour of each capsule's state. It runs into a neighbour's only where the two are about as near,
+        // over a soft band; a capsule on its own is coloured right to its edge.
+        let others = vec3f(min(parts.y, parts.z), min(parts.x, parts.z), min(parts.x, parts.y));
+        let near = smoothstep(vec3f(-18.0), vec3f(18.0), others - parts);
+        let tone = near * v.uv.xyz;
+        fill = mix(v.fill0, v.edge2, clamp(max(tone.x, max(tone.y, tone.z)), 0.0, 1.0));
+        if soft > 0.0 {
+            // The shadow stays outside: under clear glass it would read as dirt.
+            fill.a = fill.a * smoothstep(-7.0, 1.0, d);
+        } else {
+            // Thick clear glass: denser above, a bright lip that runs round the edge, a shade inside the lower
+            // edge, the pointer's light (stops.y across, stops.z strength) and a fine grain.
+            let y = clamp(v.local.y / max(size.y, 1.0), 0.0, 1.0);
+            fill.a = fill.a * mix(1.5, 0.7, y);
+            let edge_near = 1.0 - smoothstep(0.0, size.y * 0.22, -d);
+            let lip = edge_near * edge_near * mix(0.34, 0.12, smoothstep(0.0, 0.7, y)) + edge_near * edge_near * smoothstep(0.7, 1.0, y) * 0.12;
+            let off = (v.local.x / max(size.x, 1.0) - v.stops.y) * size.x / 46.0;
+            let glint = exp(-off * off) * v.stops.z * (0.10 + 0.30 * (1.0 - smoothstep(0.0, 0.5, y)));
+            let light = clamp(lip + glint, 0.0, 0.6);
+            fill = vec4f(mix(fill.rgb, vec3f(1.0), light / max(light + fill.a, 1e-3)), clamp(fill.a + light + grain_at(v.pos.xy) * 0.035, 0.0, 1.0));
+        }
+    } else if v.stops.x > 5.5 {
+        // Mode 6 (`Quad::grain`): the frost's own texture, speckles of the fill colour.
+        fill = vec4f(v.fill0.rgb, v.fill0.a * max(grain_at(v.pos.xy) * 2.0, 0.0));
+    } else if v.stops.x > 3.5 {
         // Opt-in liquid-light overlay: a broad curved face and a directional
         // caustic-like inner edge. This models light, not background refraction.
         // Evaluate in height-relative units to avoid stretched reflections.
@@ -171,7 +243,11 @@ fn fs_ui(v: VsOut) -> @location(0) vec4f {
 
     let bw = v.shape.y;
     if bw > 0.0 {
-        let edge = ramp(t, v.stops, v.edge0, v.edge1, v.edge2);
+        var edge = ramp(t, v.stops, v.edge0, v.edge1, v.edge2);
+        // Mode 5 keeps its shape data in edge1 and edge2.
+        if liquid {
+            edge = v.edge0;
+        }
         let band = clamp((d + bw) / px + 0.5, 0.0, 1.0) * edge.a;
         col = vec4f(edge.rgb * band, band) + col * (1.0 - band);
     }

@@ -141,6 +141,29 @@ impl Painter {
         }
     }
 
+    /// Cut `r` (CSS px) out of every string painted so far. Within a layer the renderer draws all quads and then
+    /// all texts, so an opaque popover alone cannot cover the labels under it.
+    pub fn punch(&mut self, m: &mut dyn Measure, r: [f32; 4]) {
+        let s = self.s;
+        let (l, t, rr, b) = (r[0] * s, r[1] * s, (r[0] + r[2]) * s, (r[1] + r[3]) * s);
+        for d in std::mem::take(&mut self.texts) {
+            let [w, h] = m.measure(&d.text, d.style);
+            let [cl, ct, cr, cb] = d.clip;
+            let hit = d.x.max(cl) < rr && (d.x + w).min(cr) > l && d.y.max(ct) < b && (d.y + h).min(cb) > t;
+            if !hit {
+                self.texts.push(d);
+                continue;
+            }
+            // Above, below, left and right of the hole.
+            let parts = [[cl, ct, cr, cb.min(t)], [cl, ct.max(b), cr, cb], [cl, ct.max(t), cr.min(l), cb.min(b)], [cl.max(rr), ct.max(t), cr, cb.min(b)]];
+            for clip in parts {
+                if clip[2] > clip[0] && clip[3] > clip[1] {
+                    self.texts.push(TextDraw { clip, ..d.clone() });
+                }
+            }
+        }
+    }
+
     pub fn quad(&mut self, mut q: Quad) {
         let s = self.s;
         q.rect = q.rect.map(|v| v * s);
@@ -228,6 +251,27 @@ pub fn ellipsize(text: &str, max: f32, mut width: impl FnMut(&str) -> f32) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn punch_cuts_only_what_is_under_the_hole() {
+        struct M;
+        impl Measure for M {
+            fn measure(&mut self, t: &str, _: TextStyle) -> [f32; 2] {
+                [t.len() as f32 * 10.0, 10.0]
+            }
+            fn has_icons(&self) -> bool {
+                false
+            }
+        }
+        let mut p = Painter::new(1.0, (100.0, 100.0));
+        p.text(&mut M, "abcdef", 10.0, 400, false, 0.0, 50.0, false, [1.0; 4]);
+        p.text(&mut M, "x", 10.0, 400, false, 80.0, 10.0, false, [1.0; 4]);
+        p.punch(&mut M, [20.0, 40.0, 20.0, 20.0]);
+        let under = |c: [f32; 4]| c[0] < 40.0 && c[2] > 20.0 && c[1] < 60.0 && c[3] > 40.0;
+        assert!(p.texts.iter().filter(|t| t.text == "abcdef").all(|t| !under(t.clip)));
+        assert!(p.texts.iter().any(|t| t.text == "abcdef"), "what sticks out stays");
+        assert_eq!(p.texts.iter().filter(|t| t.text == "x").count(), 1, "far text untouched");
+    }
 
     #[test]
     fn ellipsis_keeps_what_fits() {
