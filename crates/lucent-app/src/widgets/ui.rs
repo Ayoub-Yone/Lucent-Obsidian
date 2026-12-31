@@ -575,6 +575,11 @@ impl<'a> Ui<'a> {
         self.p.quad(q.opacity(a));
     }
 
+    /// What is drawn from here on covers what was drawn before, its texts too (one layer per frame).
+    pub fn layer(&mut self) {
+        self.p.over = Some((self.p.quads.len(), self.p.texts.len()));
+    }
+
     fn fade(&self, c: Rgba) -> Rgba {
         with_alpha(c, self.alpha)
     }

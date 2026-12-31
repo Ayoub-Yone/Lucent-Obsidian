@@ -527,6 +527,7 @@ impl Panel {
         self.input.end_frame();
         out.icons = out.icons.iter().filter_map(|k| self.icons.ask(k)).collect();
         out.pictures.retain(|(k, src)| !src.is_empty() && self.pictures.layers.peek(k).is_none() && self.pictures.layers.should_load(k));
+        let over = p.over.unwrap_or((p.quads.len(), p.texts.len()));
         let mut look = self.look(style);
         look.radius *= self.zoom;
         let v = self.shape();
@@ -536,7 +537,7 @@ impl Panel {
         let glass = GlassDraw { look, hover: Hover::default(), viewport, inner: self.inner };
         #[cfg(test)]
         if let Some(to) = self.shot.take() {
-            let (w, h, px) = self.renderer.snapshot(&glass, &[], &p.quads, &p.texts, (p.quads.len(), p.texts.len())).unwrap();
+            let (w, h, px) = self.renderer.snapshot(&glass, &[], &p.quads, &p.texts, over).unwrap();
             let rgb: Vec<u8> = px.chunks_exact(4).flat_map(|p| [0, 1, 2].map(|i| (f32::from(p[i]) + 96.0 * (1.0 - f32::from(p[3]) / 255.0)).min(255.0) as u8)).collect();
             image::RgbImage::from_raw(w, h, rgb).unwrap().save(to).unwrap();
         }
@@ -544,7 +545,7 @@ impl Panel {
             let scene = (glass, crate::content_hash(&p.quads, &p.texts));
             if self.dirty || self.last_scene.as_ref() != Some(&scene) {
                 self.window.pre_present_notify();
-                self.dirty = !self.renderer.render(&glass, &[], &p.quads, &p.texts, (p.quads.len(), p.texts.len()));
+                self.dirty = !self.renderer.render(&glass, &[], &p.quads, &p.texts, over);
                 if !self.dirty {
                     self.last_scene = Some(scene);
                 }

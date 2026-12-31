@@ -2043,6 +2043,19 @@ struct Geo {
     label_w: f32,
 }
 
+/// The dashes beside the page, one per section: pointed at, they open the list of sections (`State::rail`).
+#[derive(Default)]
+struct Rail {
+    /// The open list, as last drawn.
+    list: Option<[f32; 4]>,
+    /// 0 closed .. 1 open, and when it was last drawn.
+    shown: f32,
+    at: Option<Instant>,
+    /// The section picked and where its page was sent: the lit one until the page is scrolled elsewhere (the last
+    /// sections of a page never reach its top).
+    picked: Option<(usize, f32)>,
+}
+
 struct State {
     /// Screens with a bar, and the one Appearance edits (0 = all bars, n = screen n).
     screens: usize,
@@ -2061,6 +2074,7 @@ struct State {
     /// Everything drawn this frame that answers the pointer: a press outside all of them drags the window.
     hot: Vec<[f32; 4]>,
     jump: Option<usize>,
+    rail: Rail,
     flash: Option<(usize, Instant)>,
     place: String,
     place_due: Option<Instant>,
@@ -2246,6 +2260,14 @@ impl SettingsPanel {
         self.wake = [self.st.place_due, self.st.flash.map(|(_, at)| at + FLASH), ai_poll].into_iter().flatten().min();
         Out { frame, changed: p.changed.then_some(s), close: p.close, cmds: p.cmds }
     }
+}
+
+/// The section a page scrolled to `to` (of `max`) is on: the last one whose title passed the top, the last of all at the end.
+fn lit(heads: &[(String, f32)], to: f32, max: f32) -> usize {
+    if to >= max - 1.0 {
+        return heads.len() - 1;
+    }
+    heads.iter().rposition(|(_, top)| *top <= to + 40.0).unwrap_or(0)
 }
 
 /// `text` broken into lines at most `w` wide (weight 400).
@@ -2538,6 +2560,7 @@ impl State {
             grip: [0.0; 4],
             hot: Vec::new(),
             jump: None,
+            rail: Rail::default(),
             flash: None,
             place: String::new(),
             place_due: None,
@@ -2887,6 +2910,84 @@ impl State {
         }
     }
 
+    /// The dashes between the sidebar and the page, and the list they open; a click brings that section to the top.
+    fn sections(&mut self, ui: &mut Ui, r: [f32; 4], area: [f32; 4], heads: &[(String, f32)], content: f32, page: u64) {
+        let max = content - area[3];
+        // Nothing to look for on a page that shows whole.
+        if heads.len() < 2 || max <= 0.0 {
+            self.rail = Rail::default();
+            return;
+        }
+        let t = ui.t().clone();
+        let n = heads.len() as f32;
+        let to = ui.input.scroll.get(&page).copied().unwrap_or(0.0);
+        if self.rail.picked.is_some_and(|(_, at)| (at - to).abs() > 0.5) {
+            self.rail.picked = None;
+        }
+        let current = self.rail.picked.map_or_else(|| lit(heads, to, max), |(k, _)| k);
+        // The gap between the sidebar's card and the page.
+        let step = 11.0f32.min((area[3] - 8.0) / n);
+        let strip = [ui.at(r, SIDE - 8.0, 22.0), area[1], 22.0, n * step + 8.0];
+        self.hot.push(strip);
+        let cursor = ui.input.cursor;
+        // Open while the pointer is on the dashes or on the list (the list touches them).
+        // A drag that started elsewhere (a slider) does not open it.
+        let free = !ui.input.down || self.rail.list.is_some();
+        let over = ui.enabled && free && (inside(strip, cursor) || self.rail.list.is_some_and(|l| inside(l, cursor)));
+        let now = Instant::now();
+        let dt = self.rail.at.map_or(0.0, |at| (now - at).as_secs_f32().min(0.05));
+        let goal = if over { 1.0 } else { 0.0 };
+        self.rail.shown = if crate::motion::reduced() { goal } else if over { (self.rail.shown + dt / 0.12).min(1.0) } else { (self.rail.shown - dt / 0.12).max(0.0) };
+        let moving = self.rail.shown != goal;
+        ui.moving |= moving;
+        self.rail.at = moving.then_some(now);
+        let mut pick = None;
+        for (k, (title, _)) in heads.iter().enumerate() {
+            let y = strip[1] + 4.0 + k as f32 * step;
+            let w = if k == current { 14.0 } else { 9.0 };
+            let ink = if k == current { t.text } else { veil(&t, if over { 0.45 } else { 0.28 }) };
+            ui.quad(Quad::new(ui.at(strip, 4.0, w), y + step / 2.0 - 1.0, w, 2.0, ink).radius(1.0));
+            if ui.clicked_named([strip[0], y, strip[2], step], title) {
+                pick = Some(k);
+            }
+        }
+        self.rail.list = None;
+        if over || self.rail.shown > 0.0 {
+            const PAD: f32 = 6.0;
+            let row_h = 28.0f32.min((area[3] - 2.0 * PAD) / n);
+            let widest = heads.iter().enumerate().map(|(k, (title, _))| ui.measure(title, 12.5, if k == current { 600 } else { 500 })).fold(0.0, f32::max);
+            let w = (widest + 2.0 * PAD + 22.0).clamp(150.0, 320.0);
+            let list = [ui.at(r, SIDE + 14.0, w), area[1], w, n * row_h + 2.0 * PAD];
+            let alpha = std::mem::replace(&mut ui.alpha, self.rail.shown);
+            ui.layer();
+            ui.quad(Quad::new(list[0], list[1] + 6.0, list[2], list[3], [0.0, 0.0, 0.0, 0.45]).radius(14.0).soft(24.0));
+            ui.quad(Quad::new(list[0], list[1], list[2], list[3], [t.surface[0], t.surface[1], t.surface[2], 1.0]).radius(14.0));
+            ui.quad(Quad::new(list[0], list[1], list[2], list[3], veil(&t, 0.07)).radius(14.0).border(1.0, veil(&t, 0.14)));
+            for (k, (title, _)) in heads.iter().enumerate() {
+                let row = [list[0] + PAD, list[1] + PAD + k as f32 * row_h, w - 2.0 * PAD, row_h];
+                if ui.hovered(row) {
+                    ui.quad(Quad::new(row[0], row[1], row[2], row[3], veil(&t, 0.1)).radius(8.0));
+                }
+                let (weight, ink) = if k == current { (600, t.text) } else { (500, t.muted) };
+                ui.label(title, 12.5, weight, ui.at(row, 11.0, row[2] - 22.0), row[2] - 22.0, row[1] + row_h / 2.0, Align::Start, ink);
+                if over && ui.clicked(row) {
+                    pick = Some(k);
+                }
+            }
+            ui.alpha = alpha;
+            if over {
+                self.hot.push(list);
+                self.rail.list = Some(list);
+            }
+        }
+        if let Some(k) = pick {
+            let at = (heads[k].1 - 2.0).clamp(0.0, max);
+            ui.input.scroll.insert(page, at);
+            self.rail.picked = Some((k, at));
+            ui.moving = true;
+        }
+    }
+
     fn pane(&mut self, ui: &mut Ui, r: [f32; 4], s: &mut Settings, c: &Ctx, p: &mut Pending) {
         let lang = c.lang;
         let t = ui.t().clone();
@@ -2976,6 +3077,7 @@ impl State {
             self.ai_poll = None;
             self.ai_ticks = 0;
             ui.input.scroll.remove(&id);
+            self.rail = Rail::default();
         }
         // AI Chat asks at once, then every 3 s while it shows (a download also reports by itself).
         if self.tab == Tab::AiChat && self.ai_poll.is_none_or(|t| Instant::now() >= t) {
@@ -2991,6 +3093,18 @@ impl State {
         // The scroll thumb's strip at the reading end.
         self.hot.push([ui.at(area, cw - 2.0, 14.0), area[1], 14.0, area[3]]);
         let mut cards = Vec::new();
+        // Each titled section and where it starts on the page.
+        let mut heads: Vec<(String, f32)> = Vec::new();
+        let mut top = 0.0;
+        for (title, d, rows) in &blocks {
+            if !title.is_empty() {
+                heads.push((title.clone(), top));
+            }
+            top += head_h(d) + rows.iter().filter(|(_, g)| g.pair != 2).map(|(_, g)| g.h).sum::<f32>() + 18.0;
+        }
+        // The open list of sections lies over the page: the page under it takes no pointer.
+        let enabled = ui.enabled;
+        ui.enabled &= !self.rail.list.is_some_and(|l| inside(l, ui.input.cursor));
         ui.scroll(PANE, area, content, |ui, off| {
             let mut y = area[1] - off;
             for (title, desc, rows) in &blocks {
@@ -3041,7 +3155,9 @@ impl State {
                 y += 18.0;
             }
         });
+        ui.enabled = enabled;
         self.hot.extend(cards);
+        self.sections(ui, r, area, &heads, content, id);
         // A jump to a row its tab hides (a switch it depends on is off) lands on the tab.
         self.jump = None;
         if self.flash.is_some_and(|(_, at)| at.elapsed() >= FLASH) {
@@ -4173,6 +4289,68 @@ mod tests {
             r.apply(&mut s);
             assert_eq!(s.theme, r.theme);
         }
+    }
+
+    #[test]
+    fn the_lit_dash_is_the_section_at_the_top() {
+        let heads: Vec<(String, f32)> = [0.0, 300.0, 700.0, 900.0].iter().map(|y| (String::new(), *y)).collect();
+        assert_eq!([0.0, 200.0, 262.0, 698.0].map(|to| lit(&heads, to, 750.0)), [0, 0, 1, 2]);
+        assert_eq!(lit(&heads, 750.0, 750.0), 3, "the end of the page is its last section");
+    }
+
+    #[test]
+    fn the_dashes_open_a_list_that_jumps_to_a_section() {
+        struct Fixed;
+        impl crate::dock::Measure for Fixed {
+            fn measure(&mut self, text: &str, _: lucent_render::TextStyle) -> [f32; 2] {
+                [text.chars().count() as f32 * 6.0, 16.0]
+            }
+            fn has_icons(&self) -> bool {
+                true
+            }
+        }
+        let (s, data) = (Settings::default(), Data::default());
+        let parts = crate::widgets::CxParts { settings: &s, theme: &theme::theme("obsidian", ""), size: &theme::size("medium"), lang: Lang::En, now: chrono::Local::now(), card_radius: 18.0, icons: &Default::default(), pictures: &Default::default() };
+        let (mut st, mut input) = (State::new(Tab::Appearance, Vec::new(), 0), crate::widgets::ui::Input::default());
+        let frame = |st: &mut State, input: &mut crate::widgets::ui::Input| {
+            let (mut painter, mut m, mut acts, mut p) = (crate::ui::paint::Painter::new(1.0, (W, H)), Fixed, Vec::new(), Pending::default());
+            let cx = parts.cx(&data, "panel");
+            let mut ui = Ui::new(&mut painter, &mut m, input, &mut acts, &cx, 1.0);
+            let mut edited = s.clone();
+            st.paint(&mut ui, [0.0, 0.0, W, H], &mut edited, &data, &mut p, Lang::En);
+            let to = ui.input.scroll.get(&ui.id(PANE)).copied().unwrap_or(0.0);
+            input.end_frame();
+            (to, p.changed, painter.over.is_some())
+        };
+        input.cursor = (600.0, 400.0);
+        frame(&mut st, &mut input);
+        assert!(st.rail.list.is_none(), "closed away from the dashes");
+        input.cursor = (SIDE - 2.0, 80.0);
+        for _ in 0..20 {
+            frame(&mut st, &mut input);
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        let list = st.rail.list.expect("open on the dashes");
+        assert!(frame(&mut st, &mut input).2, "over the page's texts");
+        // The third row: that section comes to the top, and nothing under the list is touched.
+        let at = (list[0] + 40.0, list[1] + 6.0 + 28.0 * 2.5);
+        input.cursor = at;
+        frame(&mut st, &mut input);
+        input.pointer_down(crate::dock::Button::Left, at);
+        frame(&mut st, &mut input);
+        input.pointer_up(crate::dock::Button::Left, at);
+        let (_, changed, _) = frame(&mut st, &mut input);
+        let (to, ..) = frame(&mut st, &mut input);
+        assert!(!changed && to > 0.0, "{to}");
+        assert_eq!(st.rail.picked.map(|(k, _)| k), Some(2));
+        // Away from it, it closes; the wheel takes the lit dash back.
+        input.cursor = (900.0, 500.0);
+        frame(&mut st, &mut input);
+        assert!(st.rail.list.is_none());
+        input.wheel = -5.0;
+        frame(&mut st, &mut input);
+        frame(&mut st, &mut input);
+        assert!(st.rail.picked.is_none());
     }
 
     #[test]

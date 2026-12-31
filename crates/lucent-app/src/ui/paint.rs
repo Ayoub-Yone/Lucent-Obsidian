@@ -14,6 +14,8 @@ pub struct Painter {
     pub window: [f32; 4],
     /// Current clip, CSS px `[x, y, w, h]` (None = the window).
     clip: Option<[f32; 4]>,
+    /// Quads and texts from here on are drawn over everything before them (a layer's quads cover the texts under it).
+    pub over: Option<(usize, usize)>,
 }
 
 /// Horizontal alignment of a string in its box.
@@ -26,7 +28,7 @@ pub enum Align {
 
 impl Painter {
     pub fn new(s: f32, window: (f32, f32)) -> Painter {
-        Painter { s, quads: Vec::new(), texts: Vec::new(), window: [0.0, 0.0, window.0 * s, window.1 * s], clip: None }
+        Painter { s, quads: Vec::new(), texts: Vec::new(), window: [0.0, 0.0, window.0 * s, window.1 * s], clip: None, over: None }
     }
 
     /// The clip in physical `[left, top, right, bottom]`.
