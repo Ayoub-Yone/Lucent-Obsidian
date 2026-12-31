@@ -43,7 +43,7 @@ pub(crate) use lucent_core::win32::meter::{exe_key, same_app};
 fn source_name(aumid: &str) -> String {
     // The players people use most, by name (Deezer's AUMID ends in « Music », browsers in their exe).
     let low = aumid.to_ascii_lowercase();
-    for (needle, name) in [("liner", "Liner"), ("spotifast", "Spotifast"), ("spotify", "Spotify"), ("deezer", "Deezer"), ("zunemusic", "Media Player"), ("msedge", "Edge"), ("chrome", "Chrome"), ("firefox", "Firefox"), ("opera", "Opera"), ("brave", "Brave")] {
+    for (needle, name) in [("liner", "Liner"), ("spotifast", "Spotifast"), ("spotify", "Spotify"), ("deezer", "Deezer"), ("cloudmusic", "NetEase Cloud Music"), ("zunemusic", "Media Player"), ("msedge", "Edge"), ("chrome", "Chrome"), ("firefox", "Firefox"), ("opera", "Opera"), ("brave", "Brave")] {
         if low.contains(needle) {
             return name.into();
         }
