@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lucent_core::win32::dock::{DockEdge, MonitorRect};
+use lucent_core::win32::taskbar::{self, TaskbarMode};
 use lucent_core::win32::guardian::{self, OPTIMIZED_MUTEX, SingleInstanceGuard};
 use lucent_core::win32::sentinel::{self, SentinelEvent};
 use lucent_core::win32::{appbar, exit_log, proc};
@@ -30,9 +31,16 @@ pub enum Event {
     BrightnessChanged,
 }
 
-/// No guardian copy: nothing of the desktop is changed.
+/// The copy that gives the desktop's panels back (`guardian`).
 pub fn run_guardian() -> bool {
-    false
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() != Some(guardian::GUARDIAN_FLAG) {
+        return false;
+    }
+    if let Some(pid) = args.next().and_then(|p| p.parse().ok()) {
+        guardian::run(pid);
+    }
+    true
 }
 
 pub fn single_instance() -> Option<SingleInstanceGuard> {
@@ -50,7 +58,9 @@ pub fn quit_running(wait: Duration) -> bool {
     let (me, own) = (std::process::id(), name(std::process::id()));
     let uid = rustix::process::getuid().as_raw();
     let mine = |p: u32| std::os::unix::fs::MetadataExt::uid(&match std::fs::metadata(format!("/proc/{p}")) { Ok(m) => m, Err(_) => return false }) == uid;
-    let others = || proc::pids().into_iter().filter(|&p| p != me && own.is_some() && name(p) == own && mine(p)).collect::<Vec<_>>();
+    // It leaves by itself, its work done.
+    let guards = |p: u32| std::fs::read(format!("/proc/{p}/cmdline")).is_ok_and(|c| c.split(|b| *b == 0).any(|a| a == guardian::GUARDIAN_FLAG.as_bytes()));
+    let others = || proc::pids().into_iter().filter(|&p| p != me && own.is_some() && name(p) == own && mine(p) && !guards(p)).collect::<Vec<_>>();
     let send = |s: Signal| others().into_iter().filter_map(|p| Pid::from_raw(p as i32)).for_each(|p| {
         let _ = kill_process(p, s);
     });
@@ -115,27 +125,32 @@ pub fn log_first_frame() {
     });
 }
 
-/// The bars' room at the screens' edges, next to the desktop's own panels.
+/// The desktop's own panels, hidden as long as this lives, and the bars' room at the screens' edges.
 pub struct TaskbarGuard {
+    mode: TaskbarMode,
     applied: bool,
 }
 
 impl TaskbarGuard {
-    pub fn arm(_mode: &str) -> Option<TaskbarGuard> {
+    pub fn arm(mode: &str) -> Option<TaskbarGuard> {
         guardian::install_crash_guards();
-        Some(TaskbarGuard { applied: false })
+        Some(TaskbarGuard { mode: TaskbarMode::parse(mode), applied: false })
     }
 
     /// Returns true once, when the docks are on screen.
     pub fn apply(&mut self, presented: bool) -> bool {
-        presented && !std::mem::replace(&mut self.applied, true)
+        if !presented || std::mem::replace(&mut self.applied, true) {
+            return false;
+        }
+        taskbar::apply(self.mode);
+        true
     }
 
     pub fn applied(&self) -> bool {
         self.applied
     }
 
-    /// The desktop's panels stay where they are: the docks go beside them.
+    /// The docks go beside the panels that stay (`taskbar::read_panels`).
     pub fn hides(&self) -> bool {
         false
     }
@@ -150,4 +165,12 @@ impl TaskbarGuard {
     pub fn screens_changed(&mut self, _screen: bool) {}
 
     pub fn enforce(&mut self) {}
+}
+
+impl Drop for TaskbarGuard {
+    fn drop(&mut self) {
+        if self.applied {
+            taskbar::give_back();
+        }
+    }
 }

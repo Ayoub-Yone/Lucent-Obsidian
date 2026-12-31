@@ -18,6 +18,8 @@ refresh() {
 running() {
     local p
     for p in $(pgrep -x lucent-obsidian || true); do
+        # Its guardian leaves by itself, after giving Plasma's panels back.
+        if tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null | grep -q -- --lucent-guardian; then continue; fi
         case "$(readlink "/proc/$p/exe" || true)" in "$bin" | "$bin (deleted)") echo "$p" ;; esac
     done
 }

@@ -77,7 +77,7 @@ By default the bar hides when the pointer leaves it: touch the edge of the scree
 
 What is different from Windows:
 
-- Plasma's own panel stays where it is. Move it, or hide it in Plasma's settings, if both are on the same edge.
+- Plasma's own panel hides while Lucent runs and comes back as it was when Lucent closes. Until then, touch its edge of the screen to see it, or keep it with Settings › Taskbar.
 - The Windows key and Alt+Tab stay Plasma's. Lucent's shortcuts are listed in System Settings › Shortcuts, where you can change them.
 - The minimize animation is KWin's. There is no « Run as administrator », no memory cleaning, no keyboard lights and no automatic update.
 - While a menu is open, the first click elsewhere only closes it.

@@ -446,14 +446,13 @@ fn table() -> &'static Table {
 
 /// What Plasma or the compositor decides on Linux, or what has no counterpart there.
 #[cfg(not(windows))]
-const WINDOWS_ONLY: [&str; 12] = [
+const WINDOWS_ONLY: [&str; 11] = [
     "settings.restoreNow",
     "settings.desktopDoubleClickIcons",
     "settings.stretchFix",
     "settings.macosWindowAnimation",
     "settings.windowAnimationStyle",
     "settings.animSpeed",
-    "settings.nativeTaskbar",
     "settings.launchMethod",
     "settings.adminKeys",
     "settings.lightsOut",
@@ -1336,7 +1335,7 @@ fn build() -> Table {
     b.row(
         K("settings.nativeTaskbar"),
         None,
-        seg(&["completely_hidden", "auto_hide", "native"], |s| s.taskbar_mode.clone(), |s, v| s.taskbar_mode = v.into(), |l, v| {
+        seg(if cfg!(windows) { &["completely_hidden", "auto_hide", "native"] } else { &["completely_hidden", "native"] }, |s| s.taskbar_mode.clone(), |s, v| s.taskbar_mode = v.into(), |l, v| {
             tr(
                 l,
                 match v {
@@ -4126,7 +4125,7 @@ mod tests {
         let preset_row = rows.iter().position(|row| row.tab == Tab::Appearance && matches!(row.label, Label::Key("settings.size"))).unwrap();
         let Ctl::Seg { values, get: selected, set: select, .. } = rows[preset_row].ctl else { panic!("expected size presets") };
         let Ctl::Slider { get: height, set: drag, min, max, step, .. } = rows[preset_row + 1].ctl else { panic!("expected size dial below presets") };
-        assert_eq!((min, max, step), (30.0, 96.0, 1.0));
+        assert_eq!((min, max, step), (30.0, 128.0, 1.0));
 
         let mut settings = Settings { size: "61/12".into(), ..Settings::default() };
         assert_eq!(height(&settings), 61.0);

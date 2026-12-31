@@ -324,7 +324,7 @@ fn sanitize_start_tiles(tiles: &[String]) -> Vec<String> {
 pub const MAX_START_WIDTH: f64 = 20.0;
 /// The bar height a drag of its end may reach (CSS px).
 pub const MIN_BAR_HEIGHT: f64 = 30.0;
-pub const MAX_BAR_HEIGHT: f64 = 96.0;
+pub const MAX_BAR_HEIGHT: f64 = 128.0;
 /// Room the top rim may add to the bar without growing its content (CSS px).
 pub const MAX_BAR_EXTRA: f64 = 48.0;
 /// Hidden Icons panel icon size range (logical px) for the continuous slider.

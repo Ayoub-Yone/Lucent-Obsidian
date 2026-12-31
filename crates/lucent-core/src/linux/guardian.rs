@@ -1,13 +1,33 @@
-//! One Lucent at a time, and a trace of what ended it. No guardian process: the desktop's panel is never changed here, so
-//! nothing has to be repaired after a crash.
+//! One Lucent at a time, and a trace of what ended it. A small second process waits for Lucent's end, however it comes, and
+//! gives Plasma's panels back if Lucent could not.
 
 use super::exit_log;
 
 pub const GUARDIAN_FLAG: &str = "--lucent-guardian";
 
-pub fn spawn() {}
+pub fn spawn() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        use std::process::{Command, Stdio};
+        let Ok(exe) = std::env::current_exe() else { return };
+        let child = Command::new(exe).args([GUARDIAN_FLAG, &std::process::id().to_string()]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+        if let Ok(mut c) = child {
+            std::thread::spawn(move || c.wait());
+        }
+    });
+}
 
-pub fn run(_pid: u32) {}
+/// The guardian's whole life.
+pub fn run(pid: u32) {
+    // Its parent is Lucent until Lucent ends.
+    while std::os::unix::process::parent_id() == pid {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    // Another Lucent took over: the panels are its own to give back.
+    if !instance_running(OPTIMIZED_MUTEX) {
+        super::taskbar::give_back();
+    }
+}
 
 /// The Tauri app never ran on Linux.
 pub const TAURI_MUTEX: &str = "tauri";
