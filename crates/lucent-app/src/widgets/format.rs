@@ -193,6 +193,28 @@ pub fn money(lang: Lang, v: f64, currency: &str, compact: bool) -> String {
     }
 }
 
+/// `money` in dollars with its cents: "$5.29" / "5,29 $" (small prepaid balances, where whole dollars say too little).
+pub fn dollars(lang: Lang, v: f64) -> String {
+    // The whole part keeps `money`'s grouping and symbol; the cents go right after it.
+    let cents = (v.abs() * 100.0).round();
+    let whole = money(lang, (cents / 100.0).floor().copysign(v), "USD", false);
+    let digits = int(lang, (cents / 100.0).floor());
+    let body = decimal(lang, (cents % 100.0) / 100.0, 2);
+    whole.replacen(&digits, &format!("{digits}{}", &body[1..]), 1)
+}
+
+/// Large counts with a billions step, which `count` lacks: "8.5B" (tokens).
+pub fn tokens(lang: Lang, v: f64) -> String {
+    if v < 1e9 {
+        return count(lang, v);
+    }
+    let unit = match lang {
+        Lang::Fr => "\u{202F}Md",
+        _ => "B",
+    };
+    format!("{}{unit}", max_decimal(lang, v / 1e9, 1))
+}
+
 /// `formatCountdown`: "In 5 min", "In 2h 10m", "Now", "Started 3 min ago"; `short` = "5 min", "2h 10m" (1x1).
 pub fn countdown(lang: Lang, minutes: f64, short: bool) -> String {
     let fill = |k: &'static str, a: &[(&str, &str)]| lucent_core::i18n::ui_fill(lang, k, a);
@@ -508,6 +530,9 @@ mod tests {
         assert_eq!(count(Lang::En, 250_000.0), "250K");
         assert_eq!(signed(Lang::En, -3.2), "−3");
         assert_eq!(money(Lang::En, 1234.0, "usd", false), "$1,234");
+        assert_eq!(["$5.29", "$0.05", "$2.00", "$1,234.50", "-$3.10"], [5.286515, 0.05, 1.999, 1234.5, -3.1].map(|v| dollars(Lang::En, v)).each_ref().map(String::as_str));
+        assert_eq!(dollars(Lang::Fr, 5.29), "5,29\u{00A0}$");
+        assert_eq!((tokens(Lang::En, 8.5139e9).as_str(), tokens(Lang::En, 1.3e7).as_str()), ("8.5B", "13M"));
         assert_eq!(money(Lang::En, 12345.0, "USD", true), "$12.3K");
         assert_eq!(money(Lang::Fr, 1234.0, "EUR", false), "1\u{202F}234\u{00A0}€");
         assert_eq!(countdown(Lang::En, 4.2, false), "In 5 min");

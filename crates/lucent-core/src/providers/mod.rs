@@ -9,6 +9,8 @@ pub mod local_ai;
 mod lyric_sources;
 pub mod lyrics;
 pub mod mood;
+pub mod openrouter_keys;
+pub mod openrouter_spend;
 pub mod prayer_times;
 pub mod queue;
 pub mod rates;

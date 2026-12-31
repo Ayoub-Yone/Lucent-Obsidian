@@ -58,7 +58,7 @@ fn letter(ui: &mut Ui, x: f32, y: f32, s: f32, bg: Rgba, l: &str, ink: Rgba) {
 }
 
 /// Provider tiles drawn from their SVG artwork (`svg`); the rest are letter / glyph tiles.
-const SVG_IDS: [&str; 17] = ["claude", "gemini", "chatgpt", "grok", "deepseek", "glm", "stripe", "dodo", "x", "gmail", "youtube", "instagram", "tiktok", "github", "leetcode", "minimax", "kimi"];
+const SVG_IDS: [&str; 18] = ["claude", "gemini", "chatgpt", "grok", "deepseek", "glm", "stripe", "dodo", "x", "gmail", "youtube", "instagram", "tiktok", "github", "leetcode", "minimax", "kimi", "openrouter"];
 
 /// Tiles with a second artwork for dark themes (`svgBgDark` in brandLogos.json).
 const DUAL_TONE_IDS: [&str; 1] = ["minimax"];
@@ -249,6 +249,7 @@ pub fn usage_base(t: &Theme, id: &str) -> Rgba {
         "gemini" => rgba(0x4F, 0x8D, 0xF7, 1.0),
         "antigravity" => rgba(0x42, 0x85, 0xF4, 1.0),
         "deepseek" => rgba(0x4D, 0x6B, 0xFE, 1.0),
+        "openrouter" => rgba(0x76, 0x24, 0xF4, 1.0),
         "glm" => rgba(0x8A, 0xB4, 0xFF, 1.0),
         // The pink end of its gradient: the orange one looks like a limit running out.
         "minimax" => rgba(0xE2, 0x16, 0x80, 1.0),
@@ -418,7 +419,7 @@ mod tests {
     use super::*;
 
     /// The AI services with artwork.
-    const AI: [&str; 8] = ["claude", "chatgpt", "gemini", "grok", "deepseek", "glm", "minimax", "kimi"];
+    const AI: [&str; 9] = ["claude", "chatgpt", "gemini", "grok", "deepseek", "glm", "minimax", "kimi", "openrouter"];
 
     #[test]
     fn a_symbol_is_a_white_mask_without_a_tile() {

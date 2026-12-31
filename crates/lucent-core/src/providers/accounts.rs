@@ -156,6 +156,7 @@ pub const AI_PROVIDERS: &[AiProvider] = &[
         // RPCs and Google's cloud quota endpoints are off limits for third-party apps under Antigravity's terms.
         usage: Usage::CliJson { args: &["usage", "--json"], parse: parse_agy_usage },
     },
+    AiProvider { id: "openrouter", name: "OpenRouter", login: None, manual_secrets: &["openrouter_api_key", "openrouter_management_key"], usage: Usage::Builtin },
     AiProvider { id: "grok", name: "Grok", login: None, manual_secrets: &["xai_management_key"], usage: Usage::Builtin },
     AiProvider { id: "deepseek", name: "DeepSeek", login: None, manual_secrets: &["deepseek_api_key"], usage: Usage::Builtin },
     AiProvider { id: "glm", name: "GLM", login: None, manual_secrets: &["glm_api_key"], usage: Usage::Builtin },

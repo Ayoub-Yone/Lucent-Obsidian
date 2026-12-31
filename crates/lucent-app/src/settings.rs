@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use lucent_core::graphics;
 use lucent_core::i18n::{Lang, Text, tr as native, ui as tr, ui_dyn, ui_fill};
-use lucent_core::providers::prayer_times;
+use lucent_core::providers::{openrouter_keys, prayer_times};
 use lucent_core::storage::settings::{LaunchMethod, MAX_BAR_EXTRA, MAX_BAR_HEIGHT, MAX_TRAY_ICON_SIZE, MIN_BAR_HEIGHT, MIN_TRAY_ICON_SIZE, Settings, WorldClock};
 use lucent_render::{Gpu, Quad, Rgba};
 use windows::Win32::Foundation::RECT;
@@ -457,6 +457,7 @@ pub fn setup_row(provider: &str) -> Option<usize> {
         "github" => ("github_token", ""),
         "calendar" => ("ics_urls", ""),
         "antigravity" => ("", "Antigravity"),
+        "openrouter" => ("", "OpenRouter"),
         "ai-chat" => ("", "aichat.cloud"),
         "tiktok" => ("", "settings.tiktokHandle"),
         "leetcode" => ("", "settings.leetcodeUser"),
@@ -977,11 +978,12 @@ fn set_clock_zone<const N: usize>(s: &mut Settings, v: &str) {
 type Account = (&'static str, &'static [(&'static str, &'static str)], Option<&'static str>);
 
 /// `AI_ACCOUNTS` / `OTHER_ACCOUNTS`: name, (secret, label) fields, note.
-const AI_ACCOUNTS: [Account; 9] = [
+const AI_ACCOUNTS: [Account; 10] = [
     ("Claude", &[("claude_session_key", "account.claude.session"), ("claude_oauth_token", "account.claude.oauth")], Some("account.claude.note")),
     ("ChatGPT", &[("chatgpt_access_token", "account.chatgpt.token"), ("chatgpt_account_id", "account.chatgpt.account")], Some("account.chatgpt.note")),
     ("Gemini", &[("gemini_api_key", "account.gemini.chatKey"), ("gemini_oauth_token", "account.gemini.token"), ("gemini_project_id", "account.gemini.project")], None),
     ("Antigravity", &[], Some("account.antigravity.note")),
+    ("OpenRouter", &[("openrouter_api_key", "account.openrouter.key")], Some("account.openrouter.note")),
     ("Grok (xAI)", &[("xai_management_key", "account.grok.key"), ("xai_team_id", "account.grok.team")], None),
     ("DeepSeek", &[("openrouter_api_key", "account.deepseek.openrouter"), ("deepseek_api_key", "account.apiKey")], None),
     ("GLM (Z.ai)", &[("glm_api_key", "account.glm.key")], None),
@@ -3154,7 +3156,12 @@ impl State {
             }
             Ctl::Secret(name) => {
                 let focused = self.focus == Some(Focus::Field(i, 0));
-                let stored = c.secrets.iter().any(|n| n == name);
+                let kept = if name == openrouter_keys::API {
+                    openrouter_keys::stored(c.secrets)
+                } else {
+                    c.secrets.iter().any(|n| n == name).then_some("settings.secret.stored")
+                };
+                let stored = kept.is_some();
                 let save = tr(lang, "common.save").to_string();
                 let sw = pill_w(ui, &save, false);
                 let saving = focused && !self.edit.trim().is_empty();
@@ -3162,7 +3169,7 @@ impl State {
                 let fr = [ui.at(r, 0.0, fw), r[1], fw, r[3]];
                 // Never shown back: dots while typing, « stored encrypted » once saved.
                 let dots = if focused { "•".repeat(self.edit.chars().count()) } else { String::new() };
-                let placeholder = tr(lang, if stored { "settings.secret.stored" } else { "settings.secret.paste" });
+                let placeholder = tr(lang, kept.unwrap_or("settings.secret.paste"));
                 ui.text_field(fr, &dots, placeholder, focused.then_some(&mut self.caret), 12.5);
                 if focused {
                     self.zone = Some(r);
@@ -4005,7 +4012,7 @@ mod tests {
                 assert!(names.contains(&text), "« {text} » is not translated");
             }
         }
-        for k in ["common.test", "common.save", "settings.secret.stored", "settings.secret.paste", "settings.title", "settings.search", "settings.noMatch", "modules.filter", "recipes.apply", "recipes.confirmTitle", "recipes.confirmHint", "sysmenu.cancel", "prayer.pasteLink", "prayer.searchMosque", "prayer.searchCity", "weather.searchCity"] {
+        for k in ["common.test", "common.save", "settings.secret.stored", "settings.secret.paste", "account.openrouter.api", "account.openrouter.management", "account.openrouter.both", "settings.title", "settings.search", "settings.noMatch", "modules.filter", "recipes.apply", "recipes.confirmTitle", "recipes.confirmHint", "sysmenu.cancel", "prayer.pasteLink", "prayer.searchMosque", "prayer.searchCity", "weather.searchCity"] {
             assert!(has(k), "{k}");
         }
         for (g, _) in NAV {
@@ -4034,6 +4041,8 @@ mod tests {
             }
         }
         for name in lucent_core::storage::secrets::KNOWN_SECRETS {
+            // Both of OpenRouter's keys go in one box.
+            let name = if *name == openrouter_keys::MANAGEMENT { &openrouter_keys::API } else { name };
             assert!(tb.rows.iter().any(|r| matches!(r.ctl, Ctl::Secret(n) if n == *name)), "{name} has no field");
         }
         for r in &tb.rows {
