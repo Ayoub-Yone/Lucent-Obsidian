@@ -37,7 +37,11 @@ impl Stage {
 
     /// Over a mid-grey desktop.
     fn save(&mut self, name: &str, glass: &GlassDraw, quads: &[Quad], texts: &[lucent_render::TextDraw]) {
-        let (w, h, px) = self.r().snapshot(glass, &[], quads, texts, (quads.len(), texts.len())).unwrap();
+        self.save_layers(name, glass, quads, texts, (quads.len(), texts.len()));
+    }
+
+    fn save_layers(&mut self, name: &str, glass: &GlassDraw, quads: &[Quad], texts: &[lucent_render::TextDraw], over: (usize, usize)) {
+        let (w, h, px) = self.r().snapshot(glass, &[], quads, texts, over).unwrap();
         let rgb: Vec<u8> = px.chunks_exact(4).flat_map(|p| [0, 1, 2].map(|i| (f32::from(p[i]) + 96.0 * (1.0 - f32::from(p[3]) / 255.0)).min(255.0) as u8)).collect();
         let to = std::path::Path::new(&std::env::var("LUCENT_SHOTS").expect("LUCENT_SHOTS")).join(format!("{name}.png"));
         image::RgbImage::from_raw(w, h, rgb).unwrap().save(to).unwrap();
@@ -150,7 +154,7 @@ fn shots_of_the_bar() {
 #[ignore = "needs a GPU and LUCENT_SHOTS"]
 fn shots_of_settings() {
     let mut data = Data::default();
-    for (name, tab, lang, scroll) in [("wallpaper", Tab::Wallpaper, Lang::Fr, 0.0), ("wallpaper-2", Tab::Wallpaper, Lang::En, 460.0), ("look", Tab::Appearance, Lang::Fr, 0.0), ("look-2", Tab::Appearance, Lang::Fr, 520.0), ("look-3", Tab::Appearance, Lang::En, 1040.0), ("look-ar", Tab::Appearance, Lang::Ar, 0.0), ("dictation", Tab::AiChat, Lang::Fr, 9000.0), ("dictation-api", Tab::AiChat, Lang::De, 9000.0)] {
+    for (name, tab, lang, scroll) in [("wallpaper", Tab::Wallpaper, Lang::Fr, 0.0), ("wallpaper-2", Tab::Wallpaper, Lang::En, 460.0), ("look", Tab::Appearance, Lang::Fr, 0.0), ("look-2", Tab::Appearance, Lang::Fr, 520.0), ("look-3", Tab::Appearance, Lang::En, 1040.0), ("look-ar", Tab::Appearance, Lang::Ar, 0.0), ("sections", Tab::Appearance, Lang::En, 520.0), ("sections-ar", Tab::General, Lang::Ar, 0.0), ("dictation", Tab::AiChat, Lang::Fr, 9000.0), ("dictation-api", Tab::AiChat, Lang::De, 9000.0)] {
         let mut s = Settings::default();
         (s.theme, s.icon_pack) = ("custom/#5B1A2E/#D98A4B".into(), "bar".into());
         s.dictation.enabled = name.starts_with("dictation");
@@ -164,6 +168,11 @@ fn shots_of_settings() {
         let mut input = crate::widgets::ui::Input::default();
         let mut p = Painter::new(SCALE, (W + 2.0 * PAD, H + 2.0 * PAD));
         for n in 0..12 {
+            // The pointer on the dashes beside the page: their list is open.
+            if name.starts_with("sections") {
+                input.cursor = (PAD + if lang.is_rtl() { W - SIDE + 3.0 } else { SIDE - 3.0 }, PAD + 80.0);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
             icons.set_pack(crate::ui::iconpack::prefix(&s.icon_pack, &dark));
             p = Painter::new(SCALE, (W + 2.0 * PAD, H + 2.0 * PAD));
             let (mut acts, mut pending) = (Vec::new(), Pending::default());
@@ -194,7 +203,7 @@ fn shots_of_settings() {
             viewport: [0.0, 0.0, (W + 2.0 * PAD) * SCALE, (H + 2.0 * PAD) * SCALE],
             inner: [0.0, 0.0, 32.0, 16.0],
         };
-        stage.save(&format!("settings-{name}"), &glass, &p.quads, &p.texts);
+        stage.save_layers(&format!("settings-{name}"), &glass, &p.quads, &p.texts, p.over.unwrap_or((p.quads.len(), p.texts.len())));
     }
 }
 
