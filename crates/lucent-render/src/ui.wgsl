@@ -117,6 +117,11 @@ fn sd_liquid(v: VsOut) -> vec4f {
     return vec4f(d, d0, d1, d2);
 }
 
+// Fine static noise, -0.5..0.5 per target pixel.
+fn grain_at(p: vec2f) -> f32 {
+    return fract(sin(dot(floor(p), vec2f(12.9898, 78.233))) * 43758.5453) - 0.5;
+}
+
 // Colour at `t` of a gradient with stops at s.y, s.z, s.w (clamped outside them).
 fn ramp(t: f32, s: vec4f, c0: vec4f, c1: vec4f, c2: vec4f) -> vec4f {
     let a = clamp((t - s.y) / max(s.z - s.y, 1e-5), 0.0, 1.0);
@@ -130,7 +135,7 @@ fn fs_ui(v: VsOut) -> @location(0) vec4f {
     let half = size * 0.5;
     let r = min(v.shape.x, min(half.x, half.y));
     var d = sd_round_box(v.local - half, half, r);
-    let liquid = v.stops.x > 4.5;
+    let liquid = v.stops.x > 4.5 && v.stops.x < 5.5;
     var parts = vec3f(0.0);
     if liquid {
         let l = sd_liquid(v);
@@ -153,9 +158,24 @@ fn fs_ui(v: VsOut) -> @location(0) vec4f {
         let near = smoothstep(vec3f(-18.0), vec3f(18.0), others - parts);
         let tone = near * v.uv.xyz;
         fill = mix(v.fill0, v.edge2, clamp(max(tone.x, max(tone.y, tone.z)), 0.0, 1.0));
-        // A light along the upper edge of the whole liquid outline.
-        let rim = (1.0 - smoothstep(0.0, 2.5, -d)) * clamp(0.5 - (v.local.y / max(size.y, 1.0) - 0.5) * 2.0, 0.0, 1.0);
-        fill = vec4f(mix(fill.rgb, vec3f(1.0), 0.16 * rim * step(soft, 0.0)), fill.a);
+        if soft > 0.0 {
+            // The shadow stays outside: under clear glass it would read as dirt.
+            fill.a = fill.a * smoothstep(-7.0, 1.0, d);
+        } else {
+            // Thick clear glass: denser above, a bright lip that runs round the edge, a shade inside the lower
+            // edge, the pointer's light (stops.y across, stops.z strength) and a fine grain.
+            let y = clamp(v.local.y / max(size.y, 1.0), 0.0, 1.0);
+            fill.a = fill.a * mix(1.5, 0.7, y);
+            let edge_near = 1.0 - smoothstep(0.0, size.y * 0.22, -d);
+            let lip = edge_near * edge_near * mix(0.34, 0.12, smoothstep(0.0, 0.7, y)) + edge_near * edge_near * smoothstep(0.7, 1.0, y) * 0.12;
+            let off = (v.local.x / max(size.x, 1.0) - v.stops.y) * size.x / 46.0;
+            let glint = exp(-off * off) * v.stops.z * (0.10 + 0.30 * (1.0 - smoothstep(0.0, 0.5, y)));
+            let light = clamp(lip + glint, 0.0, 0.6);
+            fill = vec4f(mix(fill.rgb, vec3f(1.0), light / max(light + fill.a, 1e-3)), clamp(fill.a + light + grain_at(v.pos.xy) * 0.035, 0.0, 1.0));
+        }
+    } else if v.stops.x > 5.5 {
+        // Mode 6 (`Quad::grain`): the frost's own texture, speckles of the fill colour.
+        fill = vec4f(v.fill0.rgb, v.fill0.a * max(grain_at(v.pos.xy) * 2.0, 0.0));
     } else if v.stops.x > 3.5 {
         // Opt-in liquid-light overlay: a broad curved face and a directional
         // caustic-like inner edge. This models light, not background refraction.

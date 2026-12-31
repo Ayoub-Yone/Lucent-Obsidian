@@ -37,6 +37,9 @@ pub struct Liquid {
     pub active: [f32; 3],
     /// Whether the drop is drawn.
     pub flow: bool,
+    /// The pointer's light: where across the quad (0..1), and how strong.
+    pub light: f32,
+    pub glint: f32,
 }
 
 /// One rounded rectangle, px in the target. Colours are straight (not premultiplied) sRGB values with alpha.
@@ -128,13 +131,18 @@ impl Quad {
         let rad = |v: f32| fin(v / h, 0.0, 0.5);
         let [[c0, h0], [c1, h1], [c2, h2]] = l.capsules;
         let [head, tail] = l.drops;
-        self.stops = [5.0, 0.0, 0.0, 0.0];
+        self.stops = [5.0, fin(l.light, -1.0, 2.0), fin(l.glint, 0.0, 1.0), 0.0];
         self.fill[1] = [x(c0), half(h0), x(c1), half(h1)];
         self.fill[2] = [x(c2), half(h2), x(head[0]), rad(head[1])];
         self.edge[1] = [x(tail[0]), rad(tail[1]), rad(l.neck), rad(l.merge)];
         self.edge[2] = active;
         let on = l.active.map(|a| fin(a, 0.0, 1.0));
         self.uv = [on[0], on[1], on[2], if l.flow { 1.0 } else { 0.0 }];
+        self
+    }
+    /// Mode 6: a static speckle of the fill colour, for frosted surfaces. Borderless and untextured.
+    pub fn grain(mut self) -> Quad {
+        self.stops = [6.0, 0.0, 0.0, 0.0];
         self
     }
     /// The icon in array `layer`, drawn over the fill.
@@ -574,7 +582,7 @@ mod tests {
 
     #[test]
     fn a_liquid_quad_clamps_bad_input_and_keeps_fractions() {
-        let l = Liquid { capsules: [[22.0, 22.0], [f32::NAN, -5.0], [900.0, 900.0]], drops: [[50.0, 80.0], [0.0, 0.0]], neck: 6.0, merge: 9.0, active: [2.0, -1.0, f32::INFINITY], flow: true };
+        let l = Liquid { capsules: [[22.0, 22.0], [f32::NAN, -5.0], [900.0, 900.0]], drops: [[50.0, 80.0], [0.0, 0.0]], neck: 6.0, merge: 9.0, active: [2.0, -1.0, f32::INFINITY], flow: true, light: 0.5, glint: 1.0 };
         let q = Quad::new(0.0, 0.0, 200.0, 44.0, [1.0; 4]).liquid(l, [0.5; 4]);
         assert_eq!(q.stops[0], 5.0);
         assert_eq!(q.fill[1], [0.11, 0.11, 0.0, 0.0]);

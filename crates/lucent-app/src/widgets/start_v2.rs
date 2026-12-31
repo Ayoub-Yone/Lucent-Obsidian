@@ -258,6 +258,8 @@ pub(super) struct QuickAnim {
     at: Option<Instant>,
     /// The travelling drop: head x, head speed, tail x, tail speed; `None` at rest.
     flow: Option<[f32; 4]>,
+    /// How sticky the liquid is just now, 0..1: rises at once, lets go slowly.
+    glue: f32,
 }
 
 /// One step of an under-damped spring, in small fixed substeps so 60 Hz and 120 Hz agree.
@@ -273,15 +275,15 @@ fn spring(mut x: f32, mut v: f32, to: f32, stiffness: f32, damping: f32, dt: f32
 
 /// A shortcut's opening: springy going out, slower coming back so the two masses overlap on a switch.
 fn open_step(p: f32, v: f32, to: f32, dt: f32) -> (f32, f32) {
-    let (k, c) = if to > 0.5 { (270.0, 21.0) } else { (80.0, 16.0) };
+    let (k, c) = if to > 0.5 { (230.0, 20.0) } else { (42.0, 11.5) };
     spring(p, v, to, k, c, dt)
 }
 
 /// The drop flowing to `to`: a quick head, a lagging tail. `None` once both have arrived.
 fn flow_step([hx, hv, tx, tv]: [f32; 4], to: f32, dt: f32) -> Option<[f32; 4]> {
-    let (hx, hv) = spring(hx, hv, to, 210.0, 21.0, dt);
-    let (tx, tv) = spring(tx, tv, to, 34.0, 10.5, dt);
-    ((hx - to).abs() + (tx - to).abs() > 1.5 || tv.abs() > 4.0).then_some([hx, hv, tx, tv])
+    let (hx, hv) = spring(hx, hv, to, 150.0, 19.0, dt);
+    let (tx, tv) = spring(tx, tv, to, 22.0, 8.5, dt);
+    ((hx - to).abs() + (tx - to).abs() > 4.0 || tv.abs() > 12.0).then_some([hx, hv, tx, tv])
 }
 
 /// The pointer (or focus) is on `over`: it becomes the open one once it has stayed for the delay. True while waiting.
@@ -315,19 +317,68 @@ fn quick_widths(row: f32, radio_min: f32, want: [f32; 3]) -> (f32, [f32; 3]) {
     (radio, slots)
 }
 
+/// An opaque palette tone as a clear tint, so the live glass under the menu shows through it.
+fn tint(t: &Theme, fill: Rgba) -> Rgba {
+    let p = palette(t);
+    let dark = theme::is_dark(t);
+    let white = |d: f32, l: f32| [1.0, 1.0, 1.0, if dark { d } else { l }];
+    if fill == p.panel {
+        white(0.075, 0.42)
+    } else if fill == p.hover {
+        white(0.15, 0.62)
+    } else if fill == p.track {
+        white(0.10, 0.34)
+    } else if fill[3] >= 0.999 {
+        [fill[0], fill[1], fill[2], 0.62]
+    } else {
+        fill
+    }
+}
+
+/// The gradient rim of a pane of glass: bright along the top, faint at the sides, a return of light below.
+fn rim(q: Quad, fill: [Rgba; 3], strength: f32) -> Quad {
+    let w = |a: f32| [1.0, 1.0, 1.0, a * strength];
+    let mut q = q.ramp(0.0, [0.0, 0.45, 1.0], fill).border(1.0, w(0.1));
+    q.edge = [w(0.36), w(0.07), w(0.18)];
+    q
+}
+
 /// A raised surface: a soft shadow, the fill and border, and a light along the top edge. Pressed, it sits flat and
 /// darker. All tones come from the theme.
 fn surface(ui: &mut Ui, b: [f32; 4], radius: f32, fill: Rgba, border: Rgba, lift: f32) {
     let dark = theme::is_dark(&ui.cx.theme);
     let pressed = ui.held(b);
     if !pressed && lift > 0.0 {
-        let a = if dark { 0.3 } else { 0.13 };
+        let a = if dark { 0.18 } else { 0.09 };
         ui.quad(Quad::new(b[0], b[1] + lift, b[2], b[3], [0.0, 0.0, 0.0, a]).radius(radius).soft(lift * 3.0));
     }
     let fill = if pressed { theme::mix_oklch(fill, [0.0, 0.0, 0.0, 1.0], if dark { 0.18 } else { 0.07 }) } else { fill };
-    ui.quad(Quad::new(b[0], b[1], b[2], b[3], fill).radius(radius).border(1.0, border));
+    let c = tint(&ui.cx.theme, fill);
+    let a = |k: f32| [c[0], c[1], c[2], (c[3] * k).min(1.0)];
+    let pane = rim(Quad::new(b[0], b[1], b[2], b[3], c).radius(radius), [a(1.5), a(0.85), a(0.65)], if pressed { 0.4 } else { 1.0 });
+    ui.quad(pane);
+    // A coloured border (focus, a switched-on tile) still shows over the rim.
+    if border != palette(&ui.cx.theme).border {
+        ui.quad(Quad::new(b[0], b[1], b[2], b[3], [0.0; 4]).radius(radius).border(1.0, border));
+    }
     if !pressed {
         top_light(ui, b, radius);
+    }
+}
+
+/// The menu's own pane, under everything: a sheen from the top, a lit rim, frost grain, and a soft light that
+/// follows the pointer (it redraws only when the pointer moves).
+fn card_glass(ui: &mut Ui, r: [f32; 4], h: f32) {
+    let b = [r[0] - 12.0, r[1] - 12.0, r[2] + 24.0, h + 24.0];
+    let dark = theme::is_dark(&ui.cx.theme);
+    let w = |d: f32, l: f32| [1.0, 1.0, 1.0, if dark { d } else { l }];
+    let sheen = Quad::new(b[0], b[1], b[2], b[3], w(0.0, 0.0)).radius(24.0);
+    ui.quad(rim(sheen, [w(0.11, 0.3), w(0.012, 0.06), w(0.045, 0.14)], 1.0));
+    ui.quad(Quad::new(b[0], b[1], b[2], b[3], w(0.07, 0.16)).radius(24.0).grain());
+    let (cx, cy) = ui.input.cursor;
+    if inside(b, (cx, cy)) {
+        let at = [(cx - b[0]) / b[2], (cy - b[1]) / b[3]];
+        ui.quad(Quad::new(b[0], b[1], b[2], b[3], w(0.09, 0.3)).radius(24.0).radial_sheen(at, 0.42));
     }
 }
 
@@ -477,7 +528,8 @@ impl StartMenu {
     fn v2_pop_card(ui: &mut Ui, b: [f32; 4], p: &Palette) {
         ui.punch(b);
         ui.quad(Quad::new(b[0], b[1] + 6.0, b[2], b[3], [0.0, 0.0, 0.0, 0.4]).radius(14.0).soft(18.0));
-        ui.quad(Quad::new(b[0], b[1], b[2], b[3], p.panel).radius(12.0).border(1.0, p.border));
+        ui.quad(Quad::new(b[0], b[1], b[2], b[3], p.panel).radius(12.0));
+        ui.quad(rim(Quad::new(b[0], b[1], b[2], b[3], [0.0; 4]).radius(12.0), [[0.0; 4]; 3], 1.0));
         top_light(ui, b, 12.0);
     }
 
@@ -1037,6 +1089,15 @@ impl StartMenu {
                 _ => self.v2_q.flow = None,
             }
             moving |= self.v2_q.flow.is_some();
+            // Closing shortcuts and a travelling drop keep it tacky; it lets go over about half a second.
+            let closing = (0..3).filter(|&k| self.v2_q.target != Some(k)).map(|k| self.v2_q.p[k].0).fold(0.0, f32::max);
+            let stretched = self.v2_q.flow.map_or(0.0, |[head, _, tail, _]| ((head - tail).abs() / 45.0).min(1.0));
+            let wet = stretched.max((closing * 1.6).clamp(0.0, 1.0));
+            self.v2_q.glue = if crate::motion::reduced() { 0.0 } else { wet.max(self.v2_q.glue * (-dt / 0.2).exp()) };
+            if self.v2_q.glue < 0.02 {
+                self.v2_q.glue = 0.0;
+            }
+            moving |= self.v2_q.glue > 0.0;
             self.v2_q.at = Some(now);
             ui.moving |= moving;
         }
@@ -1122,7 +1183,7 @@ impl StartMenu {
         let sw = (room - nw - 6.0).max(0.0);
         ui.label(cx.t(key), 13.0, 500, ui.at(b, 38.0, nw), nw, cy, Align::Start, p.text);
         // Squeezed by an opening shortcut, the state goes rather than showing two letters of itself.
-        if sw >= 28.0 {
+        if sw >= ui.measure(status, 11.0, 400) {
             ui.label(status, 11.0, 400, ui.at(b, 38.0 + nw + 6.0, sw), sw, cy, Align::Start, p.muted);
         }
         if self.editing {
@@ -1163,7 +1224,8 @@ impl StartMenu {
         let mut shape = lucent_render::Liquid {
             capsules: rects.map(|b| [b[0] + b[2] / 2.0 - left, b[2] / 2.0]),
             neck: 0.0,
-            merge: 9.0,
+            // Below 12 the three rest apart (they stand 6 px from each other).
+            merge: 10.0 + 13.0 * self.v2_q.glue,
             active: std::array::from_fn(|k| {
                 let id = cx.settings.start_tile(customs[k].1);
                 if !id.is_empty() && custom_start_tile(&id).is_none() && tile_state(cx, &id).1 { 1.0 } else { 0.0 }
@@ -1175,14 +1237,18 @@ impl StartMenu {
             let gap = (head - tail).abs();
             let apart = ((gap - 4.0) / 30.0).clamp(0.0, 1.0);
             // Nothing shows while they sit together, so the outline never bulges at the start.
-            shape.drops = [[head - left, 8.0 + 9.0 * apart], [tail - left, 6.0 + 10.0 * apart]];
-            shape.neck = (14.0 - gap * 0.05).max(5.0) * apart;
+            shape.drops = [[head - left, 8.0 + 9.0 * apart], [tail - left, 6.0 + 11.0 * apart]];
+            shape.neck = (16.0 - gap * 0.04).max(7.0) * apart;
             shape.flow = true;
         }
-        let on = p.accent_soft;
+        let pointer = ui.input.cursor.0;
+        shape.light = (pointer - left) / (right - left).max(1.0);
+        shape.glint = if ui.hovered([left, y, right - left, h]) { 1.0 } else { 0.0 };
+        let on = tint(&cx.theme, p.accent_soft);
+        let base = tint(&cx.theme, p.panel);
         let shadow = [0.0, 0.0, 0.0, if dark { 0.3 } else { 0.13 }];
         ui.quad(Quad::new(left, y + 2.0, right - left, h, shadow).soft(6.0).liquid(shape, shadow));
-        ui.quad(Quad::new(left, y, right - left, h, p.panel).border(1.0, p.border).liquid(shape, on));
+        ui.quad(Quad::new(left, y, right - left, h, base).border(1.0, [1.0, 1.0, 1.0, 0.16]).liquid(shape, on));
     }
 
     /// A custom shortcut: the icon alone, or « icon + label » as `open` goes to 1. All click, picker and edit
@@ -1315,7 +1381,7 @@ impl StartMenu {
         let h = super::frame().band_h;
         let band = [r[0] - 12.0, y, r[2] + 24.0, h];
         // The footer sits a step under the content.
-        let floor = theme::mix_oklch(p.panel, [0.0, 0.0, 0.0, 1.0], if theme::is_dark(&cx.theme) { 0.16 } else { 0.035 });
+        let floor = [0.0, 0.0, 0.0, if theme::is_dark(&cx.theme) { 0.14 } else { 0.035 }];
         ui.quad(Quad::new(band[0], band[1], band[2], band[3], floor).radius(cx.card_radius.min(14.0)));
         top_light(ui, band, cx.card_radius.min(14.0));
         ui.hairline(band[0] + 14.0, band[1], band[2] - 28.0);
@@ -1692,10 +1758,12 @@ impl StartMenu {
         }
         self.v2_tab = Some((x, vel, now));
         let track = [ui.at(r, 0.0, 2.0 * seg + 4.0), cy - 15.0, 2.0 * seg + 4.0, 30.0];
-        ui.quad(Quad::new(track[0], track[1], track[2], track[3], p.track).radius(15.0).border(1.0, p.border));
+        let tc = tint(&cx.theme, p.track);
+        ui.quad(Quad::new(track[0], track[1], track[2], track[3], tc).radius(15.0).border(1.0, [1.0, 1.0, 1.0, 0.1]));
         let thumb = [ui.at(r, 2.0 + x * seg, seg), cy - 13.0, seg, 26.0];
         ui.quad(Quad::new(thumb[0], thumb[1] + 2.0, thumb[2], thumb[3], [0.0, 0.0, 0.0, 0.3]).radius(13.0).soft(6.0));
-        ui.quad(Quad::new(thumb[0], thumb[1], thumb[2], thumb[3], theme::mix_oklch(p.track, p.text, 0.16)).radius(13.0).border(1.0, p.border));
+        let hi = tint(&cx.theme, p.hover);
+        ui.quad(rim(Quad::new(thumb[0], thumb[1], thumb[2], thumb[3], hi).radius(13.0), [[1.0, 1.0, 1.0, hi[3] * 1.4], hi, [1.0, 1.0, 1.0, hi[3] * 0.6]], 1.0));
         let pinned_r = [ui.at(r, 2.0, seg), cy - 13.0, seg, 26.0];
         let modes_r = [ui.at(r, 2.0 + seg, seg), cy - 13.0, seg, 26.0];
         ui.label(pinned_text, 12.0, 600, pinned_r[0], pinned_r[2], cy, Align::Center, if modes_on { p.muted } else { p.text });
@@ -1755,6 +1823,7 @@ impl StartMenu {
         }
         // Preserve the flyout's original input permission: the popover may answer input only when the flyout does.
         let input_ok = ui.enabled;
+        card_glass(ui, r, m.content_h);
         let pairing = self.v2_menu.as_ref().is_some_and(|m| m.pair.is_some());
         // While « Make folder with… » waits for its second app, the grid must answer the click.
         let blocked = (self.v2_gear || (self.v2_menu.is_some() && !pairing)) && input_ok;
@@ -3010,7 +3079,7 @@ mod tests {
         let (p, _) = flyout(&mut StartMenu { v2: true, held: [Some((true, Instant::now())), None], ..Default::default() }, &cx, r,
             crate::widgets::ui::Input::default());
         let soft = palette(&fx.theme).accent_soft;
-        assert!(p.quads.iter().any(|q| q.rect[2] == radio_w && q.rect[3] == V2_QUICK_H && q.fill[0] == soft),
+        assert!(p.quads.iter().any(|q| q.rect[2] == radio_w && q.rect[3] == V2_QUICK_H && q.fill[1][..3] == soft[..3]),
             "on radio uses theme-derived soft accent fill, not a solid accent disc");
         let mut m = StartMenu { v2: true, held: [Some((true, Instant::now())), None], ..Default::default() };
         flyout(&mut m, &cx, r, click_at(r[0] + radio_w - 18.0, qy));
