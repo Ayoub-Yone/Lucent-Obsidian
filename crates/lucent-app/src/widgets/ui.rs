@@ -579,6 +579,11 @@ impl<'a> Ui<'a> {
         with_alpha(c, self.alpha)
     }
 
+    /// Cut `r` out of the strings painted so far (call before drawing a popover over them).
+    pub fn punch(&mut self, r: [f32; 4]) {
+        self.p.punch(self.m, r);
+    }
+
     pub fn measure(&mut self, text: &str, size: f32, weight: u16) -> f32 {
         self.p.measure(self.m, text, size, weight, false)
     }
