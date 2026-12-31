@@ -57,8 +57,9 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::Win32::Foundation::POINT;
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DWMWA_CLOAKED, DwmGetWindowAttribute, DwmSetWindowAttribute};
 use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowDisplayAffinity, IsWindow, IsWindowVisible, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_DISPLAY_AFFINITY};
-use windows::core::Interface;
+use windows::core::{BOOL, Interface};
 
 use super::FrameBuffer;
 use crate::win32::{exit_log, from_wide, wide};
@@ -229,8 +230,9 @@ fn targets() -> (Option<RECT>, Option<RECT>) {
     (dock, panel)
 }
 
-/// Track the Settings window (`hwnd`, screen-space physical `rect`): exclude it from capture (in snapshot mode until
-/// the still behind it is taken). `None` (window destroyed) stops and frees the frame.
+/// Track the Settings window (`hwnd`, screen-space physical `rect`): exclude it from capture (in snapshot mode,
+/// briefly cloak via `DWMWA_CLOAK` until the still behind it is taken, never setting `WDA_EXCLUDEFROMCAPTURE`).
+/// `None` (window destroyed) stops and frees the frame.
 pub fn set_panel(hwnd: isize, rect: Option<RECT>) {
     let rect = rect.filter(|_| live_supported());
     let mut current = PANEL_RECT.lock();
@@ -245,10 +247,15 @@ pub fn set_panel(hwnd: isize, rect: Option<RECT>) {
     }
     PANEL_DONE.store(false, Ordering::SeqCst);
     if rect.is_some() && hwnd != 0 {
-        set_affinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-        *PANEL_EXCLUDED_AT.lock() = Instant::now();
+        let method = panel_hide_method(SNAPSHOT.load(Ordering::SeqCst), false, shot_active());
+        if apply_hide(hwnd, method) && method != HideMethod::None {
+            *PANEL_EXCLUDED_AT.lock() = Instant::now();
+        }
     }
     if rect.is_none() {
+        if hwnd != 0 {
+            release_panel(hwnd);
+        }
         let mut frame = PANEL.lock();
         frame.seq = 0;
         frame.bgra = Vec::new();
@@ -262,7 +269,7 @@ fn release_panel(hwnd: isize) {
     if hwnd == DOCK_HWND.load(Ordering::SeqCst) {
         apply_affinity();
     } else {
-        set_affinity(hwnd, WDA_NONE);
+        apply_hide(hwnd, HideMethod::None);
     }
 }
 
@@ -298,8 +305,47 @@ pub fn set_paused(paused: bool) {
     }
 }
 
+/// How a Lucent window stays out of its own DXGI backdrop capture.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HideMethod {
+    /// Visible normally (`WDA_NONE`, uncloaked).
+    None,
+    /// Excluded from capture via `WDA_EXCLUDEFROMCAPTURE` (live glass mode).
+    Exclude,
+    /// Briefly cloaked via `DWMWA_CLOAK` while taking a single still frame in "Visible in captures"
+    /// (`snapshot`) mode so `WDA_EXCLUDEFROMCAPTURE` is never set and capture tools like NVIDIA ShadowPlay
+    /// keep recording (#288).
+    Cloak,
+}
+
+/// Hide method for a dock window: `WDA_EXCLUDEFROMCAPTURE` only in live mode; in snapshot mode, brief
+/// `DWMWA_CLOAK` only while waiting for the single still frame; `None` otherwise.
+fn hide_method(enabled: bool, paused: bool, snapshot: bool, done: bool, shot: bool) -> HideMethod {
+    if !enabled || paused || shot {
+        return HideMethod::None;
+    }
+    if snapshot {
+        if done { HideMethod::None } else { HideMethod::Cloak }
+    } else {
+        HideMethod::Exclude
+    }
+}
+
+/// Hide method for an open panel (Settings / Start still): never uses `WDA_EXCLUDEFROMCAPTURE` in snapshot mode.
+fn panel_hide_method(snapshot: bool, done: bool, shot: bool) -> HideMethod {
+    if shot {
+        return HideMethod::None;
+    }
+    if snapshot {
+        if done { HideMethod::None } else { HideMethod::Cloak }
+    } else {
+        HideMethod::Exclude
+    }
+}
+
 /// The dock's affinity: excluded from capture only while its live glass is shown (enabled, not paused,
 /// not a finished snapshot), WDA_NONE otherwise. Idempotent.
+#[cfg(test)]
 fn wanted_affinity(enabled: bool, paused: bool, frozen: bool) -> WINDOW_DISPLAY_AFFINITY {
     if enabled && !paused && !frozen { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE }
 }
@@ -309,12 +355,16 @@ fn apply_affinity() {
     if raw == 0 {
         return;
     }
+    let snap = SNAPSHOT.load(Ordering::SeqCst);
     let shot = shot_active();
-    let frozen = shot || (SNAPSHOT.load(Ordering::SeqCst) && SNAP_DONE.load(Ordering::SeqCst));
-    // The Start menu's still is being taken behind the dock: it stays excluded until then.
+    // The Start menu's still is being taken behind the dock: it stays hidden from DXGI until then.
     let menu_still = !shot && raw == PANEL_HWND.load(Ordering::SeqCst) && !PANEL_DONE.load(Ordering::SeqCst) && PANEL_RECT.lock().is_some();
-    let wanted = if menu_still { WDA_EXCLUDEFROMCAPTURE } else { wanted_affinity(ENABLED.load(Ordering::SeqCst), PAUSED.load(Ordering::SeqCst), frozen) };
-    if set_affinity(raw, wanted) && wanted == WDA_EXCLUDEFROMCAPTURE {
+    let method = if menu_still {
+        panel_hide_method(snap, false, shot)
+    } else {
+        hide_method(ENABLED.load(Ordering::SeqCst), PAUSED.load(Ordering::SeqCst), snap, SNAP_DONE.load(Ordering::SeqCst), shot)
+    };
+    if apply_hide(raw, method) && method != HideMethod::None {
         *EXCLUDED_AT.lock() = Instant::now();
     }
 }
@@ -368,10 +418,10 @@ fn hold_shot(time: Duration) {
     apply_affinity();
     let panel = PANEL_HWND.load(Ordering::SeqCst);
     if panel != 0 && panel != DOCK_HWND.load(Ordering::SeqCst) {
-        set_affinity(panel, WDA_NONE);
+        apply_hide(panel, HideMethod::None);
     }
     for slot in EXTRAS.lock().values() {
-        set_affinity(slot.hwnd, WDA_NONE);
+        apply_hide(slot.hwnd, HideMethod::None);
     }
     wake();
 }
@@ -415,6 +465,9 @@ fn is_snipping_tool(exe: &str) -> bool {
 
 /// Set `wanted` on `raw` if it differs; true when it changed.
 fn set_affinity(raw: isize, wanted: WINDOW_DISPLAY_AFFINITY) -> bool {
+    if raw == 0 {
+        return false;
+    }
     let hwnd = HWND(raw as *mut core::ffi::c_void);
     unsafe {
         let mut current = 0u32;
@@ -422,6 +475,52 @@ fn set_affinity(raw: isize, wanted: WINDOW_DISPLAY_AFFINITY) -> bool {
             return false;
         }
         SetWindowDisplayAffinity(hwnd, wanted).is_ok()
+    }
+}
+
+/// Toggle `DWMWA_CLOAK` on our own window `raw` if its app-cloak bit differs; true when it changed.
+fn set_cloaked(raw: isize, cloak: bool) -> bool {
+    if raw == 0 {
+        return false;
+    }
+    let hwnd = HWND(raw as *mut core::ffi::c_void);
+    unsafe {
+        let mut current = 0u32;
+        let is_app_cloaked = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut current as *mut u32 as *mut _, std::mem::size_of::<u32>() as u32).is_ok() && (current & 1) != 0;
+        if is_app_cloaked == cloak {
+            return false;
+        }
+        let val = BOOL::from(cloak);
+        DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &val as *const BOOL as *const _, std::mem::size_of::<BOOL>() as u32).is_ok()
+    }
+}
+
+/// Apply `method` to `raw`, clearing whichever hiding mechanism is not selected. Returns true when the window
+/// freshly transitioned into a hidden state (`Exclude` or `Cloak`) so callers can wait `EXCLUDE_SETTLE`.
+fn apply_hide(raw: isize, method: HideMethod) -> bool {
+    match method {
+        HideMethod::None => {
+            set_affinity(raw, WDA_NONE);
+            set_cloaked(raw, false);
+            false
+        }
+        HideMethod::Exclude => {
+            set_cloaked(raw, false);
+            set_affinity(raw, WDA_EXCLUDEFROMCAPTURE)
+        }
+        HideMethod::Cloak => {
+            set_affinity(raw, WDA_NONE);
+            set_cloaked(raw, true)
+        }
+    }
+}
+
+/// Ensure neither the main dock nor an active panel stays cloaked when DXGI capture fails or backs off.
+fn uncloak_main_and_panel() {
+    set_cloaked(DOCK_HWND.load(Ordering::SeqCst), false);
+    let panel = PANEL_HWND.load(Ordering::SeqCst);
+    if panel != 0 {
+        set_cloaked(panel, false);
     }
 }
 
@@ -458,7 +557,7 @@ pub fn set_extra_enabled(enabled: bool) {
     // Off: each thread sees its slot gone and ends; the docks show in captures again. Floating cards keep theirs.
     let slots: Vec<Arc<ExtraSlot>> = EXTRAS.lock().extract_if(|label, _| label.starts_with("dock")).map(|(_, s)| s).collect();
     for slot in slots {
-        set_affinity(slot.hwnd, WDA_NONE);
+        apply_hide(slot.hwnd, HideMethod::None);
     }
 }
 
@@ -497,7 +596,7 @@ pub fn set_overlay_rect(label: &str, hwnd: isize, rect: RECT) {
 /// A floating card closed or left live glass: end its capture (its thread sees the slot gone).
 pub fn clear_overlay(label: &str) {
     if let Some(slot) = EXTRAS.lock().remove(label) {
-        set_affinity(slot.hwnd, WDA_NONE);
+        apply_hide(slot.hwnd, HideMethod::None);
     }
 }
 
@@ -521,6 +620,7 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
     loop {
         let current = EXTRAS.lock().get(&label).is_some_and(|s| Arc::ptr_eq(s, &slot));
         if !current || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+            apply_hide(slot.hwnd, HideMethod::None);
             let mut map = EXTRAS.lock();
             if map.get(&label).is_some_and(|s| Arc::ptr_eq(s, &slot)) {
                 map.remove(&label);
@@ -549,7 +649,7 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
         // A screenshot is being taken: shown in it, on the last picture.
         if active && !snap && shot_active() {
             capture = None;
-            set_affinity(slot.hwnd, WDA_NONE);
+            apply_hide(slot.hwnd, HideMethod::None);
             std::thread::sleep(Duration::from_millis(100));
             continue;
         }
@@ -568,14 +668,16 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
             if snapped.is_some() {
                 // Still taken: shows in captures, nothing duplicated until the dock or the card moves.
                 capture = None;
-                set_affinity(slot.hwnd, WDA_NONE);
+                apply_hide(slot.hwnd, HideMethod::None);
                 std::thread::sleep(Duration::from_millis(100));
                 continue;
             }
         }
-        // Excluded only while its live glass is on screen (see the module notes on NVIDIA capture).
-        if set_affinity(slot.hwnd, if active { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE }) && active {
-            // DWM applies the exclusion on a later composition: a capture now would still contain the dock.
+        // Live mode uses WDA_EXCLUDEFROMCAPTURE; snapshot mode ("Visible in captures") briefly cloaks via
+        // DWMWA_CLOAK for the single still frame so capture tools like NVIDIA ShadowPlay keep recording (#288).
+        let method = hide_method(active, false, snap, false, false);
+        if apply_hide(slot.hwnd, method) && method != HideMethod::None {
+            // DWM applies the exclusion/cloak on a later composition: a capture now would still contain the dock.
             capture = None;
             std::thread::sleep(EXCLUDE_SETTLE);
             continue;
@@ -593,6 +695,7 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
                     slot.force.store(true, Ordering::SeqCst);
                 }
                 Err(_) => {
+                    set_cloaked(slot.hwnd, false);
                     capture = None;
                     failures += 1;
                     std::thread::sleep(backoff(failures).max(Duration::from_millis(1000)));
@@ -633,6 +736,7 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
                 continue;
             }
             Err(_) => {
+                set_cloaked(slot.hwnd, false);
                 capture = None;
                 failures += 1;
                 std::thread::sleep(backoff(failures));
@@ -717,8 +821,8 @@ pub fn set_snapshot(enabled: bool) {
     wake();
 }
 
-/// The open panel (Settings, or the dock's Start menu) takes a new picture: excluded again until it is read, then
-/// released in snapshot mode or kept live otherwise.
+/// The open panel (Settings, or the dock's Start menu) takes a new picture: excluded again in live mode, or
+/// briefly cloaked via `DWMWA_CLOAK` in snapshot mode until read, then released.
 fn rearm_panel() {
     let hwnd = PANEL_HWND.load(Ordering::SeqCst);
     if hwnd == 0 || PANEL_RECT.lock().is_none() {
@@ -728,7 +832,8 @@ fn rearm_panel() {
     if hwnd == DOCK_HWND.load(Ordering::SeqCst) {
         apply_affinity();
     } else {
-        set_affinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        let method = panel_hide_method(SNAPSHOT.load(Ordering::SeqCst), false, shot_active());
+        apply_hide(hwnd, method);
     }
     *PANEL_EXCLUDED_AT.lock() = Instant::now();
     PANEL_FORCE.store(true, Ordering::SeqCst);
@@ -1407,9 +1512,16 @@ pub fn start(sink: Sink) {
                             capture = Some(c);
                             FORCE_FULL.store(true, Ordering::SeqCst);
                             PANEL_FORCE.store(true, Ordering::SeqCst);
+                            if SNAPSHOT.load(Ordering::SeqCst) {
+                                apply_affinity();
+                                if !PANEL_DONE.load(Ordering::SeqCst) {
+                                    rearm_panel();
+                                }
+                            }
                             set_status("running");
                         }
                         Err(err) => {
+                            uncloak_main_and_panel();
                             set_status(&format!("error: {err}"));
                             capture = None;
                             failures += 1;
@@ -1496,6 +1608,7 @@ pub fn start(sink: Sink) {
                             crate::win32::exit_log(&format!("dxgi: AcquireNextFrame failed 0x{:08X}", code as u32));
                         }
                         // Released at once (another app may want the output); retried after a growing pause.
+                        uncloak_main_and_panel();
                         capture = None;
                         failures += 1;
                         let wait = backoff(failures);
@@ -1620,6 +1733,35 @@ mod tests {
         // Snapshot taken, or another theme.
         assert_eq!(wanted_affinity(true, false, true), WDA_NONE);
         assert_eq!(wanted_affinity(false, false, false), WDA_NONE);
+    }
+
+    #[test]
+    fn snapshot_mode_never_uses_capture_exclusion() {
+        // "Visible in captures" (`snapshot = true`) must never return `HideMethod::Exclude`
+        // (WDA_EXCLUDEFROMCAPTURE stops NVIDIA ShadowPlay, #288).
+        for enabled in [false, true] {
+            for paused in [false, true] {
+                for done in [false, true] {
+                    for shot in [false, true] {
+                        let m = hide_method(enabled, paused, true, done, shot);
+                        assert_ne!(m, HideMethod::Exclude, "snapshot mode must never exclude: ({enabled}, {paused}, {done}, {shot})");
+                    }
+                }
+            }
+        }
+        // Only cloaks briefly while capturing the initial still frame.
+        assert_eq!(hide_method(true, false, true, false, false), HideMethod::Cloak);
+        assert_eq!(hide_method(true, false, true, true, false), HideMethod::None);
+        assert_eq!(hide_method(true, true, true, false, false), HideMethod::None);
+        assert_eq!(hide_method(true, false, true, false, true), HideMethod::None);
+        // Live mode (snapshot = false) keeps WDA_EXCLUDEFROMCAPTURE as before.
+        assert_eq!(hide_method(true, false, false, false, false), HideMethod::Exclude);
+        assert_eq!(hide_method(true, false, false, true, false), HideMethod::Exclude);
+        // Open panels follow the same rule.
+        assert_eq!(panel_hide_method(true, false, false), HideMethod::Cloak);
+        assert_eq!(panel_hide_method(true, true, false), HideMethod::None);
+        assert_eq!(panel_hide_method(true, false, true), HideMethod::None);
+        assert_eq!(panel_hide_method(false, false, false), HideMethod::Exclude);
     }
 
     #[test]
