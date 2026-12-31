@@ -228,15 +228,34 @@ impl DockWidget for Volume {
             ui.label(cx.t("volume.noApps"), small, 400, r[0] + 4.0, r[2] - 8.0, y + 10.0, Align::Start, muted_c);
             y += 22.0;
         }
-        let max_h = (r[3] - (y - r[1])).clamp(APP_ROW, 420.0 - (y - r[1]).min(300.0));
-        let view = mixer_rows(ui, [r[0], y, r[2], max_h], apps, &mut self.apps, 2, Some(&mut self.routing));
-        y + view - r[1]
+        let foot = if cfg!(windows) { 4.0 + SPATIAL_ROW } else { 0.0 };
+        let max_h = (r[3] - foot - (y - r[1])).clamp(APP_ROW, 420.0 - foot - (y - r[1]).min(300.0));
+        y += mixer_rows(ui, [r[0], y, r[2], max_h], apps, &mut self.apps, 2, Some(&mut self.routing));
+
+        // Spatial sound is chosen on Windows' own page of the default output (#243).
+        if cfg!(windows) {
+            y += 4.0;
+            if ui.row([r[0], y, r[2], SPATIAL_ROW]) {
+                ui.act(Act::Open(SPATIAL_PAGE.into()));
+            }
+            let inner = [r[0] + 8.0, y, r[2] - 16.0, SPATIAL_ROW];
+            let cy = y + SPATIAL_ROW / 2.0;
+            ui.label(bi(cx.lang, "Son spatial", "Spatial sound"), 12.0, 400, ui.at(inner, 0.0, inner[2] - 20.0), inner[2] - 20.0, cy, Align::Start, text_c);
+            ui.glyph(glyph::OPEN, 12.0, ui.at(inner, inner[2] - 12.0, 12.0) + 6.0, cy, muted_c);
+            y += SPATIAL_ROW;
+        }
+        y - r[1]
     }
 
     fn needs(&self, open: bool) -> Vec<Need> {
         if open { vec![Need::Audio, Need::Mixer] } else { vec![Need::Audio] }
     }
 }
+
+/// The row under the volume mixer that opens `SPATIAL_PAGE`, CSS px.
+const SPATIAL_ROW: f32 = 28.0;
+/// Windows' page of the default output, where its spatial sound is.
+const SPATIAL_PAGE: &str = "ms-settings:sound-defaultoutputproperties";
 
 /// One app's row in a mixer list, CSS px.
 pub(crate) const APP_ROW: f32 = 44.0;
@@ -654,6 +673,26 @@ mod tests {
             frame(&mut input);
         }
         assert_eq!(acts, [Act::AppOutput(42, "speakers".into()), Act::AppOutput(42, String::new())]);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn the_spatial_sound_row_opens_the_page_of_the_default_output() {
+        // Under « no apps », then under two apps.
+        for (apps, y) in [(0, 124.0), (2, 190.0)] {
+            let rows: Vec<_> = (1..=apps).map(|pid| serde_json::json!({ "pid": pid, "name": "Player", "volume": 60, "output": "" })).collect();
+            let mut data = crate::widgets::Data::default();
+            data.apply("audio:state", serde_json::json!({ "available": true, "volume": 50, "muted": false }));
+            data.apply("mixer", serde_json::json!(rows));
+            let (mut input, mut acts, mut volume) = (Input::default(), Vec::new(), Volume::default());
+            let mut frame = |input: &mut Input| pointer::with_data(input, Lang::En, &data, &mut acts, |ui| volume.flyout(ui, [0.0, 0.0, 300.0, 600.0]));
+            frame(&mut input);
+            input.pointer_down(Button::Left, (100.0, y));
+            frame(&mut input);
+            input.pointer_up(Button::Left, (100.0, y));
+            frame(&mut input);
+            assert_eq!(acts, [Act::Open(SPATIAL_PAGE.into())], "{apps} apps");
+        }
     }
 
     #[test]
