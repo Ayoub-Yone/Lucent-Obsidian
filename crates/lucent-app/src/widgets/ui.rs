@@ -404,6 +404,8 @@ pub struct Ui<'a> {
     pub acts: &'a mut Vec<Act>,
     /// Only dock tiles can place one line outside the bar.
     pub dock_lyric: Option<&'a mut Option<(f32, Line, i64)>>,
+    /// A tile of the dock itself: the dock shows its volume on the glass drop.
+    pub on_bar: bool,
     pub cx: &'a Cx<'a>,
     /// Fade of everything drawn (flyout in / out).
     pub alpha: f32,
@@ -431,7 +433,7 @@ pub struct Ui<'a> {
 
 impl<'a> Ui<'a> {
     pub fn new(p: &'a mut Painter, m: &'a mut dyn Measure, input: &'a mut Input, acts: &'a mut Vec<Act>, cx: &'a Cx<'a>, alpha: f32) -> Ui<'a> {
-        Ui { kb_n: Default::default(), kb_last: std::cell::Cell::new([f32::NAN; 4]), kb_rect: Default::default(), a11y: Default::default(), a11y_name: Default::default(), a11y_kind: std::cell::Cell::new(Kind::Button), p, m, input, acts, dock_lyric: None, cx, alpha, enabled: true, view: [-1e6, -1e6, 2e6, 2e6], id_base: 0, open: false, toggle_flyout: false, close_flyout: false, backdrop_cover: false, moving: false, wake: None, icons: Vec::new(), pictures: Vec::new() }
+        Ui { kb_n: Default::default(), kb_last: std::cell::Cell::new([f32::NAN; 4]), kb_rect: Default::default(), a11y: Default::default(), a11y_name: Default::default(), a11y_kind: std::cell::Cell::new(Kind::Button), p, m, input, acts, dock_lyric: None, on_bar: false, cx, alpha, enabled: true, view: [-1e6, -1e6, 2e6, 2e6], id_base: 0, open: false, toggle_flyout: false, close_flyout: false, backdrop_cover: false, moving: false, wake: None, icons: Vec::new(), pictures: Vec::new() }
     }
 
     pub fn id(&self, n: u64) -> u64 {
