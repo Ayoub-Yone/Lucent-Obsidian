@@ -1,4 +1,4 @@
-//! Backend-side strings (tray menu, window titles, native toasts) in the 17 UI languages. Everything
+//! Backend-side strings (tray menu, window titles, native toasts) in the 18 UI languages. Everything
 //! else is localized in the webviews (`src/i18n/translations.ts`); keep the two in sync when wording
 //! changes. The table is `[[&str; TEXTS]; LANGS]`: a missing translation does not compile.
 
@@ -21,11 +21,12 @@ pub enum Lang {
     Uk,
     Pl,
     He,
+    El,
 }
 
 /// Settings codes (`Settings.language`), same order as `Lang`.
-const CODES: [&str; 17] = ["fr", "en", "es", "de", "tr", "ar", "ja", "pt", "it", "ru", "ko", "zh", "nl", "fa", "uk", "pl", "he"];
-const LANGS: [Lang; 17] = [Lang::Fr, Lang::En, Lang::Es, Lang::De, Lang::Tr, Lang::Ar, Lang::Ja, Lang::Pt, Lang::It, Lang::Ru, Lang::Ko, Lang::Zh, Lang::Nl, Lang::Fa, Lang::Uk, Lang::Pl, Lang::He];
+const CODES: [&str; 18] = ["fr", "en", "es", "de", "tr", "ar", "ja", "pt", "it", "ru", "ko", "zh", "nl", "fa", "uk", "pl", "he", "el"];
+const LANGS: [Lang; 18] = [Lang::Fr, Lang::En, Lang::Es, Lang::De, Lang::Tr, Lang::Ar, Lang::Ja, Lang::Pt, Lang::It, Lang::Ru, Lang::Ko, Lang::Zh, Lang::Nl, Lang::Fa, Lang::Uk, Lang::Pl, Lang::He, Lang::El];
 
 impl Lang {
     /// Case-insensitive like the UI's `normalizeLang`; French for anything unknown.
@@ -68,6 +69,7 @@ impl Lang {
             0x22 => Lang::Uk,
             0x15 => Lang::Pl,
             0x0D => Lang::He,
+            0x08 => Lang::El,
             _ => return None,
         })
     }
@@ -110,7 +112,7 @@ pub enum Text {
 }
 
 /// One row per `Lang`, one column per `Text`, in declaration order.
-const TABLE: [[&str; 29]; 17] = [
+const TABLE: [[&str; 29]; 18] = [
     // fr
     [
         "Paramètres…",
@@ -655,6 +657,38 @@ const TABLE: [[&str; 29]; 17] = [
         "שגיאות אחרונות",
         "עיבוד גרפי",
     ],
+    // el
+    [
+        "Ρυθμίσεις…",
+        "Προσθήκη widget…",
+        "Επαναφορά της γραμμής εργασιών των Windows",
+        "Επαναφορά της γραμμής εργασιών και έξοδος",
+        "Προσθήκη widget",
+        "Ρυθμίσεις Lucent",
+        "Η γραμμή εργασιών των Windows επανήλθε",
+        "Ctrl + Alt + Shift + R · Το Lucent παραμένει ανοιχτό",
+        "Όλες οι εφαρμογές",
+        "Έγγραφα",
+        "Εικόνες",
+        "Συντομεύσεις πληκτρολογίου",
+        "Κουμπί Έναρξη",
+        "Πλάτος",
+        "Σχετικά",
+        "Συντελεστές",
+        "Ενημερώσεις",
+        "Έλεγχος…",
+        "Δεν έχει δημοσιευτεί ακόμη έκδοση του Lucent Obsidian",
+        "Διαθέσιμη έκδοση {version}",
+        "Λήψη και επαλήθευση",
+        "Το SHA-256 και η υπογραφή επαληθεύτηκαν",
+        "Εγκατάσταση και επανεκκίνηση",
+        "Διαγνωστικά",
+        "Εξαγωγή διαγνωστικών",
+        "Οθόνες",
+        "Χρήση μνήμης",
+        "Πρόσφατα σφάλματα",
+        "Απόδοση γραφικών",
+    ],
 ];
 
 pub fn tr(lang: Lang, text: Text) -> &'static str {
@@ -683,7 +717,7 @@ pub enum Dock {
 /// The src/i18n/translations.ts key of each Dock string.
 pub const DOCK_KEYS: [&str; 12] = ["apps.open", "apps.newWindow", "apps.pin", "apps.unpin", "apps.closeWindow", "apps.closeWindows", "apps.none", "menu.settings", "menu.quit", "dock.showDesktop", "sysmenu.button", "preview.minimized"];
 
-const DOCK_TABLE: [[&str; 12]; 17] = [
+const DOCK_TABLE: [[&str; 12]; 18] = [
     // fr
     [
         "Ouvrir",
@@ -939,6 +973,21 @@ const DOCK_TABLE: [[&str; 12]; 17] = [
         "תפריט התחל והמערכת",
         "ממוזער",
     ],
+    // el
+    [
+        "Άνοιγμα",
+        "Νέο παράθυρο",
+        "Καρφίτσωμα στο Lucent",
+        "Ξεκαρφίτσωμα από το Lucent",
+        "Κλείσιμο παραθύρου",
+        "Κλείσιμο όλων των παραθύρων",
+        "Δεν υπάρχουν εφαρμογές",
+        "Ρυθμίσεις",
+        "Επαναφορά γραμμής εργασιών και έξοδος",
+        "Εμφάνιση επιφάνειας εργασίας",
+        "Έναρξη και σύστημα",
+        "Ελαχιστοποιημένο",
+    ],
 ];
 
 pub fn dock(lang: Lang, text: Dock) -> &'static str {
@@ -966,9 +1015,9 @@ mod tests {
 
     #[test]
     fn windows_display_languages_map_to_ours() {
-        // de-DE, pt-BR, zh-TW, he-IL, fa-IR, en-GB; Swedish has no dictionary.
-        let got: Vec<Option<&str>> = [0x0407u16, 0x0416, 0x0404, 0x040D, 0x0429, 0x0809, 0x041D].iter().map(|&id| Lang::from_langid(id).map(Lang::code)).collect();
-        assert_eq!(got, [Some("de"), Some("pt"), Some("zh"), Some("he"), Some("fa"), Some("en"), None]);
+        // de-DE, pt-BR, zh-TW, he-IL, fa-IR, en-GB, el-GR; Swedish has no dictionary.
+        let got: Vec<Option<&str>> = [0x0407u16, 0x0416, 0x0404, 0x040D, 0x0429, 0x0809, 0x0408, 0x041D].iter().map(|&id| Lang::from_langid(id).map(Lang::code)).collect();
+        assert_eq!(got, [Some("de"), Some("pt"), Some("zh"), Some("he"), Some("fa"), Some("en"), Some("el"), None]);
     }
 
     const TEXTS: [Text; 29] = [
@@ -1011,6 +1060,7 @@ mod tests {
         }
         assert_eq!(Lang::parse("EN"), Lang::En);
         assert_eq!(Lang::parse("de"), Lang::De);
+        assert_eq!(Lang::parse("EL"), Lang::El);
         assert_eq!(Lang::parse(""), Lang::Fr);
         assert_eq!(Lang::parse("xx"), Lang::Fr);
     }
@@ -1063,6 +1113,7 @@ mod tests {
             ("uk", pairs(include_str!("../i18n/locales/uk.ts"), "= {")),
             ("pl", pairs(include_str!("../i18n/locales/pl.ts"), "= {")),
             ("he", pairs(include_str!("../i18n/locales/he.ts"), "= {")),
+            ("el", pairs(include_str!("../i18n/locales/el.ts"), "= {")),
         ];
         assert_eq!(locales.len() + 1, CODES.len(), "a UI language has no dictionary here");
         let en_map: std::collections::HashMap<_, _> = en.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
@@ -1101,6 +1152,7 @@ mod tests {
             ("uk", pairs(include_str!("../i18n/locales/uk.ts"), "= {")),
             ("pl", pairs(include_str!("../i18n/locales/pl.ts"), "= {")),
             ("he", pairs(include_str!("../i18n/locales/he.ts"), "= {")),
+            ("el", pairs(include_str!("../i18n/locales/el.ts"), "= {")),
         ];
         let texts = [Dock::Open, Dock::NewWindow, Dock::Pin, Dock::Unpin, Dock::CloseWindow, Dock::CloseWindows, Dock::NoApps, Dock::Settings, Dock::RestoreQuit, Dock::ShowDesktop, Dock::StartButton, Dock::Minimized];
         for (code, dict) in &dicts {
@@ -1112,7 +1164,7 @@ mod tests {
                 assert_eq!(dock(lang, text), ts, "{code} {key}");
             }
         }
-        assert!(Lang::Ar.is_rtl() && Lang::Fa.is_rtl() && Lang::He.is_rtl() && !Lang::Fr.is_rtl() && !Lang::En.is_rtl());
+        assert!(Lang::Ar.is_rtl() && Lang::Fa.is_rtl() && Lang::He.is_rtl() && !Lang::El.is_rtl() && !Lang::Fr.is_rtl() && !Lang::En.is_rtl());
     }
 
     #[test]

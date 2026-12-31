@@ -1,5 +1,5 @@
 // Every user-facing string. English is the source of truth for the key set; French lives here, the
-// other fifteen languages in ./locales/<lang>.ts. Every dictionary is typed against `en`, so a missing or
+// other sixteen languages in ./locales/<lang>.ts. Every dictionary is typed against `en`, so a missing or
 // misspelled key is a compile error; `cargo test --lib i18n` also checks empty values and placeholders.
 import { es } from "./locales/es";
 import { de } from "./locales/de";
@@ -16,11 +16,12 @@ import { nl } from "./locales/nl";
 import { fa } from "./locales/fa";
 import { pl } from "./locales/pl";
 import { he } from "./locales/he";
+import { el } from "./locales/el";
 
 // Placeholders use `{name}` and are filled by `translate()` in ./index.tsx.
 // Backend-side strings (tray menu, native toasts) live in src-tauri/src/i18n.rs.
 
-export type Lang = "fr" | "en" | "es" | "ar" | "de" | "tr" | "ja" | "pt" | "it" | "ru" | "ko" | "zh" | "nl" | "fa" | "uk" | "pl" | "he";
+export type Lang = "fr" | "en" | "es" | "ar" | "de" | "tr" | "ja" | "pt" | "it" | "ru" | "ko" | "zh" | "nl" | "fa" | "uk" | "pl" | "he" | "el";
 
 export const LANGUAGES: Array<{ id: Lang; label: string; locale: string }> = [
   { id: "fr", label: "Français", locale: "fr-FR" },
@@ -41,6 +42,7 @@ export const LANGUAGES: Array<{ id: Lang; label: string; locale: string }> = [
   { id: "fa", label: "فارسی", locale: "fa-IR-u-ca-gregory" },
   { id: "pl", label: "Polski", locale: "pl-PL" },
   { id: "he", label: "עברית", locale: "he-IL" },
+  { id: "el", label: "Ελληνικά", locale: "el-GR" },
 ];
 
 export const DEFAULT_LANG: Lang = "fr";
@@ -2246,4 +2248,4 @@ const fr: Dictionary = {
   "island.usbRemoved": "Clé USB retirée",
 };
 
-export const TRANSLATIONS: Record<Lang, Dictionary> = { en, fr, es, de, tr, ar, ja, pt, it, ru, ko, zh, nl, fa, uk, pl, he };
+export const TRANSLATIONS: Record<Lang, Dictionary> = { en, fr, es, de, tr, ar, ja, pt, it, ru, ko, zh, nl, fa, uk, pl, he, el };

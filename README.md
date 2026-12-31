@@ -50,7 +50,7 @@ For custom CSS and recipe import and export, see [Lucent 2.1.6](https://github.c
 - Lucent Stage goes online only while it is open (its wallpaper mode is off by default). It sends the artist and the title to YouTube to find the video, which YouTube's own player shows, to the lyrics services above and to Deezer's public catalogue, and it loads fonts from Google Fonts. [SponsorBlock](https://sponsor.ajay.app) says which parts of a video are not the song: it gets the start of a hash, never the video. To show the next songs, Lucent reads the queue that Deezer, Kernl or Liner keeps on this PC, or asks Spotify or YouTube Music for the playlist that plays. With Kernl, a click on an earlier song sends its artist and title to YouTube Music to find it again.
 - Dictation is off by default. The microphone is open only while you dictate, and your voice goes only to the server you chose: this PC, or the address you typed.
 - The Trending widget asks Google Trends for your country's list, only while it is on a bar.
-- 17 languages, Arabic, Persian and Hebrew right to left.
+- 18 languages, Arabic, Persian and Hebrew right to left.
 
 ## Linux (KDE Plasma, Wayland)
 
