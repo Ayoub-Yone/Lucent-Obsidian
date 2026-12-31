@@ -1165,16 +1165,15 @@ impl<'a> Ui<'a> {
         let pts: Vec<(f32, f32)> = values.iter().enumerate().map(|(i, v)| (r[0] + i as f32 * step, r[1] + r[3] - 1.0 - ((v - lo) / span).clamp(0.0, 1.0) * (r[3] - 2.0))).collect();
         let top = with_alpha(color, 0.35);
         let ramp = [top, with_alpha(color, 0.17), with_alpha(color, 0.0)];
-        // Quads have no slant: the fill is 1 px columns, each as tall as the line above it.
+        // Quads have no slant: the fill is columns one device pixel wide, each as tall as the line above it. On whole
+        // device pixels: between two of them their soft edges overlap unevenly and the fill shows stripes.
         let last = (values.len() - 1) as f32;
-        let mut x = r[0];
-        while x < r[0] + r[2] {
-            let f = ((x + 0.5 - r[0]) / step).clamp(0.0, last - 1e-4);
+        let s = self.p.s;
+        for px in (r[0] * s).round() as i32..((r[0] + r[2]) * s).round() as i32 {
+            let f = (((px as f32 + 0.5) / s - r[0]) / step).clamp(0.0, last - 1e-4);
             let (k, t) = (f.floor() as usize, f.fract());
             let y = pts[k].1 + (pts[k + 1].1 - pts[k].1) * t;
-            let w = (r[0] + r[2] - x).min(1.0);
-            self.quad(Quad::new(x, y, w, r[1] + r[3] - y, top).ramp(0.0, [0.0, 0.5, 1.0], ramp));
-            x += 1.0;
+            self.quad(Quad::new(px as f32 / s, y, 1.0 / s, r[1] + r[3] - y, top).ramp(0.0, [0.0, 0.5, 1.0], ramp));
         }
         super::brand::polyline(self, &pts, 1.5, color);
     }
@@ -1447,6 +1446,30 @@ pub(crate) mod pointer {
         }
         input.pointer_up(Button::Left, (path[path.len() - 1], 50.0));
         frame(&mut input)
+    }
+
+    /// What a graph in `r` draws at the scale `s`, in device pixels.
+    pub(crate) fn spark_quads(s: f32, r: [f32; 4], values: &[f32]) -> Vec<Quad> {
+        with_ui(&mut Input::default(), Lang::En, |ui| {
+            ui.p.s = s;
+            ui.spark(r, values, Some(100.0), [0.0, 0.5, 1.0, 1.0]);
+            std::mem::take(&mut ui.p.quads)
+        })
+    }
+
+    #[test]
+    fn a_graph_is_filled_in_whole_device_pixels_at_every_scale() {
+        for s in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let r = [10.3, 5.0, 170.0, 22.0];
+            // The line's dots are round, the columns under it are not.
+            let columns: Vec<[f32; 4]> = spark_quads(s, r, &[83.0; 40]).iter().filter(|q| q.shape[0] == 0.0).map(|q| q.rect).collect();
+            for (i, c) in columns.iter().enumerate() {
+                assert!((c[2] - 1.0).abs() < 1e-3 && (c[0] - c[0].round()).abs() < 1e-3, "{s}: {c:?}");
+                assert!((c[0] - columns[0][0] - i as f32).abs() < 1e-3, "{s}: a gap or an overlap at {c:?}");
+            }
+            let end = columns.last().unwrap();
+            assert!((columns[0][0] - r[0] * s).abs() <= 0.51 && (end[0] + end[2] - (r[0] + r[2]) * s).abs() <= 0.51, "{s}: the whole graph is filled");
+        }
     }
 
     #[test]
