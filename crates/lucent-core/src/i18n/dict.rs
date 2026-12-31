@@ -200,6 +200,12 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
         "Dynamically resize the Search tile left of the divider so both sides stay symmetrical",
         "Ajuste dynamiquement la largeur de la recherche à gauche du séparateur pour garder les deux côtés symétriques",
     ),
+    ("settings.spotlight", "Search bar in the middle of the screen", "Barre de recherche au milieu de l'écran"),
+    (
+        "settings.spotlightHint",
+        "The Windows key and Alt+Space open it. Off: they open the Start menu and the dock's search",
+        "La touche Windows et Alt+Espace l'ouvrent. Désactivé : elles ouvrent le menu Démarrer et la recherche du dock",
+    ),
     ("settings.winKeyOpensSearch", "Open Search on Windows key", "Ouvrir la recherche avec la touche Win"),
     (
         "settings.winKeyOpensSearchHint",

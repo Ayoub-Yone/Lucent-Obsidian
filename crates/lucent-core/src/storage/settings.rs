@@ -550,6 +550,8 @@ pub struct Settings {
     pub tray_icon_size: String,
     /// Alt+Space opens Lucent search (off by default: it is Windows' window menu and PowerToys Run's shortcut).
     pub search_hotkey: bool,
+    /// Alt+Space and the Windows key open the search bar in the middle of the screen (off by default: the dock's own search and Start).
+    pub spotlight: bool,
     /// The shortcut that hides or shows the bar: "off" (default) or one of `BAR_HOTKEYS`.
     pub bar_hotkey: String,
     /// "float": windows go under the dock (full-height work area); "reserve": the dock's band is taken off the
@@ -742,6 +744,7 @@ impl Default for Settings {
             tray_icon_size: "medium".into(),
             win_key_menu: true, // on by default (also for WinGlass users, whose settings never had the key)
             search_hotkey: false,
+            spotlight: false,
             bar_hotkey: "off".into(),
             window_overlap: "float".into(),
             dock_offset: DEFAULT_DOCK_OFFSET,

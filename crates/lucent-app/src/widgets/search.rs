@@ -19,7 +19,8 @@ use super::ui::{KeyIn, RED, Ui, glyph};
 use super::{Act, Cx, DockWidget, Need, Span, span_width};
 use crate::dock::{Button, Measure};
 use crate::ui::paint::Align;
-use crate::ui::theme::{Size, with_alpha};
+use crate::picker::rgb;
+use crate::ui::theme::{Size, ink_on, with_alpha};
 
 pub fn make(id: &str) -> Option<Box<dyn DockWidget>> {
     (id == "search").then(|| Box::new(Search::default()) as Box<dyn DockWidget>)
@@ -144,8 +145,10 @@ pub(super) struct Picked {
 use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
-const HISTORY_NOTE: &str = "search:history";
+pub(super) const HISTORY_NOTE: &str = "search:history";
 const MAX_HISTORY: usize = 200;
+/// The field of the search bar in the middle of the screen (`spotlight.rs`), CSS px.
+pub const FIELD_H: f32 = 56.0;
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct History {
@@ -178,7 +181,8 @@ impl History {
         *self.counts.entry(key.to_string()).or_insert(0) += 1;
     }
 
-    fn boost(&self, q_folded: &str, key: &str) -> i32 {
+    /// What the picks made for this very search add.
+    fn learned(&self, q_folded: &str, key: &str) -> i32 {
         let mut score = 0i32;
         if !q_folded.is_empty() {
             if self.by_query.get(q_folded).map(String::as_str) == Some(key) {
@@ -191,16 +195,28 @@ impl History {
                 score += 2_000;
             }
         }
-        if let Some(&c) = self.counts.get(key) {
-            // Never enough to pass an exact name.
-            score += (c.min(20) as i32) * 50;
-        }
         score
+    }
+
+    /// What opening it often adds: an app whose second word matches can pass one that begins with the letters, not one
+    /// that only has them somewhere.
+    fn often(&self, key: &str) -> i32 {
+        self.counts.get(key).map_or(0, |c| (*c).min(20) as i32 * 8)
+    }
+
+    fn boost(&self, q_folded: &str, key: &str) -> i32 {
+        self.learned(q_folded, key) + self.often(key)
     }
 }
 
+/// What the user's habits add to an app's score for `query`, by its path: `note` is the saved history.
+pub(super) fn habits(note: &str, query: &str) -> impl Fn(&str) -> u32 + use<> {
+    let (history, q) = (History::parse(note), fold(query.trim()));
+    move |path| history.boost(&q, path) as u32
+}
+
 #[derive(Default)]
-pub(super) struct Search {
+pub struct Search {
     pub(super) query: String,
     caret: Caret,
     selected: usize,
@@ -208,6 +224,13 @@ pub(super) struct Search {
     armed: Option<String>,
     /// The tile is the magnifying glass only: the flyout carries the input.
     compact: bool,
+    /// The search bar in the middle of the screen: a large field, and nothing under it until something is typed.
+    big: bool,
+    /// Where its selection is drawn (it glides to the selected row), and how far its list is scrolled.
+    glide: Option<(f32, std::time::Instant)>,
+    scrolled: f32,
+    /// The keys moved the selection: the list follows it.
+    follow: bool,
     rates_asked: bool,
     picked: Option<Picked>,
     history_asked: bool,
@@ -223,6 +246,25 @@ fn is_pinned(cx: &Cx, target: &str) -> bool {
 }
 
 impl Search {
+    pub fn spotlight() -> Search {
+        Search { big: true, ..Search::default() }
+    }
+
+    /// Start over, empty.
+    pub fn clear(&mut self) {
+        self.query.clear();
+        self.caret = Caret::default();
+        self.selected = 0;
+        self.armed = None;
+        self.picked = None;
+        self.glide = None;
+    }
+
+    /// The results are those of what is typed now.
+    pub fn settled(&self, data: &super::Data) -> bool {
+        self.query.trim().is_empty() || text(data.get("search"), "query") == self.query
+    }
+
     pub(super) fn items(&self, cx: &Cx) -> Vec<Item> {
         let q = self.query.trim();
         if q.is_empty() {
@@ -269,7 +311,8 @@ impl Search {
             .iter()
             .map(|h| {
                 let item = Item::App { name: text(h, "name").into(), path: text(h, "path").into(), folder: h.get("folder").and_then(Value::as_str).map(str::to_string) };
-                let score = 500 + exact(text(h, "name")) + hist.boost(&q_folded, &Self::key_of(&item));
+                // They come in order, how often each is opened included (`habits`).
+                let score = 500 + exact(text(h, "name")) + hist.learned(&q_folded, &Self::key_of(&item));
                 (score, item)
             })
             .chain(pages.into_iter().map(|item| {
@@ -358,23 +401,11 @@ impl Search {
         true
     }
 
-    /// One result row in `b` (the bar's search and the Start menu). True: clicked.
-    pub(super) fn draw_item(&self, ui: &mut Ui, item: &Item, b: [f32; 4], selected: bool) -> bool {
-        let cx = ui.cx;
-        let (text_c, muted_c, track, hover) = (cx.theme.text, cx.theme.muted, cx.theme.track, cx.theme.card_hover);
-        let (font, small) = (cx.size.font, cx.size.small);
+    /// A row's title, what stands under it, and its glyph (None: the app's or file's own picture).
+    fn face(&self, cx: &Cx, item: &Item) -> (String, String, Option<char>) {
         let is_armed = self.armed.as_deref() == Some(&Self::key_of(item));
-        if selected {
-            ui.quad(lucent_render::Quad::new(b[0], b[1], b[2], b[3], if is_armed { with_alpha(RED, 0.25) } else { hover }).radius(8.0));
-        }
-        let clicked = ui.row(b);
-        let cy = b[1] + b[3] / 2.0;
-        let icon = [ui.at(b, 8.0, 24.0), cy - crate::widgets::ls(12.0), 24.0, 24.0];
-        let tx = 8.0 + 24.0 + 10.0;
-        let tw = b[2] - tx - 8.0;
-        let (title, sub, g): (String, String, Option<char>) = match item {
-            Item::App { name, path, folder } => {
-                ui.app_icon(path, icon);
+        match item {
+            Item::App { name, folder, .. } => {
                 (name.clone(), folder.clone().unwrap_or_else(|| cx.t("search.app").into()), None)
             }
             Item::Path { name, path, is_dir, exact } => {
@@ -399,7 +430,6 @@ impl Search {
                     (name.clone(), folder, Some(glyph::FOLDER))
                 } else {
                     // The shell's own thumbnail: a picture or a video shows its first frame.
-                    ui.app_icon(path, icon);
                     (name.clone(), folder, None)
                 }
             }
@@ -409,7 +439,27 @@ impl Search {
             }
             Item::Url(u) => (cx.tf("search.openUrl", &[("url", u)]), String::new(), Some(glyph::GLOBE)),
             Item::Web(q) => (cx.tf("search.web", &[("q", q)]), String::new(), Some(glyph::SEARCH)),
-        };
+        }
+    }
+
+    /// One result row in `b` (the bar's search and the Start menu). True: clicked.
+    pub(super) fn draw_item(&self, ui: &mut Ui, item: &Item, b: [f32; 4], selected: bool) -> bool {
+        let cx = ui.cx;
+        let (text_c, muted_c, track, hover) = (cx.theme.text, cx.theme.muted, cx.theme.track, cx.theme.card_hover);
+        let (font, small) = (cx.size.font, cx.size.small);
+        let is_armed = self.armed.as_deref() == Some(&Self::key_of(item));
+        if selected {
+            ui.quad(lucent_render::Quad::new(b[0], b[1], b[2], b[3], if is_armed { with_alpha(RED, 0.25) } else { hover }).radius(8.0));
+        }
+        let clicked = ui.row(b);
+        let cy = b[1] + b[3] / 2.0;
+        let icon = [ui.at(b, 8.0, 24.0), cy - crate::widgets::ls(12.0), 24.0, 24.0];
+        let tx = 8.0 + 24.0 + 10.0;
+        let tw = b[2] - tx - 8.0;
+        let (title, sub, g) = self.face(cx, item);
+        if let (None, Item::App { path, .. } | Item::File { path, .. }) = (g, item) {
+            ui.app_icon(path, icon);
+        }
         if let Some(g) = g {
             ui.quad(lucent_render::Quad::new(icon[0], icon[1], 24.0, 24.0, track).radius(6.0));
             ui.glyph(g, 13.0, icon[0] + 12.0, cy, if is_armed { RED } else { text_c });
@@ -519,6 +569,7 @@ impl Search {
     pub(super) fn set_query(&mut self, ui: &mut Ui, q: String) {
         self.query = q;
         self.selected = 0;
+        self.follow = true;
         self.armed = None;
         self.picked = None;
         if !self.query.trim().is_empty() {
@@ -530,6 +581,141 @@ impl Search {
             }
         }
         ui.moving = true;
+    }
+}
+
+/// The heading a row of the big list stands under (French, English).
+fn group(item: &Item) -> (&'static str, &'static str) {
+    match item {
+        Item::App { .. } | Item::Answer(Answer::Page { .. }) => ("Applications", "Applications"),
+        Item::File { .. } | Item::Path { .. } => ("Fichiers et dossiers", "Files and folders"),
+        Item::Url(_) | Item::Web(_) => ("Sur le web", "On the web"),
+        Item::Answer(_) | Item::Say(_) | Item::Widget(_) | Item::Action(_) => ("Actions et réponses", "Actions and answers"),
+    }
+}
+
+/// The colour of a glyph's tile, as macOS colours its own.
+fn tile(item: &Item) -> [f32; 4] {
+    match item {
+        Item::Url(_) | Item::Web(_) => rgb(0x0A, 0x84, 0xFF),
+        Item::File { .. } | Item::Path { .. } => rgb(0x32, 0xAD, 0xE6),
+        Item::Answer(Answer::Page { .. }) => rgb(0x8E, 0x8E, 0x93),
+        Item::Answer(_) => rgb(0xFF, 0x9F, 0x0A),
+        Item::Widget(_) => rgb(0x30, 0xB0, 0x5A),
+        Item::Say(_) | Item::Action(_) => rgb(0x5E, 0x5C, 0xE6),
+        Item::App { .. } => [0.0; 4],
+    }
+}
+
+const BIG_ROW: f32 = 44.0;
+const HEADING: f32 = 26.0;
+
+impl Search {
+    /// The results under the large field: grouped under headings, the selection an accent capsule that glides.
+    fn big_list(&mut self, ui: &mut Ui, r: [f32; 4]) -> f32 {
+        let cx = ui.cx;
+        let (text_c, muted, accent) = (cx.theme.text, cx.theme.muted, cx.theme.accent);
+        let mut y = r[1] + 6.0;
+        let picked = self.picked_bar(ui, [r[0] + 8.0, y + 4.0, r[2] - 16.0, 0.0]);
+        if picked > 0.0 {
+            y += picked + 12.0;
+        }
+        let items = self.items(cx);
+        self.selected = self.selected.min(items.len().saturating_sub(1));
+        // Each row's top in the list, after the heading that opens its group.
+        let (mut tops, mut heads, mut h, mut last) = (Vec::new(), Vec::new(), 0.0, None);
+        for (i, item) in items.iter().enumerate() {
+            let name = if i == 0 { ("Meilleur résultat", "Top hit") } else { group(item) };
+            if last != Some(name) {
+                heads.push((h, lucent_core::i18n::bi(cx.lang, name.0, name.1)));
+                h += HEADING;
+                last = Some(name);
+            }
+            tops.push(h);
+            h += BIG_ROW;
+        }
+        let list = [r[0], y, r[2], h.min(r[1] + r[3] - y - 8.0)];
+        if std::mem::take(&mut self.follow) {
+            if let Some(&top) = tops.get(self.selected) {
+                // The first row brings its heading along.
+                let top = if self.selected == 0 { 0.0 } else { top };
+                let to = self.scrolled.min(top).max(tops[self.selected] + BIG_ROW - list[3]);
+                ui.scroll_to(2, to.max(0.0));
+            }
+        }
+        let now = std::time::Instant::now();
+        let target = tops.get(self.selected).copied().unwrap_or(0.0);
+        let glide = match self.glide {
+            Some((v, at)) if !crate::motion::reduced() => v + (target - v) * (1.0 - (-now.duration_since(at).as_secs_f32().min(0.05) * 30.0).exp()),
+            _ => target,
+        };
+        let glide = if (glide - target).abs() < 0.5 { target } else { glide };
+        ui.moving |= glide != target;
+        self.glide = Some((glide, now));
+        let (sel, red) = (self.selected, items.get(self.selected).is_some_and(|i| self.armed.as_deref() == Some(&Self::key_of(i))));
+        let (mut clicked, mut right_clicked) = (None, None);
+        self.scrolled = ui.scroll(2, list, h, |ui, off| {
+            for (top, name) in &heads {
+                ui.label(name, 11.5, 600, r[0] + 10.0, r[2] - 20.0, y + top - off + HEADING / 2.0 + 1.0, Align::Start, muted);
+            }
+            let fill = if red { RED } else { accent };
+            if !items.is_empty() {
+                ui.quad(lucent_render::Quad::new(r[0], y + glide - off, r[2], BIG_ROW, fill).radius(12.0));
+            }
+            for (i, item) in items.iter().enumerate() {
+                let b = [r[0], y + tops[i] - off, r[2], BIG_ROW];
+                if b[1] + BIG_ROW < y || b[1] > y + list[3] {
+                    continue;
+                }
+                if i != sel && ui.hovered(b) {
+                    ui.quad(lucent_render::Quad::new(b[0], b[1], b[2], b[3], cx.theme.card_hover).radius(12.0));
+                }
+                // The ink follows the capsule, not the selection it is still on its way to.
+                let on = (tops[i] - glide).abs() < BIG_ROW / 2.0;
+                let (ink, soft) = if on { (ink_on(fill), with_alpha(ink_on(fill), 0.75)) } else { (text_c, muted) };
+                let cy = b[1] + BIG_ROW / 2.0;
+                let icon = [ui.at(b, 10.0, 28.0), cy - 14.0, 28.0, 28.0];
+                let (title, sub, g) = self.face(cx, item);
+                match (g, item) {
+                    (Some(g), _) => {
+                        ui.quad(lucent_render::Quad::new(icon[0], icon[1], 28.0, 28.0, tile(item)).radius(7.0).border(1.0, [1.0, 1.0, 1.0, 0.16]));
+                        ui.glyph(g, 14.0, icon[0] + 14.0, cy, [1.0; 4]);
+                    }
+                    (None, Item::App { path, .. } | Item::File { path, .. }) => ui.app_icon(path, icon),
+                    _ => {}
+                }
+                // The title first, what it is at the far end.
+                let room = r[2] - 50.0 - 14.0;
+                let side = if sub.is_empty() { 0.0 } else { (ui.measure(&sub, 12.0, 400) + 2.0).min(room * 0.45) };
+                let tw = room - side - if side > 0.0 { 12.0 } else { 0.0 };
+                ui.label(&title, 15.0, 500, ui.at(b, 50.0, tw), tw, cy, Align::Start, ink);
+                if side > 0.0 {
+                    ui.label(&sub, 12.0, 400, ui.at(b, r[2] - 14.0 - side, side), side, cy, Align::End, soft);
+                }
+                if ui.clicked(b) {
+                    clicked = Some(i);
+                }
+                if ui.clicked_with(b, Button::Right) {
+                    right_clicked = Some(i);
+                }
+            }
+            off
+        });
+        if let Some(i) = right_clicked {
+            self.picked = match items.get(i) {
+                Some(Item::App { name, path, .. }) => Some(Picked { name: name.clone(), target: path.clone(), armed: false }),
+                _ => None,
+            };
+            ui.moving = true;
+        }
+        if let Some(i) = clicked {
+            self.selected = i;
+            if self.run(ui, &items[i]) {
+                self.query.clear();
+                ui.close_flyout = true;
+            }
+        }
+        list[1] + list[3] - r[1]
     }
 }
 
@@ -647,10 +833,12 @@ impl DockWidget for Search {
             match k {
                 KeyIn::Down if !items.is_empty() => {
                     self.selected = (self.selected + 1) % items.len();
+                    self.follow = true;
                     self.armed = None;
                 }
                 KeyIn::Up if !items.is_empty() => {
                     self.selected = (self.selected + items.len() - 1) % items.len();
+                    self.follow = true;
                     self.armed = None;
                 }
                 KeyIn::AdminEnter => {
@@ -683,7 +871,17 @@ impl DockWidget for Search {
         let (font, small) = (cx.size.font, cx.size.small);
         let mut y = r[1];
         // The input row: the 1x1 tile has none of its own (wider tiles type in the tile).
-        if self.compact {
+        if self.big {
+            let cy = y + FIELD_H / 2.0;
+            ui.glyph(glyph::SEARCH, 20.0, ui.at(r, 6.0, 24.0) + 12.0, cy, muted_c);
+            let w = r[2] - 42.0 - 8.0;
+            ui.edit_line([ui.at(r, 42.0, w), y, w, FIELD_H], &self.query, cx.t("search.placeholder"), Some(&mut self.caret), 21.0);
+            if self.query.trim().is_empty() {
+                return FIELD_H;
+            }
+            ui.quad(lucent_render::Quad::new(r[0], y + FIELD_H, r[2], 1.0, cx.theme.track));
+            return self.big_list(ui, [r[0], y + FIELD_H + 1.0, r[2], r[3] - FIELD_H - 1.0]) + FIELD_H + 1.0;
+        } else if self.compact {
             ui.text_field([r[0], y, r[2], 34.0], &self.query, cx.t("search.placeholder"), Some(&mut self.caret), font);
             y += 40.0;
         }
@@ -812,5 +1010,54 @@ mod tests {
     fn locations_are_drive_paths_only() {
         assert!(crate::widgets::has_location(r"C:\Program Files\App\app.exe") && crate::widgets::has_location("d:/x.lnk"));
         assert!(!crate::widgets::has_location(r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App") && !crate::widgets::has_location("c:") && !crate::widgets::has_location(""));
+    }
+
+    #[test]
+    fn the_big_field_is_alone_until_typed_in_then_opens_the_selected_row() {
+        struct Fixed;
+        impl crate::dock::Measure for Fixed {
+            fn measure(&mut self, _: &str, _: lucent_render::TextStyle) -> [f32; 2] {
+                [49.0, 16.0]
+            }
+            fn has_icons(&self) -> bool {
+                true
+            }
+        }
+        let parts = crate::widgets::CxParts {
+            settings: &Default::default(),
+            theme: &crate::ui::theme::theme("dark", ""),
+            size: &crate::ui::theme::size("medium"),
+            lang: lucent_core::i18n::Lang::En,
+            now: chrono::Local::now(),
+            card_radius: 14.0,
+            icons: &Default::default(),
+            pictures: &Default::default(),
+        };
+        let mut s = Search::spotlight();
+        let mut data = crate::widgets::Data::default();
+        // (height, acts, closed) of a frame that got `key`.
+        let frame = |s: &mut Search, data: &crate::widgets::Data, key: Option<KeyIn>| {
+            let cx = parts.cx(data, "panel");
+            let (mut p, mut acts) = (crate::ui::paint::Painter::new(1.0, (640.0, 540.0)), Vec::new());
+            let mut input = crate::widgets::ui::Input::default();
+            input.keys.extend(key);
+            let mut m = Fixed;
+            let mut ui = Ui::new(&mut p, &mut m, &mut input, &mut acts, &cx, 1.0);
+            let h = s.flyout(&mut ui, [0.0, 0.0, 616.0, 540.0]);
+            let closed = ui.close_flyout;
+            (h, acts, closed)
+        };
+        assert_eq!(frame(&mut s, &data, None).0, FIELD_H);
+        let (_, acts, _) = frame(&mut s, &data, Some(KeyIn::Text("di".into())));
+        assert!(acts.iter().any(|a| matches!(a, Act::Search(q) if q == "di")));
+        assert!(!s.settled(&data), "its results are still to come");
+        data.apply("search", serde_json::json!({ "query": "di", "hits": [{ "name": "Discord", "path": "d.lnk" }, { "name": "Disk Cleanup", "path": "c.lnk" }], "files": [] }));
+        assert!(s.settled(&data) && frame(&mut s, &data, None).0 > FIELD_H + 80.0);
+        frame(&mut s, &data, Some(KeyIn::Down));
+        let (_, acts, closed) = frame(&mut s, &data, Some(KeyIn::Enter));
+        assert!(closed && acts.iter().any(|a| matches!(a, Act::Launch(p) if p == "c.lnk")), "{acts:?}");
+        s.clear();
+        assert_eq!(frame(&mut s, &data, None).0, FIELD_H);
+        assert!(frame(&mut s, &data, Some(KeyIn::Escape)).2);
     }
 }

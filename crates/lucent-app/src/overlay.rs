@@ -265,6 +265,37 @@ pub fn on_a_screen(pos: (i32, i32)) -> (i32, i32) {
 }
 
 /// Hidden for real (fullscreen app, auto-hide finished): no present, no hit test, and an extra dock's capture parks.
+/// The screen's pixels in `r` (BGRA, opaque), as they are now.
+pub fn grab(r: RECT) -> Option<Vec<u8>> {
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SRCCOPY, SelectObject,
+    };
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let mut px = vec![0u8; (w * h * 4) as usize];
+    // Top-down rows, as the renderer reads them.
+    let head = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() };
+    let mut info = BITMAPINFO { bmiHeader: head, ..Default::default() };
+    let ok = unsafe {
+        let screen = GetDC(None);
+        let mem = CreateCompatibleDC(Some(screen));
+        let bmp = CreateCompatibleBitmap(screen, w, h);
+        let old = SelectObject(mem, bmp.into());
+        let copied = BitBlt(mem, 0, 0, w, h, Some(screen), r.left, r.top, SRCCOPY).is_ok();
+        SelectObject(mem, old);
+        let ok = copied && GetDIBits(mem, bmp, 0, h as u32, Some(px.as_mut_ptr().cast()), &mut info, DIB_RGB_COLORS) == h;
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(mem);
+        ReleaseDC(None, screen);
+        ok
+    };
+    // GDI leaves the alpha at 0.
+    px.iter_mut().skip(3).step_by(4).for_each(|a| *a = 255);
+    ok.then_some(px)
+}
+
 pub fn hide(hwnd: HWND) {
     unsafe {
         let _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_HIDE);
