@@ -46,6 +46,7 @@ pub mod start;
 pub(crate) use start::has_location;
 pub mod system;
 pub(crate) mod tray;
+mod tools;
 mod trends;
 mod utility;
 mod weather;
@@ -206,11 +207,11 @@ pub fn note_with_ratio(data: &Data, id: &str, ratio: f32) -> String {
 
 /// Every widget id of the registry, with its default span (`apps` is the dock's own app strip).
 pub const KNOWN: &[(&str, &str)] = &[
-    ("apps", "auto"), ("ai-chat", "2x1"), ("ai-usage", "2x1"), ("claude", "2x1"), ("chatgpt", "2x1"), ("gemini", "2x1"), ("antigravity", "2x1"), ("grok", "2x1"), ("deepseek", "2x1"), ("glm", "2x1"), ("minimax", "2x1"), ("kimi", "2x1"),
+    ("apps", "auto"), ("ai-chat", "2x1"), ("local-ai", "2x1"), ("ai-usage", "2x1"), ("claude", "2x1"), ("chatgpt", "2x1"), ("gemini", "2x1"), ("antigravity", "2x1"), ("grok", "2x1"), ("deepseek", "2x1"), ("glm", "2x1"), ("minimax", "2x1"), ("kimi", "2x1"),
     ("media-frame", "auto"), ("media", "2x1"), ("screen-time", "2x1"), ("calendar", "2x1"), ("pomodoro", "2x1"), ("todos", "2x1"),
     ("day-timeline", "3x1"), ("clipboard", "2x1"), ("notes", "1x1"), ("stripe", "3x1"), ("polar", "2x1"), ("dodo", "2x1"),
     ("datafast", "2x1"), ("gmail", "2x1"), ("x", "1x1"), ("youtube", "1x1"), ("instagram", "1x1"), ("tiktok", "1x1"),
-    ("github", "3x1"), ("leetcode", "2x1"), ("api-counter", "1x1"), ("quick-toggles", "2x1"), ("cpu", "1x1"), ("ram", "1x1"),
+    ("github", "3x1"), ("pull-requests", "2x1"), ("docker", "2x1"), ("tailscale", "2x1"), ("leetcode", "2x1"), ("api-counter", "1x1"), ("quick-toggles", "2x1"), ("cpu", "1x1"), ("ram", "1x1"),
     ("mic", "2x1"), ("top-cpu", "2x1"), ("top-ram", "2x1"), ("gpu", "1x1"), ("cpu-temp", "1x1"), ("network", "2x1"),
     ("battery", "1x1"), ("device-battery", "2x1"), ("storage", "1x1"), ("hidden-tray", "auto"), ("usb", "auto"), ("brightness", "1x1"), ("volume", "1x1"),
     ("keyboard", "1x1"), ("clock", "1x1"), ("search", "2x1"), ("world-clocks", "3x1"), ("weather", "2x1"), ("prayer", "2x1"),
@@ -295,6 +296,11 @@ pub enum Need {
     Wallpapers,
     /// The colours the bar takes from the wallpaper, Windows or the PC's lights (`follow`).
     BarColor,
+    /// Programs on this PC (`providers::tools`).
+    Tailscale,
+    Docker,
+    LocalAi,
+    PullRequests,
 }
 
 /// What a widget sees while it paints.
@@ -426,6 +432,7 @@ pub fn make(id: &str) -> Option<Box<dyn DockWidget>> {
         .or_else(|| social::make(id))
         .or_else(|| revenue::make(id))
         .or_else(|| dev::make(id))
+        .or_else(|| tools::make(id))
         .or_else(|| folder::make(id))
         .or_else(|| trends::make(id))
 }
@@ -1036,7 +1043,7 @@ mod tests {
             ("weather", Some("-12")), ("gmail", None), ("youtube", None), ("stripe", Some("$")), ("leetcode", Some("321")), ("api-counter", None), ("github", Some("3")),
             ("screen-time", Some("3")), ("top-cpu", Some("12")), ("top-ram", Some("GB")), ("network", Some("↓")), ("todos", Some("0")), ("clipboard", Some("0")),
             ("notifications", Some("0")), ("pomodoro", Some("25:00")), ("stopwatch", Some("0:00")), ("world-clocks", Some(":")), ("ai-usage", None), ("calendar", None), ("notes", None), ("prayer", None), ("x", None), ("polar", None),
-            ("cpu", Some("100%")), ("ram", Some("88.8")), ("storage", Some("GB")), ("brightness", Some("–")), ("keyboard", Some("FRA")), ("quick-toggles", None), ("desktops", Some("1")),
+            ("tailscale", Some("–")), ("docker", Some("–")), ("local-ai", Some("–")), ("pull-requests", Some("–")), ("cpu", Some("100%")), ("ram", Some("88.8")), ("storage", Some("GB")), ("brightness", Some("–")), ("keyboard", Some("FRA")), ("quick-toggles", None), ("desktops", Some("1")),
         ] {
             let cx = parts.cx(&data, id);
             let mut p = crate::ui::paint::Painter::new(1.0, (200.0, 200.0));
@@ -1070,7 +1077,7 @@ mod tests {
         let missing: Vec<&str> = KNOWN.iter().map(|&(id, _)| id).filter(|&id| id != "apps" && make(id).is_none()).collect();
         let allowed: Vec<&str> = if lucent_core::win32::power::has_battery() { Vec::new() } else { vec!["battery"] };
         assert_eq!(missing, allowed, "no native widget for {missing:?}");
-        assert_eq!(KNOWN.len(), 70, "the WebView registry has 55 widgets, plus the native folder, divider, device batteries, Gaming Hub, Games, Notifications, Lucent links, Wi-Fi, Desktop, Antigravity, AI Chat, Trending, AI Usage, MiniMax and Kimi widgets");
+        assert_eq!(KNOWN.len(), 74, "the WebView registry has 55 widgets, plus the native folder, divider, device batteries, Gaming Hub, Games, Notifications, Lucent links, Wi-Fi, Desktop, Antigravity, AI Chat, Trending, AI Usage, MiniMax, Kimi, Local AI, Pull requests, Docker and Tailscale widgets");
     }
 
     #[test]

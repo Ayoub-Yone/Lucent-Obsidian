@@ -58,7 +58,7 @@ fn letter(ui: &mut Ui, x: f32, y: f32, s: f32, bg: Rgba, l: &str, ink: Rgba) {
 }
 
 /// Provider tiles drawn from their SVG artwork (`svg`); the rest are letter / glyph tiles.
-const SVG_IDS: [&str; 17] = ["claude", "gemini", "chatgpt", "grok", "deepseek", "glm", "stripe", "dodo", "x", "gmail", "youtube", "instagram", "tiktok", "github", "leetcode", "minimax", "kimi"];
+const SVG_IDS: [&str; 19] = ["claude", "gemini", "chatgpt", "grok", "deepseek", "glm", "stripe", "dodo", "x", "gmail", "youtube", "instagram", "tiktok", "github", "leetcode", "minimax", "kimi", "docker", "tailscale"];
 
 /// Tiles with a second artwork for dark themes (`svgBgDark` in brandLogos.json).
 const DUAL_TONE_IDS: [&str; 1] = ["minimax"];
@@ -195,6 +195,10 @@ pub fn brand(ui: &mut Ui, id: &str, x: f32, y: f32, s: f32) {
             tile(ui, x, y, s, rgba(0x1A, 0x1A, 0x1A, 1.0));
             polyline(ui, &[p(14.0, 4.0), p(7.0, 11.5), p(14.0, 19.0)], 2.4 * k, rgba(0xFF, 0xA1, 0x16, 1.0));
             stroke(ui, p(10.0, 12.0), p(19.0, 12.0), 2.4 * k, rgba(0xB3, 0xB3, 0xB3, 1.0));
+        }
+        "local-ai" => {
+            tile(ui, x, y, s, rgba(0x6D, 0x4A, 0xE0, 1.0));
+            ui.glyph(glyph::CPU, s * 0.62, c.0, c.1, white);
         }
         "api_counter" => {
             let accent = ui.t().accent;

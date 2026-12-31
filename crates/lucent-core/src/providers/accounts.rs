@@ -550,6 +550,11 @@ fn which(names: &[&str], dirs: &[PathBuf]) -> Option<PathBuf> {
     dirs.iter().flat_map(|d| names.iter().map(move |n| d.join(bare(n)))).find(|p| p.is_file())
 }
 
+/// A command-line tool by its exe names, wherever its installer put it.
+pub fn find_exe(names: &[&str]) -> Option<PathBuf> {
+    which(names, &search_dirs())
+}
+
 pub fn find_cli(provider: &str) -> Option<PathBuf> {
     which(ai(provider)?.login.as_ref()?.exe, &search_dirs())
 }

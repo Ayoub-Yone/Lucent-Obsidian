@@ -50,6 +50,7 @@ pub const CATEGORIES: [&str; 9] = ["Apps", "AI", "Media", "Productivity", "Reven
 pub const CATALOG: &[Def] = &[
     Def { id: "apps", name: "Pinned & Running Apps", desc: "Taskbar pins and open windows with focus dots", category: "Apps", sizes: &["auto"], keywords: "taskbar windows launcher pinned" },
     Def { id: "ai-chat", name: "AI Chat", desc: "Talk to Claude or Antigravity with your own sign-in, and switch AI mid-conversation", category: "AI", sizes: &["1x1", "2x1"], keywords: "chat conversation assistant ask question claude antigravity gemini discuter ia" },
+    Def { id: "local-ai", name: "Local AI", desc: "The models of Ollama and LM Studio, and the memory they take", category: "AI", sizes: &["1x1", "2x1"], keywords: "ollama lm studio llm model vram modèle" },
     Def { id: "ai-usage", name: "AI Usage", desc: "Claude and ChatGPT limits in one tile", category: "AI", sizes: &["1x1", "2x1", "3x1"], keywords: "anthropic openai codex limits usage quota" },
     Def { id: "claude", name: "Claude", desc: "Session, weekly and Opus usage limits", category: "AI", sizes: &["1x1", "2x1", "3x1"], keywords: "anthropic limits usage opus" },
     Def { id: "chatgpt", name: "ChatGPT", desc: "5-hour and weekly Codex/ChatGPT limits", category: "AI", sizes: &["1x1", "2x1", "3x1"], keywords: "openai codex gpt usage" },
@@ -80,10 +81,13 @@ pub const CATALOG: &[Def] = &[
     Def { id: "instagram", name: "Instagram", desc: "Live follower counter", category: "Social", sizes: &["1x1", "2x1"], keywords: "followers ig" },
     Def { id: "tiktok", name: "TikTok", desc: "Live follower counter", category: "Social", sizes: &["1x1", "2x1"], keywords: "followers tiktok" },
     Def { id: "github", name: "GitHub", desc: "52-week contribution heatmap + notifications", category: "Developer", sizes: &["1x1", "2x1", "3x1"], keywords: "contributions commits notifications" },
+    Def { id: "pull-requests", name: "Pull requests", desc: "Your open GitHub pull requests: checks, replies and reviews asked of you", category: "Developer", sizes: &["1x1", "2x1", "3x1"], keywords: "github pr checks ci review merge" },
+    Def { id: "docker", name: "Docker", desc: "Your containers, with a button to start or stop each", category: "Developer", sizes: &["1x1", "2x1"], keywords: "containers conteneurs compose" },
     Def { id: "leetcode", name: "LeetCode", desc: "Problems solved and daily streak", category: "Developer", sizes: &["1x1", "2x1"], keywords: "algorithms streak" },
     Def { id: "api-counter", name: "API Counter", desc: "Any JSON endpoint metric", category: "Developer", sizes: &["1x1", "2x1"], keywords: "webhook metric json" },
     Def { id: "quick-toggles", name: "Quick Toggles", desc: "Wi-Fi, Bluetooth, Hotspot and Focus", category: "System", sizes: &["2x1", "3x1"], keywords: "wifi bluetooth hotspot dnd radio" },
     Def { id: "wifi", name: "Wi-Fi", desc: "The network in use, its signal, and the network list", category: "System", sizes: &["1x1", "2x1"], keywords: "wifi wi-fi wlan réseau network internet signal" },
+    Def { id: "tailscale", name: "Tailscale", desc: "Your Tailscale devices: who is online, and their addresses", category: "System", sizes: &["1x1", "2x1"], keywords: "vpn network réseau devices ip" },
     Def { id: "cpu", name: "CPU", desc: "Processor load sparkline", category: "System", sizes: &["1x1", "2x1", "3x1"], keywords: "processor load" },
     Def { id: "ram", name: "Memory", desc: "RAM in use", category: "System", sizes: &["1x1", "2x1", "3x1"], keywords: "ram memory" },
     Def { id: "mic", name: "Microphone", desc: "Mute switch, live level and which app is listening", category: "System", sizes: &["1x1", "2x1"], keywords: "microphone micro mute sourdine couper call appel" },
@@ -695,7 +699,7 @@ mod tests {
 
     #[test]
     fn the_catalog_matches_the_dock() {
-        assert_eq!(CATALOG.len(), 70);
+        assert_eq!(CATALOG.len(), 74);
         for d in CATALOG {
             assert!(CATEGORIES.contains(&d.category));
             assert!(crate::widgets::KNOWN.iter().any(|(id, _)| *id == d.id), "{} unknown to the dock", d.id);
@@ -754,7 +758,7 @@ mod tests {
         assert!(search("MÉTÉO", None, Lang::Fr, &none).iter().any(|d| d.id == "weather"));
         assert!(search("usage opus", None, Lang::En, &none).iter().all(|d| d.id == "claude"));
         assert!(search("", Some("AI"), Lang::En, &none).iter().all(|d| d.category == "AI"));
-        assert_eq!(search("", None, Lang::En, &none).len(), 70);
+        assert_eq!(search("", None, Lang::En, &none).len(), 74);
         assert!(!search("", None, Lang::En, &["weather".to_string()]).iter().any(|d| d.id == "weather"));
         // smartFilter: typos and synonyms, best first.
         assert_eq!(search("wether", None, Lang::En, &none).first().map(|d| d.id), Some("weather"));
