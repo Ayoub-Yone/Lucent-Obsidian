@@ -464,6 +464,9 @@ pub struct Settings {
     /// Kept out of the launcher, search and the hidden icons: an app's path, or `tray:` and its `tray_pinned` name -> the
     /// name shown in Settings.
     pub hidden_apps: std::collections::BTreeMap<String, String>,
+    /// User-imported custom executables and scripts (`.exe`, `.bat`, `.cmd`, `.lnk`, `.ps1`…):
+    /// full local file path -> display name indexed in Start Menu, Search, and App Folders.
+    pub custom_apps: std::collections::BTreeMap<String, String>,
     /// « Pack d'icônes »: every app icon redrawn in one style (`ui::iconpack::PACKS`); « original » leaves them alone.
     pub icon_pack: String,
     /// Where a bar's own colour comes from: « off » (picked by hand), « wallpaper », « accent » (Windows), « lights ».
@@ -696,6 +699,7 @@ impl Default for Settings {
             legacy_backup: String::new(),
             app_icons: std::collections::BTreeMap::new(),
             hidden_apps: std::collections::BTreeMap::new(),
+            custom_apps: std::collections::BTreeMap::new(),
             icon_pack: "original".into(),
             bar_follow: "off".into(),
             lights_out: false,

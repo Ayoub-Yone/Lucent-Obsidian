@@ -307,16 +307,24 @@ impl DockWidget for Folder {
             ui.moving = true;
         }
         let end = r[0] + r[2];
-        let (pic_r, pic) = ui.pill_button(end, y + 14.0, s(lang, "Image ou GIF…", "Picture or GIF…"), 12.0, true);
-        if pic {
-            ui.act(Act::FolderImage(0, cx.instance.to_string(), s(lang, "Image du dossier", "Folder picture").to_string()));
-        }
-        if self.config.picture.is_some() {
-            let (_, reset) = ui.pill_button(pic_r[0] - 6.0, y + 14.0, s(lang, "Retirer", "Remove"), 12.0, true);
-            if reset {
-                let mut c = self.config.clone();
-                c.picture = None;
-                self.save(ui, c);
+        if self.adding {
+            let import_label = cx.t("settings.customAppsImport");
+            let (_, import) = ui.pill_button(end, y + 14.0, import_label, 12.0, true);
+            if import {
+                ui.act(Act::FolderImportApp(0, cx.instance.to_string(), import_label.trim_end_matches('…').to_string()));
+            }
+        } else {
+            let (pic_r, pic) = ui.pill_button(end, y + 14.0, s(lang, "Image ou GIF…", "Picture or GIF…"), 12.0, true);
+            if pic {
+                ui.act(Act::FolderImage(0, cx.instance.to_string(), s(lang, "Image du dossier", "Folder picture").to_string()));
+            }
+            if self.config.picture.is_some() {
+                let (_, reset) = ui.pill_button(pic_r[0] - 6.0, y + 14.0, s(lang, "Retirer", "Remove"), 12.0, true);
+                if reset {
+                    let mut c = self.config.clone();
+                    c.picture = None;
+                    self.save(ui, c);
+                }
             }
         }
         y += 36.0;

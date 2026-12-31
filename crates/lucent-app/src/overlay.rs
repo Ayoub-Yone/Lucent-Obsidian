@@ -397,6 +397,11 @@ pub fn pick_program(owner: isize, title: &str) -> Result<Option<std::path::PathB
     pick_file(owner, title, "EXE, LNK, URL", "*.exe;*.lnk;*.url")
 }
 
+/// Open dialog for importing a portable executable, batch/command script, or shortcut into the launcher & folders.
+pub fn pick_custom_app(owner: isize, title: &str) -> Result<Option<std::path::PathBuf>, String> {
+    pick_file(owner, title, "Apps & Scripts (*.exe;*.bat;*.cmd;*.lnk;*.url;*.ps1)", "*.exe;*.bat;*.cmd;*.lnk;*.url;*.ps1")
+}
+
 /// The same dialog, picking a folder.
 pub fn pick_folder(owner: isize, title: &str) -> Result<Option<std::path::PathBuf>, String> {
     pick_file(owner, title, "", "")

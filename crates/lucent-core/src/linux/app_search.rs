@@ -305,7 +305,37 @@ fn rank(entries: &[Entry], query: &str, limit: usize) -> Vec<AppHit> {
 }
 
 static INDEX: Lazy<Mutex<Option<(Instant, Arc<Vec<Entry>>)>>> = Lazy::new(|| Mutex::new(None));
+static CUSTOM_APPS: Lazy<Mutex<Vec<(String, String)>>> = Lazy::new(|| Mutex::new(Vec::new()));
 static REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Updates user-imported custom executables/scripts (`(path, display_name)`) and refreshes the live index.
+pub fn set_custom_apps(apps: impl IntoIterator<Item = (String, String)>) {
+    let next: Vec<(String, String)> = apps
+        .into_iter()
+        .filter(|(p, n)| !p.trim().is_empty() && !n.trim().is_empty())
+        .collect();
+    let mut slot = CUSTOM_APPS.lock();
+    if *slot == next {
+        return;
+    }
+    let old = std::mem::replace(&mut *slot, next.clone());
+    drop(slot);
+    let mut idx = INDEX.lock();
+    if let Some((at, current)) = idx.as_mut() {
+        let mut merged: Vec<Entry> = current
+            .iter()
+            .filter(|e| !old.iter().any(|(p, _)| e.hit.path == *p))
+            .cloned()
+            .collect();
+        for (path, name) in next {
+            if !merged.iter().any(|e| e.hit.path == path) {
+                merged.push(Entry::new(name, path, AppKind::App, None));
+            }
+        }
+        *current = Arc::new(merged);
+        *at = Instant::now();
+    }
+}
 fn rebuild() -> Arc<Vec<Entry>> {
     // Build outside the lock: a slow disk must not block concurrent searches on the old index.
     let fresh = Arc::new(build_index());
@@ -361,7 +391,12 @@ fn reconcile() {
 pub fn start(snapshot: Vec<AppHit>, on_change: impl Fn(&[AppHit]) + Send + Sync + 'static) {
     let _ = LISTENER.set(Box::new(on_change));
     if !snapshot.is_empty() {
-        let seeded = snapshot.into_iter().map(|h| Entry::new(h.name, h.path, h.kind, h.folder)).collect();
+        let mut seeded: Vec<Entry> = snapshot.into_iter().map(|h| Entry::new(h.name, h.path, h.kind, h.folder)).collect();
+        for (path, name) in CUSTOM_APPS.lock().clone() {
+            if !seeded.iter().any(|e| e.hit.path == path) {
+                seeded.push(Entry::new(name, path, AppKind::App, None));
+            }
+        }
         *INDEX.lock() = Some((Instant::now(), Arc::new(seeded)));
     }
     let _ = std::thread::Builder::new().name("lucent-app-watch".into()).spawn(|| {
@@ -402,6 +437,11 @@ fn folder(categories: &[String]) -> Option<String> {
 
 fn build_index() -> Vec<Entry> {
     let mut out: Vec<Entry> = Vec::new();
+    for (path, name) in CUSTOM_APPS.lock().clone() {
+        if !path.is_empty() && !name.is_empty() && !out.iter().any(|o| o.hit.path == path) {
+            out.push(Entry::new(name, path, AppKind::App, None));
+        }
+    }
     for e in super::desktop::all().iter().filter(|e| !e.hidden && !e.name.is_empty()) {
         // The same app from two sources (a package and a Flatpak) is listed once per name.
         if !out.iter().any(|o| o.hit.name == e.name) {

@@ -109,7 +109,11 @@ pub(super) fn can_elevate(target: &str) -> bool {
         return !id.is_empty() && !id.contains("_crx_");
     }
     let path = std::path::Path::new(target);
-    path.is_absolute() && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("lnk"))
+    path.is_absolute()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "exe" | "lnk" | "bat" | "cmd"))
 }
 
 fn admin_target(item: &Item) -> Option<&str> {

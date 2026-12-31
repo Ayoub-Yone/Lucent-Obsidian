@@ -334,6 +334,7 @@ enum Cmd {
     StartImage,
     UseWindowsLogo,
     ResetStartImage,
+    CustomAppImport,
     /// Delete a stored secret.
     Forget(&'static str),
     /// Open the provider's official CLI sign-in (`accounts::sign_in`).
@@ -353,6 +354,8 @@ enum Custom {
     Screens,
     /// The apps and icons the user hid, each with « Show again ».
     Hidden,
+    /// User-imported portable `.exe` / `.bat` / `.cmd` / `.lnk` entries, each with « Remove ».
+    CustomApps,
     /// Continuous pixel slider for Hidden Icons size (opens the live flyout on the dock).
     TraySize,
     /// Settings › AI Chat: each AI of the chat, its state and its one action.
@@ -1639,6 +1642,9 @@ fn build() -> Table {
         ),
     );
     b.row(Label::None, None, Ctl::Custom(Custom::TraySize));
+    b.sec(K("settings.customApps"), Some("settings.customAppsDesc"));
+    b.row(Label::None, None, Ctl::Actions(&[(K("settings.customAppsImport"), Cmd::CustomAppImport)]));
+    b.row(Label::None, None, Ctl::Custom(Custom::CustomApps)).show = |s| !s.custom_apps.is_empty();
     b.sec(K("settings.hidden"), Some("settings.hiddenDesc"));
     b.row(Label::None, None, Ctl::Custom(Custom::Hidden)).show = |s| !s.hidden_apps.is_empty();
     b.sec(K("settings.weather"), Some("settings.weatherDesc"));
@@ -2873,6 +2879,7 @@ impl State {
             Custom::Screens => if s.bars_per_screen && self.screens > 1 { PILL_H } else { 0.0 },
             Custom::TraySize => 28.0,
             Custom::Hidden => s.hidden_apps.len() as f32 * 34.0,
+            Custom::CustomApps => s.custom_apps.len() as f32 * 34.0,
             Custom::BarColor => looks::PICKER_H,
             Custom::WallScreens => pills_h(usize::from(self.screens > 1) + usize::from(looks::wall_changed(c.data))),
             Custom::Walls(g) => looks::walls_h(g, self.inner_w, s, c.data),
@@ -3261,6 +3268,7 @@ impl State {
             Cmd::ImportLayout => p.cmds.push(Do::ImportLayout(self.hwnd)),
             Cmd::StartImage => p.acts.push(Act::StartImage(self.hwnd, tr(lang, "startbtn.change").trim_end_matches('…').to_string())),
             Cmd::UseWindowsLogo | Cmd::ResetStartImage => p.changed |= s.use_builtin_start_icon(cmd == Cmd::UseWindowsLogo),
+            Cmd::CustomAppImport => p.acts.push(Act::CustomAppImport(self.hwnd, tr(lang, "settings.customAppsImport").trim_end_matches('…').to_string())),
             Cmd::Forget(name) => p.acts.push(Act::Secret(name, String::new())),
             Cmd::SignIn(id) => p.acts.push(Act::SignIn(id)),
         }
@@ -3676,6 +3684,25 @@ impl State {
             Custom::Update => self.update_block(ui, r, c, p),
             Custom::Launcher => self.launcher_block(ui, r, s, c, p),
             Custom::TraySize => self.tray_size_block(ui, r, s, p),
+            Custom::CustomApps => {
+                let remove = lucent_core::i18n::ui(lang, "settings.customAppsRemove");
+                let mut drop_path = None;
+                for (n, (path, name)) in s.custom_apps.iter().enumerate() {
+                    let cy = r[1] + n as f32 * 34.0 + 17.0;
+                    let rtl = ui.rtl();
+                    let end = if rtl { r[0] } else { r[0] + r[2] };
+                    let (b, go) = ui.pill_button(end, cy, remove, 12.0, !rtl);
+                    let w = r[2] - b[2] - 12.0;
+                    ui.label(&format!("{name}  ({path})"), 12.0, 500, ui.at(r, 0.0, w), w, cy, Align::Start, t.text);
+                    if go {
+                        drop_path = Some(path.clone());
+                    }
+                }
+                if let Some(path) = drop_path {
+                    s.custom_apps.remove(&path);
+                    p.changed = true;
+                }
+            }
             Custom::Hidden => {
                 let again = lucent_core::i18n::ui(lang, "settings.hiddenShow");
                 let mut back = None;

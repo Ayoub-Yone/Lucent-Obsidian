@@ -4398,6 +4398,13 @@ impl App {
                 lucent_core::dictation::cancel();
             }
         }
+        if new.custom_apps != old.custom_apps {
+            app_search::set_custom_apps(new.custom_apps.iter().map(|(p, n)| (p.clone(), n.clone())));
+            self.runner.send(Act::AllApps);
+        }
+        if new.hidden_apps != old.hidden_apps {
+            self.runner.send(Act::AllApps);
+        }
         if (&new.window_animation_style, &new.window_animation_speed, new.macos_window_animation) != (&old.window_animation_style, &old.window_animation_speed, old.macos_window_animation) {
             genie::set_style(&new.window_animation_style, &new.window_animation_speed);
             genie::set_title_bar_hook(new.macos_window_animation);
@@ -5127,6 +5134,7 @@ impl ApplicationHandler<UserEvent> for App {
                     s.show_lyrics = w.show_lyrics;
                     s.app_icons = w.app_icons;
                     s.hidden_apps = w.hidden_apps;
+                    s.custom_apps = w.custom_apps;
                     s.brightness_names = w.brightness_names;
                     s.game_mode = w.game_mode;
                     s.tray_pinned = w.tray_pinned;
@@ -6345,6 +6353,7 @@ fn main() {
     // Live glass needs Windows 10 2004+ (WDA_EXCLUDEFROMCAPTURE); older builds keep the frosted fallback.
     let body = if options.test_pill { Body::Pure } else { probe.body(dxgi_capture::live_supported()) };
     stretch::set_enabled(settings.stretch_fix);
+    app_search::set_custom_apps(settings.custom_apps.iter().map(|(p, n)| (p.clone(), n.clone())));
     genie::set_style(&settings.window_animation_style, &settings.window_animation_speed);
     genie::set_title_bar_hook(settings.macos_window_animation);
 
