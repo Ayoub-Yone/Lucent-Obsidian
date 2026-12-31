@@ -97,6 +97,10 @@ pub enum CheckError {
 
 /// Reads the manifest. `Ok(None)`: `current` is the latest version.
 pub async fn check(current: &str) -> Result<Option<Release>, CheckError> {
+    // The releases only hold a Windows installer.
+    if cfg!(not(windows)) {
+        return Err(CheckError::NoRelease);
+    }
     let feed = feed();
     let text = if is_url(&feed) {
         let resp = client().map_err(CheckError::Failed)?.get(&feed).send().await.map_err(|e| CheckError::Failed(e.to_string()))?;
@@ -157,6 +161,7 @@ pub fn hex(bytes: &[u8]) -> String {
 }
 
 /// SHA-256 with Windows CNG (BCrypt*: Vista+, no new crate; BCryptHash itself is Windows 10 only).
+#[cfg(windows)]
 pub fn sha256(data: &[u8]) -> Result<[u8; 32], String> {
     use windows::Win32::Security::Cryptography::{
         BCRYPT_ALG_HANDLE, BCRYPT_HASH_HANDLE, BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS, BCRYPT_SHA256_ALGORITHM, BCryptCloseAlgorithmProvider,
@@ -183,6 +188,12 @@ pub fn sha256(data: &[u8]) -> Result<[u8; 32], String> {
     Ok(out)
 }
 
+#[cfg(not(windows))]
+pub fn sha256(data: &[u8]) -> Result<[u8; 32], String> {
+    use sha2::Digest;
+    Ok(sha2::Sha256::digest(data).into())
+}
+
 /// The installer's command line for an update: silent, then it starts the new version (`/RELAUNCH`, read by
 /// packaging/nsis/installer.nsi).
 pub fn installer_args() -> [&'static str; 2] {
@@ -191,8 +202,14 @@ pub fn installer_args() -> [&'static str; 2] {
 
 /// Starts the verified installer, detached. The caller has already restored the taskbar and released the mutex,
 /// and exits right after.
+#[cfg(windows)]
 pub fn launch_installer(path: &Path) -> Result<(), String> {
     std::process::Command::new(path).args(installer_args()).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+#[cfg(not(windows))]
+pub fn launch_installer(_path: &Path) -> Result<(), String> {
+    Err("on Linux, Lucent is updated from its source code (scripts/linux/install.sh)".into())
 }
 
 #[cfg(test)]

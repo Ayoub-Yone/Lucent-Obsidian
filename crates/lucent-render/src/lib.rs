@@ -8,6 +8,7 @@
 //! nothing at all.
 
 pub mod frost;
+#[cfg(windows)]
 pub mod genie;
 pub mod text;
 pub mod ui;
@@ -240,15 +241,31 @@ pub struct GlassRenderer {
 /// Uses OS-native FXC (`D3DCompiler_47.dll` in System32, SM 5.1) instead of `Dx12Compiler::DynamicDxc`:
 /// `DynamicDxc` calls `LoadLibraryW("dxcompiler.dll")` which searches `PATH` and can hijack incompatible
 /// third-party builds (e.g. Obsidian.md's Google Dawn `dxcompiler.dll`), crashing with `0xC000001D`.
+#[cfg(windows)]
 pub fn instance() -> wgpu::Instance {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-    desc.backends = wgpu::Backends::DX12;
+    desc.backends = BACKENDS;
     desc.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
     desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
     wgpu::Instance::new(desc)
 }
 
+/// The graphics API the bars are drawn with.
+#[cfg(windows)]
+const BACKENDS: wgpu::Backends = wgpu::Backends::DX12;
+#[cfg(not(windows))]
+const BACKENDS: wgpu::Backends = wgpu::Backends::VULKAN;
+
+/// Vulkan on Wayland: the compositor blends the premultiplied picture itself.
+#[cfg(not(windows))]
+pub fn instance() -> wgpu::Instance {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = BACKENDS;
+    wgpu::Instance::new(desc)
+}
+
 /// A surface on a window known by its handle only (it must outlive the surface).
+#[cfg(windows)]
 pub fn surface_of(instance: &wgpu::Instance, hwnd: isize) -> Result<wgpu::Surface<'static>, String> {
     let handle = wgpu::rwh::Win32WindowHandle::new(std::num::NonZeroIsize::new(hwnd).ok_or("no window")?);
     let target = wgpu::SurfaceTargetUnsafe::RawHandle {
@@ -369,7 +386,7 @@ impl Gpu {
     /// monitor, when that adapter can present to it, else the low-power default.
     pub fn new(instance: &wgpu::Instance, surface: &wgpu::Surface<'static>, scanout: Option<(u32, u32)>) -> Result<Gpu, String> {
         // shortcut: two identical cards match the first one; match the LUID if that ever matters.
-        let all: Vec<wgpu::Adapter> = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12)).into_iter().filter(|a| a.is_surface_supported(surface)).collect();
+        let all: Vec<wgpu::Adapter> = pollster::block_on(instance.enumerate_adapters(BACKENDS)).into_iter().filter(|a| a.is_surface_supported(surface)).collect();
         // Tried in order: the GPU scanning out this monitor, the low-power default, every other GPU, and last Windows'
         // software renderer (WARP). A device the driver refuses or loses at creation (hybrid laptops: « Parent device is
         // lost »; GPUs older than Direct3D 12: a blank bar) no longer stops the app on the first adapter.
@@ -501,7 +518,8 @@ impl GlassRenderer {
             format,
             width: width.max(1),
             height: height.max(1),
-            present_mode: wgpu::PresentMode::AutoVsync,
+            // Wayland: the window paces itself on frame callbacks; FIFO would block on a window that is covered.
+            present_mode: if cfg!(windows) || !caps.present_modes.contains(&wgpu::PresentMode::Mailbox) { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::Mailbox },
             desired_maximum_frame_latency: 1,
             alpha_mode: wgpu::CompositeAlphaMode::PreMultiplied,
             view_formats: vec![],
@@ -638,6 +656,7 @@ impl GlassRenderer {
     }
 
     /// `drop` and `narrow`, from the next picture on.
+    #[cfg(windows)]
     fn seat(&self) {
         use windows::Win32::Graphics::Dxgi::DXGI_MATRIX_3X2_F;
         let transform = DXGI_MATRIX_3X2_F { _11: self.narrow, _22: 1.0, _32: self.drop as f32, ..Default::default() };
@@ -648,6 +667,10 @@ impl GlassRenderer {
             }
         }
     }
+
+    /// Wayland has no swapchain transform: the glass, quads and texts are moved down by `drop` when they are drawn.
+    #[cfg(not(windows))]
+    fn seat(&self) {}
 
     /// Block (at most 50 ms) until the GPU has finished the last submitted frame (the timing checks).
     pub fn finish(&self) {
@@ -986,6 +1009,8 @@ impl GlassRenderer {
             None => {}
         }
         let (tw, th) = (self.config.width as f32, self.config.height as f32);
+        // Windows moves the whole swapchain down (`seat`); elsewhere the picture is drawn lower.
+        let drop = if cfg!(windows) { 0.0 } else { self.drop as f32 };
         let mut slots = [0u8; SLOT as usize * MAX_GLASS];
         let views: Vec<[f32; 4]> = std::iter::once(glass)
             .chain(cards)
@@ -1011,11 +1036,11 @@ impl GlassRenderer {
             });
             pass.set_pipeline(&self.comp);
             for (i, [x, y, w, h]) in views.into_iter().enumerate() {
-                pass.set_viewport(x, y, w, h, 0.0, 1.0);
+                pass.set_viewport(x, y + drop, w, h, 0.0, 1.0);
                 pass.set_bind_group(0, self.blurs[i.min(1)].comp_group.as_ref(), &[(i as u64 * SLOT) as u32]);
                 pass.draw(0..3, 0..1);
             }
-            pass.set_viewport(0.0, 0.0, tw, th, 0.0, 1.0);
+            pass.set_viewport(0.0, drop, tw, th, 0.0, 1.0);
             let (split, end) = self.layers.unwrap_or_default();
             for (layer, range) in [0..split, split..end].into_iter().enumerate() {
                 self.ui.draw(&mut pass, range);
@@ -1054,6 +1079,7 @@ mod tests {
     }
 
     /// A hidden window: nothing shows on screen.
+    #[cfg(windows)]
     #[test]
     #[ignore = "requires a Windows DX12 adapter"]
     fn a_stretched_screens_picture_is_drawn_wide_and_narrowed_by_the_compositor() {
@@ -1078,6 +1104,7 @@ mod tests {
     }
 
     /// The sound wave's light path draws exactly what a whole redraw does, icons and texts included.
+    #[cfg(windows)]
     #[test]
     #[ignore = "requires a Windows DX12 adapter"]
     fn the_glass_alone_redraws_the_same_picture() {

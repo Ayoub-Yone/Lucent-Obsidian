@@ -480,7 +480,7 @@ mod tests {
     #[ignore = "requires a Windows DX12 adapter"]
     fn every_adapter_of_this_pc_passes_the_draw_check() {
         let instance = crate::instance();
-        let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12));
+        let adapters = pollster::block_on(instance.enumerate_adapters(crate::BACKENDS));
         assert!(!adapters.is_empty());
         for adapter in adapters {
             let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();

@@ -102,6 +102,9 @@ pub(super) enum Item {
 /// Only a selected desktop app supplies the launch target. Never interpret the query,
 /// file suggestions, a URL, or a typed command as an elevation request.
 pub(super) fn can_elevate(target: &str) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
     if let Some(id) = target.strip_prefix(lucent_core::win32::apps_enum::APPS_FOLDER_PREFIX) {
         return !id.is_empty() && !id.contains("_crx_");
     }
@@ -448,7 +451,9 @@ impl Search {
         let pinned = is_pinned(cx, &p.target);
         let mut acts: Vec<(A, String)> = vec![(A::Start, cx.t(if pinned { "menu.unpinStart" } else { "menu.pinStart" }).to_string())];
         acts.push((A::Dock, i18n::dock(cx.lang, Dock::Pin).to_string()));
-        acts.push((A::Admin, cx.t("menu.runAsAdmin").to_string()));
+        if cfg!(windows) {
+            acts.push((A::Admin, cx.t("menu.runAsAdmin").to_string()));
+        }
         if super::start::has_location(&p.target) {
             acts.push((A::Location, cx.t("apps.openLocation").to_string()));
         }
@@ -782,6 +787,7 @@ mod tests {
         assert!(h.by_query.len() <= MAX_HISTORY && h.counts.len() <= MAX_HISTORY);
     }
 
+    #[cfg(windows)] // no « run as administrator » on Linux
     #[test]
     fn admin_is_only_available_on_a_selected_desktop_app() {
         let app = |s: &str| Item::App { path: s.into(), name: "test".into(), folder: None };

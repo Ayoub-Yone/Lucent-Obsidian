@@ -52,6 +52,38 @@ For custom CSS and recipe import and export, see [Lucent 2.1.6](https://github.c
 - The Trending widget asks Google Trends for your country's list, only while it is on a bar.
 - 17 languages, Arabic, Persian and Hebrew right to left.
 
+## Linux (KDE Plasma, Wayland)
+
+The same bar runs on KDE Plasma 6 in a Wayland session. It was written and tested on CachyOS. Other desktops are not supported: the bar asks KWin for the windows, their previews and what is behind the glass.
+
+1. Install what the build needs. On Arch or CachyOS:
+
+   ```bash
+   sudo pacman -S --needed rustup base-devel clang
+   ```
+
+   If Rust is new on this PC, run `rustup default stable` once.
+2. Build and install, for your user only, without administrator rights:
+
+   ```bash
+   ./scripts/linux/install.sh
+   ```
+
+3. Open **Lucent Obsidian** from the applications menu.
+
+Run the script again after a `git pull` to update. `./scripts/linux/install.sh --uninstall` removes the app and keeps your settings, which are in `~/.local/share/lucent-obsidian`.
+
+By default the bar hides when the pointer leaves it: touch the edge of the screen to bring it back, or choose **Always visible** in Settings.
+
+What is different from Windows:
+
+- Plasma's own panel stays where it is. Move it, or hide it in Plasma's settings, if both are on the same edge.
+- The Windows key and Alt+Tab stay Plasma's. Lucent's shortcuts are listed in System Settings › Shortcuts, where you can change them.
+- The minimize animation is KWin's. There is no « Run as administrator », no memory cleaning, no keyboard lights and no automatic update.
+- While a menu is open, the first click elsewhere only closes it.
+- The notifications list starts when Lucent starts.
+- Lucent Stage is on every screen at once. It needs `qt6-webengine` and `layer-shell-qt`. As a wallpaper it covers the desktop icons while music plays.
+
 ## Verify the download
 
 Each release's notes give the SHA-256 hash of the installer. To compare:
@@ -71,6 +103,8 @@ powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
 ```
 
 The build goes to `C:\BuildCache\lucent-optimized` (see `.cargo/config.toml`).
+
+On Linux, set `CARGO_TARGET_DIR` to a folder of yours first (the one above is a Windows path), then `cargo test --workspace` and `cargo run --release -p lucent-app`. KWin shows its windows only to an installed program, so use `scripts/linux/install.sh` to try the whole bar. `scripts/linux/gen-icon-font.py` makes the icon font again.
 
 ## Antivirus transparency
 

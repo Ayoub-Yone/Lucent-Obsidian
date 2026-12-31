@@ -33,12 +33,22 @@ impl Lang {
         CODES.iter().position(|c| c.eq_ignore_ascii_case(code)).map_or(Lang::Fr, |i| LANGS[i])
     }
 
+    /// The desktop's language, for a fresh profile: None when Lucent does not speak it.
+    #[cfg(not(windows))]
+    pub fn system() -> Option<Lang> {
+        let set = ["LC_ALL", "LC_MESSAGES", "LANG"].iter().find_map(|v| std::env::var(v).ok().filter(|v| !v.is_empty()))?;
+        let code = set.split(['_', '.', '@']).next()?;
+        CODES.iter().position(|c| c.eq_ignore_ascii_case(code)).map(|i| LANGS[i])
+    }
+
     /// Windows' display language, for a fresh profile: None when Lucent does not speak it.
+    #[cfg(windows)]
     pub fn system() -> Option<Lang> {
         Lang::from_langid(unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() })
     }
 
     /// A Windows LANGID by its primary language (all its regions: pt-BR and pt-PT, zh-CN and zh-TW). Pure.
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn from_langid(id: u16) -> Option<Lang> {
         Some(match id & 0x3FF {
             0x0C => Lang::Fr,

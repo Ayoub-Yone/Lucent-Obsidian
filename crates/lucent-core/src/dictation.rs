@@ -12,21 +12,31 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use windows::Win32::Foundation::HWND;
+#[cfg(windows)]
 use windows::Win32::Media::Audio::{AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient, IAudioClient, WAVE_FORMAT_PCM, WAVEFORMATEX};
+#[cfg(windows)]
 use windows::Win32::System::Com::CLSCTX_ALL;
+#[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VK_CONTROL, VK_ESCAPE, VK_F8, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_SPACE};
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, MSG, PM_REMOVE, PeekMessageW, WM_HOTKEY};
 
 use crate::host::HostRef;
 use crate::storage::settings::{DictationSettings, Settings};
-use crate::win32::{clipboard, microphone};
+use crate::win32::clipboard;
+#[cfg(windows)]
+use crate::win32::microphone;
 
 /// The shortcuts offered: id, modifiers, key. The first is the default.
+#[cfg(windows)]
 pub const HOTKEYS: [(&str, HOT_KEY_MODIFIERS, u16); 3] = [
     ("ctrl-alt-d", HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0), b'D' as u16),
     ("ctrl-alt-space", HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0), VK_SPACE.0),
     ("f8", HOT_KEY_MODIFIERS(0), VK_F8.0),
 ];
+/// On Linux KDE holds the keys (`sentinel`).
+#[cfg(not(windows))]
+pub const HOTKEYS: [(&str, u32, u16); 3] = [("ctrl-alt-d", 3, 0x44), ("ctrl-alt-space", 3, 0x20), ("f8", 0, 0x77)];
 /// The saved DPAPI secret of the online API.
 pub const SECRET: &str = "dictation_api_key";
 
@@ -53,7 +63,12 @@ pub fn level() -> f32 {
     f32::from_bits(LEVEL.load(SeqCst))
 }
 
-pub fn hotkey(id: &str) -> (HOT_KEY_MODIFIERS, u16) {
+#[cfg(windows)]
+type Mods = HOT_KEY_MODIFIERS;
+#[cfg(not(windows))]
+type Mods = u32;
+
+pub fn hotkey(id: &str) -> (Mods, u16) {
     let h = HOTKEYS.iter().find(|h| h.0 == id).unwrap_or(&HOTKEYS[0]);
     (h.1, h.2)
 }
@@ -228,7 +243,10 @@ fn session(host: &HostRef, rt: &tokio::runtime::Handle, pressed: Instant, seen: 
     if samples.len() < MIN_SAMPLES || peak(&samples) < SILENCE {
         return Err("silent");
     }
+    #[cfg(windows)]
     let target = unsafe { GetForegroundWindow() };
+    #[cfg(not(windows))]
+    let target = HWND(windows::desk::foreground() as *mut _);
     PHASE.store(TRANSCRIBING, SeqCst);
     tell(host, "transcribing");
     let task = rt.spawn(transcribe(to, wav(&samples)));
@@ -250,6 +268,7 @@ fn peak(samples: &[i16]) -> u16 {
     samples.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0)
 }
 
+#[cfg(windows)]
 fn down(vk: u16) -> bool {
     unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
 }
@@ -278,7 +297,9 @@ impl Grip {
 }
 
 /// Escape, taken from the other apps while this lives (the thread that made it gets the message).
+#[cfg(windows)]
 struct Escape;
+#[cfg(windows)]
 impl Escape {
     fn take() -> Escape {
         let _ = unsafe { RegisterHotKey(None, 1, MOD_NOREPEAT, u32::from(VK_ESCAPE.0)) };
@@ -289,6 +310,7 @@ impl Escape {
         unsafe { PeekMessageW(&mut msg, None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE) }.as_bool()
     }
 }
+#[cfg(windows)]
 impl Drop for Escape {
     fn drop(&mut self) {
         let _ = unsafe { UnregisterHotKey(None, 1) };
@@ -296,6 +318,7 @@ impl Drop for Escape {
 }
 
 /// The default microphone until the shortcut says stop; None = cancelled. `started` runs once the microphone is open.
+#[cfg(windows)]
 fn record(vk: u16, pressed: Instant, seen: fn() -> bool, started: impl FnOnce()) -> Result<Option<Vec<i16>>, Fail> {
     let device = microphone::default_mic().ok_or("mic")?;
     let format = WAVEFORMATEX { wFormatTag: WAVE_FORMAT_PCM as u16, nChannels: 1, nSamplesPerSec: RATE, nAvgBytesPerSec: RATE * 2, nBlockAlign: 2, wBitsPerSample: 16, cbSize: 0 };
@@ -336,6 +359,32 @@ fn record(vk: u16, pressed: Instant, seen: fn() -> bool, started: impl FnOnce())
     Ok(kept.then_some(samples))
 }
 
+#[cfg(not(windows))]
+fn record(_vk: u16, pressed: Instant, seen: fn() -> bool, started: impl FnOnce()) -> Result<Option<Vec<i16>>, Fail> {
+    use crate::win32::{sentinel, sound};
+    let mut mic = sound::Recorder::start(None, None, RATE, 30).map_err(|_| "mic")?;
+    started();
+    let (mut samples, mut new, mut grip, start) = (Vec::<i16>::new(), Vec::new(), Grip::default(), Instant::now());
+    let mut looked = start;
+    let kept = loop {
+        // About 20 ms of sound; None: the microphone is gone, what was said before is still transcribed.
+        let Some(()) = mic.read(&mut new, RATE as usize / 50) else { break true };
+        let loud = f32::from(peak(&new)) / 32768.0;
+        LEVEL.store(loud.max(level() * 0.8).to_bits(), SeqCst);
+        samples.extend(&new);
+        match SIGNAL.load(SeqCst) {
+            STOP => break true,
+            CANCEL => break false,
+            // A game came over the indicator: what was said until then is kept.
+            _ if looked.elapsed() > Duration::from_millis(200) && { looked = Instant::now(); !seen() } => break true,
+            _ if grip.step(sentinel::dictation_held(), pressed.elapsed()) || start.elapsed() >= MAX_LENGTH => break true,
+            _ => {}
+        }
+    };
+    Ok(kept.then_some(samples))
+}
+
+#[cfg(windows)]
 fn drain(capture: &IAudioCaptureClient, out: &mut Vec<i16>) -> windows::core::Result<()> {
     unsafe {
         while capture.GetNextPacketSize()? > 0 {
@@ -358,6 +407,7 @@ fn may_paste(target: isize, front: isize, own: bool) -> bool {
 }
 
 /// The text to the clipboard, then Ctrl+V in the app that was in front. False = on the clipboard only.
+#[cfg(windows)]
 fn deliver(text: &str, target: HWND) -> Result<bool, Fail> {
     clipboard::copy_text(text).map_err(|_| "clipboard")?;
     // A key still held would turn Ctrl+V into another shortcut.
@@ -373,6 +423,19 @@ fn deliver(text: &str, target: HWND) -> Result<bool, Fail> {
     };
     // shortcut: an app run as administrator ignores the Ctrl+V and nothing says so, check its rights if users report it.
     Ok(!held() && may_paste(target.0 as isize, front.0 as isize, pid == std::process::id()) && clipboard::send_ctrl_v().is_ok())
+}
+
+#[cfg(not(windows))]
+fn deliver(text: &str, target: HWND) -> Result<bool, Fail> {
+    use windows::desk;
+    clipboard::copy_text(text).map_err(|_| "clipboard")?;
+    let until = Instant::now() + Duration::from_millis(1500);
+    while crate::win32::sentinel::dictation_held() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    std::thread::sleep(Duration::from_millis(80));
+    let target = target.0 as isize;
+    Ok(may_paste(target, desk::foreground(), desk::pid_of(target) == std::process::id()) && clipboard::send_ctrl_v().is_ok())
 }
 
 #[cfg(test)]

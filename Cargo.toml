@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/lucent-core", "crates/lucent-render", "crates/lucent-app"]
+members = ["crates/lucent-core", "crates/lucent-render", "crates/lucent-app", "crates/linux/win", "crates/linux/winit"]
+# The two Linux crates are empty on Windows.
 
 [workspace.package]
 version = "3.0.36"

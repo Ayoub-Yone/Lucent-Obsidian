@@ -28,7 +28,10 @@ const RADIUS: f32 = 32.0;
 const PAD: f32 = 32.0;
 /// Choice tiles: concentric with the card (32 − 16 of padding).
 const TILE_R: f32 = 16.0;
-const STEPS: usize = 7;
+const SLIDES: usize = 7;
+/// Windows' own motion is no setting on Linux: the compositor has its own.
+const MOTION: usize = 4;
+const STEPS: usize = if cfg!(windows) { SLIDES } else { SLIDES - 1 };
 /// A slide comes in over this long, seconds.
 const SLIDE: f32 = 0.24;
 /// One minimize and restore of a motion card, and how many it plays by itself (then only under the pointer).
@@ -40,6 +43,7 @@ const LANGS: [Lang; 17] = [Lang::En, Lang::Fr, Lang::Es, Lang::Pt, Lang::De, Lan
 const THEMES: [&str; 9] = ["beige", "obsidian", "cobalt", "purple", "teal", "frost", "rose", "orange", "cerulean"];
 /// The glass looks offered after the colours: (Settings style id, name, theme drawn on the swatch).
 const GLASS: [(&str, &str, &str); 3] = [("optical", "Transparent", "liquid-glass"), ("smoked", "Mat", "matte-glass"), ("calibrated", "iOS", "liquid-glass")];
+#[cfg(windows)]
 const TASKBAR: [(&str, &str, &str); 3] = [
     ("completely_hidden", "settings.taskbar.hidden", "settings.taskbar.hintHidden"),
     ("auto_hide", "settings.taskbar.autoHide", "settings.taskbar.hintAutoHide"),
@@ -47,7 +51,7 @@ const TASKBAR: [(&str, &str, &str); 3] = [
 ];
 const SIZES: [&str; 4] = ["xs", "compact", "medium", "large"];
 const MOTIONS: [&str; 4] = ["genie", "pop", "glide", "windows"];
-const HEADS: [(&str, &str); STEPS] = [
+const HEADS: [(&str, &str); SLIDES] = [
     ("setup.lang.title", "setup.lang.subtitle"),
     ("setup.style.title", "setup.style.subtitle"),
     ("setup.dock.title", "setup.dock.subtitle"),
@@ -213,12 +217,13 @@ impl State {
         let inner = [inner[0] + 20.0 * left * if self.forward != ui.rtl() { 1.0 } else { -1.0 }, inner[1], inner[2], inner[3]];
 
         // Heading.
-        let (title, sub) = HEADS[self.step];
+        let slide = if cfg!(not(windows)) && self.step >= MOTION { self.step + 1 } else { self.step };
+        let (title, sub) = HEADS[slide];
         ui.label(tr(lang, title), 26.0, 700, ui.at(inner, 0.0, iw), iw, r[1] + 84.0, Align::Start, t.text);
         ui.label(tr(lang, sub), 13.5, 400, ui.at(inner, 0.0, iw), iw, r[1] + 112.0, Align::Start, t.muted);
 
         let body = [inner[0], r[1] + 140.0, iw, r[3] - 140.0 - 76.0];
-        match self.step {
+        match slide {
             0 => self.languages(ui, body, s, lang),
             1 => themes(ui, body, s, lang),
             2 => dock(ui, body, s, lang),
@@ -443,10 +448,11 @@ fn switch_row(ui: &mut Ui, x: f32, y: f32, w: f32, label: &str, hint: &str, on: 
     (h, ui.toggle(ui.at(r, w - 16.0 - 34.0, 34.0), y + h / 2.0, on).then_some(!on))
 }
 
-fn dock(ui: &mut Ui, r: [f32; 4], s: &mut Settings, lang: Lang) {
+/// What becomes of Windows' own taskbar; where the next part starts.
+#[cfg(windows)]
+fn taskbar(ui: &mut Ui, r: [f32; 4], s: &mut Settings, lang: Lang, gap: f32) -> f32 {
     let t = ui.t().clone();
     ui.label(tr(lang, "settings.taskbar"), 12.0, 600, ui.at(r, 0.0, r[2]), r[2], r[1] + 6.0, Align::Start, t.muted);
-    let gap = 10.0;
     let w = (r[2] - 2.0 * gap) / 3.0;
     let y = r[1] + 18.0;
     // Two hint lines: one cut « Se replie hors de l'écran jusqu'au survo… ».
@@ -462,7 +468,16 @@ fn dock(ui: &mut Ui, r: [f32; 4], s: &mut Settings, lang: Lang) {
             ui.label(line, 11.0, 400, x, w - 28.0, y + 40.0 + 14.0 * k as f32, Align::Start, t.muted);
         }
     }
-    let y = y + th + 18.0;
+    y + th + 18.0
+}
+
+fn dock(ui: &mut Ui, r: [f32; 4], s: &mut Settings, lang: Lang) {
+    let t = ui.t().clone();
+    let gap = 10.0;
+    #[cfg(not(windows))]
+    let y = r[1];
+    #[cfg(windows)]
+    let y = taskbar(ui, r, s, lang, gap);
     ui.label(tr(lang, "settings.dockHeight"), 12.0, 600, ui.at(r, 0.0, r[2]), r[2], y + 6.0, Align::Start, t.muted);
     let y = y + 18.0;
     let w = (r[2] - 3.0 * gap) / 4.0;
@@ -631,6 +646,7 @@ mod tests {
     #[test]
     fn every_wizard_string_exists() {
         let mut keys: Vec<String> = HEADS.iter().flat_map(|(a, b)| [a.to_string(), b.to_string()]).collect();
+        #[cfg(windows)]
         keys.extend(TASKBAR.iter().flat_map(|(_, a, b)| [a.to_string(), b.to_string()]));
         keys.extend(THEMES.iter().map(|id| format!("theme.{id}.name")));
         keys.extend(SIZES.iter().map(|id| format!("size.{id}")));
@@ -653,6 +669,7 @@ mod tests {
 
     /// Every slide, and Settings on its first tab, drawn by the real renderer in windows that are never shown:
     /// `LUCENT_SHOTS=<folder> cargo test -p lucent-app shots_of_the_guide -- --ignored --nocapture`.
+    #[cfg(windows)]
     #[test]
     #[ignore = "needs a GPU and LUCENT_SHOTS"]
     fn shots_of_the_guide() {

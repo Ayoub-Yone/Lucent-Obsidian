@@ -18,7 +18,8 @@ use lucent_core::win32::sfx::Sfx;
 use lucent_render::{Hover, Quad, Text, TextDraw, TextStyle};
 use windows::Win32::Foundation::RECT;
 
-#[path = "dock_attention.rs"]
+#[cfg_attr(windows, path = "dock_attention.rs")]
+#[cfg_attr(not(windows), path = "linux/dock_attention.rs")]
 pub mod attention;
 
 use crate::hover::Droplet;
@@ -540,6 +541,9 @@ pub struct Dock {
     preview_stale: bool,
     /// The jump list rows of the open app menu.
     jump: Vec<jump_list::Item>,
+    /// The rows of the background app's menu that is open.
+    #[cfg(not(windows))]
+    tray_rows: Vec<lucent_core::win32::tray_icons::MenuItem>,
     /// The widgets on this dock, and the whole stored strip (apps included) for their order.
     pub widgets: Widgets,
     pub layout_items: Vec<Item>,
@@ -758,6 +762,8 @@ impl Dock {
             hover_app: None,
             preview_press: None,
             jump: Vec::new(),
+            #[cfg(not(windows))]
+            tray_rows: Vec::new(),
             preview_stale: false,
             widgets: Widgets::new(Vec::new()),
             layout_items: vec![Item { instance: "apps-default".into(), widget: "apps".into(), span: Span::Auto }],
@@ -1296,6 +1302,7 @@ impl Dock {
     }
 
     /// The parts of the window that take the mouse: the capsule, an open menu, the preview card and its bridge.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn interactive_at(&self, p: (f32, f32)) -> bool {
         let p = self.unfold(p);
         self.menu.as_ref().is_some_and(|m| m.contains(p))
@@ -1313,6 +1320,12 @@ impl Dock {
     /// Something open keeps an auto-hiding dock on screen: a menu, a preview card, a press or a drag.
     pub fn holds(&self) -> bool {
         self.menu.is_some() || self.preview.is_some() || self.widgets.flyout.is_some() || self.pin_slot.is_some() || self.holds_pointer()
+    }
+
+    /// Opened by a click, closed by Escape or a click elsewhere.
+    #[cfg(not(windows))]
+    pub fn grabs(&self) -> bool {
+        self.menu.is_some() || self.widgets.flyout.is_some()
     }
 
     /// Auto-hide has it slid away, or on its way out.
@@ -3592,6 +3605,18 @@ impl Dock {
                     self.menu = Some(Menu::placed(target, entries, label_w, self.off_the_bar(at), self.window, self.rtl(), self.top(), None));
                     return None;
                 }
+                #[cfg(not(windows))]
+                if let (Action::TrayRow(i), Target::Tray { id, .. }) = (action, &target) {
+                    let Some(row) = self.tray_rows.get(i).cloned() else { return None };
+                    let at = menu.anchor();
+                    self.menu = None;
+                    if row.children.is_empty() {
+                        self.pending_acts.push(Act::TrayRow(id.clone(), row.id));
+                    } else {
+                        self.show_tray_rows(id, &row.children, at, m, s);
+                    }
+                    return None;
+                }
                 self.menu = None;
                 return self.act(target, action);
             }
@@ -3926,6 +3951,20 @@ impl Dock {
         let (target, at, title) = (menu.target.clone(), menu.anchor(), menu.title.clone());
         self.jump = items;
         self.menu = Some(Menu::placed(target, entries, label_w, self.off_the_bar(at), self.window, self.rtl(), self.top(), title));
+    }
+
+    /// A background app's own menu, over its icon (at `at`), or one of its submenus in its place.
+    #[cfg(not(windows))]
+    pub fn show_tray_rows(&mut self, id: &str, items: &[lucent_core::win32::tray_icons::MenuItem], at: (f32, f32), m: &mut dyn Measure, s: f32) {
+        let (entries, rows) = menu::tray_entries(items);
+        if entries.is_empty() {
+            return;
+        }
+        self.close_preview();
+        let style = TextStyle { size: MENU_FONT * s, weight: 400, icons: false };
+        let label_w = entries.iter().map(|e| m.measure(&e.label, style)[0] / s).fold(0.0, f32::max);
+        self.tray_rows = rows;
+        self.menu = Some(Menu::placed(Target::Tray { id: id.into(), pin: String::new() }, entries, label_w, self.off_the_bar(at), self.window, self.rtl(), self.top(), None));
     }
 
     /// What the shell rows of the extended menu work on: the pin, the exe, or a web app's Start entry.
@@ -4638,6 +4677,7 @@ mod tests {
         assert_eq!(d.pointer_up(Button::Left, p, &mut Fixed, 1.0), Some(Command::Activate(7)));
     }
 
+    #[cfg(windows)] // no « run as administrator » on Linux
     #[test]
     fn cmd_in_start_and_search_shows_admin_and_only_elevates_on_request() {
         let target = r"C:\Windows\System32\cmd.exe";
@@ -4672,6 +4712,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)] // no « run as administrator » on Linux
     #[test]
     fn an_action_of_a_right_clicked_app_launches_nothing_under_it() {
         let hits: Vec<_> = (0..6).map(|i| serde_json::json!({ "name": format!("cmd {i}"), "path": format!(r"C:\Apps\cmd{i}.exe"), "kind": "app" })).collect();
@@ -4782,7 +4823,7 @@ mod tests {
         let actions = menu.entries.iter().map(|e| e.action).collect::<Vec<_>>();
         assert_eq!(
             actions,
-            [Action::Open, Action::Reveal, Action::RunAsAdmin, Action::CopyPath, Action::Properties, Action::Close, Action::Unpin],
+            menu::here(&[Action::Open, Action::Reveal, Action::RunAsAdmin, Action::CopyPath, Action::Properties, Action::Close, Action::Unpin]),
             "the shell's rows, in the shell's order, plus the pin"
         );
         assert_eq!(menu.title.as_ref().map(|t| t.label.as_str()), Some("B"), "the app's own name heads it");
@@ -4803,7 +4844,7 @@ mod tests {
         let p = centre(&d, "c");
         click(&mut d, Button::Right, p);
         let rows: Vec<(Action, bool)> = d.menu.as_ref().unwrap().entries.iter().map(|e| (e.action, e.enabled)).collect();
-        assert!(rows.iter().take(5).all(|(_, on)| !on), "no target: the shell rows cannot run: {rows:?}");
+        assert!(rows.iter().take(if cfg!(windows) { 5 } else { 4 }).all(|(_, on)| !on), "no target: the shell rows cannot run: {rows:?}");
     }
 
     #[test]
@@ -5232,7 +5273,7 @@ mod tests {
             d.set_window(1920.0, d.window_height());
             let menu = d.menu.as_ref().unwrap();
             assert!(menu.rect[1] >= 0.0 && menu.rect[1] + menu.rect[3] <= d.screen.1);
-            let row = menu.rows[2];
+            let row = menu.rows[menu.entries.iter().position(|e| e.action == Action::Close).unwrap()];
             assert_eq!(click(&mut d, Button::Left, (row[0] + 10.0, row[1] + 10.0)), Some(Command::Close(vec![8, 9])));
         }
     }
@@ -5380,7 +5421,7 @@ mod tests {
         d.frame(0.016, &mut Fixed, 1.0);
         d.set_window(1920.0, d.window_height());
         let menu = d.menu.clone().expect("open");
-        assert_eq!(menu.entries.iter().map(|e| e.action).collect::<Vec<_>>(), [Action::NewWindow, Action::RunAsAdmin, Action::Close, Action::EndTask, Action::Unpin, Action::UnpinStart, Action::AppIcon, Action::Uninstall]);
+        assert_eq!(menu.entries.iter().map(|e| e.action).collect::<Vec<_>>(), menu::here(&[Action::NewWindow, Action::RunAsAdmin, Action::Close, Action::EndTask, Action::Unpin, Action::UnpinStart, Action::AppIcon, Action::Uninstall]));
         let row = menu.rows[menu.entries.iter().position(|e| e.action == Action::Close).expect("a close row")];
         assert_eq!(click(&mut d, Button::Left, (row[0] + 10.0, row[1] + 10.0)), Some(Command::Close(vec![8, 9])));
         assert!(d.menu.is_none());
@@ -5398,8 +5439,10 @@ mod tests {
         d.frame(0.016, &mut Fixed, 1.0);
         d.set_window(1920.0, d.window_height());
         assert_eq!(d.menu.as_ref().unwrap().entries.len(), menu::TOOLS.len());
-        let terminal = row_of(&d, Action::Tool(8));
-        assert_eq!(click(&mut d, Button::Left, (terminal[0] + 10.0, terminal[1] + 10.0)), Some(Command::Tool(8)));
+        let nth = if cfg!(windows) { 8 } else { 5 };
+        let terminal = row_of(&d, Action::Tool(nth));
+        assert_eq!(click(&mut d, Button::Left, (terminal[0] + 10.0, terminal[1] + 10.0)), Some(Command::Tool(nth)));
+        #[cfg(windows)]
         assert_eq!((menu::TOOLS[8].2, menu::TOOLS[8].3, menu::TOOLS[9].2), ("open", "wt.exe", "runas"));
         let start = d.rect_of(&Key::Start, layout::start_tile(&d.size));
         click(&mut d, Button::Right, (start[0] + 5.0, start[1] + 5.0));

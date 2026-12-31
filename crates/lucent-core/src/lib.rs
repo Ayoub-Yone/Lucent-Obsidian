@@ -4,6 +4,9 @@
 //! native `lucent-obsidian` app. Modules keep the paths they had in `src-tauri` (`win32::os`, `storage::db`…), so
 //! the Tauri crate re-exports them under the same names. Events leave through [`events::EventSink`].
 
+#[cfg(not(windows))]
+extern crate lucent_win as windows;
+
 pub mod appearance;
 pub mod automations;
 pub mod diagnostics;
@@ -18,4 +21,8 @@ pub mod providers;
 pub mod search;
 pub mod storage;
 pub mod updater;
+#[cfg(windows)]
+pub mod win32;
+#[cfg(not(windows))]
+#[path = "linux/mod.rs"]
 pub mod win32;

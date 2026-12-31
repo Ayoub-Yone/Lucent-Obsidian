@@ -95,6 +95,7 @@ mod tests {
         assert_eq!(order_by(vec!["a", "b", "c"], place, 2), ["c", "a"]);
     }
 
+    #[cfg(windows)] // paths Linux does not have
     #[test]
     fn an_app_keeps_its_place_when_its_id_changes() {
         let app = |id: &str, exe: &str| AppEntry { id: id.into(), name: id.into(), exe_path: Some(exe.into()), icon_key: id.into(), pinned_path: None, launch_path: None, windows: vec![], is_active: false };

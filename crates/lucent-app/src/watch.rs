@@ -12,10 +12,17 @@ use lucent_core::win32::dock::{
     d3d_decides, d3d_fullscreen, foreground_info, in_edge_gap, near_any, should_hide_for, still_covers_monitor,
 };
 use parking_lot::Mutex;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+#[cfg(windows)]
+use windows::Win32::Foundation::LPARAM;
+use windows::Win32::Foundation::{HWND, POINT, RECT};
+#[cfg(windows)]
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+#[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
-use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT};
+#[cfg(windows)]
+use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GWL_EXSTYLE, GetWindowLongPtrW, IsZoomed, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect, IsIconic, IsWindowVisible};
+#[cfg(windows)]
 use windows::core::BOOL;
 use winit::event_loop::EventLoopProxy;
 
@@ -142,6 +149,13 @@ impl Watch {
         }
     }
 
+    /// The docks may slide away when the pointer leaves them.
+    #[cfg(not(windows))]
+    pub fn hides(&self) -> bool {
+        let s = self.state.lock();
+        s.auto_hide || s.desktop_only || s.hide_on_maximized
+    }
+
     /// Foreground changed: check now.
     pub fn poke(&self) {
         let _ = self.poke.send(());
@@ -171,6 +185,9 @@ struct PerDock {
     hold: FullscreenHold,
     hold_hwnd: isize,
     unmax_since: Option<Instant>,
+    /// Hidden, and the pointer at the edge brings it back.
+    #[cfg(not(windows))]
+    waits_at_edge: bool,
     auto: AutoHide,
     /// Shown by the edge over the window that hides it.
     peek: bool,
@@ -303,6 +320,7 @@ pub fn maximized_on(fg: Option<&ForegroundInfo>, monitor: RECT) -> bool {
 
 /// Any visible, uncloaked, maximized app window on `monitor`: keeps the adaptive bar stretched when a smaller
 /// unmaximized window is opened on top of a maximized app.
+#[cfg(windows)]
 fn any_maximized_on(monitor: RECT) -> bool {
     struct Ctx {
         monitor: RECT,
@@ -335,7 +353,22 @@ fn any_maximized_on(monitor: RECT) -> bool {
     ctx.found
 }
 
+#[cfg(not(windows))]
+fn any_maximized_on(monitor: RECT) -> bool {
+    app_windows_on(monitor).any(|(_, zoomed)| zoomed)
+}
+
+/// (place, maximized) of the app windows shown on `monitor`.
+#[cfg(not(windows))]
+fn app_windows_on(monitor: RECT) -> impl Iterator<Item = (RECT, bool)> {
+    lucent_win::desk::windows().into_iter().filter(|(_, w)| !w.minimized && !w.skip_taskbar).filter_map(move |(id, _)| {
+        let i = foreground_info(HWND(id as *mut _)).filter(|i| !desktop_in_front(Some(i)) && i.monitor == monitor)?;
+        Some((i.rect, i.zoomed))
+    })
+}
+
 /// Visible, uncloaked app windows on `monitor` filling the screen in Windows Snap (e.g. left/right split).
+#[cfg(windows)]
 fn any_snapped_on(monitor: RECT) -> bool {
     struct Ctx {
         monitor: RECT,
@@ -369,6 +402,11 @@ fn any_snapped_on(monitor: RECT) -> bool {
         let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
     }
     covers_split(&ctx.rects, monitor)
+}
+
+#[cfg(not(windows))]
+fn any_snapped_on(monitor: RECT) -> bool {
+    covers_split(&app_windows_on(monitor).map(|w| w.0).collect::<Vec<_>>(), monitor)
 }
 
 /// True when 2+ snapped windows together cover at least 85% of `monitor` (e.g. left/right or 3/4-way Snap).
@@ -427,8 +465,10 @@ fn elsewhere(fg: Option<&ForegroundInfo>, monitor: RECT) -> bool {
 /// Something of `hwnd` can be seen. Once the last app closes, Windows can leave the front to a minimized, hidden or empty
 /// window: that is the desktop (#315).
 fn on_screen(hwnd: HWND) -> bool {
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let (mut cloaked, mut r) = (0u32, RECT::default());
     unsafe {
+        #[cfg(windows)]
         let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, std::mem::size_of::<u32>() as u32);
         IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() && cloaked == 0 && GetWindowRect(hwnd, &mut r).is_ok() && r.right - r.left > 1 && r.bottom - r.top > 1
     }
@@ -560,6 +600,10 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             // over a fullscreen game: aiming low brought the bar up mid-game (#73).
             // No edge reveal over games any more (2026-12-13: nobody used it, and it brought the bar up mid-game): only a
             // screen whose game is not in front (focus on another screen) gets its bar back at the edge.
+            #[cfg(not(windows))]
+            {
+                st.waits_at_edge = !keep && ((full && !stage && (covered_elsewhere || only_max)) || (!full && (auto_hide || app_in_front) && st.auto.is_hidden()));
+            }
             if keep {
                 full = false;
             } else if full && (covered_elsewhere || only_max) {
@@ -638,6 +682,24 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             }
             fast |= st.auto.is_leaving() || near_any(c, &[d.window], NEAR_PX);
         }
+        // Wayland tells where the pointer is only over a window of ours: a strip waits for it at the edge of a hidden dock.
+        #[cfg(not(windows))]
+        lucent_win::desk::set_edges(
+            docks
+                .iter()
+                .zip(&per)
+                .filter(|(_, st)| st.waits_at_edge)
+                .map(|(d, _)| {
+                    let (m, w, px) = (d.monitor, d.window, lucent_core::win32::dock::EDGE_REVEAL_PX);
+                    match d.edge.unwrap_or(edge) {
+                        DockEdge::Bottom => RECT { left: w.left, right: w.right, top: m.bottom - px, bottom: m.bottom },
+                        DockEdge::Top => RECT { left: w.left, right: w.right, top: m.top, bottom: m.top + px },
+                        DockEdge::Left => RECT { top: w.top, bottom: w.bottom, left: m.left, right: m.left + px },
+                        DockEdge::Right => RECT { top: w.top, bottom: w.bottom, left: m.right - px, right: m.right },
+                    }
+                })
+                .collect(),
+        );
         if now.duration_since(last_tick) >= MONITOR_POLL {
             last_tick = now;
             let fresh = monitor_rects();
@@ -868,6 +930,7 @@ mod tests {
 /// Every monitor's rect and work area, in enumeration order: a change means a hot-plug, a move, a resolution change,
 /// or the taskbar / appbars settling on the new size a little after it (a game that switched to 4:3 and back): the
 /// docks are placed again on the final work area, not on the one Windows reported mid-change.
+#[cfg(windows)]
 fn monitor_rects() -> Vec<(i32, i32, i32, i32, i32, i32, i32, i32)> {
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
     type Out = Vec<(i32, i32, i32, i32, i32, i32, i32, i32)>;
@@ -884,4 +947,9 @@ fn monitor_rects() -> Vec<(i32, i32, i32, i32, i32, i32, i32, i32)> {
         let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut out as *mut _ as isize));
     }
     out
+}
+
+#[cfg(not(windows))]
+fn monitor_rects() -> Vec<(i32, i32, i32, i32, i32, i32, i32, i32)> {
+    lucent_win::desk::monitors().into_iter().map(|m| (m.rect.left, m.rect.top, m.rect.right, m.rect.bottom, m.work.left, m.work.top, m.work.right, m.work.bottom)).collect()
 }

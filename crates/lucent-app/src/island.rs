@@ -186,7 +186,7 @@ impl Island {
     }
 
     /// Both sizes of the player, drawn into `dir`.
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub fn shots(&mut self, style: &Style, song: Value, dir: &std::path::Path, name: &str) {
         self.data.apply("media:state", song);
         for big in [false, true] {

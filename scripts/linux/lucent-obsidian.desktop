@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=Lucent Obsidian
+GenericName=Glass bar
+GenericName[fr]=Barre de verre
+Comment=A glass bar with widgets, media, lyrics and AI limits
+Comment[fr]=Une barre de verre avec widgets, musique, paroles et limites d'IA
+Exec=@BIN@
+Icon=lucent-obsidian
+Terminal=false
+Categories=Utility;
+Keywords=bar;dock;panel;widgets;barre;
+StartupNotify=false
+X-KDE-Wayland-Interfaces=org_kde_plasma_window_management,org_kde_kwin_fake_input
+X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2

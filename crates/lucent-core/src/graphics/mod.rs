@@ -1,11 +1,16 @@
 //! Liquid-glass backdrop source.
 //!
-//! * `dxgi_capture`: desktop duplication of whatever is behind the dock (and the Settings window).
+//! * `dxgi_capture`: desktop duplication of whatever is behind the dock (and the Settings window). On Linux the same
+//!   functions ask KWin (`kwin_capture.rs`).
 //!
 //! The dock source only runs while the theme is liquid glass; the Settings one while it is open. How a frame
 //! reaches the screen is the app's business: the Tauri app serves it as `glass://capture`, the native app
 //! uploads it to a wgpu texture.
 
+#[cfg(windows)]
+pub mod dxgi_capture;
+#[cfg(not(windows))]
+#[path = "kwin_capture.rs"]
 pub mod dxgi_capture;
 
 use windows::Win32::Foundation::RECT;
@@ -69,6 +74,7 @@ pub fn unavailable() -> bool {
 }
 
 pub fn status() -> String {
+    #[cfg(windows)]
     if !dxgi_capture::live_supported() {
         let os = crate::win32::os::version();
         return format!("frosted fallback: live glass needs Windows 10 2004+ ({} build {})", os.name(), os.build);

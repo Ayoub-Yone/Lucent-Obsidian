@@ -296,7 +296,10 @@ fn monitor(ui: &mut Ui, r: [f32; 4], clear: &mut ClearRam) -> f32 {
     let pw = text_w(ui.m, &pct, TX, 400);
     ui.label_ltr(&pct, TX, 400, ui.at([x1 + 10.0, 0.0, chart, 0.0], 0.0, pw), pw + 1.0, cy, Align::Start, faint);
     let end = if ui.rtl() { x1 + 10.0 } else { x1 + 10.0 + chart };
-    clear.button(ui, end, cy);
+    // Linux frees what programs need by itself.
+    if cfg!(windows) {
+        clear.button(ui, end, cy);
+    }
     y += row_h + gap;
 
     // GPU | Network

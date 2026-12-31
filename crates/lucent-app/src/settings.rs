@@ -23,7 +23,7 @@ use winit::event_loop::ActiveEventLoop;
 
 pub mod ask;
 mod looks;
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod shots;
 
 use crate::panel::{Frame, Panel, Style};
@@ -430,8 +430,36 @@ fn is_launcher(sec: &Sec) -> bool {
 
 fn table() -> &'static Table {
     static T: OnceLock<Table> = OnceLock::new();
-    T.get_or_init(build)
+    #[cfg(windows)]
+    return T.get_or_init(build);
+    #[cfg(not(windows))]
+    T.get_or_init(|| {
+        let mut t = build();
+        for r in &mut t.rows {
+            if matches!(r.label, Label::Key(k) if WINDOWS_ONLY.contains(&k)) {
+                r.show = |_| false;
+            }
+        }
+        t
+    })
 }
+
+/// What Plasma or the compositor decides on Linux, or what has no counterpart there.
+#[cfg(not(windows))]
+const WINDOWS_ONLY: [&str; 12] = [
+    "settings.restoreNow",
+    "settings.desktopDoubleClickIcons",
+    "settings.stretchFix",
+    "settings.macosWindowAnimation",
+    "settings.windowAnimationStyle",
+    "settings.animSpeed",
+    "settings.nativeTaskbar",
+    "settings.launchMethod",
+    "settings.adminKeys",
+    "settings.lightsOut",
+    "sysmenu.captureVisible",
+    "settings.screenshotDock",
+];
 
 /// The row that configures a provider widget: the account's secret row when it has one (Accounts), else its field
 /// or section (Integrations, Calendar). None for an id the table does not know.
@@ -1276,7 +1304,7 @@ fn build() -> Table {
     b.row(K("settings.solidMaximized"), Some("settings.solidMaximizedHint"), toggle!(solid_maximized)).show = |s| !s.clear_mode && theme::theme(&s.theme, &s.accent).body == theme::Body::Live && s.theme != "transparent";
     b.row(K("settings.dockOffset"), Some("settings.dockOffsetHint"), Ctl::Slider { get: |s| s.dock_offset.min(48.0), set: |s, v| s.dock_offset = v, min: 0.0, max: 48.0, step: 1.0, fmt: px });
     b.row(K("settings.windowGap"), Some("settings.windowGapHint"), Ctl::Slider { get: |s| s.window_gap, set: |s, v| s.window_gap = v, min: 0.0, max: 48.0, step: 1.0, fmt: px }).show =
-        |s| s.reserves_space() && s.taskbar_mode != "native";
+        |s| s.reserves_space() && (cfg!(not(windows)) || s.taskbar_mode != "native");
     b.row(K("settings.dockHeight"), None, dock_height);
     b.row(
         K("settings.dockExtraHeight"),
@@ -1888,7 +1916,7 @@ fn build() -> Table {
     b.row(K("settings.glassCapture"), Some("settings.glassCaptureHint"), Ctl::Info(|_| graphics::status(), None));
     b.sec(K("settings.safety"), None);
     b.row(K("settings.restoreNow"), Some("settings.restoreNowHint"), Ctl::Actions(&[(K("common.restore"), Cmd::Restore)]));
-    b.row(K("settings.restoreQuit"), None, Ctl::Actions(&[(K("common.quit"), Cmd::Quit)]));
+    b.row(K(if cfg!(windows) { "settings.restoreQuit" } else { "common.quit" }), None, Ctl::Actions(&[(K("common.quit"), Cmd::Quit)]));
 
     // ------------------------------------------------ About
     b.tab = Tab::About;
@@ -3857,6 +3885,7 @@ impl State {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn launch_method_selector_follows_the_switch_and_keeps_the_choice() {
         let rows = &table().rows;
@@ -4195,7 +4224,7 @@ mod tests {
         let mut s = Settings { window_overlap: "reserve".into(), auto_hide_dock: false, taskbar_mode: "completely_hidden".into(), ..Settings::default() };
         assert!((row.show)(&s));
         s.taskbar_mode = "native".into();
-        assert!(!(row.show)(&s));
+        assert_eq!((row.show)(&s), cfg!(not(windows)), "Windows' own bar is the one that reserves");
         s.taskbar_mode = "auto_hide".into();
         s.auto_hide_dock = true;
         assert!(!(row.show)(&s));

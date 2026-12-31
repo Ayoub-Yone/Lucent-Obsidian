@@ -12,7 +12,6 @@ use std::sync::Arc;
 use lucent_core::i18n::Lang;
 use lucent_core::storage::settings::Settings;
 use lucent_render::{GlassDraw, GlassRenderer, Gpu, Hover, Look, bright_diffusion, frost_preset};
-use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{HWND, RECT};
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -110,16 +109,14 @@ impl Panel {
             .with_active(false)
             .with_position(PhysicalPosition::new(pos.0, pos.1))
             .with_inner_size(PhysicalSize::new(64u32, 64u32));
+        #[cfg(windows)]
         use winit::platform::windows::WindowAttributesExtWindows;
         let attrs = attrs.with_no_redirection_bitmap(true).with_skip_taskbar(true).with_undecorated_shadow(false).with_drag_and_drop(false).with_class_name(class);
         let window = Arc::new(event_loop.create_window(attrs).map_err(|e| format!("create_window: {e}"))?);
         // Chinese / Japanese / Korean input methods hand their text over as IME commits (`Ime::Commit`).
         // shortcut: the candidate list opens at the window's corner; call set_ime_cursor_area if users ask for it at the caret.
         window.set_ime_allowed(true);
-        let RawWindowHandle::Win32(handle) = window.window_handle().map_err(|e| e.to_string())?.as_raw() else {
-            return Err("not a Win32 window".into());
-        };
-        let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
+        let hwnd = crate::hwnd_of(&window)?;
         overlay::prepare(hwnd, exclude);
         overlay::set_click_through(hwnd, false);
         let instance = gpus.first().map(|g| g.instance.clone()).unwrap_or_else(lucent_render::instance);
@@ -349,18 +346,24 @@ impl Panel {
 
     /// Clicks beside the card go through: the window's region is the card's rounded rect.
     fn sync_region(&mut self) {
+        #[cfg(windows)]
         use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn};
         let (s, sx) = (self.scale, self.sx());
         let v = self.shape();
         let (x, y) = (((PAD + v[0]) as f64 * sx).round() as i32, ((PAD + v[1]) as f64 * s).round() as i32);
         let (w, h) = ((v[2] as f64 * sx).round() as i32, (v[3] as f64 * s).round() as i32);
         let d = (2.0 * self.radius as f64 * s).round() as i32;
+        #[cfg(windows)]
         let dx = (2.0 * self.radius as f64 * sx).round() as i32;
         if self.region == (x, y, w, h, d) {
             return;
         }
         self.region = (x, y, w, h, d);
+        #[cfg(not(windows))]
+        overlay::clip(self.hwnd, x, y, x + w, y + h);
+        #[cfg(windows)]
         let pad = (x, y);
+        #[cfg(windows)]
         unsafe {
             // A GDI region is aliased and its round corners are coarse: grow it 6 px so it never cuts the shader's
             // anti-aliased rim (2 px left pixel steps on the corners).

@@ -1,0 +1,11 @@
+[package]
+name = "lucent-win"
+description = "Linux stand-in for the few Win32 types and window questions Lucent's shared code uses"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+parking_lot.workspace = true

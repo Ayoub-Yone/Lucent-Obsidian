@@ -4,7 +4,8 @@
 //! direction comes from the text itself (bidi), and the caller mirrors the layout. Only a curated set of Windows
 //! fonts is loaded (memory-mapped): Segoe UI for Latin, Cyrillic, Greek, Arabic and Persian, Yu Gothic, Microsoft
 //! YaHei and Malgun Gothic for CJK (cosmic-text's Windows fallback names), and Segoe Fluent Icons / MDL2 Assets
-//! for menu glyphs. Sizes are physical px: the caller multiplies by the DPI scale.
+//! for menu glyphs. On Linux: the Noto fonts for what Inter lacks, and Lucide's drawings as an icon font
+//! (`scripts/linux/gen-icon-font.py`). Sizes are physical px: the caller multiplies by the DPI scale.
 
 use std::collections::HashSet;
 use std::hash::RandomState;
@@ -13,6 +14,7 @@ use std::path::PathBuf;
 use glyphon::{Attrs, Buffer, Cache, Color, ColorMode, Family, FontSystem, Metrics, Resolution, Shaping, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport, Weight, fontdb};
 
 /// Font files read from `%WINDIR%\Fonts` when present.
+#[cfg(windows)]
 const FONT_FILES: [&str; 15] = [
     "segoeui.ttf",
     // Display face for the lyrics line (variable weight), close to Liner's SF Pro / Inter.
@@ -33,12 +35,45 @@ const FONT_FILES: [&str; 15] = [
     "meiryo.ttc",
 ];
 
+/// The scripts Inter lacks, the names cosmic-text falls back to on Linux: files that start like this.
+#[cfg(not(windows))]
+const FONT_FILES: [&str; 11] = [
+    "NotoSans-Regular.",
+    "NotoSans-Bold.",
+    "NotoSans[",
+    "NotoSansArabic-",
+    "NotoSansArabic[",
+    "NotoSansHebrew-",
+    "NotoSansHebrew[",
+    "NotoSansCJK-Regular.",
+    "NotoSansCJK-Bold.",
+    "NotoSansSymbols",
+    "DejaVuSans.",
+];
+
+/// The interface fonts Settings offers, those many Linux systems have (Inter is built in).
+#[cfg(not(windows))]
+pub const FONTS: [&str; 7] = ["Inter", "Noto Sans", "Adwaita Sans", "Cantarell", "DejaVu Sans", "Noto Serif", "Noto Sans Mono"];
+
 /// The interface fonts Settings offers, by family name (Inter is built in, the others come with Windows).
+#[cfg(windows)]
 pub const FONTS: [&str; 9] = ["Inter", "Segoe UI", "Bahnschrift", "Calibri", "Verdana", "Trebuchet MS", "Georgia", "Consolas", "Comic Sans MS"];
 
 /// Files of a font of `FONTS` not already in `FONT_FILES`.
 fn font_files(family: &str) -> &'static [&'static str] {
     match family {
+        #[cfg(not(windows))]
+        "Noto Sans" => &["NotoSans-Medium.", "NotoSans-SemiBold."],
+        #[cfg(not(windows))]
+        "Adwaita Sans" => &["AdwaitaSans-Regular."],
+        #[cfg(not(windows))]
+        "Cantarell" => &["Cantarell-VF."],
+        #[cfg(not(windows))]
+        "DejaVu Sans" => &["DejaVuSans.", "DejaVuSans-Bold."],
+        #[cfg(not(windows))]
+        "Noto Serif" => &["NotoSerif-Regular.", "NotoSerif-Bold."],
+        #[cfg(not(windows))]
+        "Noto Sans Mono" => &["NotoSansMono-Regular.", "NotoSansMono-Bold."],
         "Bahnschrift" => &["bahnschrift.ttf"],
         "Calibri" => &["calibri.ttf", "calibrib.ttf"],
         "Verdana" => &["verdana.ttf", "verdanab.ttf"],
@@ -164,14 +199,44 @@ fn font_db() -> (fontdb::Database, Option<String>) {
 /// Family name of the embedded Inter variable font.
 pub const INTER: &str = "Inter Variable";
 
+/// The system's and the user's font files whose names start like one of `starts`.
+#[cfg(not(windows))]
+fn find_fonts(starts: &[&str]) -> Vec<PathBuf> {
+    static ALL: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+    let all = ALL.get_or_init(|| {
+        let mut dirs = vec![PathBuf::from("/usr/share/fonts"), PathBuf::from("/usr/local/share/fonts")];
+        dirs.extend(std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/fonts")));
+        let mut files = Vec::new();
+        while let Some(dir) = dirs.pop() {
+            for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                match e.file_type() {
+                    Ok(t) if t.is_dir() => dirs.push(e.path()),
+                    Ok(_) => files.push(e.path()),
+                    Err(_) => {}
+                }
+            }
+        }
+        files.sort();
+        files
+    });
+    let ours = |p: &&PathBuf| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| starts.iter().any(|s| n.starts_with(s)));
+    all.iter().filter(ours).cloned().collect()
+}
+
+#[cfg(windows)]
 fn fonts_dir() -> PathBuf {
     std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows")).join("Fonts")
 }
 
 /// Load `family` into `db`; the family to use: Inter when Windows does not have it.
 fn load_family(db: &mut fontdb::Database, family: &'static str) -> &'static str {
+    #[cfg(windows)]
     for file in font_files(family) {
         let _ = db.load_font_file(fonts_dir().join(file));
+    }
+    #[cfg(not(windows))]
+    for file in find_fonts(font_files(family)) {
+        let _ = db.load_font_file(file);
     }
     if db.faces().any(|f| f.families.iter().any(|(n, _)| n == family)) { family } else { INTER }
 }
@@ -184,10 +249,18 @@ fn family_weight(family: &str, weight: u16) -> Weight {
 
 fn load_font_db() -> (fontdb::Database, Option<String>) {
     let mut db = fontdb::Database::new();
+    #[cfg(windows)]
     let dir = fonts_dir();
+    #[cfg(windows)]
     for file in FONT_FILES {
         let _ = db.load_font_file(dir.join(file));
     }
+    #[cfg(not(windows))]
+    for file in find_fonts(&FONT_FILES) {
+        let _ = db.load_font_file(file);
+    }
+    #[cfg(not(windows))]
+    db.load_font_source(fontdb::Source::Binary(std::sync::Arc::new(include_bytes!("../fonts/LucentIcons.ttf") as &'static [u8])));
     // Inter (SIL OFL 1.1, fonts/Inter-LICENSE.txt), built into the exe: the UI face everywhere, the closest free
     // match to Apple's SF Pro. Scripts it lacks (Arabic, Thai, CJK…) fall back to the Windows fonts above.
     // fontdb can share the embedded bytes directly with all its database clones.
@@ -195,7 +268,7 @@ fn load_font_db() -> (fontdb::Database, Option<String>) {
     db.load_font_source(fontdb::Source::Binary(std::sync::Arc::new(inter)));
     db.set_sans_serif_family(INTER);
     let has = |name: &str| db.faces().any(|f| f.families.iter().any(|(n, _)| n == name));
-    let icons = ["Segoe Fluent Icons", "Segoe MDL2 Assets"].into_iter().find(|n| has(n)).map(str::to_string);
+    let icons = ["Segoe Fluent Icons", "Segoe MDL2 Assets", "Lucent Icons"].into_iter().find(|n| has(n)).map(str::to_string);
     (db, icons)
 }
 
@@ -312,7 +385,10 @@ impl Text {
 /// The face Han text is set in, one font for the whole string. cosmic-text's own fallback took Yu Gothic Medium
 /// over YaHei Bold for a semibold « 简体中文 » and set 简 (not in Yu Gothic) in YaHei: two fonts in one word.
 fn han_family(locale: &str) -> &'static str {
-    if locale == "ja" { "Yu Gothic" } else { "Microsoft YaHei" }
+    #[cfg(windows)]
+    return if locale == "ja" { "Yu Gothic" } else { "Microsoft YaHei" };
+    #[cfg(not(windows))]
+    if locale == "ja" { "Noto Sans CJK JP" } else { "Noto Sans CJK SC" }
 }
 
 fn has_han(text: &str) -> bool {
@@ -344,7 +420,7 @@ mod tests {
     #[test]
     fn han_text_is_set_in_one_face() {
         let (db, _) = load_font_db();
-        if !db.faces().any(|f| f.families.iter().any(|(n, _)| n == "Microsoft YaHei")) {
+        if !db.faces().any(|f| f.families.iter().any(|(n, _)| n == han_family("en"))) {
             return; // No CJK fonts on this machine.
         }
         let mut fonts = FontSystem::new_with_locale_and_db("en".to_string(), db);

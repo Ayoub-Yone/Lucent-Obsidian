@@ -55,6 +55,7 @@ pub fn add(db: &Db, added: Vec<String>) -> Result<Vec<ShelfItem>, String> {
 }
 
 /// Where dropped texts are kept: `Documents\Lucent` (the real Documents folder, OneDrive's too).
+#[cfg(windows)]
 fn texts_dir() -> Option<std::path::PathBuf> {
     use windows::Win32::UI::Shell::{FOLDERID_Documents, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
     unsafe {
@@ -63,6 +64,11 @@ fn texts_dir() -> Option<std::path::PathBuf> {
         windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
         dir.map(|d| std::path::Path::new(&d).join("Lucent"))
     }
+}
+
+#[cfg(not(windows))]
+fn texts_dir() -> Option<std::path::PathBuf> {
+    Some(crate::win32::documents().join("Lucent"))
 }
 
 /// A file name from the text's first line with words.
@@ -170,7 +176,8 @@ pub fn rename(db: &Db, path: &str, name: &str) -> Result<Vec<ShelfItem>, String>
     let to = from.with_file_name(name);
     let to_s = to.to_string_lossy().into_owned();
     // The same name in another case is the file itself.
-    if to.exists() && !to_s.to_lowercase().eq(&path.to_lowercase()) {
+    let itself = if cfg!(windows) { to_s.to_lowercase() == path.to_lowercase() } else { to_s == path };
+    if to.exists() && !itself {
         return Err(format!("« {name} » already exists in this folder"));
     }
     std::fs::rename(from, &to).map_err(|e| e.to_string())?;
@@ -185,6 +192,7 @@ pub fn recycle(db: &Db, path: &str) -> Result<Vec<ShelfItem>, String> {
     remove(db, Some(path))
 }
 
+#[cfg(windows)]
 fn recycle_file(path: &str) -> Result<(), String> {
     use windows::Win32::UI::Shell::{FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT, FOF_WANTNUKEWARNING, SHFILEOPSTRUCTW, SHFileOperationW};
     // A list of paths, ended by an empty one.
@@ -196,6 +204,11 @@ fn recycle_file(path: &str) -> Result<(), String> {
         return Err(format!("the file was not deleted ({r:#x})"));
     }
     Ok(())
+}
+
+#[cfg(not(windows))]
+fn recycle_file(path: &str) -> Result<(), String> {
+    crate::win32::trash(path)
 }
 
 /// Drags the real file out; the drop copies it. Blocking until the button is let go (`file_drag::copy_out`).
@@ -248,8 +261,11 @@ mod tests {
         assert_eq!((title("con"), title("..."), title(&"a".repeat(90)).len()), ("Texte".into(), "Texte".into(), 40));
         remove(&db, Some(&second.path)).unwrap();
         remove(&db, Some(&texts.join("Liste pain lait.txt").to_string_lossy())).unwrap();
-        assert!(recycle(&db, &p("été.TXT")).unwrap().is_empty());
-        assert!(!dir.join("été.TXT").exists());
+        // The temporary folder of Linux is in memory and has no trash.
+        if cfg!(windows) {
+            assert!(recycle(&db, &p("été.TXT")).unwrap().is_empty());
+            assert!(!dir.join("été.TXT").exists());
+        }
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

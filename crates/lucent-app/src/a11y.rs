@@ -1,6 +1,6 @@
 //! Screen readers (Narrator, NVDA) through AccessKit: each frame of a panel lists its text and its controls
 //! (`ui::A11y`), sent as a flat tree under the window; the reader's « click » / « focus » come back as keyboard focus
-//! and activation on the same control.
+//! and activation on the same control. On Linux the same tree goes to Orca, over the desktop's accessibility bus.
 
 use crate::widgets::ui::A11y;
 use accesskit::{Action, ActionHandler, ActionRequest, ActivationHandler, DeactivationHandler, Node, NodeId, Rect, Role, Toggled, TreeId, TreeInfo, TreeUpdate};
@@ -41,7 +41,10 @@ impl DeactivationHandler for Off {
 }
 
 pub struct Access {
+    #[cfg(windows)]
     adapter: accesskit_winit::Adapter,
+    #[cfg(not(windows))]
+    adapter: accesskit_unix::Adapter,
     pub requests: Requests,
     stops: Arc<Mutex<Vec<Option<usize>>>>,
 }
@@ -51,12 +54,26 @@ impl Access {
     pub fn new(event_loop: &ActiveEventLoop, window: &Arc<Window>) -> Access {
         let requests = Requests::default();
         let stops = Arc::new(Mutex::new(Vec::new()));
-        let adapter = accesskit_winit::Adapter::with_direct_handlers(event_loop, window, Init, Acts(requests.clone(), window.clone(), stops.clone()), Off);
+        let acts = Acts(requests.clone(), window.clone(), stops.clone());
+        #[cfg(windows)]
+        let adapter = accesskit_winit::Adapter::with_direct_handlers(event_loop, window, Init, acts, Off);
+        #[cfg(not(windows))]
+        let (_, adapter) = (event_loop, accesskit_unix::Adapter::new(Init, acts, Off));
         Access { adapter, requests, stops }
     }
 
     pub fn event(&mut self, window: &Window, e: &WindowEvent) {
+        #[cfg(windows)]
         self.adapter.process_event(window, e);
+        #[cfg(not(windows))]
+        match (e, crate::hwnd_of(window).ok().and_then(crate::overlay::actual_rect)) {
+            (WindowEvent::Focused(on), _) => self.adapter.update_window_focus_state(*on),
+            (WindowEvent::Moved(_) | WindowEvent::Resized(_), Some(r)) => {
+                let r = Rect { x0: r.left as f64, y0: r.top as f64, x1: r.right as f64, y1: r.bottom as f64 };
+                self.adapter.set_root_window_bounds(r, r);
+            }
+            _ => {}
+        }
     }
 
     /// The frame's nodes, `scale` = CSS px to window px (across, down); `focus` = the focused control (keyboard stop index).
