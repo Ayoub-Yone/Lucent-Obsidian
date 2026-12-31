@@ -1,4 +1,4 @@
-//! AI usage-limit trackers: Claude, ChatGPT, Gemini, Antigravity, Grok, DeepSeek, GLM (AiUsageWidgets.tsx). Tiles show slim bars
+//! AI usage-limit trackers: Claude, ChatGPT, Gemini, Antigravity, OpenRouter, Grok, DeepSeek, GLM (AiUsageWidgets.tsx). Tiles show slim bars
 //! (green, amber / red near the limit) with reset times and an alert ring past the Settings › Automations thresholds;
 //! a click opens the telemetry flyout: every tier, this window's burn chart with its projection to 100 %, the plan
 //! and a Refresh that re-reads the provider at once. `ai-usage` puts Claude and ChatGPT in one tile, a row each.
@@ -15,7 +15,7 @@ use serde_json::Value;
 use super::data::{list, num, text};
 use super::provider::{self, Mark, parts};
 use super::ui::{AMBER, RED, Ui, glyph, text_w};
-use super::{Act, Cx, DockWidget, Need, Span, brand, format, option_choice, span_width};
+use super::{Act, Cx, DockWidget, Need, Span, brand, format, option_choice, span_width, spend_chart};
 use crate::dock::Measure;
 use crate::ui::paint::Align;
 use crate::ui::theme::{Size, rgba, with_alpha};
@@ -33,7 +33,7 @@ pub fn make(id: &str) -> Option<Box<dyn DockWidget>> {
         return Some(Box::new(AiUsageAll { services: [provider("claude")?, provider("chatgpt")?] }));
     }
     let (id, name) = provider(id)?;
-    Some(Box::new(AiUsage { id, name, history: Vec::new() }))
+    Some(Box::new(AiUsage { id, name, history: Vec::new(), today: false }))
 }
 
 /// One usage tier as the provider reports it (`UsageTier`).
@@ -143,6 +143,15 @@ fn when(cx: &Cx, ms: i64) -> String {
     format!("{} {}", wd.trim_end_matches('.'), format::time(cx.lang, &cx.settings.time_format, &d))
 }
 
+/// `when` for a window of `span` ms: the day alone, « January 5 », in one longer than a week, where weekdays repeat.
+/// A provider's month turns at midnight UTC: the day is UTC's, or west of it the month would start on the 30th.
+fn when_in(cx: &Cx, ms: i64, span: i64) -> String {
+    match chrono::DateTime::from_timestamp_millis(ms) {
+        Some(d) if span > 8 * 86_400_000 => format::month_day(cx.lang, d.date_naive()),
+        _ => when(cx, ms),
+    }
+}
+
 fn reset_label(cx: &Cx, t: &Tier, now: i64, long: bool) -> String {
     let Some(reset) = t.resets else { return String::new() };
     let short = format::reset_in(cx.lang, (reset - now) as f64 / 1000.0);
@@ -157,6 +166,8 @@ struct AiUsage {
     name: &'static str,
     /// (ms, %) samples of the chart tier in its current window.
     history: Vec<(i64, f64)>,
+    /// The spending bars show today by hour, not the month by day.
+    today: bool,
 }
 
 impl AiUsage {
@@ -277,6 +288,15 @@ fn dashed(ui: &mut Ui, a: (f32, f32), b: (f32, f32), w: f32, on: f32, off: f32, 
     }
 }
 
+/// "At this pace it lasts until January 1", or when it runs out.
+fn pace_line(cx: &Cx, p: &burn::Projection) -> (String, Rgba) {
+    let when = |ms: i64| when_in(cx, ms, p.end - p.start);
+    match p.out_at {
+        Some(o) => (cx.tf("ai.outByPace", &[("when", &when(o))]), CORAL),
+        None => (cx.tf("ai.safePace", &[("when", &when(p.end))]), cx.theme.muted),
+    }
+}
+
 impl AiUsage {
     /// `BurnChart` in `[x, y, w, 104]`; returns its height with the caption.
     fn burn_chart(&self, ui: &mut Ui, x: f32, y: f32, w: f32, t: &Tier, now: i64) -> f32 {
@@ -318,18 +338,53 @@ impl AiUsage {
         ui.quad(Quad::new(nx - 8.0, ny - 8.0, 16.0, 16.0, with_alpha(accent, 0.22)).radius(8.0));
         ui.quad(Quad::new(nx - 3.6, ny - 3.6, 7.2, 7.2, accent).radius(3.6));
         let cy = y + h + 12.0;
-        let start = when(cx, p.start);
+        let start = when_in(cx, p.start, p.end - p.start);
         let sw = ui.measure(&start, 11.0, 400) + 4.0;
         let row = [x, y, w, h];
         ui.label_ltr(&start, 11.0, 400, ui.at(row, 0.0, sw), sw, cy, Align::Start, faint);
-        let summary = match p.out_at {
-            Some(o) => cx.tf("ai.outByPace", &[("when", &when(cx, o))]),
-            None => cx.tf("ai.safePace", &[("when", &when(cx, p.end))]),
-        };
-        let c = if p.out_at.is_some() { CORAL } else { cx.theme.muted };
+        let (summary, c) = pace_line(cx, &p);
         ui.label(&summary, 11.0, 400, ui.at(row, sw + 8.0, w - sw - 8.0), w - sw - 8.0, cy, Align::End, c);
         h + 20.0
     }
+}
+
+/// Prepaid dollars that run down by the cent: the balance leads the tile, and the flyout lists what was spent.
+fn prepaid(id: &str) -> bool {
+    id == "openrouter"
+}
+
+/// A balance: the prepaid ones keep their cents, the others are whole amounts.
+fn balance_text(cx: &Cx, id: &str, d: &Value, v: f64) -> String {
+    if prepaid(id) {
+        return format::dollars(cx.lang, v);
+    }
+    format::money(cx.lang, v, d.get("currency").and_then(Value::as_str).unwrap_or("USD"), false)
+}
+
+/// The spending rows of a prepaid account's flyout: `(label, figures)`. A figure that was not reported has no row.
+fn spending_rows(cx: &Cx, d: &Value) -> Vec<(&'static str, String)> {
+    let mut rows = Vec::new();
+    let n = |key: &'static str, v: String| cx.tf(key, &[("n", &v)]);
+    for p in list(d, "periods") {
+        let label = match text(p, "key") {
+            "week" => "ai.spending.week",
+            _ => "revenue.days30",
+        };
+        let mut parts = vec![format::dollars(cx.lang, num(p, "cost").unwrap_or(0.0))];
+        parts.extend(num(p, "requests").map(|v| n("ai.spending.requests", format::count(cx.lang, v))));
+        parts.extend(num(p, "tokens").map(|v| n("ai.spending.tokens", format::tokens(cx.lang, v))));
+        rows.push((cx.t(label), parts.join(" · ")));
+    }
+    // What the pasted OpenRouter key itself spent: other keys of the account are not in it.
+    for (key, label) in [("keyDay", "ai.openrouter.keyDay"), ("keyMonth", "ai.openrouter.keyMonth")] {
+        rows.extend(num(d, key).map(|v| (cx.t(label), format::dollars(cx.lang, v))));
+    }
+    rows
+}
+
+/// The plan the provider names; « Pay as you go » for an account that only buys credits.
+fn plan_name<'a>(cx: &Cx, d: &'a Value) -> &'a str {
+    if d["payAsYouGo"] == true { cx.t("ai.spending.payg") } else { text(d, "plan") }
 }
 
 /// Small uppercase section heading.
@@ -364,11 +419,10 @@ struct Pins<'a> {
 fn tier_list(ui: &mut Ui, r: [f32; 4], mut y: f32, d: &Value, all: &[Tier], now: i64, id: &str, pins: Option<&Pins>) -> f32 {
     let cx = ui.cx;
     let (text_c, muted, faint) = (cx.theme.text, cx.theme.muted, cx.theme.faint);
-    let cur = d.get("currency").and_then(Value::as_str).unwrap_or("USD");
     for (i, t) in all.iter().enumerate() {
         let p = projection(t, now);
         let note = if let (true, Some(b)) = (t.key == "credits", num(d, "balance")) {
-            cx.tf("ai.left", &[("amount", &format::money(cx.lang, b, cur, false))])
+            cx.tf("ai.left", &[("amount", &balance_text(cx, id, d, b))])
         } else if let Some(o) = p.as_ref().and_then(|p| p.out_at) {
             cx.tf("ai.outBy", &[("when", &when(cx, o))])
         } else if t.resets.is_some() {
@@ -444,20 +498,31 @@ impl DockWidget for AiUsage {
         let (text_c, muted, small) = (cx.theme.text, cx.theme.muted, cx.size.small);
         if one {
             let top = all.iter().filter(|t| !t.missing).max_by(|a, b| a.percent.total_cmp(&b.percent));
-            let big = top.map_or_else(|| "–".to_string(), |t| format::percent(cx.lang, t.percent));
+            let mut fs = cx.size.font + 5.0;
+            let big = match num(d, "balance") {
+                // The amount left says more than the share of a budget spent. Too long for the tile: smaller, then
+                // without its cents.
+                Some(b) if prepaid(self.id) => {
+                    let exact = format::dollars(cx.lang, b);
+                    if ui.measure(&exact, fs, 700) > w {
+                        fs = cx.size.font + 1.0;
+                    }
+                    if ui.measure(&exact, fs, 700) > w { format::money(cx.lang, b.trunc(), "USD", true) } else { exact }
+                }
+                _ => top.map_or_else(|| "–".to_string(), |t| format::percent(cx.lang, t.percent)),
+            };
             let healthy = if self.id == "chatgpt" { cx.theme.accent } else { text_c };
             let c = top.map_or(text_c, |t| usage_color(t.percent, healthy));
-            ui.label_ltr(&big, cx.size.font + 5.0, 700, ui.at(r, x, w), w, cy - crate::widgets::ls(6.0), if cx.rtl { Align::End } else { Align::Start }, c);
+            ui.label_ltr(&big, fs, 700, ui.at(r, x, w), w, cy - crate::widgets::ls(6.0), if cx.rtl { Align::End } else { Align::Start }, c);
             let sub = top.map_or(self.name, |t| tier_label(cx, t));
             ui.label(sub, small, 400, ui.at(r, x, w), w, cy + crate::widgets::ls(9.0), Align::Start, muted);
             return;
         }
         let long = span == Span::Three;
         let shown = &all[..all.len().min(if long { 3 } else { 2 })];
-        let cur = d.get("currency").and_then(Value::as_str).unwrap_or("USD");
         let balance = match (num(d, "balance"), num(d, "budget")) {
             (Some(b), Some(_)) => {
-                let m = format::money(cx.lang, b, cur, false);
+                let m = balance_text(cx, self.id, d, b);
                 // The word only fits on the wide card; the amount alone is clear next to the bar.
                 Some(if long { cx.tf("ai.left", &[("amount", &m)]) } else { m })
             }
@@ -470,7 +535,7 @@ impl DockWidget for AiUsage {
         let pitch = small + 4.0;
         let mut ry = cy - (rows - 1.0) * pitch / 2.0;
         if shown.len() < 2 {
-            let plan = text(d, "plan");
+            let plan = plan_name(cx, d);
             parts(ui, r, x, w, ry, small, 600, &[(self.name, text_c), (plan, cx.theme.faint)]);
             ry += pitch;
         }
@@ -507,7 +572,7 @@ impl DockWidget for AiUsage {
         brand::ai_logo(ui, self.id, ui.at(r, 0.0, 26.0), y + 1.0, 26.0);
         let nw = ui.measure(self.name, 14.0, 700) + 2.0;
         ui.label(self.name, 14.0, 700, ui.at(r, 34.0, nw), nw, hcy, Align::Start, text_c);
-        let plan = text(d, "plan");
+        let plan = plan_name(cx, d);
         plan_pill(ui, r, 34.0 + nw + 8.0, hcy, plan);
         if ui.icon_button([ui.at(r, r[2] - 28.0, 28.0), y, 28.0, 28.0], glyph::CLOSE, 13.0, text_c, None) {
             ui.close_flyout = true;
@@ -518,28 +583,54 @@ impl DockWidget for AiUsage {
         y += 12.0 + 8.0;
         y = tier_list(ui, r, y, d, &all, now, self.id, None) + 2.0;
 
-        if let Some(t) = chart_tier(&all) {
+        if d["spend"].is_object() {
+            let pace = chart_tier(&all).and_then(|t| projection(t, now)).map(|p| pace_line(cx, &p));
+            spend_chart::draw(ui, [r[0], y, r[2]], d, usage_accent(cx, self.id), &mut self.today, pace);
+            y += spend_chart::HEIGHT + 12.0;
+        } else if let Some(t) = chart_tier(&all) {
             if projection(t, now).is_some() {
                 let panel_y = y;
-                let week = t.window_secs.unwrap_or(0.0) >= 6.0 * 86_400.0;
+                let section = match t.window_secs.unwrap_or(0.0) / 86_400.0 {
+                    days if days > 8.0 => "ai.section.month",
+                    days if days >= 6.0 => "ai.section.week",
+                    _ => "ai.section.window",
+                };
                 let inner = [r[0] + 10.0, y + 10.0, r[2] - 20.0, 0.0];
                 // The panel goes under what follows: draw it first at its known height.
                 ui.panel([r[0], panel_y, r[2], 10.0 + 12.0 + 8.0 + 104.0 + 20.0 + 10.0]);
-                heading(ui, inner, inner[1], cx.t(if week { "ai.section.week" } else { "ai.section.window" }));
+                heading(ui, inner, inner[1], cx.t(section));
                 let h = self.burn_chart(ui, inner[0], inner[1] + 20.0, inner[2], t, now);
                 y = panel_y + 10.0 + 20.0 + h + 10.0 + 12.0;
             }
+        }
+
+        let rows = if prepaid(self.id) { spending_rows(cx, d) } else { Vec::new() };
+        if !rows.is_empty() {
+            heading(ui, r, y, cx.t("ai.section.spending"));
+            y += 12.0 + 6.0;
+            for (label, figures) in rows {
+                let cy = y + 8.0;
+                let fw = (ui.measure(&figures, 11.5, 600) + 2.0).min(r[2] * 0.72);
+                let lw = r[2] - fw - 8.0;
+                ui.label(label, 11.5, 400, ui.at(r, 0.0, lw), lw, cy, Align::Start, cx.theme.muted);
+                ui.label(&figures, 11.5, 600, ui.at(r, r[2] - fw, fw), fw, cy, Align::End, text_c);
+                y += 20.0;
+            }
+            y += 10.0;
         }
 
         heading(ui, r, y, cx.t("ai.section.subscription"));
         let busy = v.status == "refreshing";
         let label = cx.t(if busy { "common.loading" } else { "ai.refresh" });
         let bw = ui.measure(label, 12.0, 600) + 12.0 + 22.0;
-        let br = [ui.at(r, r[2] - bw, bw), y + 8.0, bw, 28.0];
         let lw = r[2] - bw - 10.0;
+        let source = if prepaid(self.id) { "ai.keyCaption" } else { "ai.sourceCaption" };
+        let caption = cx.tf(source, &[("name", self.name)]);
+        // Too long for one line it takes more, never cut: the button stays level with the middle of the text.
+        let text_h = ui.wrapped(&caption, 11.0, 400, ui.at(r, 0.0, lw), lw, y + 30.0, 14.0, faint);
+        let br = [ui.at(r, r[2] - bw, bw), y + 1.0 + text_h / 2.0, bw, 28.0];
         let plan = if plan.is_empty() { cx.t("ai.planUnknown").to_string() } else { plan.to_string() };
         ui.label(&plan, 12.5, 600, ui.at(r, 0.0, lw), lw, y + 22.0, Align::Start, text_c);
-        ui.label(&cx.tf("ai.sourceCaption", &[("name", self.name)]), 11.0, 400, ui.at(r, 0.0, lw), lw, y + 37.0, Align::Start, faint);
         let fill = if ui.hovered(br) { cx.theme.track } else { cx.theme.card_hover };
         ui.quad(Quad::new(br[0], br[1], bw, 28.0, fill).radius(14.0));
         ui.glyph(glyph::REFRESH, 11.0, ui.at(br, 11.0, 12.0) + 6.0, br[1] + 14.0, text_c);
@@ -547,7 +638,7 @@ impl DockWidget for AiUsage {
         if !busy && ui.clicked(br) {
             ui.act(Act::Refresh(self.id.to_string()));
         }
-        y + 46.0 - r[1]
+        y + 32.0 + text_h - r[1]
     }
 }
 
@@ -831,6 +922,35 @@ mod tests {
         assert_eq!(projection(&tier(10.0, now + 4 * H, 5.0), now).unwrap().out_at, None);
         // Outside the window: nothing to project.
         assert_eq!(projection(&t, 15 * H), None);
+    }
+
+    #[test]
+    fn openrouter_shows_cents_and_its_spending() {
+        use crate::i18n::Lang;
+        use crate::widgets::ui::{Input, pointer::with_data};
+        let d = serde_json::json!({
+            "provider": "OpenRouter", "plan": null, "tiers": [{ "key": "credits", "label": "Credits", "percent": 40.0, "resetsAt": (chrono::Utc::now() + chrono::Duration::days(15)).to_rfc3339(), "windowSeconds": 31 * 86_400 }], "balance": 12.34, "budget": 20.57, "currency": "USD",
+            "payAsYouGo": true, "periods": [{ "key": "week", "cost": 7.0, "requests": 20.0, "tokens": 1500.0 }], "keyDay": 0.25, "keyMonth": 3.0,
+        });
+        let mut data = super::super::Data::default();
+        data.apply("provider:openrouter", serde_json::json!({ "id": "openrouter", "status": "ok", "data": d }));
+        for lang in [Lang::En, Lang::Fr, Lang::Ar] {
+            let mut w = make("openrouter").unwrap();
+            let (rows, left, plan, h) = with_data(&mut Input::default(), lang, &data, &mut Vec::new(), |ui| {
+                for (span, width) in [(Span::One, 100.0), (Span::Two, 206.0), (Span::Three, 312.0)] {
+                    w.tile(ui, [0.0, 0.0, width, 48.0], span);
+                }
+                // January 1 2027, midnight UTC, wherever this runs.
+                assert!(lang != Lang::En || when_in(ui.cx, 1_798_761_600_000, 31 * 86_400_000) == "January 1");
+                (spending_rows(ui.cx, &d), balance_text(ui.cx, "openrouter", &d, 12.34), plan_name(ui.cx, &d).to_string(), w.flyout(ui, [0.0, 0.0, 312.0, 0.0]))
+            });
+            assert!(h > 300.0, "{lang:?} {h}: the month's chart and the spending");
+            if lang == Lang::En {
+                assert_eq!((left.as_str(), plan.as_str()), ("$12.34", "Pay as you go"));
+                let rows: Vec<(&str, &str)> = rows.iter().map(|(l, f)| (*l, f.as_str())).collect();
+                assert_eq!(rows, [("7 days", "$7.00 · 20 requests · 1,500 tokens"), ("This key, today", "$0.25"), ("This key, this month", "$3.00")]);
+            }
+        }
     }
 
     #[test]

@@ -932,7 +932,7 @@ const en = {
   "ai.section.window": "This window",
   "ai.section.subscription": "Subscription",
   "ai.planUnknown": "Plan not reported",
-  "ai.sourceCaption": "Read from your {name} sign-in or API key.",
+  "ai.sourceCaption": "From your {name} sign-in or API key.",
   "ai.refresh": "Refresh",
   "ai.cantUpdate": "Can’t update",
   "ai.pinHelp": "Pinned limits stay on the tile, two at most. None pinned: the fullest of each service.",

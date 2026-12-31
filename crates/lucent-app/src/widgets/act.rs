@@ -7,7 +7,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use lucent_core::host::HostRef;
-use lucent_core::providers::{api_poller, prayer_times, site_icon};
+use lucent_core::providers::{api_poller, openrouter_keys, prayer_times, site_icon};
 use lucent_core::storage::{media, secrets, shelf};
 use lucent_core::win32::file_drag::Dropped;
 use lucent_core::win32::games;
@@ -641,6 +641,18 @@ pub(crate) fn edit_settings(host: &HostRef, f: impl FnOnce(&mut lucent_core::sto
     host.set_settings(s);
 }
 
+/// The AIs that can chat now, for the chat's list.
+fn chat_ais(host: &HostRef, rt: &tokio::runtime::Handle) {
+    let (host, rt) = (host.clone(), rt.clone());
+    slow("chat-ais", move || {
+        use lucent_core::providers::{chat, local_ai};
+        let mut ids: Vec<String> = chat::CHAT_AIS.iter().filter(|p| chat::available(p, |n| secrets::get(host.db(), n))).map(|p| p.to_string()).collect();
+        ids.extend(rt.block_on(local_ai::chat_ids()));
+        chat::rank(&mut ids);
+        host.emit("chat:ais", serde_json::json!(ids));
+    });
+}
+
 fn refresh_all(host: &HostRef, rt: &tokio::runtime::Handle) {
     let host = host.clone();
     rt.spawn(async move { api_poller::refresh_all(&host).await });
@@ -930,16 +942,7 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
         Act::Setup(id) => emit("open:setup", Value::String(id)),
         Act::UpdateAdminKeys => emit("admin:update", Value::Null),
         Act::SignIn(id) => drop(rt.spawn(lucent_core::providers::accounts::sign_in(host.clone(), id))),
-        Act::ChatAis => {
-            let (host, rt) = (host.clone(), rt.clone());
-            slow("chat-ais", move || {
-                use lucent_core::{providers::chat, providers::local_ai, storage::secrets};
-                let mut ids: Vec<String> = chat::CHAT_AIS.iter().filter(|p| chat::available(p, |n| secrets::get(host.db(), n))).map(|p| p.to_string()).collect();
-                ids.extend(rt.block_on(local_ai::chat_ids()));
-                chat::rank(&mut ids);
-                host.emit("chat:ais", serde_json::json!(ids));
-            });
-        }
+        Act::ChatAis => chat_ais(host, rt),
         Act::ChatEffort(level) => edit_settings(host, |s| s.chat_effort = level.into()),
         Act::UndoSettings => emit("settings:undo", Value::Null),
         Act::ChatLocal(id, who, turns, changes, sure, catalog, effort) => {
@@ -1147,6 +1150,17 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
         }
         Act::Profile(_) => {}
         Act::Pin(..) | Act::PinStart(..) | Act::UnpinStart(_) | Act::StartPinColor(..) | Act::LucentSettings | Act::Toast(_) => {}
+        // One box for two kinds of key: OpenRouter is asked which it is.
+        Act::Secret(openrouter_keys::API, v) => {
+            let (host, rt) = (host.clone(), rt.clone());
+            slow("openrouter-key", move || {
+                let done = if v.trim().is_empty() { openrouter_keys::forget(host.db()) } else { rt.block_on(openrouter_keys::save(&host, &v)) };
+                report("secret", done);
+                host.emit("secrets", value(&secrets::names(host.db())));
+                refresh_all(&host, &rt);
+                chat_ais(&host, &rt);
+            });
+        }
         Act::Secret(name, mut v) => {
             if name == "ics_urls" && !v.is_empty() {
                 v = lucent_core::providers::ical_parser::add_feeds(&secrets::get(host.db(), name).unwrap_or_default(), &v);

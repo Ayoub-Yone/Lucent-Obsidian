@@ -18,11 +18,13 @@ use serde_json::{Value, json};
 
 use super::{accounts, ical_parser, prayer_times};
 use crate::host::HostRef;
+use super::openrouter_keys;
+use super::openrouter_spend::{self, Spend};
 use crate::storage::secrets;
 use crate::storage::settings::Settings;
 
 pub const PROVIDERS: &[&str] = &[
-    "claude", "chatgpt", "gemini", "antigravity", "grok", "deepseek", "glm", "minimax", "kimi", "stripe", "polar", "dodo", "datafast", "gmail", "x",
+    "claude", "chatgpt", "gemini", "antigravity", "openrouter", "grok", "deepseek", "glm", "minimax", "kimi", "stripe", "polar", "dodo", "datafast", "gmail", "x",
     "youtube", "instagram", "tiktok", "github", "leetcode", "api_counter", "weather", "calendar", "prayer",
 ];
 
@@ -83,7 +85,7 @@ impl Ctx {
 // HTTP helpers
 // ---------------------------------------------------------------------------------------------
 
-async fn send_json(req: RequestBuilder) -> R<Value> {
+pub(super) async fn send_json(req: RequestBuilder) -> R<Value> {
     let resp = req.send().await.map_err(|e| format!("network error: {e}"))?;
     let status = resp.status();
     let text = resp.text().await.map_err(|e| e.to_string())?;
@@ -710,6 +712,124 @@ async fn fetch_kimi(ctx: &Ctx) -> R<Outcome> {
         }
     }
     Err(last_err)
+}
+
+/// OpenRouter's reports as one widget's data. `credits`: the account's (`/credits`). `key`: what the pasted key itself
+/// spent and may spend (`/key`). `activity`: the account's last 30 completed UTC days (`/activity`, management key only).
+fn parse_openrouter(credits: Option<&Value>, key: Option<&Value>, activity: Option<&Value>, spend: Option<&Spend>, today: chrono::NaiveDate) -> R<Value> {
+    let get = |v: Option<&Value>, p: &str| v.and_then(|v| path(v, p)).and_then(num);
+    let days: Option<Vec<(chrono::NaiveDate, &Value)>> = activity.and_then(|a| a["data"].as_array()).map(|days| {
+        days.iter().filter_map(|d| Some((d["date"].as_str()?.get(..10)?.parse().ok()?, d))).collect()
+    });
+    // `field` over the days from `first` on.
+    let sum = |days: &[(chrono::NaiveDate, &Value)], first: chrono::NaiveDate, field: &str| days.iter().filter(|(d, _)| *d >= first).filter_map(|(_, v)| v.get(field).and_then(num)).sum::<f64>();
+    let month = today - ChronoDuration::days(i64::from(today.day0()));
+    let (key_day, key_month) = (get(key, "data.usage_daily"), get(key, "data.usage_monthly"));
+    let account = get(credits, "data.total_credits").zip(get(credits, "data.total_usage"));
+    let mut data = if let Some((bought, used)) = account {
+        let left = bought - used;
+        // This month's spending: the account's days before today where they can be read, never less than the key's own.
+        let spent = days.as_ref().map(|d| sum(d, month, "usage") + key_day.unwrap_or(0.0)).into_iter().chain(key_month);
+        let read = spend.filter(|s| s.whole).map(|s| s.from(month.and_time(chrono::NaiveTime::MIN).and_utc().timestamp()));
+        let spent = spent.chain(read).reduce(f64::max);
+        // Credits have no limit but themselves: full = all there was to spend this month (or ever, without the month).
+        let mut data = balance_tiers("OpenRouter", left, spent.map_or(bought, |s| left + s), "USD");
+        if spent.is_some() {
+            let next = month + chrono::Months::new(1);
+            data["tiers"][0]["resetsAt"] = json!(next.and_time(chrono::NaiveTime::MIN).and_utc().to_rfc3339());
+            data["tiers"][0]["windowSeconds"] = json!((next - month).num_seconds());
+        }
+        data
+    } else {
+        // Without the account's credits, a key with a limit of its own still says what it has left.
+        let (left, limit) = get(key, "data.limit_remaining").zip(get(key, "data.limit")).ok_or("OpenRouter gives this key no balance: add a management key in Settings › Accounts")?;
+        balance_tiers("OpenRouter", left, limit, "USD")
+    };
+    data["spend"] = json!(spend.map(Spend::json));
+    data["keyDay"] = json!(key_day);
+    data["keyMonth"] = json!(key_month);
+    // No subscriptions: an account is on the free tier until it buys credits, then pays as it goes.
+    let free = key.and_then(|k| path(k, "data.is_free_tier")).and_then(Value::as_bool);
+    match free.or_else(|| account.filter(|(bought, _)| *bought > 0.0).map(|_| false)) {
+        Some(true) => data["plan"] = json!("Free"),
+        Some(false) => data["payAsYouGo"] = json!(true),
+        None => {}
+    }
+    if let Some(days) = &days {
+        data["periods"] = [("week", 7), ("month", 30)]
+            .into_iter()
+            .map(|(key, n)| {
+                let of = |field: &str| sum(days, today - ChronoDuration::days(n), field);
+                json!({ "key": key, "cost": of("usage"), "requests": of("requests"), "tokens": of("prompt_tokens") + of("completion_tokens") })
+            })
+            .collect();
+    }
+    Ok(data)
+}
+
+async fn fetch_openrouter(ctx: &Ctx) -> R<Outcome> {
+    let (mut key, mut management) = (ctx.secret(openrouter_keys::API), ctx.secret(openrouter_keys::MANAGEMENT));
+    if key.is_none() && management.is_none() {
+        return Ok(Outcome::Unconfigured("Add an OpenRouter API key".into()));
+    }
+    let get = |what: &str, key: &str| send_json(CLIENT.get(format!("https://openrouter.ai/api/v1/{what}")).bearer_auth(key));
+    let mut own = match &key {
+        Some(k) => get("key", k).await.ok(),
+        None => None,
+    };
+    let mut activity = match &management {
+        Some(k) => get("activity", k).await,
+        None => Err(String::new()),
+    };
+    // A key saved while OpenRouter could not be asked may be the other kind.
+    if management.is_none() && own.as_ref().and_then(openrouter_keys::is_management) == Some(true) {
+        (management, own) = (key.take(), None);
+        if let Some(k) = &management {
+            openrouter_keys::settle(ctx.app.db(), k, openrouter_keys::MANAGEMENT);
+            activity = get("activity", k).await;
+        }
+    } else if let (Some(k), true) = (&management, activity.as_ref().is_err_and(|e| e.starts_with("HTTP 4"))) {
+        if let Some(says) = get("key", k).await.ok().filter(|v| openrouter_keys::is_management(v) == Some(false)) {
+            openrouter_keys::settle(ctx.app.db(), k, openrouter_keys::API);
+            (key, own) = (management.take(), Some(says));
+        }
+    }
+    let activity = activity.ok();
+    let mut credits = Err(String::new());
+    for k in [&management, &key].into_iter().flatten() {
+        credits = get("credits", k).await;
+        if credits.is_ok() {
+            break;
+        }
+    }
+    let now = Utc::now().timestamp();
+    let hourly = match &management {
+        Some(k) => send_json(CLIENT.post("https://openrouter.ai/api/v1/analytics/query").bearer_auth(k).json(&openrouter_spend::query(now))).await.ok(),
+        None => None,
+    };
+    let kept: Option<openrouter_spend::Tracked> = ctx.kv_get(openrouter_spend::KV).and_then(|s| serde_json::from_str(&s).ok());
+    let whose = {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        key.as_ref().or(management.as_ref()).hash(&mut h);
+        h.finish()
+    };
+    let total = |v: Option<&Value>, p: &str| v.and_then(|v| path(v, p)).and_then(num);
+    let account = total(credits.as_ref().ok(), "data.total_usage").map(|t| (true, t));
+    let tracked = match account.or_else(|| total(own.as_ref(), "data.usage").map(|t| (false, t))) {
+        Some((account, total)) => Some(openrouter_spend::track(kept.clone(), whose, account, total, now)),
+        None => kept.clone(),
+    };
+    if tracked != kept {
+        if let Some(s) = tracked.as_ref().and_then(|t| serde_json::to_string(t).ok()) {
+            ctx.kv_set(openrouter_spend::KV, &s);
+        }
+    }
+    let spend = openrouter_spend::spend(hourly.as_ref(), activity.as_ref(), tracked.as_ref(), now);
+    let refused = credits.as_ref().err().filter(|e| !e.starts_with("HTTP 403")).cloned();
+    parse_openrouter(credits.as_ref().ok(), own.as_ref(), activity.as_ref(), spend.as_ref(), Utc::now().date_naive())
+        .map(Outcome::Data)
+        .map_err(|e| refused.unwrap_or(e))
 }
 
 /// A CLI that prints its own quota (`Usage::CliJson`): run it signed in as the user, parse stdout. No token is read.
@@ -1489,6 +1609,20 @@ fn simulate(id: &str, settings: &Settings) -> Option<Value> {
             tier("pro", "Pro", 62.0 + 8.0 * wave(3000.0, 0.5), sim_reset(9), Some(86400.0)),
             tier("flash", "Flash", 18.0 + 5.0 * wave(3000.0, 1.5), sim_reset(9), Some(86400.0)),
         ]}),
+        "openrouter" => {
+            let day = |n: i64, usage: f64| json!({ "date": (Utc::now() - ChronoDuration::days(n)).format("%Y-%m-%d").to_string(), "usage": usage, "requests": usage * 90.0, "prompt_tokens": usage * 4e5, "completion_tokens": usage * 3e4 });
+            let now = Utc::now().timestamp();
+            // A few busy hours a day, more some days than others.
+            let hours = (0..30 * 24).filter(|h| (h * 7) % 24 < 9).map(|h| (now - h * 3600, 0.02 + 0.09 * f64::from((h * 31 % 17) as i32 * (h / 24 % 5) as i32) / 17.0)).collect();
+            return parse_openrouter(
+                Some(&json!({ "data": { "total_credits": 60.0, "total_usage": 32.15 } })),
+                Some(&json!({ "data": { "usage_daily": 0.42, "usage_monthly": 9.8, "is_free_tier": false } })),
+                Some(&json!({ "data": [day(1, 1.9), day(3, 4.2), day(12, 7.5)] })),
+                Some(&Spend { hours, since: now - 32 * 86_400, whole: true }),
+                Utc::now().date_naive(),
+            )
+            .ok();
+        }
         "grok" => balance_tiers("Grok", 21.4, settings.providers.grok_budget, "USD"),
         "deepseek" => balance_tiers("DeepSeek", 37.9, settings.providers.deepseek_budget, "USD"),
         "antigravity" => json!({ "provider": "Antigravity", "plan": Value::Null, "tiers": [
@@ -1575,6 +1709,7 @@ async fn fetch_one(ctx: &Ctx, id: &str) -> R<Outcome> {
                 "claude" => fetch_claude(ctx).await,
                 "chatgpt" => fetch_chatgpt(ctx).await,
                 "gemini" => fetch_gemini(ctx).await,
+                "openrouter" => fetch_openrouter(ctx).await,
                 "grok" => fetch_grok(ctx).await,
                 "deepseek" => fetch_deepseek(ctx).await,
                 "glm" => fetch_glm(ctx).await,
@@ -1892,6 +2027,61 @@ mod plan_tests {
     #[test]
     fn a_plan_id_reads_as_a_name() {
         assert_eq!(["prolite", "plus", "free_workspace", ""].map(capitalized), ["Prolite", "Plus", "Free workspace", ""]);
+    }
+}
+
+#[cfg(test)]
+mod openrouter_tests {
+    use super::*;
+
+    // Shapes of OpenRouter's API reference, with made-up figures.
+    #[test]
+    fn the_account_its_days_and_the_key_become_one_widget() {
+        let today = "2026-12-26".parse().unwrap();
+        let day = |date: &str, usage: f64| json!({ "date": date, "usage": usage, "requests": 5, "prompt_tokens": 50, "completion_tokens": 125, "reasoning_tokens": 25 });
+        let credits = json!({ "data": { "total_credits": 100.5, "total_usage": 72.5 } });
+        let key = json!({ "data": { "usage_daily": 0.5, "usage_monthly": 2.5, "limit": null, "limit_remaining": null } });
+        let activity = json!({ "data": [day("2026-12-25", 4.0), day("2026-12-19 00:00:00", 3.0), day("2026-12-18", 10.0)] });
+        let d = parse_openrouter(Some(&credits), Some(&key), Some(&activity), None, today).unwrap();
+        assert_eq!((d["balance"].as_f64(), d["tiers"][0]["percent"].as_f64()), (Some(28.0), Some(17.5 / 45.5 * 100.0)), "17 in the month's full days and 0.5 today, of what there was");
+        assert_eq!((d["tiers"][0]["resetsAt"].as_str(), d["tiers"][0]["windowSeconds"].as_f64()), (Some("2027-01-01T00:00:00+00:00"), Some(31.0 * 86400.0)));
+        assert_eq!((d["keyDay"].as_f64(), d["keyMonth"].as_f64()), (Some(0.5), Some(2.5)));
+        let whole = |whole| Spend { hours: vec![(1_798_000_000, 20.0), (1_790_000_000, 50.0)], since: 0, whole };
+        let spent = |s: &Spend| parse_openrouter(Some(&credits), Some(&key), None, Some(s), today).unwrap()["tiers"][0]["percent"].as_f64();
+        assert_eq!(spent(&whole(true)), Some(20.0 / 48.0 * 100.0), "this month's hours");
+        assert_eq!(spent(&whole(false)), Some(2.5 / 30.5 * 100.0), "what Lucent saw is not the whole month");
+        let p = |i: usize, k: &str| d["periods"][i][k].as_f64().unwrap();
+        assert_eq!((p(0, "cost"), p(0, "requests"), p(0, "tokens"), p(1, "cost")), (7.0, 10.0, 350.0, 17.0));
+    }
+
+    #[test]
+    fn a_key_without_the_accounts_credits_shows_its_own_limit() {
+        let today = "2026-12-26".parse().unwrap();
+        let key = |limit: Value, left: Value| json!({ "data": { "usage_daily": 0.0, "usage_monthly": 5.0, "limit": limit, "limit_remaining": left } });
+        let d = parse_openrouter(None, Some(&key(json!(20), json!(15))), None, None, today).unwrap();
+        assert_eq!((d["balance"].as_f64(), d["budget"].as_f64(), d["tiers"][0]["percent"].as_f64()), (Some(15.0), Some(20.0), Some(25.0)));
+        assert!(d["periods"].is_null() && d["tiers"][0]["resetsAt"].is_null());
+        assert!(parse_openrouter(None, Some(&key(Value::Null, Value::Null)), None, None, today).is_err());
+        let credits = json!({ "data": { "total_credits": 10, "total_usage": 4 } });
+        let d = parse_openrouter(Some(&credits), None, None, None, today).unwrap();
+        assert!(d["balance"].as_f64() == Some(6.0) && d["keyDay"].is_null() && d["tiers"][0]["resetsAt"].is_null());
+        assert_eq!(d["tiers"][0]["percent"].as_f64(), Some(40.0), "of all it ever bought");
+        let month = |spent: f64, used: f64| parse_openrouter(Some(&json!({ "data": { "total_credits": 300, "total_usage": used } })), Some(&json!({ "data": { "usage_monthly": spent } })), None, None, today).unwrap()["tiers"][0]["percent"].as_f64();
+        assert_eq!((month(150.0, 250.0), month(0.0, 250.0), month(5.0, 301.0)), (Some(75.0), Some(0.0), Some(100.0)));
+    }
+
+    #[test]
+    fn an_account_is_free_until_it_pays_as_it_goes() {
+        let today = "2026-12-26".parse().unwrap();
+        let plan = |bought: f64, free: Option<bool>| {
+            let key = free.map(|f| json!({ "data": { "usage_daily": 0.0, "is_free_tier": f } }));
+            let d = parse_openrouter(Some(&json!({ "data": { "total_credits": bought, "total_usage": 0 } })), key.as_ref(), None, None, today).unwrap();
+            (d["plan"].as_str().map(String::from), d["payAsYouGo"] == true)
+        };
+        assert_eq!(plan(10.0, Some(false)), (None, true));
+        assert_eq!(plan(0.0, Some(true)), (Some("Free".into()), false));
+        assert_eq!(plan(10.0, None), (None, true), "a management key alone: it bought credits");
+        assert_eq!(plan(0.0, None), (None, false), "unknown stays unknown");
     }
 }
 
