@@ -506,6 +506,17 @@ fn repeated(e: &(String, String), shown: &[(String, String)], listed: &[(String,
         || listed.iter().any(|o| one_icon(e, o, running) && newest([(&e.0).min(&o.0), (&e.0).max(&o.0)].into_iter()) == Some(&o.0))
 }
 
+/// `launcher` only starts `app`: the app sits in the launcher's `versions\<version>\` folder and its name begins
+/// with the launcher's (`WorkBuddy.exe`, `versions\5.14.2\WorkBuddy-app.exe`). Both stay running; Windows' history
+/// lists both. Paths in lower case.
+fn launcher_of(launcher: &str, app: &str) -> bool {
+    let Some((dir, file)) = launcher.rsplit_once('\\') else { return false };
+    let Some(stem) = file.strip_suffix(".exe") else { return false };
+    let Some(under) = app.strip_prefix(dir).and_then(|rest| rest.strip_prefix("\\versions\\")) else { return false };
+    let mut parts = under.split('\\');
+    matches!((parts.next(), parts.next(), parts.next()), (Some(_), Some(name), None) if name.strip_prefix(stem).is_some_and(|tail| tail.starts_with(['-', '.'])))
+}
+
 static RUNNING: Lazy<Mutex<Option<(Instant, Vec<(u32, String)>)>>> = Lazy::new(|| Mutex::new(None));
 
 /// `processes()` cached for 2 s (the popup refreshes while open).
@@ -772,7 +783,11 @@ pub fn list() -> Vec<TrayIcon> {
         if !has_menu && lower != own {
             tray_host::ask_again(&pids(&lower));
         }
-        if repeated(known, &shown, &listed, &running) {
+        // One app under two programs: the live icon stands for both, whichever of the two sent it. With no live
+        // icon, the launcher's history is left out.
+        let twin = covered_exes.iter().any(|live| launcher_of(&lower, live) || launcher_of(live, &lower))
+            || listed.iter().any(|other| launcher_of(&lower, &other.0));
+        if twin || repeated(known, &shown, &listed, &running) {
             continue;
         }
         let name = seen
@@ -1455,6 +1470,16 @@ pub fn act(id: &str, action: Action) -> Result<Outcome, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_launcher_of_a_versioned_app_is_told_apart() {
+        let launcher = r"d:\wb\workbuddy\workbuddy.exe";
+        assert!(launcher_of(launcher, r"d:\wb\workbuddy\versions\5.14.2\workbuddy-app.exe"));
+        assert!(!launcher_of(launcher, r"d:\wb\workbuddy\versions\5.14.2\updater.exe"));
+        assert!(!launcher_of(launcher, r"d:\wb\workbuddy\tools\workbuddy-app.exe"));
+        assert!(!launcher_of(launcher, r"d:\other\versions\1.0\workbuddy-app.exe"));
+        assert!(!launcher_of(launcher, launcher));
+    }
+
     #[test]
     fn an_app_menu_opens_beside_the_click_on_any_screen() {
         use super::{POINT, RECT, menu_spot};
