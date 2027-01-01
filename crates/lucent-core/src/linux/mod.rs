@@ -112,6 +112,10 @@ pub fn set_last_external_foreground(hwnd: isize) {
     LAST_EXTERNAL_FOREGROUND.store(hwnd, std::sync::atomic::Ordering::SeqCst);
 }
 
+pub fn dwm_pid() -> Option<u32> {
+    None
+}
+
 
 pub(crate) fn home() -> std::path::PathBuf {
     proc::home()

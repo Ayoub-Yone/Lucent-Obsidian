@@ -102,3 +102,13 @@ pub fn last_external_foreground() -> isize {
 pub fn set_last_external_foreground(hwnd: isize) {
     LAST_EXTERNAL_FOREGROUND.store(hwnd, std::sync::atomic::Ordering::SeqCst);
 }
+
+/// PID of `dwm.exe` via its top-level `Dwm` notification window (`None` while DWM is down or absent).
+pub fn dwm_pid() -> Option<u32> {
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
+    use windows::core::w;
+    let hwnd = unsafe { FindWindowW(w!("Dwm"), None) }.ok().filter(|h| !h.is_invalid())?;
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    (pid != 0).then_some(pid)
+}

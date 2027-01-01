@@ -96,4 +96,6 @@ pub fn diagnostics() -> serde_json::Value {
     serde_json::json!({ "presses": PRESSES.load(Ordering::SeqCst) })
 }
 
-pub fn answered(_press: u64) {}
+pub fn answered(_press: u64) -> bool {
+    true
+}
