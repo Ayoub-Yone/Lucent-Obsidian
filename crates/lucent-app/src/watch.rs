@@ -672,8 +672,7 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             let sample = AutoHideSample {
                 away: !d.rects.is_empty() && !near_any(c, &d.rects, margin) && !in_edge_gap(c, &d.rects, d.monitor, edge),
                 at_edge: d.touches_reveal_edge(c, edge),
-                // A window pouring into a hidden bar does not bring it back (#300).
-                hold: d.hold || (genie && !st.auto.is_hidden()),
+                hold: d.hold,
             };
             if let Some(effect) = st.auto.step(true, sample, now) {
                 if !send(Event::AutoHide(i, effect)) {

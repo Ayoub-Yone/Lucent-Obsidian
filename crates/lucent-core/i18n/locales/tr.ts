@@ -115,6 +115,8 @@ export const tr: Dictionary = {
   "settings.replaySetup": "Kurulumu yeniden oynat",
   "anim.genie": "macOS Cin",
   "anim.genie.desc": "Pencere, dock simgesine akar.",
+  "anim.suck": "Vakum",
+  "anim.suck.desc": "Pencere ipek gibi akıcı bir hareketle dock simgesine çekilir.",
   "anim.pop": "Uzamsal Pop",
   "anim.pop.desc": "Derinlikten büyür ve yumuşakça yerleşir.",
   "anim.glide": "Kristal Kayış",

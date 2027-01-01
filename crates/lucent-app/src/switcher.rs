@@ -115,6 +115,7 @@ fn first(wins: &[Win], back: bool) -> usize {
 
 /// Bring `h` forward: a minimized one out of its dock icon, else the window (or the dialog it waits on).
 pub fn switch_to(h: i64, icon: Option<[i32; 4]>) {
+    if genie::request_restore(h as isize) { return; }
     let _ = std::thread::Builder::new().name("lucent-switch".into()).spawn(move || {
         win_key::may_take_foreground();
         if unsafe { IsIconic(hwnd(h)) }.as_bool() {

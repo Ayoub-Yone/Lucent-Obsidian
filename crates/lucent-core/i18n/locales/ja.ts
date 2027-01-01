@@ -115,6 +115,8 @@ export const ja: Dictionary = {
   "settings.replaySetup": "セットアップガイドを再生",
   "anim.genie": "macOS ジニー",
   "anim.genie.desc": "ウィンドウがドックのアイコンへ吸い込まれます。",
+  "anim.suck": "吸引",
+  "anim.suck.desc": "ウィンドウがシルクのようにドックのアイコンへ吸い込まれます。",
   "anim.pop": "スペーシャルポップ",
   "anim.pop.desc": "奥から拡大して、ふわりと着地します。",
   "anim.glide": "クリスタルグライド",

@@ -27,7 +27,7 @@ fn perf(line: &str) {
 
 /// Tier the environment picked for the overlay swapchain (tests on a real machine: 1 / 2 frames in flight).
 fn frame_latency() -> u32 {
-    std::env::var("LUCENT_GENIE_LATENCY").ok().and_then(|v| v.parse::<u32>().ok()).map_or(1, |v| v.clamp(1, 3))
+    std::env::var("LUCENT_GENIE_LATENCY").ok().and_then(|v| v.parse::<u32>().ok()).map_or(2, |v| v.clamp(1, 3))
 }
 
 /// `AutoVsync` when LUCENT_GENIE_VSYNC=1, else the default no-vsync (paced by DwmFlush).
@@ -52,6 +52,11 @@ pub struct Row {
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct GenieU {
     size_alpha: [f32; 4],
+    shadow_rect: [f32; 4],
+    shadow_param: [f32; 4],
+    mode_param: [f32; 4],
+    win_rect: [f32; 4],
+    suction: [f32; 4],
     rows: [Row; GRID],
 }
 
@@ -72,6 +77,7 @@ fn grid_indices() -> Vec<u16> {
 pub struct GeniePipeline {
     gpu: Gpu,
     pipeline: wgpu::RenderPipeline,
+    shadow_pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     indices: wgpu::Buffer,
@@ -81,11 +87,17 @@ pub struct GeniePipeline {
 pub struct GenieSurface {
     gpu: Gpu,
     pipeline: wgpu::RenderPipeline,
+    shadow_pipeline: wgpu::RenderPipeline,
     indices: wgpu::Buffer,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     uniforms: wgpu::Buffer,
     group: wgpu::BindGroup,
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    snapshot: wgpu::TextureView,
+    landing: std::sync::Arc<OnceLock<wgpu::BindGroup>>,
+    blend: std::cell::Cell<f32>,
 }
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
@@ -110,6 +122,12 @@ impl GeniePipeline {
                     ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
             ],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("genie"), bind_group_layouts: &[Some(&layout)], ..Default::default() });
@@ -123,6 +141,22 @@ impl GeniePipeline {
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs_genie"),
+                targets: &[Some(wgpu::ColorTargetState { format: FORMAT, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+                compilation_options: Default::default(),
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("genie shadow"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_shadow"), buffers: &[], compilation_options: Default::default() },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_shadow"),
                 targets: &[Some(wgpu::ColorTargetState { format: FORMAT, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
                 compilation_options: Default::default(),
             }),
@@ -144,7 +178,7 @@ impl GeniePipeline {
             mapped_at_creation: false,
         });
         gpu.queue.write_buffer(&indices, 0, bytemuck::cast_slice(&data));
-        GeniePipeline { gpu: gpu.clone(), pipeline, layout, sampler, indices }
+        GeniePipeline { gpu: gpu.clone(), pipeline, shadow_pipeline, layout, sampler, indices }
     }
 
     /// A surface on `hwnd` (a `WS_EX_NOREDIRECTIONBITMAP` window, `width` x `height` px) showing `levels`: the
@@ -210,24 +244,94 @@ impl GeniePipeline {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("genie"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                wgpu::BindGroupEntry { binding: 2, resource: uniforms.as_entire_binding() },
-            ],
-        });
-        Ok(GenieSurface { gpu: gpu.clone(), pipeline: self.pipeline.clone(), indices: self.indices.clone(), surface, config, uniforms, group })
+        let group = snapshot_group(gpu, &self.layout, &self.sampler, &uniforms, &view, &view);
+        Ok(GenieSurface {
+            gpu: gpu.clone(), pipeline: self.pipeline.clone(), shadow_pipeline: self.shadow_pipeline.clone(), indices: self.indices.clone(), surface, config, uniforms, group,
+            layout: self.layout.clone(), sampler: self.sampler.clone(), snapshot: view, landing: Default::default(), blend: Default::default(),
+        })
     }
 }
 
+fn snapshot_group(gpu: &Gpu, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, uniforms: &wgpu::Buffer, view: &wgpu::TextureView, landing: &wgpu::TextureView) -> wgpu::BindGroup {
+    gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("genie"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+                wgpu::BindGroupEntry { binding: 2, resource: uniforms.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(landing) },
+            ],
+    })
+}
+
 impl GenieSurface {
-    /// Draw the grid placed by `rows` at `alpha` and present. False when the surface could not take a frame
-    /// (window still hidden, lost). `wait`: block until the GPU finished it (the first frame, before the real
-    /// window is hidden under it).
-    pub fn draw(&self, rows: &[Row; GRID], alpha: f32, wait: bool) -> bool {
+    pub fn landing_upload(&self) -> impl FnOnce(u32, u32, &[u8]) + Send + 'static + use<> {
+        let (gpu, layout, sampler) = (self.gpu.clone(), self.layout.clone(), self.sampler.clone());
+        let (uniforms, snapshot, landing) = (self.uniforms.clone(), self.snapshot.clone(), std::sync::Arc::downgrade(&self.landing));
+        move |width, height, pixels| {
+            let Some(landing) = landing.upgrade() else { return };
+            if landing.get().is_some() || width.min(height) == 0 || width.max(height) > gpu.device.limits().max_texture_dimension_2d || pixels.len() != (width * height * 4) as usize { return; }
+            let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
+            let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("genie landing"), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: FORMAT,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[], texture_binding_view_dimension: None,
+            });
+            gpu.queue.write_texture(texture.as_image_copy(), pixels, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height) }, size);
+            let view = texture.create_view(&Default::default());
+            let _ = landing.set(snapshot_group(&gpu, &layout, &sampler, &uniforms, &snapshot, &view));
+        }
+    }
+
+    pub fn landing_progress(&self, phase: f32) {
+        if self.landing.get().is_some() {
+            let target = (1.0 - phase / 0.24).clamp(0.0, 1.0);
+            self.blend.set((target * target * (3.0 - 2.0 * target)).min(self.blend.get() + 0.34));
+        }
+    }
+
+    /// Draw the genie funnel placed by `rows` at `alpha`, `corner_radius` (source px, 0 = square),
+    /// and optional landing drop shadow (`shadow_rect` = resting window `[l, t, r, b]` in overlay px,
+    /// `shadow_param` = side opacity, sigma, offset, bottom opacity).
+    pub fn draw(&self, rows: &[Row; GRID], sideways: bool, alpha: f32, corner_radius: f32, shadow_rect: [f32; 4], shadow_param: [f32; 4], wait: bool) -> bool {
+        let cr = corner_radius.max(0.0);
+        let a = alpha.clamp(0.0, 1.0);
+        let u = GenieU {
+            size_alpha: [self.config.width as f32, self.config.height as f32, a, cr],
+            shadow_rect,
+            shadow_param,
+            mode_param: [0.0, self.blend.get(), f32::from(sideways), 0.0],
+            win_rect: [0.0; 4],
+            suction: [0.0; 4],
+            rows: *rows,
+        };
+        self.draw_uniform(&u, wait)
+    }
+
+    pub fn draw_suck(
+        &self,
+        win: [f32; 4],
+        suction: [f32; 4],
+        alpha: f32,
+        corner_radius: f32,
+        shadow_param: [f32; 4],
+        wait: bool,
+    ) -> bool {
+        let cr = corner_radius.max(0.0);
+        let a = alpha.clamp(0.0, 1.0);
+        let u = GenieU {
+            size_alpha: [self.config.width as f32, self.config.height as f32, a, cr],
+            shadow_rect: win,
+            shadow_param,
+            mode_param: [1.0, self.blend.get(), 0.0, 0.0],
+            win_rect: win,
+            suction,
+            rows: [Row::default(); GRID],
+        };
+        self.draw_uniform(&u, wait)
+    }
+
+    fn draw_uniform(&self, u: &GenieU, wait: bool) -> bool {
         let started = Instant::now();
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
@@ -237,8 +341,7 @@ impl GenieSurface {
             }
             _ => return false,
         };
-        let u = GenieU { size_alpha: [self.config.width as f32, self.config.height as f32, alpha.clamp(0.0, 1.0), 0.0], rows: *rows };
-        self.gpu.queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&u));
+        self.gpu.queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(u));
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("genie") });
         {
@@ -252,8 +355,14 @@ impl GenieSurface {
                 })],
                 ..Default::default()
             });
+            let group = self.landing.get().unwrap_or(&self.group);
+            if u.shadow_param[0] > 0.001 {
+                pass.set_pipeline(&self.shadow_pipeline);
+                pass.set_bind_group(0, group, &[]);
+                pass.draw(0..6, 0..1);
+            }
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.group, &[]);
+            pass.set_bind_group(0, group, &[]);
             pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint16);
             pass.draw_indexed(0..((GRID - 1) * (GRID - 1) * 6) as u32, 0, 0..1);
         }
@@ -262,8 +371,8 @@ impl GenieSurface {
         let before_present = started.elapsed().as_secs_f32() * 1e3;
         self.gpu.queue.present(frame);
         let presented = started.elapsed().as_secs_f32() * 1e3;
-        if wait {
-            let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        if wait && self.gpu.device.poll(wgpu::PollType::wait_indefinitely()).is_err() {
+            return false;
         }
         perf(&format!("genie gpu acquire={submitted:.2}ms submit={:.2}ms present={:.2}ms wait={}", before_present - submitted, presented - before_present, wait));
         true

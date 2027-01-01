@@ -110,6 +110,8 @@ export const he: Dictionary = {
   "settings.replaySetup": "הפעלת מדריך ההגדרה מחדש",
   "anim.genie": "ג'יני של macOS",
   "anim.genie.desc": "החלון נשפך אל הסמל שלו בסרגל.",
+  "anim.suck": "שאיבה",
+  "anim.suck.desc": "החלון נשאב בחלקות אל תוך הסמל שלו בסרגל.",
   "anim.pop": "קפיצה מרחבית",
   "anim.pop.desc": "מגיח מעומק ונוחת בעדינות.",
   "anim.glide": "החלקת קריסטל",

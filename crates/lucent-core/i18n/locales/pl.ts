@@ -115,6 +115,8 @@ export const pl: Dictionary = {
   "settings.replaySetup": "Powtórz kreator konfiguracji",
   "anim.genie": "Dżin macOS",
   "anim.genie.desc": "Okno wpływa płynnie do swojej ikony na pasku.",
+  "anim.suck": "Zassanie",
+  "anim.suck.desc": "Okno jest płynnie wciągane do swojej ikony w doku.",
   "anim.pop": "Przestrzenne wyskoczenie",
   "anim.pop.desc": "Skaluje się z głębi i miękko ląduje.",
   "anim.glide": "Kryształowe przesunięcie",
