@@ -642,6 +642,124 @@ fn speed_json(pc: &Pc, bytes: f64, active: f64) -> Value {
     json!({ "fit": fit, "tps": (tps * 10.0).round() / 10.0 })
 }
 
+// ---------------------------------------------------------------------------------------------
+// The Local AI widget: the models of Ollama and LM Studio, and which are in memory
+// ---------------------------------------------------------------------------------------------
+
+const LM_STUDIO: &str = "http://127.0.0.1:1234";
+
+/// LM Studio's own command-line tool, which starts its server.
+fn lms() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    #[cfg(not(windows))]
+    let home = Some(crate::win32::home());
+    let own = home.map(|h| h.join(".lmstudio").join("bin").join(if cfg!(windows) { "lms.exe" } else { "lms" }));
+    own.filter(|p| p.is_file()).or_else(|| super::accounts::find_exe(&["lms.exe"]))
+}
+
+/// The widget's state (see `tools`): the apps found and every model, the loaded ones first.
+pub fn tool_state() -> Result<Value, String> {
+    let (tags, ps, lm) = super::tools::wait(async {
+        let get = |url: String| async move {
+            let r = client(Duration::from_millis(1500)).ok()?.get(url).send().await.ok()?;
+            r.error_for_status().ok()?.json::<Value>().await.ok()
+        };
+        // Asked together: an app that is closed makes each request wait.
+        let asked = [format!("{API}/api/tags"), format!("{API}/api/ps"), format!("{LM_STUDIO}/api/v1/models")].map(|url| tokio::spawn(get(url)));
+        let mut answers = Vec::new();
+        for a in asked {
+            answers.push(a.await.ok().flatten());
+        }
+        let lm = answers.pop().flatten();
+        let ps = answers.pop().flatten();
+        (answers.pop().flatten(), ps, lm)
+    })?;
+    // Another program may answer on that port.
+    let (tags, lm) = (tags.filter(|v| v["models"].is_array()), lm.filter(|v| v["models"].is_array()));
+    let apps: Vec<Value> = [("ollama", "Ollama", tags.is_some(), exe().is_some()), ("lmstudio", "LM Studio", lm.is_some(), lms().is_some())]
+        .into_iter()
+        .filter(|a| a.2 || a.3)
+        .map(|(id, name, running, _)| json!({ "id": id, "name": name, "running": running }))
+        .collect();
+    if apps.is_empty() {
+        return Ok(json!({ "status": "missing" }));
+    }
+    let on = tags.is_some() || lm.is_some();
+    let models = tool_models(&tags.unwrap_or_default(), &ps.unwrap_or_default(), &lm.unwrap_or_default());
+    Ok(json!({ "status": if on { "ok" } else { "off" }, "data": { "apps": apps, "models": models } }))
+}
+
+/// Ollama's `/api/tags` and `/api/ps`, LM Studio's `/api/v1/models`, as one list: loaded first, then by name. Pure.
+fn tool_models(tags: &Value, ps: &Value, lm: &Value) -> Vec<Value> {
+    let models = |v: &Value| v["models"].as_array().cloned().unwrap_or_default();
+    let loaded = models(ps);
+    let mut out: Vec<Value> = models(tags)
+        .iter()
+        .filter_map(|m| {
+            let name = m["name"].as_str()?;
+            let live = loaded.iter().find(|l| l["name"] == name);
+            Some(json!({
+                "app": "ollama", "id": name, "name": name, "loaded": live.is_some(),
+                "bytes": live.map_or(&m["size"], |l| &l["size"]), "vram": live.map(|l| &l["size_vram"]), "until": live.map(|l| &l["expires_at"]),
+            }))
+        })
+        .collect();
+    for m in models(lm).iter().filter(|m| m["type"] != "embedding") {
+        let Some(key) = m["key"].as_str() else { continue };
+        let name = m["display_name"].as_str().unwrap_or(key);
+        // LM Studio tells the file's size, not where the model sits.
+        let row = |id: &str, loaded: bool| json!({ "app": "lmstudio", "id": id, "name": name, "loaded": loaded, "bytes": m["size_bytes"], "vram": null, "until": null });
+        // A model can be loaded twice: each copy is unloaded by its own id.
+        let copies: Vec<&str> = m["loaded_instances"].as_array().into_iter().flatten().filter_map(|i| i["id"].as_str()).collect();
+        if copies.is_empty() {
+            out.push(row(key, false));
+        } else {
+            out.extend(copies.into_iter().map(|id| row(id, true)));
+        }
+    }
+    out.sort_by_key(|m| (m["loaded"] != true, m["name"].as_str().unwrap_or("").to_lowercase()));
+    out
+}
+
+/// `load` / `unload` a model (`<app>/<id>`), or `start` an app.
+pub fn tool_act(verb: &str, target: &str) -> Result<(), String> {
+    match (verb, target.split_once('/').unwrap_or((target, ""))) {
+        ("start", ("ollama", _)) => {
+            start()?;
+            // It takes a few seconds to answer once started.
+            super::tools::wait(async {
+                for _ in 0..15 {
+                    if models().await.is_ok() {
+                        return Ok(());
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                Err("Ollama did not answer".to_string())
+            })?
+        }
+        ("start", ("lmstudio", _)) => super::tools::run(lms(), &["server", "start"], 60),
+        ("load" | "unload", (app, id)) if !id.is_empty() => {
+            let (url, body) = match (app, verb) {
+                ("ollama", "load") => (format!("{API}/api/generate"), json!({ "model": id })),
+                ("ollama", _) => (format!("{API}/api/generate"), json!({ "model": id, "keep_alive": 0 })),
+                ("lmstudio", "load") => (format!("{LM_STUDIO}/api/v1/models/load"), json!({ "model": id })),
+                ("lmstudio", _) => (format!("{LM_STUDIO}/api/v1/models/unload"), json!({ "instance_id": id })),
+                _ => return Err(format!("unknown app '{app}'")),
+            };
+            super::tools::wait(async move {
+                let r = client(REPLY_TIMEOUT)?.post(url).json(&body).send().await.map_err(|e| e.to_string())?;
+                if r.status().is_success() {
+                    return Ok(());
+                }
+                let (status, v) = (r.status().as_u16(), r.json::<Value>().await.unwrap_or_default());
+                Err(v["error"]["message"].as_str().or(v["error"].as_str()).map_or_else(|| format!("HTTP {status}"), str::to_string))
+            })?
+        }
+        _ => Err(format!("cannot {verb} {target}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -745,5 +863,42 @@ mod tests {
         for (name, bytes, _, active) in SUGGESTED {
             println!("{name}: {:?}", estimate(pc, bytes, active));
         }
+    }
+}
+
+#[cfg(test)]
+mod tool_tests {
+    use super::*;
+
+    #[test]
+    fn both_apps_make_one_list() {
+        let tags = json!({ "models": [{ "name": "qwen3:8b", "size": 5.2e9 }, { "name": "gemma3:1b", "size": 8e8 }] });
+        let ps = json!({ "models": [{ "name": "qwen3:8b", "size": 6.6e9, "size_vram": 6.1e9, "expires_at": "2026-12-31T10:05:00Z" }] });
+        let lm = json!({ "models": [
+            { "type": "llm", "key": "google/gemma-12b", "display_name": "Gemma 12B", "size_bytes": 7e9, "loaded_instances": [] },
+            { "type": "llm", "key": "a/b", "display_name": "B", "size_bytes": 1e9, "loaded_instances": [{ "id": "a/b" }, { "id": "a/b:2" }] },
+            { "type": "embedding", "key": "nomic", "display_name": "Nomic", "size_bytes": 1e8, "loaded_instances": [] },
+        ] });
+        let all = tool_models(&tags, &ps, &lm);
+        let seen: Vec<(&str, bool)> = all.iter().map(|m| (m["id"].as_str().unwrap(), m["loaded"] == true)).collect();
+        assert_eq!(seen, [("a/b", true), ("a/b:2", true), ("qwen3:8b", true), ("google/gemma-12b", false), ("gemma3:1b", false)]);
+        assert_eq!((all[2]["vram"].as_f64(), all[2]["bytes"].as_f64(), all[2]["until"].as_str()), (Some(6.1e9), Some(6.6e9), Some("2026-12-31T10:05:00Z")));
+        assert!(all[0]["vram"].is_null(), "LM Studio does not tell it");
+        assert!(tool_models(&Value::Null, &Value::Null, &Value::Null).is_empty());
+    }
+
+    #[test]
+    fn a_wrong_target_does_nothing() {
+        assert!(tool_act("load", "ollama").is_err());
+        assert!(tool_act("load", "other/x").is_err());
+        assert!(tool_act("delete", "ollama/x").is_err());
+    }
+
+    /// Live check: the apps of this PC, running or not. Counts only.
+    #[test]
+    #[ignore]
+    fn live_local_ai() {
+        let v = tool_state().unwrap();
+        println!("{} apps={} models={:?}", v["status"], v["data"]["apps"], v["data"]["models"].as_array().map(Vec::len));
     }
 }

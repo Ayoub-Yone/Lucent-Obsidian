@@ -7,7 +7,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use lucent_core::host::HostRef;
-use lucent_core::providers::{api_poller, prayer_times, site_icon};
+use lucent_core::providers::{api_poller, prayer_times, site_icon, tools};
 use lucent_core::storage::{media, secrets, shelf};
 use lucent_core::win32::file_drag::Dropped;
 use lucent_core::win32::games;
@@ -130,6 +130,9 @@ pub enum Act {
     LocalStart,
     LocalPull(String),
     LocalDelete(String),
+    /// A button of a tool's panel (`providers::tools`): tool, verb, target. `tools:<tool>:run` tells it is busy, then why it
+    /// failed.
+    Tool(&'static str, &'static str, String),
     ClearRam,
     Power(PowerAction),
     /// The same in this many minutes (`power::plan`), and dropping that plan.
@@ -318,6 +321,11 @@ fn poll_of(need: Need) -> Option<(&'static str, Option<Duration>)> {
         Need::Clipboard => ("clipboard:changed", None),
         // Local maths from the weather location, which Settings can change.
         Need::Sun => ("sun", Some(s(15 * 60))),
+        // Each read starts its command-line tool or asks its local server.
+        Need::Tailscale => ("tools:tailscale", Some(s(15))),
+        Need::Docker => ("tools:docker", Some(s(10))),
+        Need::LocalAi => ("tools:local-ai", Some(s(10))),
+        Need::PullRequests => ("tools:pull-requests", Some(s(120))),
         Need::Telemetry | Need::Media | Need::Providers | Need::Weather | Need::AppIndex => return None,
     })
 }
@@ -408,11 +416,30 @@ impl Poller {
     }
 }
 
+/// Read a tool's state on this thread (it can take seconds) and send it. One read at a time for each tool: a poll skips
+/// its turn while another runs, `fresh` waits for it.
+fn read_tool(host: &HostRef, tool: &'static str, fresh: bool) {
+    static READING: std::sync::LazyLock<std::sync::Mutex<HashMap<&'static str, std::sync::Arc<std::sync::Mutex<()>>>>> = std::sync::LazyLock::new(Default::default);
+    let own = READING.lock().unwrap_or_else(|e| e.into_inner()).entry(tool).or_default().clone();
+    let _one = match own.try_lock() {
+        Ok(g) => g,
+        Err(_) if !fresh => return,
+        Err(_) => own.lock().unwrap_or_else(|e| e.into_inner()),
+    };
+    // The same state again redraws nothing (`Data::apply`).
+    host.emit(&format!("tools:{tool}"), tools::read(host, tool));
+}
+
 fn poll_loop(host: HostRef, tx: Sender<Msg>, rx: Receiver<Msg>) {
     let mut due: HashMap<Need, Option<Instant>> = HashMap::new();
     let mut last: HashMap<&'static str, Value> = HashMap::new();
     let read = |need: Need, last: &mut HashMap<&'static str, Value>| {
         let Some((topic, _)) = poll_of(need) else { return };
+        if let Some(tool) = topic.strip_prefix("tools:") {
+            let host = host.clone();
+            slow("tool", move || read_tool(&host, tool, false));
+            return;
+        }
         let v = fetch(need, &host, &tx);
         if last.get(topic) != Some(&v) {
             last.insert(topic, v.clone());
@@ -985,6 +1012,16 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
                 }
                 host.emit("chat:reply", answer);
             });
+        }
+        Act::Tool(tool, verb, target) => {
+            let host = host.clone();
+            slow("tool", move || {
+                let topic = format!("tools:{tool}:run");
+                host.emit(&topic, serde_json::json!({ "busy": target }));
+                let done = tools::act(tool, verb, &target);
+                read_tool(&host, tool, true);
+                host.emit(&topic, serde_json::json!({ "error": done.err() }));
+            })
         }
         Act::LocalStatus => {
             let host = host.clone();
