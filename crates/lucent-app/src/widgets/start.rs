@@ -959,7 +959,14 @@ impl StartMenu {
                 ui.moving = true;
             }
             // « + »: a new empty folder (apps are dragged into it).
-            if !back {
+            if back {
+                let import_label = cx.t("settings.customAppsImport");
+                let anchor = if cx.rtl { pb[0] + pb[2] + 6.0 } else { pb[0] - 6.0 };
+                let (_, import) = ui.pill_button(anchor, cy, import_label, 12.0, !cx.rtl);
+                if import {
+                    ui.act(Act::CustomAppImport(0, import_label.trim_end_matches('…').to_string()));
+                }
+            } else {
                 let x = if cx.rtl { pb[0] + pb[2] + 6.0 } else { pb[0] - 30.0 };
                 if ui.icon_button([x, cy - crate::widgets::ls(12.0), 24.0, 24.0], '\u{E710}', 11.0, cx.theme.muted, None) {
                     let mut g = self.groups.clone();

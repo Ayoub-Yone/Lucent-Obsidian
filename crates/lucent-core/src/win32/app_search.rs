@@ -511,9 +511,51 @@ fn scan_apps_folder() -> Vec<(String, String)> {
     .unwrap_or_default()
 }
 
+/// User-imported executables and scripts (`path -> display name`), merged into the index so portable
+/// `.exe` and `.bat`/`.cmd` files appear in Start Menu, Search, and App Folders.
+static CUSTOM_APPS: Lazy<Mutex<Vec<(String, String)>>> = Lazy::new(|| Mutex::new(Vec::new()));
+
+/// Replace the set of custom user-imported apps (`(path, display_name)`). When the index is already
+/// loaded, updates it in place immediately so imported items are searchable right away.
+pub fn set_custom_apps(apps: impl IntoIterator<Item = (String, String)>) {
+    let mut next: Vec<(String, String)> = apps
+        .into_iter()
+        .filter(|(p, n)| !p.trim().is_empty() && !n.trim().is_empty())
+        .collect();
+    next.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+    next.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
+    let mut slot = CUSTOM_APPS.lock();
+    if *slot == next {
+        return;
+    }
+    let old = std::mem::replace(&mut *slot, next.clone());
+    drop(slot);
+    let mut idx = INDEX.lock();
+    if let Some((at, current)) = idx.as_mut() {
+        let mut merged: Vec<Entry> = current
+            .iter()
+            .filter(|e| !old.iter().any(|(p, _)| e.hit.path.eq_ignore_ascii_case(p)))
+            .cloned()
+            .collect();
+        for (path, name) in next {
+            if !merged.iter().any(|e| e.hit.path.eq_ignore_ascii_case(&path)) {
+                merged.push(Entry::new(name, path, AppKind::App, None));
+            }
+        }
+        *current = Arc::new(merged);
+        *at = Instant::now();
+    }
+}
+
 fn build_index() -> Vec<Entry> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
+    let mut seen_paths = HashSet::new();
+    for (path, name) in CUSTOM_APPS.lock().clone() {
+        if !path.is_empty() && !name.is_empty() && seen_paths.insert(path.to_ascii_lowercase()) {
+            out.push(Entry::new(name, path, AppKind::App, None));
+        }
+    }
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Some(pd) = std::env::var_os("ProgramData") {
         roots.push(PathBuf::from(pd).join("Microsoft\\Windows\\Start Menu\\Programs"));
@@ -606,7 +648,12 @@ fn reconcile() {
 pub fn start(snapshot: Vec<AppHit>, on_change: impl Fn(&[AppHit]) + Send + Sync + 'static) {
     let _ = LISTENER.set(Box::new(on_change));
     if !snapshot.is_empty() {
-        let seeded = snapshot.into_iter().map(|h| Entry::new(h.name, h.path, h.kind, h.folder)).collect();
+        let mut seeded: Vec<Entry> = snapshot.into_iter().map(|h| Entry::new(h.name, h.path, h.kind, h.folder)).collect();
+        for (path, name) in CUSTOM_APPS.lock().clone() {
+            if !seeded.iter().any(|e| e.hit.path.eq_ignore_ascii_case(&path)) {
+                seeded.push(Entry::new(name, path, AppKind::App, None));
+            }
+        }
         *INDEX.lock() = Some((Instant::now(), Arc::new(seeded)));
     }
     let _ = std::thread::Builder::new().name("lucent-app-watch".into()).spawn(|| {
@@ -1009,6 +1056,18 @@ mod tests {
             let packaged = hit.path.starts_with(APPS_FOLDER_PREFIX);
             assert!(packaged || lower.ends_with(".lnk") || lower.ends_with(".url") || lower.ends_with(".exe"), "{}", hit.path);
         }
+    }
+
+    #[test]
+    fn custom_apps_rank_by_name_and_pinyin_including_batch_scripts() {
+        let entries = vec![
+            Entry::new("一键设置".into(), r"D:\Tools\HarmonyOS-UI\一键设置.bat".into(), AppKind::App, None),
+            Entry::new("短剧播放器".into(), r"D:\Portable\短剧播放器.exe".into(), AppKind::App, None),
+            Entry::new("EmbyServer".into(), r"D:\EmbyServer\system\EmbyServer.exe".into(), AppKind::App, None),
+        ];
+        assert_eq!(names(&rank(&entries, "yjsz", 3))[0], "一键设置");
+        assert_eq!(names(&rank(&entries, "djbfq", 3))[0], "短剧播放器");
+        assert_eq!(names(&rank(&entries, "emby", 3))[0], "EmbyServer");
     }
 
     #[test]

@@ -247,6 +247,10 @@ pub enum Act {
     FrameImage(isize, String, String),
     /// Folder flyout « Picture or GIF… »: same dialog (owner, widget instance, title); the file becomes the folder face.
     FolderImage(isize, String, String),
+    /// Import a local `.exe` / `.bat` / `.cmd` / `.lnk` / `.ps1` into custom apps (Start Menu, Search, Folders).
+    CustomAppImport(isize, String),
+    /// Folder flyout « Import file… »: import a local program/script into custom apps AND append it to this folder.
+    FolderImportApp(isize, String, String),
     /// Start right-click « Faire flotter une image… »: pick one, copy it into `widget_media`, answer `float:add`.
     FloatPick(isize, String),
     /// Float a copy of this `widget_media` file (an Image widget's), answered as `float:add`.
@@ -684,6 +688,40 @@ fn folder_image(host: &HostRef, owner: isize, instance: &str, title: &str) -> Re
     let text = v.to_string();
     host.db().save_note(&id, &text).map_err(|e| e.to_string())?;
     host.emit(&format!("note:{id}"), Value::String(text));
+    Ok(())
+}
+
+fn import_custom_app(host: &HostRef, owner: isize, title: &str) -> Result<Option<(String, String)>, String> {
+    let Some(picked) = crate::overlay::pick_custom_app(owner, title)? else { return Ok(None) };
+    let path = picked.to_string_lossy().into_owned();
+    let name = picked
+        .file_stem()
+        .or_else(|| picked.file_name())
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| path.clone());
+    edit_settings(host, |s| {
+        s.custom_apps.insert(path.clone(), name.clone());
+    });
+    let all_custom: Vec<(String, String)> = host.settings().custom_apps.into_iter().collect();
+    app_search::set_custom_apps(all_custom);
+    host.emit("apps:all", value(&all_apps(host)));
+    Ok(Some((path, name)))
+}
+
+fn folder_import_app(host: &HostRef, owner: isize, instance: &str, title: &str) -> Result<(), String> {
+    let Some((path, name)) = import_custom_app(host, owner, title)? else { return Ok(()) };
+    let id = format!("folder:{instance}");
+    let mut v = serde_json::from_str::<Value>(&host.db().get_note(&id)).ok().filter(Value::is_object).unwrap_or_else(|| serde_json::json!({}));
+    let mut apps = v.get("apps").and_then(Value::as_array).cloned().unwrap_or_default();
+    let exists = apps.iter().any(|a| a.get("path").and_then(Value::as_str).is_some_and(|p| p.eq_ignore_ascii_case(&path)));
+    if !exists && apps.len() < 24 {
+        apps.push(serde_json::json!({ "name": name, "path": path }));
+        v["apps"] = Value::Array(apps);
+        let text = v.to_string();
+        host.db().save_note(&id, &text).map_err(|e| e.to_string())?;
+        host.emit(&format!("note:{id}"), Value::String(text));
+    }
     Ok(())
 }
 
@@ -1279,6 +1317,14 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
         Act::FolderImage(owner, instance, title) => {
             let host = host.clone();
             slow("folder-image", move || report("folder picture", folder_image(&host, owner, &instance, &title)));
+        }
+        Act::CustomAppImport(owner, title) => {
+            let host = host.clone();
+            slow("custom-app-import", move || report("import custom app", import_custom_app(&host, owner, &title).map(|_| ())));
+        }
+        Act::FolderImportApp(owner, instance, title) => {
+            let host = host.clone();
+            slow("folder-import-app", move || report("folder import app", folder_import_app(&host, owner, &instance, &title)));
         }
         Act::FloatPick(owner, title) => {
             let host = host.clone();

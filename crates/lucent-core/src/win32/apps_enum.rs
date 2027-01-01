@@ -2376,10 +2376,16 @@ pub fn toggle_desktop() -> Result<(), String> {
         .map_err(|_| "desktop thread panicked".to_string())?
 }
 
-/// Folder of an absolute `.exe` or `.pyw` path (None for bare names such as `explorer.exe`, URLs, shortcuts).
+/// Folder of an absolute program or script path (`.exe`, `.pyw`, `.bat`, `.cmd`, `.ps1`, `.vbs`, `.msc`).
+/// None for bare names such as `explorer.exe`, URLs, or `.lnk` shortcuts (which keep their own folder).
 pub fn working_dir(target: &str) -> Option<String> {
     let path = Path::new(target);
-    if !is_program(target) || !path.is_absolute() {
+    let has_own_dir = is_program(target)
+        || path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "bat" | "cmd" | "ps1" | "vbs" | "msc"));
+    if !has_own_dir || !path.is_absolute() {
         return None;
     }
     path.parent().filter(|p| !p.as_os_str().is_empty()).map(|p| p.to_string_lossy().into_owned())
@@ -2437,6 +2443,15 @@ mod tests {
         assert_eq!(explicit_verb("open", "app.lnk.exe"), Some("open"));
         assert_eq!(explicit_verb("open", "example.url"), Some("open"));
         assert_eq!(explicit_verb("open", "https://example.org/app.lnk"), Some("open"));
+    }
+
+    #[test]
+    fn working_dir_applies_to_portable_executables_and_batch_scripts() {
+        assert_eq!(working_dir(r"D:\Tools\HarmonyOS-UI\setup.bat").as_deref(), Some(r"D:\Tools\HarmonyOS-UI"));
+        assert_eq!(working_dir(r"D:\Apps\start.cmd").as_deref(), Some(r"D:\Apps"));
+        assert_eq!(working_dir(r"D:\EmbyServer\system\EmbyServer.exe").as_deref(), Some(r"D:\EmbyServer\system"));
+        assert_eq!(working_dir(r"C:\Users\me\Desktop\App.lnk"), None);
+        assert_eq!(working_dir("explorer.exe"), None);
     }
 
     #[test]

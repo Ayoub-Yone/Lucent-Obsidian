@@ -149,6 +149,11 @@ pub fn pick_program(_owner: isize, title: &str) -> Result<Option<PathBuf>, Strin
     dialog(title, "--getopenfilename", PathBuf::from("/usr/share/applications"), None)
 }
 
+/// Open dialog for importing a local executable, script, AppImage, or `.desktop` file.
+pub fn pick_custom_app(_owner: isize, title: &str) -> Result<Option<PathBuf>, String> {
+    dialog(title, "--getopenfilename", home(), None)
+}
+
 pub fn pick_folder(_owner: isize, title: &str) -> Result<Option<PathBuf>, String> {
     dialog(title, "--getexistingdirectory", home(), None)
 }
