@@ -260,6 +260,43 @@ const BARS_TRIES: u32 = 15;
 const RESTART_FLAG: &str = "--restart";
 /// How long a graphics card must be back before Lucent restarts on it (the driver setup may still be running).
 const CARD_SETTLES: Duration = Duration::from_secs(5);
+/// How long a replacement `dwm.exe` must stay up before Lucent restarts onto the new compositor.
+const DWM_SETTLES: Duration = Duration::from_millis(1500);
+
+#[derive(Default)]
+struct DwmWatch {
+    baseline: Option<u32>,
+    pending: Option<(u32, Instant)>,
+}
+
+impl DwmWatch {
+    fn new(pid: Option<u32>) -> Self {
+        Self { baseline: pid, pending: None }
+    }
+
+    /// True once a new `dwm.exe` has replaced the one Lucent started under and stayed up for `DWM_SETTLES`.
+    fn restarted(&mut self, current: Option<u32>, now: Instant) -> bool {
+        let Some(pid) = current else {
+            self.pending = None;
+            return false;
+        };
+        let Some(base) = self.baseline else {
+            self.baseline = Some(pid);
+            return false;
+        };
+        if pid == base {
+            self.pending = None;
+            return false;
+        }
+        match self.pending {
+            Some((seen, since)) if seen == pid => now.duration_since(since) >= DWM_SETTLES,
+            _ => {
+                self.pending = Some((pid, now));
+                false
+            }
+        }
+    }
+}
 
 /// What one press of a volume key changes, in percent (« Volume step »).
 static VOLUME_STEP: AtomicI32 = AtomicI32::new(2);
@@ -1691,6 +1728,8 @@ struct App {
     /// The graphics cards present when Lucent started, and since when a new one is there (see `card_came_back`).
     cards: Vec<(i32, u32)>,
     card_since: Option<Instant>,
+    /// Tracks `dwm.exe` PID so Lucent restarts once a replacement compositor settles after a crash.
+    dwm: DwmWatch,
     /// The bar Settings › Appearance edits: 0 = all bars, n = the bar on screen n.
     settings_target: usize,
     /// The bar whose widget layout edits land on (0 = the shared layout, n = the bar on screen n's own).
@@ -2526,7 +2565,9 @@ impl App {
     /// A lone Win press toggles Lucent's Start menu (press 1 opens, 2 closes, 3 opens); a lone press never opens
     /// Windows' own Start (Tauri parity: the second press used to close ours and open native Start).
     fn on_win_key(&mut self, press: u64) {
-        win_key::answered(press);
+        if !win_key::answered(press) {
+            return;
+        }
         let open: Vec<usize> = (0..self.bars.len()).filter(|&i| self.bars[i].dock.win_target_open()).collect();
         if open.is_empty() {
             let Some(bar) = self.bars.first_mut() else { return };
@@ -3012,6 +3053,10 @@ impl App {
                 // A lost GPU device draws nothing again: a new copy of Lucent takes over (it closes this one, taskbar first).
                 if lucent_render::device_lost() {
                     self.restart("restarting with a new GPU device");
+                }
+                // After a dwm.exe crash, DirectComposition visuals on the old compositor stay invisible while the GPU stays alive.
+                if !self.restarting && self.dwm.restarted(lucent_core::win32::dwm_pid(), Instant::now()) {
+                    self.restart("dwm restarted, restarting on the new compositor");
                 }
                 // Live glass was refused on this card: the new copy runs on the screen's own one. Not behind a game (see below).
                 if self.gaming.is_none() && dxgi_capture::wants_new_start() {
@@ -6426,6 +6471,7 @@ fn main() {
         restarting: false,
         cards: lucent_core::win32::telemetry::graphics_cards(),
         card_since: None,
+        dwm: DwmWatch::new(lucent_core::win32::dwm_pid()),
         settings_target: 0,
         edit_bar: 0,
         picker_bar: 0,
@@ -6837,5 +6883,37 @@ mod body_tests {
         assert_ne!(shared_body(&s, &screens, false), Body::Live);
         s.bars_per_screen = false;
         assert_ne!(shared_body(&s, &screens, true), Body::Live);
+    }
+
+    #[test]
+    fn dwm_watch_waits_for_a_replacement_pid_to_settle() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+
+        // Steady PID never triggers a restart.
+        let mut w = DwmWatch::new(Some(100));
+        assert!(!w.restarted(Some(100), ms(0)));
+        assert!(!w.restarted(Some(100), ms(5000)));
+
+        // Unknown baseline learns the first live PID without restarting.
+        let mut unknown = DwmWatch::new(None);
+        assert!(!unknown.restarted(None, ms(0)));
+        assert!(!unknown.restarted(Some(200), ms(100)));
+        assert!(!unknown.restarted(Some(200), ms(5000)));
+
+        // Crash followed by restart waits until DWM_SETTLES has elapsed.
+        assert!(!w.restarted(None, ms(100)));
+        assert!(!w.restarted(Some(300), ms(200)));
+        assert!(!w.restarted(Some(300), ms(1699)));
+        assert!(w.restarted(Some(300), ms(1700)));
+
+        // Crash loop resets the settle timer for each replacement PID.
+        let mut loop_watch = DwmWatch::new(Some(100));
+        assert!(!loop_watch.restarted(Some(200), ms(0)));
+        assert!(!loop_watch.restarted(Some(200), ms(1000)));
+        assert!(!loop_watch.restarted(None, ms(1100)));
+        assert!(!loop_watch.restarted(Some(300), ms(1200)));
+        assert!(!loop_watch.restarted(Some(300), ms(2699)));
+        assert!(loop_watch.restarted(Some(300), ms(2700)));
     }
 }

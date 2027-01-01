@@ -313,9 +313,52 @@ pub fn set_volume_handler(handler: impl Fn(VolumeKey) + Send + Sync + 'static) {
 }
 type NumberHandler = Box<dyn Fn(usize) + Send + Sync>;
 static NUMBER_HANDLER: std::sync::OnceLock<NumberHandler> = std::sync::OnceLock::new();
-/// Dock process: lone Win presses handed to the handler (each carries its number), and the last one answered.
-static PRESSES: AtomicU64 = AtomicU64::new(0);
-static ANSWERED: AtomicU64 = AtomicU64::new(0);
+/// Dock process: lone Win presses handed to the handler, last one answered, and stall state.
+#[derive(Default)]
+struct WinReply {
+    presses: u64,
+    answered: u64,
+    timed_out: u64,
+    stalled: bool,
+}
+
+impl WinReply {
+    /// Next press number, or `None` while the dock is stalled (caller opens Windows' Start at once).
+    fn begin(&mut self) -> Option<u64> {
+        if self.stalled {
+            return None;
+        }
+        self.presses += 1;
+        Some(self.presses)
+    }
+
+    /// True if `press` timed out and this is the first timeout of the stall (caller logs and sends Ctrl+Esc).
+    fn timeout(&mut self, press: u64) -> bool {
+        if self.answered >= press {
+            return false;
+        }
+        self.timed_out = self.timed_out.max(self.presses);
+        !std::mem::replace(&mut self.stalled, true)
+    }
+
+    /// Records the dock's answer, clears any stall, and returns true if `press` has not already timed out.
+    fn answer(&mut self, press: u64) -> bool {
+        self.answered = self.answered.max(press);
+        self.stalled = false;
+        press > self.timed_out
+    }
+
+    fn reset_stall(&mut self) {
+        self.stalled = false;
+    }
+}
+
+static WIN_REPLY: parking_lot::Mutex<WinReply> = parking_lot::Mutex::new(WinReply {
+    presses: 0,
+    answered: 0,
+    timed_out: 0,
+    stalled: false,
+});
 /// A dock page that has not answered a press after this long is gone (renderer crashed or hung).
 const ANSWER_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
 const VK_CONTROL: u16 = 0x11;
@@ -366,6 +409,7 @@ pub fn set_enabled(dock: Option<HWND>, win: bool, numbers: bool, alt_tab: bool, 
 fn start_or_stop(dock: Option<HWND>) {
     use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
     let Some(dock) = dock else {
+        WIN_REPLY.lock().reset_stall();
         let tid = HOOK_THREAD.swap(0, Ordering::SeqCst);
         if tid != 0 && tid != HOOK_STARTING {
             unsafe {
@@ -857,19 +901,21 @@ pub fn may_take_foreground() {
 /// Off the hook thread, after a lone Win press-and-release that Windows never saw: the dock takes the foreground
 /// and its menu toggles.
 fn open_search() {
+    let Some(handler) = HANDLER.get() else { return };
+    let Some(press) = WIN_REPLY.lock().begin() else {
+        send(&[(VK_CONTROL, 0, false, false), (VK_ESCAPE, 0, false, false), (VK_ESCAPE, 0, true, false), (VK_CONTROL, 0, true, false)]);
+        return;
+    };
     let dock = DOCK.load(Ordering::SeqCst);
     if dock != 0 {
         take_foreground(HWND(dock as *mut core::ffi::c_void));
     }
-    let Some(handler) = HANDLER.get() else { return };
-    let press = PRESSES.fetch_add(1, Ordering::SeqCst) + 1;
     handler(press);
     std::thread::sleep(ANSWER_WAIT);
-    if ANSWERED.load(Ordering::SeqCst) < press {
-        // Nothing on screen takes the key (with the taskbar hidden, the PC had no Start at all): Windows gets it back
-        // until the dock asks for it again, and Start opens for this press (Ctrl+Esc, injected, so no hook holds it).
+    if WIN_REPLY.lock().timeout(press) {
+        // Nothing on screen took the key in time: open Windows' Start now without killing the helper
+        // (Alt+Tab, volume and Win+digit keep working), and resume automatically once the dock answers again.
         super::exit_log("the dock did not answer the Windows key: Start handed back to Windows");
-        start_or_stop(None);
         send(&[(VK_CONTROL, 0, false, false), (VK_ESCAPE, 0, false, false), (VK_ESCAPE, 0, true, false), (VK_CONTROL, 0, true, false)]);
     }
 }
@@ -877,12 +923,14 @@ fn open_search() {
 /// Bug report: helper started, lone Win presses handed to the dock page and the last one it answered. The key state
 /// itself (`WIN_DOWN` / `WIN_CHORD`) lives in the helper process.
 pub fn diagnostics() -> serde_json::Value {
-    serde_json::json!({ "helperRunning": HOOK_THREAD.load(Ordering::SeqCst) != 0, "presses": PRESSES.load(Ordering::SeqCst), "answered": ANSWERED.load(Ordering::SeqCst) })
+    let r = WIN_REPLY.lock();
+    serde_json::json!({ "helperRunning": HOOK_THREAD.load(Ordering::SeqCst) != 0, "presses": r.presses, "answered": r.answered, "stalled": r.stalled })
 }
 
-/// The dock handled press `press` (Tauri: `winkey_ack`).
-pub fn answered(press: u64) {
-    ANSWERED.fetch_max(press, Ordering::SeqCst);
+/// The dock handled press `press` (Tauri: `winkey_ack`). Returns false when the press already timed out and
+/// fell back to Windows' Start, so the caller skips opening a duplicate menu while still clearing the stall.
+pub fn answered(press: u64) -> bool {
+    WIN_REPLY.lock().answer(press)
 }
 
 #[cfg(test)]
@@ -1099,5 +1147,38 @@ mod tests {
         assert_eq!(feed(&mut s, E, true, 0), ReplayWin);
         assert_eq!(feed(&mut s, VK_LWIN, true, LLKHF_INJECTED.0), Pass);
         assert_eq!(feed(&mut s, VK_LWIN, false, 0), Pass);
+    }
+
+    #[test]
+    fn win_reply_recovers_after_stall_without_duplicate_open() {
+        let mut r = WinReply::default();
+        let p1 = r.begin().unwrap();
+        assert_eq!(p1, 1);
+        assert!(r.answer(p1));
+        assert!(!r.timeout(p1));
+
+        let p2 = r.begin().unwrap();
+        assert_eq!(p2, 2);
+        assert!(r.timeout(p2));
+        assert_eq!(r.begin(), None);
+        assert!(!r.answer(p2));
+
+        let p3 = r.begin().unwrap();
+        assert_eq!(p3, 3);
+        assert!(r.answer(p3));
+    }
+
+    #[test]
+    fn win_reply_overlapping_stall_logs_once_and_drops_both_late_answers() {
+        let mut r = WinReply::default();
+        let p1 = r.begin().unwrap();
+        let p2 = r.begin().unwrap();
+        assert!(r.timeout(p1));
+        assert!(!r.timeout(p2));
+        assert!(!r.answer(p1));
+        assert!(!r.answer(p2));
+        let p3 = r.begin().unwrap();
+        assert_eq!(p3, 3);
+        assert!(r.answer(p3));
     }
 }
