@@ -719,7 +719,7 @@ fn window_identity(hwnd: HWND) -> (Option<String>, Option<WindowProfile>) {
         .map(|dir| {
             let icon = prop_string(&store, &PKEY_APP_USER_MODEL_RELAUNCH_ICON_RESOURCE)
                 .and_then(|raw| parse_icon_resource(&raw))
-                .filter(|p| Path::new(p).exists());
+                .filter(|p| usable_ico(p));
             let name = prop_string(&store, &PKEY_APP_USER_MODEL_RELAUNCH_DISPLAY_NAME_RESOURCE)
                 .and_then(|raw| parse_relaunch_name(&raw));
             WindowProfile { dir, icon, name }
@@ -1685,6 +1685,35 @@ fn resource_icon_png(key: &str) -> Option<Vec<u8>> {
     }
 }
 
+/// The picture inside an `.ico` file, at most `ICON_PX` wide, read by Lucent itself: asked for a browser profile's
+/// icon, the shell answered with its blank program icon, though Explorer showed the file correctly.
+fn ico_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut img = image::load_from_memory_with_format(bytes, image::ImageFormat::Ico).ok()?;
+    let max = ICON_PX as u32;
+    if img.width() > max || img.height() > max {
+        img = img.resize(max, max, image::imageops::FilterType::Lanczos3);
+    }
+    let mut png = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
+    Some(png)
+}
+
+/// Whether `path` is an `.ico` that can be drawn; when not, the caller shows the window's own icon.
+/// Remembered until the file changes: the window list is read often.
+fn usable_ico(path: &str) -> bool {
+    type Seen = std::collections::HashMap<String, (Option<std::time::SystemTime>, bool)>;
+    static SEEN: Lazy<Mutex<Seen>> = Lazy::new(|| Mutex::new(Seen::new()));
+    let Ok(modified) = std::fs::metadata(path).map(|m| m.modified().ok()) else { return false };
+    if let Some(&(at, ok)) = SEEN.lock().get(path) {
+        if at == modified {
+            return ok;
+        }
+    }
+    let ok = std::fs::read(path).ok().and_then(|b| ico_png(&b)).is_some();
+    SEEN.lock().insert(path.to_string(), (modified, ok));
+    ok
+}
+
 /// PNG bytes of an icon key (file path, `hwnd:<n>` or `res:…`): the disk cache, else a fresh extraction (then cached on disk).
 pub fn icon_png(key: &str) -> Option<Vec<u8>> {
     if key.starts_with(RESOURCE_PREFIX) {
@@ -1694,6 +1723,9 @@ pub fn icon_png(key: &str) -> Option<Vec<u8>> {
             // Window icons are owned by the window; never destroy them.
             window_icon(HWND(h as isize as *mut core::ffi::c_void)).and_then(hicon_to_png)
         })
+    } else if let Some(png) = key.to_ascii_lowercase().ends_with(".ico").then(|| std::fs::read(key).ok()).flatten().and_then(|b| ico_png(&b)) {
+        // Before the disk cache, which may still hold the blank picture for this file.
+        Some(png)
     } else if let Some(bytes) = disk_icon_path(key).and_then(|p| std::fs::read(p).ok()) {
         Some(bytes)
     } else {
@@ -2437,6 +2469,18 @@ mod tests {
         assert_eq!(explicit_verb("open", "app.lnk.exe"), Some("open"));
         assert_eq!(explicit_verb("open", "example.url"), Some("open"));
         assert_eq!(explicit_verb("open", "https://example.org/app.lnk"), Some("open"));
+    }
+
+    #[test]
+    fn an_ico_file_is_decoded_without_the_shell() {
+        let picture = image::RgbaImage::from_pixel(256, 256, image::Rgba([200, 40, 40, 255]));
+        let mut ico = std::io::Cursor::new(Vec::new());
+        picture.write_to(&mut ico, image::ImageFormat::Ico).unwrap();
+        let png = ico_png(ico.get_ref()).unwrap();
+        let out = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(out.dimensions(), (ICON_PX as u32, ICON_PX as u32));
+        assert_eq!(out.get_pixel(64, 64).0, [200, 40, 40, 255]);
+        assert!(ico_png(b"not an icon").is_none());
     }
 
     #[test]
