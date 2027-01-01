@@ -27,8 +27,17 @@ const NODE_BATTERY: &str = "{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2";
 const ALL_BT_AQS: &str = r#"System.Devices.DeviceInstanceId:~<"BTH""#;
 const CONTAINER_ID: &str = "System.Devices.ContainerId";
 const LE_CATEGORY: &str = "System.Devices.Aep.Bluetooth.Le.Appearance.Category";
-/// How long a GATT battery reading stays fresh before polling the device again.
-const GATT_REFRESH: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long a positive GATT battery reading stays fresh before polling the device again.
+const GATT_REFRESH: std::time::Duration = std::time::Duration::from_secs(60);
+/// Backoff when a BLE device has no GATT Battery Service so it isn't probed repeatedly (#349).
+const GATT_MISS_REFRESH: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// True only for Bluetooth LE device nodes (`BTHLE\...`). Probing `BluetoothLEDevice` GATT on
+/// Classic Bluetooth audio devices (`BTHENUM\...`) opens/closes a radio handle periodically and
+/// can drop active A2DP audio links on Intel Bluetooth adapters (#349).
+fn is_le_node(id: &str) -> bool {
+    id.get(..6).is_some_and(|p| p.eq_ignore_ascii_case(r"BTHLE\"))
+}
 
 type ContainerKey = (u32, u16, u16, [u8; 8]);
 
@@ -214,7 +223,10 @@ fn stale_addresses(
         if !seen.insert(a.clone()) {
             continue;
         }
-        let stale = cache.get(&a).is_none_or(|&(_, at)| now.saturating_duration_since(at) >= GATT_REFRESH);
+        let stale = cache.get(&a).is_none_or(|&(level, at)| {
+            let ttl = if level.is_some() { GATT_REFRESH } else { GATT_MISS_REFRESH };
+            now.saturating_duration_since(at) >= ttl
+        });
         if stale {
             out.push(a);
         }
@@ -280,7 +292,7 @@ fn refresh_gatt(ask: Vec<String>, wait: Option<std::time::Duration>, on_change: 
 /// and invokes `on_ready` when any level changes.
 pub fn devices_with_battery(on_ready: impl FnOnce() + Send + 'static) -> Result<Vec<BtDevice>, String> {
     let mut out = devices()?;
-    let ask: Vec<String> = out.iter().filter(|d| d.connected && d.battery.is_none()).filter_map(|d| address(&d.id)).collect();
+    let ask: Vec<String> = out.iter().filter(|d| d.connected && d.battery.is_none() && is_le_node(&d.id)).filter_map(|d| address(&d.id)).collect();
     {
         let cache = GATT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         apply_cached_levels(&mut out, &cache);
@@ -293,7 +305,7 @@ pub fn devices_with_battery(on_ready: impl FnOnce() + Send + 'static) -> Result<
 /// readings are waited for 5 s, and no second round starts while one is stuck.
 pub fn connected_with_battery() -> Vec<BtDevice> {
     let mut out: Vec<BtDevice> = devices().unwrap_or_default().into_iter().filter(|d| d.connected).collect();
-    let ask: Vec<String> = out.iter().filter(|d| d.battery.is_none()).filter_map(|d| address(&d.id)).collect();
+    let ask: Vec<String> = out.iter().filter(|d| d.battery.is_none() && is_le_node(&d.id)).filter_map(|d| address(&d.id)).collect();
     refresh_gatt(ask, Some(std::time::Duration::from_secs(5)), None);
     let cache = GATT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     apply_cached_levels(&mut out, &cache);
@@ -363,7 +375,22 @@ pub fn pair(id: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{BtDevice, GATT_REFRESH, address, apply_cached_levels, kind_of, stale_addresses, tidy, valid_battery};
+    use super::{BtDevice, GATT_MISS_REFRESH, GATT_REFRESH, address, apply_cached_levels, is_le_node, kind_of, stale_addresses, tidy, valid_battery};
+
+    #[test]
+    fn classic_bt_nodes_skip_gatt_and_misses_use_long_backoff() {
+        assert!(is_le_node(r"BTHLE\DEV_AABBCCDDEEFF"));
+        assert!(is_le_node(r"bthle\dev_aabbccddeeff"));
+        assert!(!is_le_node(r"BTHENUM\DEV_AABBCCDDEEFF"));
+        assert!(!is_le_node(r"USB\VID_046D&PID_C539"));
+
+        let now = Instant::now();
+        let mut cache = HashMap::new();
+        cache.insert("AABBCCDDEEFF".to_string(), (None, now - GATT_REFRESH - Duration::from_secs(5)));
+        cache.insert("112233445566".to_string(), (None, now - GATT_MISS_REFRESH - Duration::from_secs(5)));
+        let stale = stale_addresses(vec!["AABBCCDDEEFF".into(), "112233445566".into()], &cache, now);
+        assert_eq!(stale, vec!["112233445566"]);
+    }
     use std::collections::HashMap;
     use std::time::{Duration, Instant};
 
