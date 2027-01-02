@@ -20,12 +20,12 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, GetWindowRect, SW_SHOWNOACTIVATE, ShowWindow, ULW_ALPHA, UPDATELAYEREDWINDOWINFO,
+    CreateWindowExW, DestroyWindow, GetWindowRect, ULW_ALPHA, UPDATELAYEREDWINDOWINFO,
     UpdateLayeredWindowIndirect, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
 
-use super::genie::{Rf, Shape, Style, layout, opacity};
+use super::genie::{AnimationContext, Rf, Shape, Style, layout, opacity};
 
 /// `PW_RENDERFULLCONTENT`: also captures DirectX / Chromium / UWP content (Windows 8.1+).
 const PW_RENDERFULLCONTENT: u32 = 2;
@@ -42,15 +42,26 @@ struct Level {
 /// The window's picture and its mip chain (each level half the previous one, down to 8 px).
 pub struct Snap {
     levels: Vec<Level>,
+    /// Native rounded-corner radius in level-0 source pixels (0 = square / maximized / Win10).
+    corner_radius: f32,
 }
 
 impl Snap {
     fn new(w: usize, h: usize, px: Vec<u32>) -> Self {
+        Self::with_corner_radius(w, h, px, 0.0)
+    }
+
+    fn with_corner_radius(w: usize, h: usize, px: Vec<u32>, corner_radius: f32) -> Self {
         let mut levels = vec![Level { w, h, px }];
         while let Some(next) = levels.last().filter(|l| l.w >= 16 && l.h >= 16).map(half) {
             levels.push(next);
         }
-        Snap { levels }
+        Snap { levels, corner_radius: corner_radius.max(0.0) }
+    }
+
+    /// Native rounded-corner radius in source pixels (`0.0` for maximized / Win10 / square windows).
+    pub fn corner_radius(&self) -> f32 {
+        self.corner_radius
     }
 
     /// Same size (within 10 %) as the window frame `win`: a picture of a resized window is not reused.
@@ -107,23 +118,34 @@ fn mix(a: u32, b: u32, f: u32) -> u32 {
     (lo & 0x00FF_00FF) | (hi & 0xFF00_FF00)
 }
 
-static SNAPS: Lazy<Mutex<Vec<(isize, Arc<Snap>)>>> = Lazy::new(|| Mutex::new(Vec::new()));
+static SNAPS: Lazy<Mutex<Vec<(isize, Rf, Arc<Snap>)>>> = Lazy::new(|| Mutex::new(Vec::new()));
 
-pub fn remember(hwnd: HWND, snap: Arc<Snap>) {
+pub fn remember(hwnd: HWND, bounds: Rf, snap: Arc<Snap>) {
     let mut cache = SNAPS.lock();
-    cache.retain(|(h, _)| *h != hwnd.0 as isize);
-    cache.push((hwnd.0 as isize, snap));
+    cache.retain(|(h, _, _)| *h != hwnd.0 as isize);
+    cache.push((hwnd.0 as isize, bounds, snap));
     if cache.len() > CACHE {
         cache.remove(0);
     }
 }
 
-/// The picture taken when `hwnd` was minimized, if its size is still close to `win` (else the window
-/// was resized meanwhile and the picture would be wrong).
-pub fn recall(hwnd: HWND, win: Rf) -> Option<Arc<Snap>> {
+/// The exact visible bounds and picture taken when `hwnd` was minimized, if its estimated restore
+/// rect `win` is still close (else the window was resized or moved to another spot meanwhile).
+pub fn recall(hwnd: HWND, win: Rf) -> Option<(Rf, Arc<Snap>)> {
     let cache = SNAPS.lock();
-    let (_, snap) = cache.iter().find(|(h, _)| *h == hwnd.0 as isize)?;
-    snap.fits(win).then(|| snap.clone())
+    let (_, saved, snap) = cache.iter().find(|(h, _, _)| *h == hwnd.0 as isize)?;
+    if !snap.fits(win) {
+        return None;
+    }
+    // Reuse the exact `DWMWA_EXTENDED_FRAME_BOUNDS` captured on minimize whenever the estimated
+    // restore rect lands at the same spot (avoids HiDPI border drift causing a 1-frame snap).
+    let near = |a: f32, b: f32| (a - b).abs() <= 40.0;
+    let at = if near(saved.l, win.l) && near(saved.t, win.t) && near(saved.r, win.r) && near(saved.b, win.b) {
+        *saved
+    } else {
+        win
+    };
+    Some((at, snap.clone()))
 }
 
 /// Screen rows the funnel covers at this frame: (top, bottom), `None` when thinner than half a pixel.
@@ -139,18 +161,13 @@ fn span(shape: &Shape) -> Option<(f32, f32)> {
 fn row_of(shape: &Shape, y: f32) -> Option<(f32, f32, f32)> {
     let (near, far) = (shape.near, shape.far);
     let y = if shape.flipped { -y } else { y };
-    if near - far < 0.5 {
+    if near - far < 0.5 || y < far || y > near {
         return None;
     }
-    let a = (y - far) / (near - far);
-    if !(0.0..=1.0).contains(&a) {
-        return None;
-    }
-    let pinch = shape.pinch(a);
-    let (w, i) = (shape.w, shape.i);
-    let l = w.l + (i.l - w.l) * pinch;
-    let r = w.r + (i.r - w.r) * pinch;
-    Some((if shape.flipped { 1.0 - a } else { a }, l, r))
+    let pinch = shape.pinch_at_y(y);
+    let (l, r) = shape.row_x(pinch);
+    let v = shape.source_v(y);
+    Some((if shape.flipped { 1.0 - v } else { v }, l, r))
 }
 
 #[cfg(test)]
@@ -211,8 +228,10 @@ impl Drop for Dib {
     }
 }
 
-/// Snapshot the visible frame `vis` of a shown window: `PrintWindow` first (content under other
-/// windows too), the screen as it is when that fails or comes back blank.
+/// Snapshot the visible frame `vis` of a shown window: direct desktop compositor `BitBlt` when the
+/// window is completely unobscured on screen (preserves Win11 Mica/Acrylic backdrops and the 1 px
+/// DWM frame border that `PrintWindow` omits), falling back to `PrintWindow` when partially occluded
+/// or off-screen, and finally screen capture when `PrintWindow` fails or comes back blank.
 pub fn capture(hwnd: HWND, vis: Rf) -> Option<Arc<Snap>> {
     capture_with(hwnd, vis, true)
 }
@@ -223,19 +242,130 @@ pub fn capture_printed(hwnd: HWND, vis: Rf) -> Option<Arc<Snap>> {
     capture_with(hwnd, vis, false)
 }
 
+fn rects_overlap(vis: Rf, r: RECT) -> bool {
+    r.right > r.left
+        && r.bottom > r.top
+        && (r.left as f32) < vis.r
+        && (r.right as f32) > vis.l
+        && (r.top as f32) < vis.b
+        && (r.bottom as f32) > vis.t
+}
+
+fn dock_bars_occlude(vis: Rf, bars: &[super::genie::DockBar]) -> bool {
+    bars.iter().any(|b| rects_overlap(vis, b.pill) || b.card.is_some_and(|c| rects_overlap(vis, c)))
+}
+
+/// True when an open (or just-dismissed) Lucent dock preview / tooltip / flyout card overlaps `vis`.
+pub(crate) fn occluded_by_dock_card(vis: Rf) -> bool {
+    super::genie::dock_bars_snapshot().iter().any(|b| b.card.is_some_and(|c| rects_overlap(vis, c)))
+        || super::genie::recent_dock_cards().iter().any(|&c| rects_overlap(vis, c))
+}
+
+/// True when `vis` of `hwnd` is fully on-monitor, readable from the desktop compositor, and not
+/// covered by any visible non-click-through window (or Lucent's opaque dock pill / cards).
+fn is_unobscured_on_screen(hwnd: HWND, vis: Rf) -> bool {
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GW_HWNDPREV, GWL_EXSTYLE, GetLayeredWindowAttributes, GetWindow, GetWindowDisplayAffinity, GetWindowLongPtrW, IsIconic,
+        IsWindowVisible, LWA_ALPHA, WS_EX_NOREDIRECTIONBITMAP,
+    };
+    let mut affinity = 0u32;
+    if unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) }.is_ok() && affinity != 0 {
+        return false; // WDA_MONITOR / WDA_EXCLUDEFROMCAPTURE: BitBlt would not see the window content.
+    }
+    let (l, t) = (vis.l.round() as i32, vis.t.round() as i32);
+    let (r, b) = (vis.r.round() as i32, vis.b.round() as i32);
+    if r <= l || b <= t {
+        return false;
+    }
+    // Every corner must sit on an active monitor so BitBlt never captures out-of-bounds black pixels.
+    for pt in [POINT { x: l, y: t }, POINT { x: r - 1, y: t }, POINT { x: l, y: b - 1 }, POINT { x: r - 1, y: b - 1 }] {
+        if unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONULL) }.is_invalid() {
+            return false;
+        }
+    }
+    let bars = super::genie::dock_bars_snapshot();
+    if dock_bars_occlude(vis, &bars) || super::genie::recent_dock_cards().iter().any(|&c| rects_overlap(vis, c)) {
+        return false;
+    }
+    let is_dock_bar = |w: HWND| bars.iter().any(|b| b.hwnd == w.0 as isize);
+    let mut cur = hwnd;
+    for _ in 0..256 {
+        let Ok(above) = (unsafe { GetWindow(cur, GW_HWNDPREV) }) else { break };
+        if above.is_invalid() {
+            break;
+        }
+        cur = above;
+        if is_dock_bar(cur) {
+            continue; // Its opaque pill & cards were checked above; the rest of its tall rect is alpha 0.
+        }
+        if unsafe { !IsWindowVisible(cur).as_bool() || IsIconic(cur).as_bool() } {
+            continue;
+        }
+        let mut cloaked = 0u32;
+        if unsafe { DwmGetWindowAttribute(cur, DWMWA_CLOAKED, &mut cloaked as *mut u32 as _, size_of::<u32>() as u32) }.is_ok() && cloaked != 0 {
+            continue;
+        }
+        let ex = unsafe { GetWindowLongPtrW(cur, GWL_EXSTYLE) } as u32;
+        // Skip click-through transparent HUD overlays (e.g. NVIDIA / Discord overlays, Lucent genie overlays).
+        if ex & WS_EX_TRANSPARENT.0 != 0 && (ex & (WS_EX_LAYERED.0 | WS_EX_NOREDIRECTIONBITMAP.0)) != 0 {
+            continue;
+        }
+        if ex & WS_EX_LAYERED.0 != 0 {
+            let mut alpha = 255u8;
+            let mut flags = windows::Win32::UI::WindowsAndMessaging::LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+            if unsafe { GetLayeredWindowAttributes(cur, None, Some(&mut alpha), Some(&mut flags)) }.is_ok()
+                && (flags.0 & LWA_ALPHA.0) != 0
+                && alpha == 0
+            {
+                continue;
+            }
+        }
+        let mut wr = RECT::default();
+        let got = unsafe { DwmGetWindowAttribute(cur, DWMWA_EXTENDED_FRAME_BOUNDS, &mut wr as *mut RECT as _, size_of::<RECT>() as u32) }.is_ok()
+            || unsafe { GetWindowRect(cur, &mut wr) }.is_ok();
+        if got && rects_overlap(vis, wr) {
+            return false;
+        }
+    }
+    true
+}
+
 fn capture_with(hwnd: HWND, vis: Rf, screen_ok: bool) -> Option<Arc<Snap>> {
+    let (sx, sy) = (vis.l.round() as i32, vis.t.round() as i32);
+    let (sw, sh) = ((vis.r - vis.l).round() as i32, (vis.b - vis.t).round() as i32);
+    if sw <= 0 || sh <= 0 {
+        return None;
+    }
+    let blank = |buf: &[u32]| buf.iter().step_by(97).all(|p| p & 0x00FF_FFFF == 0);
+    if screen_ok && is_unobscured_on_screen(hwnd, vis) {
+        if let Some(dib) = Dib::new(sw, sh) {
+            let ok = unsafe {
+                let screen = GetDC(None);
+                let ok = BitBlt(dib.dc, 0, 0, sw, sh, Some(screen), sx, sy, SRCCOPY | CAPTUREBLT).is_ok();
+                ReleaseDC(None, screen);
+                ok
+            };
+            if ok {
+                let raw = unsafe { std::slice::from_raw_parts(dib.bits, (sw * sh) as usize) };
+                if !blank(raw) {
+                    let px: Vec<u32> = raw.iter().map(|p| p | 0xFF00_0000).collect();
+                    return Some(Arc::new(Snap::with_corner_radius(sw as usize, sh as usize, px, window_corner_radius(hwnd))));
+                }
+            }
+        }
+    }
     let mut wr = RECT::default();
     unsafe { GetWindowRect(hwnd, &mut wr).ok()? };
     let (ww, wh) = (wr.right - wr.left, wr.bottom - wr.top);
-    let (ox, oy) = ((vis.l.round() as i32 - wr.left).max(0), (vis.t.round() as i32 - wr.top).max(0));
-    let (sw, sh) = ((vis.r - vis.l).round() as i32, (vis.b - vis.t).round() as i32);
-    if ww <= 0 || wh <= 0 || sw <= 0 || sh <= 0 || ox + sw > ww || oy + sh > wh {
+    let (ox, oy) = ((sx - wr.left).max(0), (sy - wr.top).max(0));
+    if ww <= 0 || wh <= 0 || ox + sw > ww || oy + sh > wh {
         return None;
     }
     let dib = Dib::new(ww, wh)?;
     let full = unsafe { std::slice::from_raw_parts(dib.bits, (ww * wh) as usize) };
     let printed = unsafe { PrintWindow(hwnd, dib.dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool() };
-    let blank = |buf: &[u32]| buf.iter().step_by(97).all(|p| p & 0x00FF_FFFF == 0);
     if !printed || blank(full) {
         if !screen_ok {
             return None;
@@ -254,18 +384,42 @@ fn capture_with(hwnd: HWND, vis: Rf, screen_ok: bool) -> Option<Arc<Snap>> {
         let start = ((oy + row) * ww + ox) as usize;
         px.extend(full[start..start + sw as usize].iter().map(|p| p | 0xFF00_0000));
     }
-    Some(Arc::new(Snap::new(sw as usize, sh as usize, px)))
+    Some(Arc::new(Snap::with_corner_radius(sw as usize, sh as usize, px, window_corner_radius(hwnd))))
+}
+
+/// Windows 11 rounded-corner radius of `hwnd` in physical pixels (0 on Win10, maximized, or square windows).
+fn window_corner_radius(hwnd: HWND) -> f32 {
+    use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DwmGetWindowAttribute};
+    use windows::Win32::UI::WindowsAndMessaging::IsZoomed;
+    if super::os::version().build < 22000 || unsafe { IsZoomed(hwnd).as_bool() } {
+        return 0.0;
+    }
+    let mut pref: u32 = 0; // 0 = Default, 1 = DoNotRound, 2 = Round, 3 = RoundSmall
+    let _ = unsafe { DwmGetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &mut pref as *mut u32 as _, size_of::<u32>() as u32) };
+    let dip = match pref {
+        1 => return 0.0,
+        3 => 4.0,
+        _ => 8.0,
+    };
+    dip * super::os::dpi_for_window(hwnd).max(96) as f32 / 96.0
 }
 
 /// A genie funnel on screen: the CPU layered window below, or a GPU one an app plugs in (`set_renderer`).
 pub trait Draw {
     fn frame(&self, p: f32);
-    fn show(&self);
-    fn hold_and_fade(&self, hold: Duration, fade: Duration);
+    fn prime(&self, progress: f32) -> bool;
+    fn show(&self) -> bool;
+    fn prepare_landing(&self, _window: HWND) {}
+    fn handoff(&self, alpha: f32);
+    fn preview_fade(&self, hold: Duration, fade: Duration) {
+        std::thread::sleep(hold);
+        super::genie::run_frames(fade.as_millis() as u64, false, None, |progress| self.handoff(1.0 - progress * progress * (3.0 - 2.0 * progress)));
+    }
 }
 
-/// Builds a GPU funnel over `win` ∪ `icon` on the genie thread; `None` falls back to the CPU one.
-pub type Renderer = Box<dyn Fn(Rf, Rf, &Arc<Snap>) -> Option<Box<dyn Draw>> + Send + Sync>;
+/// Builds a GPU mesh overlay for `style` (Genie or Suction) over `win` ∪ `icon` on the genie thread;
+/// `None` falls back to the CPU layered window.
+pub type Renderer = Box<dyn Fn(Style, AnimationContext, &Arc<Snap>) -> Option<Box<dyn Draw>> + Send + Sync>;
 // Replaceable: Settings › « GPU » rebuilds the docks on another adapter, and the next genie must follow it.
 static RENDERER: Lazy<Mutex<Option<Renderer>>> = Lazy::new(|| Mutex::new(None));
 
@@ -274,16 +428,20 @@ pub fn set_renderer(r: Renderer) {
     *RENDERER.lock() = Some(r);
 }
 
-/// The funnel for a genie: the plugged GPU renderer if it can take it, else the CPU layered window.
-pub fn open(win: Rf, icon: Rf, snap: Arc<Snap>) -> Option<Box<dyn Draw>> {
+/// The funnel / mesh overlay for `style`: the plugged GPU renderer if it can take it, else the CPU layered window.
+pub fn open(style: Style, context: AnimationContext, snap: Arc<Snap>) -> Option<Box<dyn Draw>> {
     let started = Instant::now();
-    let gpu = RENDERER.lock().as_ref().and_then(|r| r(win, icon, &snap));
+    let win = context.win;
+    let gpu = RENDERER.lock().as_ref().and_then(|renderer| renderer(style, context, &snap));
     if let Some(gpu) = gpu {
-        crate::perf::log(&format!("genie funnel GPU ready in {:.1} ms ({}x{})", started.elapsed().as_secs_f32() * 1e3, (win.r - win.l) as i32, (win.b - win.t) as i32));
+        crate::perf::log(&format!("genie funnel {style:?} GPU ready in {:.1} ms ({}x{})", started.elapsed().as_secs_f32() * 1e3, (win.r - win.l) as i32, (win.b - win.t) as i32));
         return Some(gpu);
     }
-    let cpu = Funnel::new(win, icon, snap).map(|f| Box::new(f) as Box<dyn Draw>);
-    crate::perf::log(&format!("genie funnel CPU fallback after {:.1} ms: {}", started.elapsed().as_secs_f32() * 1e3, if cpu.is_some() { "layered window" } else { "no funnel at all" }));
+    let cpu = Funnel::with_context(context, snap).map(|mut f| {
+        f.style = style;
+        Box::new(f) as Box<dyn Draw>
+    });
+    crate::perf::log(&format!("genie funnel {style:?} CPU fallback after {:.1} ms: {}", started.elapsed().as_secs_f32() * 1e3, if cpu.is_some() { "layered window" } else { "no funnel at all" }));
     cpu
 }
 
@@ -299,16 +457,20 @@ impl Snap {
 /// waist like the DWM strips (`strip_bounds`), each `[screen y, left, right, source v from the top]` (screen px).
 /// `None` when the funnel is thinner than half a pixel.
 pub fn grid_rows(win: Rf, icon: Rf, p: f32, n: usize) -> Option<Vec<[f32; 4]>> {
-    let shape = Shape::at(win, icon, p);
+    shape_rows(Shape::at(win, icon, p), n)
+}
+
+pub fn shape_rows(shape: Shape, n: usize) -> Option<Vec<[f32; 4]>> {
     span(&shape)?;
     let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
     let mut rows: Vec<[f32; 4]> = super::genie::strip_bounds(n.max(2) - 1, |a| shape.pinch(a))
         .into_iter()
         .map(|a| {
             let y = lerp(shape.far, shape.near, a);
-            let k = shape.pinch(a);
-            let (l, r) = (lerp(shape.w.l, shape.i.l, k), lerp(shape.w.r, shape.i.r, k));
-            if shape.flipped { [-y, l, r, 1.0 - a] } else { [y, l, r, a] }
+            let k = shape.pinch_at_y(y);
+            let v = shape.source_v(y);
+            let (l, r) = shape.row_x(k);
+            if shape.flipped { [-y, l, r, 1.0 - v] } else { [y, l, r, v] }
         })
         .collect();
     if shape.flipped {
@@ -325,6 +487,8 @@ pub struct Funnel {
     size: (i32, i32),
     win: Rf,
     icon: Rf,
+    context: AnimationContext,
+    submitted: std::cell::Cell<bool>,
     snap: Arc<Snap>,
     /// Rows [top, bottom) drawn last frame: only those (plus the new ones) are cleared.
     drawn: std::cell::Cell<(i32, i32)>,
@@ -336,21 +500,47 @@ impl Draw for Funnel {
     fn frame(&self, p: f32) {
         Funnel::frame(self, p)
     }
-    fn show(&self) {
+    fn prime(&self, progress: f32) -> bool {
+        self.frame(progress);
+        self.submitted.get()
+    }
+    fn show(&self) -> bool {
         Funnel::show(self)
     }
-    fn hold_and_fade(&self, hold: Duration, fade: Duration) {
-        Funnel::hold_and_fade(self, hold, fade)
+    fn handoff(&self, alpha: f32) {
+        self.frame(0.0);
+        self.present((alpha * 255.0).round() as u8, Some(RECT { left: 0, top: 0, right: 1, bottom: 1 }));
+    }
+    fn preview_fade(&self, hold: Duration, fade: Duration) {
+        self.hold_and_fade(hold, fade);
     }
 }
 
 impl Funnel {
     pub fn new(win: Rf, icon: Rf, snap: Arc<Snap>) -> Option<Self> {
+        Self::with_context(AnimationContext::new(HWND::default(), win, icon), snap)
+    }
+
+    fn with_context(context: AnimationContext, snap: Arc<Snap>) -> Option<Self> {
+        Self::with_bounds(context, snap, context.bounds(0.0))
+    }
+
+    pub(super) fn still(context: AnimationContext, snap: Arc<Snap>) -> Option<Self> {
+        let still = Self::with_bounds(context, snap, context.win)?;
+        let level = &still.snap.levels[0];
+        if (level.w as i32, level.h as i32) != still.size { return None; }
+        unsafe { std::ptr::copy_nonoverlapping(level.px.as_ptr(), still.dib.bits, level.px.len()); }
+        still.present(255, None);
+        still.submitted.get().then_some(still)
+    }
+
+    fn with_bounds(context: AnimationContext, snap: Arc<Snap>, bounds: Rf) -> Option<Self> {
         if !super::genie::register_class() {
             return None;
         }
-        let (l, t) = (win.l.min(icon.l).floor() as i32, win.t.min(icon.t).floor() as i32);
-        let (r, b) = (win.r.max(icon.r).ceil() as i32, win.b.max(icon.b).ceil() as i32);
+        let (win, icon) = (context.win, context.icon);
+        let (l, t) = (bounds.l.floor() as i32, bounds.t.floor() as i32);
+        let (r, b) = (bounds.r.ceil() as i32, bounds.b.ceil() as i32);
         let (w, h) = (r - l, b - t);
         if w <= 0 || h <= 0 || w > 16_384 || h > 16_384 {
             return None;
@@ -374,16 +564,14 @@ impl Funnel {
             )
             .ok()?
         };
-        Some(Funnel { hwnd, dib, origin: (l, t), size: (w, h), win, icon, snap, drawn: std::cell::Cell::new((0, h)), style: Style::Genie })
+        Some(Funnel { hwnd, dib, origin: (l, t), size: (w, h), win, icon, context, snap, drawn: std::cell::Cell::new((0, h)), submitted: std::cell::Cell::new(false), style: Style::Genie })
     }
 
     /// Shows the window and waits for the composition that puts it on screen, so whatever the caller
     /// hides next (the real window) is never gone before its copy is up.
-    pub fn show(&self) {
-        unsafe {
-            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-            let _ = windows::Win32::Graphics::Dwm::DwmFlush();
-        }
+    pub fn show(&self) -> bool {
+        super::genie::show_below_dock(self.hwnd, self.icon);
+        self.submitted.get() && unsafe { windows::Win32::Graphics::Dwm::DwmFlush().is_ok() }
     }
 
     pub fn frame(&self, p: f32) {
@@ -391,13 +579,17 @@ impl Funnel {
         let (ox, oy) = (self.origin.0 as f32, self.origin.1 as f32);
         let buf = unsafe { std::slice::from_raw_parts_mut(self.dib.bits, (w * h) as usize) };
         let (prev_t, prev_b) = self.drawn.get();
-        let shape = Shape::at(self.win, self.icon, p);
+        let context = self.context;
+        let shape = context.shape(p);
+        let sideways = context.edge.vertical() && self.style == Style::Genie;
+        let suction = (self.style == Style::Suck).then(|| context.suction(p));
         let snap: &Snap = &self.snap;
         let base = &snap.levels[0];
         // Single-piece styles: one rectangle, every row maps linearly onto the whole source.
         let flat = matches!(self.style, Style::Pop | Style::Glide | Style::Windows).then(|| layout(self.style, self.win, self.icon, p, 1));
         let rect = flat.as_ref().map(|(s, a)| (s[0].dst, *a));
         let span = match rect {
+            _ if sideways || suction.is_some() => Some((oy, oy + h as f32)),
             Some((d, _)) => (d.b - d.t >= 0.5).then_some((d.t, d.b)),
             None => span(&shape),
         };
@@ -418,6 +610,35 @@ impl Funnel {
                 return false;
             }
             let y = oy + row as f32;
+            if sideways || suction.is_some() {
+                let mut covered = false;
+                for (column, pixel) in line.iter_mut().enumerate() {
+                    let screen_x = ox + column as f32 + 0.5;
+                    let screen_y = y + 0.5;
+                    let (source_u, source_v, scale) = if let Some(pull) = suction {
+                        let dx = screen_x - pull.target[0];
+                        let dy = screen_y - pull.target[1];
+                        let distance = (dx * dx + dy * dy).sqrt().max(0.0001);
+                        let radius = if distance < pull.softness {
+                            pull.travel - pull.softness + 2.0 * (pull.softness * distance).sqrt()
+                        } else { distance + pull.travel };
+                        let scale = radius / distance;
+                        ((pull.target[0] + dx * scale - context.win.l) / (context.win.r - context.win.l),
+                         (pull.target[1] + dy * scale - context.win.t) / (context.win.b - context.win.t), scale)
+                    } else {
+                        let Some((source_u, left, right)) = row_of(&shape, screen_x) else { continue };
+                        (source_u, (screen_y - left) / (right - left), base.h as f32 / (right - left))
+                    };
+                    if (0.0..1.0).contains(&source_u) && (0.0..1.0).contains(&source_v) {
+                        let level = &snap.levels[(scale.max(1.0).log2() as usize).min(snap.levels.len() - 1)];
+                        let column = ((source_u * level.w as f32) as usize).min(level.w - 1);
+                        let line = ((source_v * level.h as f32) as usize).min(level.h - 1);
+                        *pixel = level.px[line * level.w + column];
+                        covered = true;
+                    }
+                }
+                return covered;
+            }
             // Top / bottom edges: the part of this pixel row inside the funnel.
             let cover_y = ((y + 1.0).min(span_b) - y.max(span_t)).clamp(0.0, 1.0);
             if cover_y <= 0.0 {
@@ -492,7 +713,7 @@ impl Funnel {
             ..Default::default()
         };
         unsafe {
-            let _ = UpdateLayeredWindowIndirect(self.hwnd, &info);
+            self.submitted.set(UpdateLayeredWindowIndirect(self.hwnd, &info).as_bool());
         }
     }
 
@@ -563,21 +784,28 @@ pub fn preview(area: Rf, icon: Rf) {
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         }
         let (w, h) = ((area.r - area.l).round().max(1.0) as usize, (area.b - area.t).round().max(1.0) as usize);
-        if let Some(mut funnel) = Funnel::new(area, icon, Snap::sample(w, h, 0xFF0A_84FF)) {
-            // « None » has no preview button; it falls back to the genie here.
-            let style = match super::genie::style() {
-                Style::Instant => Style::Genie,
-                s => s,
-            };
-            funnel.style = style;
-            let back = if style == Style::Genie { Some(super::genie::RESTORE_EASE) } else { style.ease() };
+        // « None » has no preview button; it falls back to the genie here.
+        let style = match super::genie::style() {
+            Style::Instant => Style::Genie,
+            s => s,
+        };
+        let snap = Snap::sample(w, h, 0xFF0A_84FF);
+        let draw: Option<Box<dyn Draw>> = if style.uses_funnel() {
+            open(style, AnimationContext::new(HWND::default(), area, icon), snap)
+        } else {
+            Funnel::new(area, icon, snap).map(|mut f| {
+                f.style = style;
+                Box::new(f) as Box<dyn Draw>
+            })
+        };
+        if let Some(funnel) = draw {
             funnel.frame(0.0);
             funnel.show();
             std::thread::sleep(Duration::from_millis(150));
             super::genie::run_frames(style.ms(false), false, style.ease(), |p| funnel.frame(p));
             std::thread::sleep(Duration::from_millis(350));
-            super::genie::run_frames(style.ms(true), true, back, |p| funnel.frame(p));
-            funnel.hold_and_fade(Duration::from_millis(300), Duration::from_millis(160));
+            super::genie::run_frames(style.ms(true), true, style.restore_ease(), |p| funnel.frame(p));
+            funnel.preview_fade(Duration::from_millis(300), Duration::from_millis(160));
         }
         RUNNING.store(false, Ordering::SeqCst);
     });
@@ -619,8 +847,11 @@ mod tests {
         let (v, l, r) = funnel_row(WIN, ICON, 0.0, 400.0).unwrap();
         assert!((v - 0.5).abs() < 0.01 && (l - 100.0).abs() < 0.5 && (r - 900.0).abs() < 0.5);
         assert!(funnel_row(WIN, ICON, 0.0, 800.0).is_none());
-        let (_, l, r) = funnel_row(WIN, ICON, 1.0, 1020.0).unwrap();
-        assert!((l - 480.0).abs() < 0.5 && (r - 520.0).abs() < 0.5);
+        // At p = 1 the funnel has collapsed to zero height at the dock entry line.
+        assert!(funnel_row(WIN, ICON, 1.0, 1020.0).is_none());
+        let s = Shape::at(WIN, ICON, 1.0);
+        assert!((s.far - s.dock_y).abs() < 0.01 && (s.near - s.dock_y).abs() < 0.01);
+        assert!((s.pinch_at_y(s.dock_y) - 1.0).abs() < 1e-4);
     }
 
     #[test]
@@ -690,7 +921,9 @@ mod tests {
                 let rows = grid_rows(WIN, icon, p, 64).unwrap();
                 assert_eq!(rows.len(), 64);
                 assert!(rows.windows(2).all(|w| w[1][0] >= w[0][0] && w[1][3] >= w[0][3]), "p={p} not top-down");
-                assert!(rows[0][3] < 1e-4 && rows[63][3] > 1.0 - 1e-4);
+                if p == 0.0 {
+                    assert!(rows[0][3] < 1e-4 && rows[63][3] > 1.0 - 1e-4);
+                }
                 for row in &rows[1..63] {
                     let (v, l, r) = funnel_row(WIN, icon, p, row[0]).unwrap();
                     assert!((v - row[3]).abs() < 1e-3 && (l - row[1]).abs() < 0.05 && (r - row[2]).abs() < 0.05, "p={p} {row:?}");
@@ -712,6 +945,35 @@ mod tests {
         assert!(snap.fits(WIN));
         assert!(!snap.fits(Rf { r: 1300.0, ..WIN }));
     }
+
+    #[test]
+    fn recall_preserves_exact_minimized_bounds_across_hidpi_drift() {
+        let hwnd = HWND(-77_701isize as *mut core::ffi::c_void);
+        let exact = Rf { l: 633.0, t: 309.0, r: 3190.0, b: 1907.0 };
+        let drifted = Rf { l: 627.0, t: 307.0, r: 3196.0, b: 1913.0 };
+        let snap = Snap::sample(2557, 1598, 0xFF0A_84FF);
+        remember(hwnd, exact, snap);
+        let (recalled_at, _) = recall(hwnd, drifted).expect("drifted estimate should match saved snapshot");
+        assert_eq!(recalled_at, exact);
+        // Moved far away while minimized: still recalls the snapshot, but lands at the new position.
+        let moved = Rf { l: exact.l + 300.0, t: exact.t, r: exact.r + 300.0, b: exact.b };
+        let (moved_at, _) = recall(hwnd, moved).expect("same-size moved window should still recall");
+        assert_eq!(moved_at, moved);
+    }
+
+    #[test]
+    fn dock_occlusion_checks_pill_and_open_cards_precisely() {
+        let mon = RECT { left: 0, top: 0, right: 3840, bottom: 2160 };
+        let pill = RECT { left: 1200, top: 2050, right: 2640, bottom: 2145 };
+        let card = RECT { left: 1750, top: 1850, right: 2050, bottom: 2040 };
+        let bar_closed = super::super::genie::DockBar { hwnd: 1, monitor: mon, edge: super::super::dock::DockEdge::Bottom, blocked: false, pill, card: None };
+        let bar_open = super::super::genie::DockBar { card: Some(card), ..bar_closed };
+        let win = Rf { l: 900.0, t: 300.0, r: 2900.0, b: 1920.0 };
+        assert!(!dock_bars_occlude(win, &[bar_closed]), "window above dock pill is unobscured");
+        assert!(dock_bars_occlude(win, &[bar_open]), "open hover preview overlapping bottom of window must count as occluding");
+        let tall = Rf { l: 900.0, t: 100.0, r: 2900.0, b: 2100.0 };
+        assert!(dock_bars_occlude(tall, &[bar_closed]), "window overlapping dock pill must count as occluding");
+    }
 }
 
 #[cfg(test)]
@@ -720,7 +982,7 @@ mod live {
     use std::time::{Duration, Instant};
     use windows::Win32::Graphics::Gdi::{COLOR_HIGHLIGHT, HBRUSH};
     use windows::Win32::UI::WindowsAndMessaging::{
-        DefWindowProcW, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SW_SHOWMINNOACTIVE, TranslateMessage,
+        DefWindowProcW, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, ShowWindow, TranslateMessage,
         WNDCLASSW, WS_OVERLAPPEDWINDOW,
     };
 

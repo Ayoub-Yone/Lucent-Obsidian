@@ -115,6 +115,8 @@ export const ru: Dictionary = {
   "settings.replaySetup": "Пройти настройку заново",
   "anim.genie": "Джинн macOS",
   "anim.genie.desc": "Окно перетекает в свой значок на доке.",
+  "anim.suck": "Втягивание",
+  "anim.suck.desc": "Окно плавно втягивается в свой значок на панели.",
   "anim.pop": "Объёмное появление",
   "anim.pop.desc": "Вырастает из глубины и мягко встаёт на место.",
   "anim.glide": "Кристальное скольжение",

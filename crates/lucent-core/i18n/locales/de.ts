@@ -115,6 +115,8 @@ export const de: Dictionary = {
   "settings.replaySetup": "Einrichtung wiederholen",
   "anim.genie": "macOS-Genie",
   "anim.genie.desc": "Das Fenster fließt in sein Dock-Symbol.",
+  "anim.suck": "Sog",
+  "anim.suck.desc": "Das Fenster wird fließend wie Seide in sein Dock-Symbol gezogen.",
   "anim.pop": "Räumliches Pop",
   "anim.pop.desc": "Wächst aus der Tiefe und landet sanft.",
   "anim.glide": "Kristallgleiten",

@@ -115,6 +115,8 @@ export const ko: Dictionary = {
   "settings.replaySetup": "설정 가이드 다시 보기",
   "anim.genie": "macOS 지니",
   "anim.genie.desc": "창이 Dock 아이콘 속으로 빨려 들어갑니다.",
+  "anim.suck": "흡입",
+  "anim.suck.desc": "창이 실크처럼 부드럽게 Dock 아이콘으로 빨려 들어갑니다.",
   "anim.pop": "스페이셜 팝",
   "anim.pop.desc": "깊은 곳에서 커지며 부드럽게 자리 잡습니다.",
   "anim.glide": "크리스털 글라이드",

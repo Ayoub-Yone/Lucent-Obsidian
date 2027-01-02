@@ -110,6 +110,8 @@ export const zh: Dictionary = {
   "settings.replaySetup": "重新运行设置向导",
   "anim.genie": "macOS 神奇效果",
   "anim.genie.desc": "窗口流入其在程序坞中的图标。",
+  "anim.suck": "吮吸效果",
+  "anim.suck.desc": "窗口如丝绸般轻盈吸入其程序坞图标。",
   "anim.pop": "空间弹出",
   "anim.pop.desc": "从深处放大，轻柔落定。",
   "anim.glide": "水晶滑动",

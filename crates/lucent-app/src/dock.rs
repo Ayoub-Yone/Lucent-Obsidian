@@ -1347,6 +1347,7 @@ impl Dock {
     }
 
     /// The app icon's resting rect (no magnification, no slide), CSS px in the window: the genie's target.
+    #[cfg(test)]
     pub fn icon_rect(&self, app_id: &str) -> Option<[f32; 4]> {
         let pill = self.rest_pill(self.pill_w);
         let cx = pill[0] + pill[2] / 2.0 + self.pos.get(&Key::App(app_id.to_string())).copied()?;
@@ -1355,9 +1356,36 @@ impl Dock {
         self.to_window([cx - s / 2.0, cy - s / 2.0, s, s])
     }
 
-    /// Every listed window with its app's icon rect (`icon_rect`).
     pub fn window_icons(&self) -> Vec<(i64, [f32; 4])> {
-        self.apps.iter().filter_map(|a| Some((a, self.icon_rect(&a.id)?))).flat_map(|(a, r)| a.windows.iter().map(move |w| (w.hwnd, r))).collect()
+        let pill = self.rest_pill(self.layout.width);
+        let start = pill[0] + (pill[2] - self.layout.width) * 0.5;
+        let center_y = pill[1] + pill[3] * 0.5;
+        let size = layout::app_icon(&self.size);
+        let fold = self.side().then(|| {
+            let slots: Vec<Slot> = self.layout.items.iter().map(|item| Slot {
+                v: [start + item.x, center_y - self.tile() * 0.5, item.w, self.tile()],
+                hidden: matches!(item.node, Node::Separator | Node::Empty),
+            }).collect();
+            Fold::new(self.top(), pill, &slots, &[], self.screen, self.window.1, self.size.padding + 2.0, self.size.gap.max(4.0))
+        });
+        self.layout.items.iter().filter_map(|item| {
+            let Node::App(index) = item.node else { return None };
+            let app = self.apps.get(index)?;
+            let rect = [start + item.x + (item.w - size) * 0.5, center_y - size * 0.5, size, size];
+            Some((app, fold.as_ref().map_or(Some(rect), |column| column.rect(rect))?))
+        }).flat_map(|(app, rect)| app.windows.iter().map(move |window| (window.hwnd, rect))).collect()
+    }
+
+    pub fn displayed_icon(&self, hwnd: i64) -> Option<[f32; 4]> {
+        let (index, app) = self.apps.iter().enumerate().find(|(_, app)| app.windows.iter().any(|window| window.hwnd == hwnd))?;
+        let (slot, (_, _, width)) = self.layout.slots().into_iter().enumerate().find(|(_, (item, _, _))| *item == index)?;
+        let motion = self.motion.get(slot)?;
+        let rect = self.rect_of(&Key::App(app.id.clone()), width);
+        let pill = self.pill();
+        let center_x = rect[0] + rect[2] * 0.5 + motion.shift;
+        let center_y = pill[1] + pill[3] * 0.5 + if self.top() { -motion.lift } else { motion.lift };
+        let size = layout::app_icon(&self.size) * motion.scale;
+        self.to_window([center_x - size * 0.5, center_y - size * 0.5, size, size])
     }
 
     pub fn on_shelf(&self, p: (f32, f32)) -> bool {
@@ -1474,6 +1502,15 @@ impl Dock {
         self.preview = None;
         self.preview_alpha = 0.0;
         self.preview_press = None;
+    }
+
+    /// Dismisses any open hover preview card immediately (e.g. on icon press before a minimize snapshot).
+    pub fn dismiss_preview(&mut self) -> bool {
+        if self.preview.is_none() {
+            return false;
+        }
+        self.close_preview();
+        true
     }
 
     /// The card for `app_id` over its icon (titles shortened with `m`).
@@ -4335,6 +4372,22 @@ mod tests {
             launch_path: Some(format!("{id}.lnk")),
             windows: windows.iter().map(|&(hwnd, is_active, is_minimized)| AppWindow { hwnd, title: String::new(), is_minimized, is_active }).collect(),
             is_active: windows.iter().any(|w| w.1),
+        }
+    }
+
+    #[test]
+    fn hidden_dock_publishes_new_windows_without_a_render_pass() {
+        for position in ["bottom", "top", "left", "right"] {
+            let mut bar = dock(Lang::En);
+            bar.apply_settings(Settings { position: position.into(), ..bar.settings.clone() }, Lang::En);
+            bar.set_window(if bar.side() { SIDE_ACROSS } else { 1920.0 }, 960.0);
+            bar.set_hidden(true);
+            bar.set_apps(vec![app("new", &[(91234, false, false)])]);
+            let icons = bar.window_icons();
+            assert_eq!(icons.len(), 1);
+            let (key, [left, top, width, height]) = icons[0];
+            assert_eq!(key, 91234);
+            assert!(left >= 0.0 && top >= 0.0 && left + width <= bar.screen.0 && top + height <= bar.screen.1, "{position}: {icons:?}");
         }
     }
 

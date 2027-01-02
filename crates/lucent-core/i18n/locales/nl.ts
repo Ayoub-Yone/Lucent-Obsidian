@@ -115,6 +115,8 @@ export const nl: Dictionary = {
   "settings.replaySetup": "Installatiegids opnieuw afspelen",
   "anim.genie": "macOS Genie",
   "anim.genie.desc": "Het venster stroomt in zijn dock-pictogram.",
+  "anim.suck": "Aanzuigen",
+  "anim.suck.desc": "Het venster wordt vloeiend in zijn dock-pictogram gezogen.",
   "anim.pop": "Ruimtelijke pop",
   "anim.pop.desc": "Schaalt in vanuit de diepte en landt zacht.",
   "anim.glide": "Kristallen glijden",

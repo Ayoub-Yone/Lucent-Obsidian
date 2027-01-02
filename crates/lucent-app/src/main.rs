@@ -835,7 +835,10 @@ fn run(cmd: Command, icon: Option<[i32; 4]>, wake: Sender<()>) {
                 s.app_order = order.clone();
                 s.save(&db)
             }),
-            Command::ShowDesktop => apps_enum::toggle_desktop(),
+            Command::ShowDesktop => {
+                genie::begin_bulk_toggle();
+                apps_enum::toggle_desktop()
+            }
             // The Start menu is drawn by the dock (widgets/start.rs); Settings come with Step 4.
             Command::Start(_) | Command::TrayOrder { .. } => Ok(()),
             Command::Quit | Command::AddWidgets | Command::Settings | Command::Undo => Ok(()),
@@ -882,6 +885,8 @@ struct Bar {
     /// Open flyout / menu: what the capture must cover besides the capsule (screen px; it only grows while one is open),
     /// and the brightness behind it.
     card_area: Option<RECT>,
+    /// Last rendered dock capsule in screen px (pushed to `genie` for occlusion / Z-order).
+    pill_rect: RECT,
     card_lum: f32,
     lum: f32,
     lum_target: f32,
@@ -1388,6 +1393,7 @@ impl Bar {
         }
         let pill = frame.pill;
         let screen = self.to_screen(pill);
+        self.pill_rect = Self::rect_of(screen);
         let inner = if let Some(origin) = self.origin {
             [screen[0] - origin[0] as f32, screen[1] - origin[1] as f32, screen[2], screen[3]]
         } else {
@@ -1446,7 +1452,7 @@ impl Bar {
         // A genie owns the graphics device while a window pours into (or out of) the bar. Its own redraws are held
         // back meanwhile: measured on the RTX 5070, the bar's 16-49 ms frames cost the genie eight of its
         // forty-five frames (33-67 ms gaps), and holding them put every frame back on 16.7 ms.
-        let genie = lucent_core::win32::genie::holds_dock();
+        let genie = lucent_core::win32::genie::holds_dock() && !self.dock.slid_away() && self.dock.slide_amount() == 0.0;
         let changed = self.dirty || self.new_backdrop || self.last_scene.as_ref() != Some(&scene);
         if changed && !genie {
             let glass_only = !self.dirty && self.renderer.holds_items() && self.last_scene.as_ref().is_some_and(|last| last.same_items(&scene));
@@ -1559,7 +1565,9 @@ impl Bar {
 
     /// Screen rect of the icon of the app owning `hwnd` (the genie's target), `[left, top, right, bottom]`.
     fn icon_of(&self, hwnd: i64) -> Option<[i32; 4]> {
-        let (_, r) = self.dock.window_icons().into_iter().find(|(h, _)| *h == hwnd)?;
+        let visible = self.shown && self.visible() && self.dock.slide_amount() < 0.98;
+        let r = visible.then(|| self.dock.displayed_icon(hwnd)).flatten()
+            .or_else(|| self.dock.window_icons().into_iter().find(|(key, _)| *key == hwnd).map(|(_, rect)| rect))?;
         let r = Self::rect_of(self.to_screen(r));
         Some([r.left, r.top, r.right, r.bottom])
     }
@@ -1592,7 +1600,8 @@ struct App {
     capture_started: bool,
     genie_installed: bool,
     /// Last window -> icon map sent to the genie.
-    icon_rects: Vec<(isize, RECT)>,
+    icon_rects: Vec<(isize, RECT, RECT)>,
+    dock_bars: Vec<genie::DockBar>,
     media_due: Option<Instant>,
     /// Animated widget pictures: frames, the one shown, when the next is due.
     anims: HashMap<String, (Vec<(Vec<Vec<u8>>, Duration)>, usize, Instant)>,
@@ -2001,6 +2010,7 @@ impl App {
             }
         }
         lucent_core::win32::dock::set_gaming(on);
+        self.sync_dock_bars();
         lucent_core::win32::working_set::set_quiet(on);
         self.sync_demand();
         // The notch drops its live glass for the game (`notch_game_glass` keeps it), or gets it back.
@@ -2274,6 +2284,7 @@ impl App {
             frame_size: (0, 0),
             capture_rect: None,
             card_area: None,
+            pill_rect: RECT::default(),
             card_lum: 0.0,
             lum: -1.0,
             lum_target: 0.0,
@@ -2481,7 +2492,15 @@ impl App {
     /// A minimized window comes back out of its dock icon, like a click on it.
     fn switch_to(&self, hwnd: Option<i64>) {
         let Some(hwnd) = hwnd else { return };
-        let icon = self.bars.first().filter(|_| self.settings.macos_window_animation).and_then(|b| b.icon_of(hwnd));
+        let icon = self.settings.macos_window_animation.then(|| {
+            let win_mon = monitor_rect_of(HWND(hwnd as isize as *mut core::ffi::c_void));
+            self.bars
+                .iter()
+                .find(|b| win_mon == Some(b.monitor_rect))
+                .and_then(|b| b.icon_of(hwnd))
+                .or_else(|| self.bars.iter().find_map(|b| b.icon_of(hwnd)))
+                .or_else(|| genie::icon_rect_of(HWND(hwnd as isize as *mut core::ffi::c_void)))
+        }).flatten();
         switcher::switch_to(hwnd, icon);
     }
 
@@ -2698,24 +2717,58 @@ impl App {
         t.set_bands(bands);
     }
 
-    /// The genie's targets: every listed window -> its app icon on the dock of the window's monitor (else the primary
-    /// dock). Sent only when it changed.
+    /// The genie's targets: every listed window -> its app icon on every monitor's dock so title-bar
+    /// minimize and external restores resolve the window's live monitor at trigger time.
     fn sync_icon_rects(&mut self) {
-        let mut map: HashMap<i64, (usize, RECT)> = HashMap::new();
-        for (bi, bar) in self.bars.iter().enumerate() {
+        let mut rects: Vec<(isize, RECT, RECT)> = Vec::new();
+        for bar in &self.bars {
             for (hwnd, r) in bar.dock.window_icons() {
-                let rect = Bar::rect_of(bar.to_screen(r));
-                let here = bi == 0 || monitor_rect_of(HWND(hwnd as isize as *mut core::ffi::c_void)) == Some(bar.monitor_rect);
-                if here {
-                    map.insert(hwnd, (bi, rect));
-                }
+                rects.push((hwnd as isize, bar.monitor_rect, Bar::rect_of(bar.to_screen(r))));
             }
         }
-        let mut rects: Vec<(isize, RECT)> = map.into_iter().map(|(h, (_, r))| (h as isize, r)).collect();
-        rects.sort_by_key(|(h, _)| *h);
+        rects.sort_by_key(|(h, m, _)| (*h, m.left, m.top));
         if rects != self.icon_rects {
             self.icon_rects = rects.clone();
             genie::set_icon_rects(rects);
+        }
+        self.sync_dock_bars();
+    }
+
+    fn sync_dock_bars(&mut self) {
+        let bars: Vec<genie::DockBar> = self
+            .bars
+            .iter()
+            .map(|b| {
+                let on_screen = b.shown && b.visible() && b.dock.slide_amount() < 0.98;
+                let card = if on_screen {
+                    let (_, _, popups, preview) = b.dock.shape();
+                    popups
+                        .into_iter()
+                        .chain(preview)
+                        .map(|r| Bar::rect_of(b.to_screen(r)))
+                        .chain(b.card_area)
+                        .reduce(|a, r| RECT {
+                            left: a.left.min(r.left),
+                            top: a.top.min(r.top),
+                            right: a.right.max(r.right),
+                            bottom: a.bottom.max(r.bottom),
+                        })
+                } else {
+                    None
+                };
+                genie::DockBar {
+                    hwnd: b.hwnd.0 as isize,
+                    monitor: b.monitor_rect,
+                    edge: DockEdge::parse(&b.dock.settings.position),
+                    blocked: b.full && (self.gaming.is_some() || self.video_screens.contains(&b.monitor_rect) || !self.settings.hide_on_maximized),
+                    pill: if on_screen { b.pill_rect } else { RECT::default() },
+                    card,
+                }
+            })
+            .collect();
+        if bars != self.dock_bars {
+            self.dock_bars = bars.clone();
+            genie::set_dock_bars(bars);
         }
     }
 
@@ -2953,6 +3006,7 @@ impl App {
                 }
                 // The title-bar genie is refused behind a fullscreen app.
                 set_overlays_hidden(self.bars.iter().any(|b| b.full));
+                self.sync_dock_bars();
                 if let Some(is) = &mut self.island {
                     // Shown over every app, fullscreen apps and games included (user's choice, 2026-12-13).
                     is.sync_visible();
@@ -2983,6 +3037,7 @@ impl App {
                     }
                 }
                 bar.redraw();
+                self.sync_dock_bars();
             }
             watch::Event::ReleaseHolds(i) => {
                 let Some(bar) = self.bars.get_mut(i) else { return };
@@ -3142,6 +3197,7 @@ impl App {
                 if on {
                     self.video_screens.push(mon);
                 }
+                self.sync_dock_bars();
                 // Always on screen, over maximized apps and games too, except over a fullscreen video.
                 // Lucent Stage has the screen for itself: the other floating widgets go too.
                 for p in &mut self.pinned {
@@ -3164,6 +3220,7 @@ impl App {
                 bar.dock.wide = on;
                 bar.sync_capture();
                 bar.redraw();
+                self.sync_dock_bars();
             }
         }
     }
@@ -4987,6 +5044,7 @@ impl ApplicationHandler<UserEvent> for App {
                     bar.sync_capture();
                     bar.redraw();
                 }
+                self.sync_icon_rects();
             }
             UserEvent::Icon(key, mips) => {
                 self.requested.remove(&key);
@@ -5665,6 +5723,7 @@ impl ApplicationHandler<UserEvent> for App {
                 for (key, src) in pics {
                     self.want_picture(i, key, src);
                 }
+                self.sync_dock_bars();
                 // Saved floating pictures come back with the main dock's first frame (a playing track keeps the
                 // dock from ever settling).
                 if i == 0 && !self.pinned_pending.is_empty() {
@@ -5800,9 +5859,19 @@ impl ApplicationHandler<UserEvent> for App {
                         let modifier = (button == Button::Left).then(|| modified_app_click(bar.scale as f32)).flatten();
                         bar.dock.pointer_down(button, p, modifier);
                         // A click that will minimize starts the genie snapshot on the press (< 8 ms to the first frame).
-                        if self.settings.macos_window_animation {
-                            if let Some(hwnd) = bar.dock.pressed_window() {
-                                note_foreground(unsafe { GetCurrentProcessId() });
+                        // Dismiss any open hover preview card immediately so it disappears before the snapshot runs.
+                        let dismissed_preview = bar.dock.pressed_window().is_some() && bar.dock.dismiss_preview();
+                        if dismissed_preview {
+                            bar.sync_thumbs();
+                            bar.redraw();
+                        }
+                        let prep = self.settings.macos_window_animation.then(|| bar.dock.pressed_window()).flatten();
+                        if dismissed_preview {
+                            self.sync_dock_bars();
+                        }
+                        if let Some(hwnd) = prep {
+                            note_foreground(unsafe { GetCurrentProcessId() });
+                            if !dismissed_preview {
                                 genie::genie_prepare(hwnd);
                             }
                         }
@@ -6451,6 +6520,7 @@ fn main() {
         capture_started: false,
         genie_installed: false,
         icon_rects: Vec::new(),
+        dock_bars: Vec::new(),
         media_due,
         error: None,
         layout,

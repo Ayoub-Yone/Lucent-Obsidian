@@ -115,6 +115,8 @@ export const fa: Dictionary = {
   "settings.replaySetup": "اجرای دوباره راهنما",
   "anim.genie": "جن macOS",
   "anim.genie.desc": "پنجره درون نماد داک خود می‌ریزد.",
+  "anim.suck": "مکش",
+  "anim.suck.desc": "پنجره به‌نرمی درون نماد داک خود کشیده می‌شود.",
   "anim.pop": "پاپ فضایی",
   "anim.pop.desc": "از عمق بزرگ می‌شود و نرم فرود می‌آید.",
   "anim.glide": "سُرش کریستالی",

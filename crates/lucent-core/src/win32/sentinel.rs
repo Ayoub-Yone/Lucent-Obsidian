@@ -338,6 +338,11 @@ unsafe extern "system" fn window_state_hook(
     if id_object != 0 || id_child != 0 || hwnd.is_invalid() {
         return;
     }
+    if event == EVENT_SYSTEM_MINIMIZESTART {
+        super::genie::on_external_minimize(hwnd);
+    } else if event == EVENT_SYSTEM_MINIMIZEEND {
+        super::genie::on_external_restore(hwnd);
+    }
     if event == EVENT_OBJECT_LOCATIONCHANGE {
         if hwnd != unsafe { GetForegroundWindow() } {
             return;

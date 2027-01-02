@@ -1320,7 +1320,7 @@ fn build() -> Table {
     b.row(
         K("settings.windowAnimationStyle"),
         None,
-        seg(&["genie", "pop", "glide", "windows", "none"], |s| s.window_animation_style.clone(), |s, v| s.window_animation_style = v.into(), |l, v| dk(l, &format!("anim.{v}"), v)),
+        seg(&["genie", "suck", "pop", "glide", "windows", "none"], |s| s.window_animation_style.clone(), |s, v| s.window_animation_style = v.into(), |l, v| dk(l, &format!("anim.{v}"), v)),
     )
     .show = |s| s.macos_window_animation;
     b.row(

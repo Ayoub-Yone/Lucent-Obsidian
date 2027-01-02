@@ -115,6 +115,8 @@ export const it: Dictionary = {
   "settings.replaySetup": "Ripeti la guida",
   "anim.genie": "Genio di macOS",
   "anim.genie.desc": "La finestra si riversa nella sua icona del dock.",
+  "anim.suck": "Risucchio",
+  "anim.suck.desc": "La finestra viene risucchiata fluidamente nella sua icona del dock.",
   "anim.pop": "Pop spaziale",
   "anim.pop.desc": "Emerge dalla profondità e si posa dolcemente.",
   "anim.glide": "Scivolata cristallo",

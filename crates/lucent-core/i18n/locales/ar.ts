@@ -115,6 +115,8 @@ export const ar: Dictionary = {
   "settings.replaySetup": "إعادة دليل الإعداد",
   "anim.genie": "جني macOS",
   "anim.genie.desc": "تنساب النافذة إلى أيقونتها في الشريط.",
+  "anim.suck": "شفط",
+  "anim.suck.desc": "تُشفط النافذة بسلاسة كالحرير إلى أيقونتها في الشريط.",
   "anim.pop": "ظهور مجسّم",
   "anim.pop.desc": "تكبر من العمق وتستقر بلطف.",
   "anim.glide": "انزلاق بلوري",
